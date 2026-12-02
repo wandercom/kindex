@@ -367,3 +367,69 @@ class TestProviderDefaults:
     def test_remote_providers_have_api_key_env(self):
         for name in ("openai", "gemini"):
             assert PROVIDER_DEFAULTS[name]["api_key_env"] != "", f"{name} should require an API key"
+
+
+class TestBulkStaleSelection:
+    """select_reindex_nodes(stale=True) judges freshness in bulk; it must agree
+    with the per-node _node_embedding_fresh predicate it replaced."""
+
+    def _seed(self, store):
+        import sqlite_vec
+
+        vectors._load_sqlite_vec(store)
+        store.conn.execute(
+            "CREATE VIRTUAL TABLE node_vectors USING vec0(node_id TEXT PRIMARY KEY, embedding float[2])")
+        vectors._ensure_vector_meta_table(store)
+        fp = "FP"
+
+        def text_hash(node_id):
+            return vectors._hash_text(vectors._embedding_text_for_node(store.get_node(node_id)))
+
+        def put(node_id, index, count, *, hash_=None, fingerprint=fp, vector=True):
+            vector_id = f"{node_id}#{index:04d}"
+            store.conn.execute(
+                "INSERT INTO node_vector_meta (vector_id, node_id, chunk_index, chunk_count, text_hash, fingerprint) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (vector_id, node_id, index, count, hash_ or text_hash(node_id), fingerprint))
+            if vector:
+                store.conn.execute("INSERT INTO node_vectors (node_id, embedding) VALUES (?, ?)",
+                                   (vector_id, sqlite_vec.serialize_float32([0.1, 0.2])))
+
+        for name in ("fresh", "no_vector", "old_text", "old_model", "no_meta", "two_chunks", "gap"):
+            store.add_node(f"Node {name}", content=f"body of {name}", node_id=name)
+        put("fresh", 0, 1)
+        put("no_vector", 0, 1, vector=False)
+        put("old_text", 0, 1, hash_="not-the-current-hash")
+        put("old_model", 0, 1, fingerprint="OLD")
+        put("two_chunks", 0, 2)
+        put("two_chunks", 1, 2)
+        put("gap", 0, 2)
+        store.conn.commit()
+        return fp
+
+    def test_bulk_selection_matches_the_per_node_predicate(self, tmp_path, monkeypatch):
+        store = Store(Config(data_dir=str(tmp_path)))
+        try:
+            fp = self._seed(store)
+            monkeypatch.setattr(vectors, "embedding_fingerprint", lambda config: fp)
+
+            selected = {n["id"] for n in select_reindex_nodes(store, stale=True, status="active")}
+            per_node = {n["id"] for n in select_reindex_nodes(store, status="active")
+                        if not vectors._node_embedding_fresh(store, n, fp)}
+
+            assert selected == per_node == {"no_vector", "old_text", "old_model", "no_meta", "gap"}
+        finally:
+            store.close()
+
+    def test_bulk_selection_without_a_vector_table_selects_everything(self, tmp_path, monkeypatch):
+        store = Store(Config(data_dir=str(tmp_path)))
+        try:
+            for n in range(3):
+                store.add_node(f"note {n}", content=f"body {n}", node_id=f"n{n}")
+            monkeypatch.setattr(vectors, "embedding_fingerprint", lambda config: "FP")
+
+            selected = select_reindex_nodes(store, stale=True, status="active")
+
+            assert {n["id"] for n in selected} == {"n0", "n1", "n2"}
+        finally:
+            store.close()

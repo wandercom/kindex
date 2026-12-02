@@ -763,13 +763,35 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
         return 0
 
 
+# An orphan whose title matched no connected node is searched again only
+# once its title changes or this long after the miss. The search ORs every
+# title token, so one query ranks much of the corpus, and the same orphans
+# missed on every five-minute pass: most of a cron run went to repeating them.
+_HYGIENE_RETRY_SECONDS = 24 * 3600
+_HYGIENE_MISSES_META = "graph_hygiene.misses"
+
+
+def _load_hygiene_misses(store: "Store") -> dict:
+    import json
+
+    try:
+        misses = json.loads(store.get_meta(_HYGIENE_MISSES_META) or "{}")
+    except Exception:
+        return {}
+    return misses if isinstance(misses, dict) else {}
+
+
 def _graph_hygiene(store: "Store", verbose: bool = False) -> dict:
     """Archive stale orphans and auto-link viable ones.
 
     Stale: orphan with weight < 0.15 and not updated in 30+ days.
     Viable: orphan whose title FTS-matches existing connected nodes.
+    An orphan that found no match is not searched again until its title
+    changes or _HYGIENE_RETRY_SECONDS have passed.
     """
     import datetime as _dt
+    import json
+    import time
 
     results = {"archived": 0, "linked": 0}
 
@@ -779,10 +801,19 @@ def _graph_hygiene(store: "Store", verbose: bool = False) -> dict:
         return results
 
     if not orphans:
+        try:
+            if store.get_meta(_HYGIENE_MISSES_META) not in (None, "{}"):
+                store.set_meta(_HYGIENE_MISSES_META, "{}")
+        except Exception:
+            pass  # Best effort, as below.
         return results
 
     now = _dt.datetime.now()
     stale_cutoff = now - _dt.timedelta(days=30)
+    now_ts = time.time()
+    misses = _load_hygiene_misses(store)
+    # Rebuilt from this pass: nodes no longer orphaned drop out.
+    still_missing: dict = {}
 
     for orphan in orphans:
         oid = orphan["id"]
@@ -815,6 +846,14 @@ def _graph_hygiene(store: "Store", verbose: bool = False) -> dict:
         if not title or len(title) < 3:
             continue
 
+        prior = misses.get(oid)
+        if (isinstance(prior, dict) and prior.get("title") == title
+                and isinstance(prior.get("at"), (int, float))
+                and 0 <= now_ts - prior["at"] < _HYGIENE_RETRY_SECONDS):
+            still_missing[oid] = prior
+            continue
+
+        linked = False
         matches = store.fts_search(title, limit=5)
         for match in matches:
             mid = match["id"]
@@ -834,9 +873,18 @@ def _graph_hygiene(store: "Store", verbose: bool = False) -> dict:
                 provenance="auto-linked by graph hygiene",
             )
             results["linked"] += 1
+            linked = True
             if verbose:
                 print(f"  Linked orphan: {title} -> {match.get('title', mid)}")
             break  # One link is enough to de-orphan
+        if not linked:
+            still_missing[oid] = {"title": title, "at": now_ts}
+
+    if still_missing != misses:
+        try:
+            store.set_meta(_HYGIENE_MISSES_META, json.dumps(still_missing, sort_keys=True))
+        except Exception:
+            pass  # Best effort: without the record the next pass searches again.
 
     return results
 
