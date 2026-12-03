@@ -3,177 +3,501 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
+import sqlite3
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Literal
 from urllib.parse import urlparse
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from . import tasks
 from .config import load_config
-from .store import Store
+from .privacy import redact
+from .store import SchemaMigrationError, Store, _utc_now
+from .task_backfill_discovery import discover_tasks, load_source_snapshot
 
 PLAN_VERSION = 1
-LINK_TYPES = {"relates_to", "context_of", "implements", "depends_on"}
 TERMINAL_EVIDENCE = {"linear": {"done"}, "github_pr": {"merged"}}
-EVIDENCE_SOURCES = {"linear", "github_pr", "kindex_decision"}
-TARGET_TYPES = {"concept", "session", "decision", "project", "artifact", "document", "question", "task"}
+TARGET_TYPES = {
+    "concept",
+    "session",
+    "decision",
+    "project",
+    "artifact",
+    "document",
+    "question",
+    "task",
+}
+ACTIVE_OWNER_STATES = {
+    "backlog",
+    "todo",
+    "open",
+    "unstarted",
+    "started",
+    "in progress",
+    "triage",
+    "blocked",
+}
+MAX_PROVENANCE_RECORDS = 32
+MAX_PROVENANCE_BYTES = 256 * 1024
 
 
-def _text(value) -> bool:
-    return isinstance(value, str) and bool(value.strip())
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(
+        strict=True, extra="forbid", frozen=True, str_strip_whitespace=True
+    )
+
+
+class Evidence(_StrictModel):
+    id: str = Field(min_length=1, max_length=128)
+    source: Literal["linear", "github_pr", "kindex_decision"]
+    locator: str = Field(min_length=1, max_length=512)
+    state: str = Field(min_length=1, max_length=64)
+    outcome: str = Field(min_length=1, max_length=4000)
+    observed_at: str = Field(min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def exact_locator_and_time(self):
+        parsed = urlparse(self.locator)
+        if self.source == "linear":
+            if not (
+                parsed.scheme == "https"
+                and parsed.hostname == "linear.app"
+                and parsed.username is None
+                and parsed.password is None
+                and re.fullmatch(
+                    r"/[^/]+/issue/[A-Z0-9]+-\d+(?:/[^/]+)?/?", parsed.path
+                )
+            ):
+                raise ValueError("locator must identify an exact Linear issue URL")
+        elif self.source == "github_pr":
+            if not (
+                parsed.scheme == "https"
+                and parsed.hostname == "github.com"
+                and parsed.username is None
+                and parsed.password is None
+                and re.fullmatch(r"/[^/]+/[^/]+/pull/\d+/?", parsed.path)
+            ):
+                raise ValueError(
+                    "locator must identify an exact GitHub pull request URL"
+                )
+        else:
+            if not self.locator.startswith("kindex://node/"):
+                raise ValueError("locator must identify an exact Kindex decision node")
+            node_id = self.locator.removeprefix("kindex://node/")
+            if not node_id or self.id != f"decision:{node_id}":
+                raise ValueError(
+                    "decision evidence id must exactly match its locator node id"
+                )
+        try:
+            observed = datetime.fromisoformat(self.observed_at.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("observed_at must be an ISO timestamp") from exc
+        if observed.tzinfo is None:
+            raise ValueError("observed_at must include a timezone")
+        if observed > datetime.now(timezone.utc).replace(microsecond=0):
+            raise ValueError("observed_at cannot be in the future")
+        return self
+
+
+class LinkSpec(_StrictModel):
+    target_id: str = Field(min_length=1, max_length=128)
+    relationship: Literal["relates_to", "context_of", "implements", "depends_on"] = (
+        "relates_to"
+    )
+    evidence_refs: list[str] = Field(min_length=1, max_length=32)
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class Completion(_StrictModel):
+    evidence_refs: list[str] = Field(min_length=1, max_length=32)
+    scope_matches: Literal[True]
+    outcome_satisfied: Literal[True]
+    rationale: str = Field(min_length=1, max_length=2000)
+    resolution: Literal["completed", "superseded"] = "completed"
+    mode: Literal["terminal", "captured_by_owner"] = "terminal"
+    owner_ref: str | None = Field(default=None, max_length=128)
+
+
+class PlanEntry(_StrictModel):
+    task_id: str = Field(min_length=1, max_length=128)
+    expected_version: int = Field(ge=0)
+    evidence: list[Evidence] = Field(default_factory=list, max_length=64)
+    links: list[LinkSpec] = Field(default_factory=list, max_length=64)
+    completion: Completion | None = None
+
+    @model_validator(mode="after")
+    def validate_references_and_completion(self):
+        evidence_by_id = {item.id: item for item in self.evidence}
+        if len(evidence_by_id) != len(self.evidence):
+            raise ValueError("evidence ids must be unique")
+        link_keys = [(item.target_id, item.relationship) for item in self.links]
+        if len(set(link_keys)) != len(link_keys):
+            raise ValueError("target/relationship link pairs must be unique")
+        for link in self.links:
+            if link.target_id == self.task_id:
+                raise ValueError("a task cannot link to itself")
+            if len(set(link.evidence_refs)) != len(link.evidence_refs):
+                raise ValueError("link evidence_refs must be unique")
+            if any(ref not in evidence_by_id for ref in link.evidence_refs):
+                raise ValueError("link evidence_refs must name evidence in this entry")
+        if self.completion is not None:
+            completion = self.completion
+            if len(set(completion.evidence_refs)) != len(completion.evidence_refs):
+                raise ValueError("completion evidence_refs must be unique")
+            if any(ref not in evidence_by_id for ref in completion.evidence_refs):
+                raise ValueError(
+                    "completion evidence_refs must name evidence in this entry"
+                )
+            selected = [evidence_by_id[ref] for ref in completion.evidence_refs]
+            if completion.resolution == "superseded":
+                decision = any(
+                    item.source == "kindex_decision"
+                    and item.state.casefold() in {"recorded", "verified"}
+                    for item in selected
+                )
+                if completion.mode != "terminal" or not decision:
+                    raise ValueError(
+                        "superseded resolution requires a recorded Kindex decision"
+                    )
+                if completion.owner_ref is not None:
+                    raise ValueError(
+                        "owner_ref is only valid for captured_by_owner completion"
+                    )
+            elif completion.mode == "terminal":
+                terminal = any(
+                    item.state.casefold() in TERMINAL_EVIDENCE.get(item.source, set())
+                    for item in selected
+                )
+                if not terminal:
+                    raise ValueError(
+                        "completion requires Linear Done or a merged GitHub PR"
+                    )
+                if completion.owner_ref is not None:
+                    raise ValueError(
+                        "owner_ref is only valid for captured_by_owner completion"
+                    )
+            else:
+                decision = any(
+                    item.source == "kindex_decision"
+                    and item.state.casefold() in {"recorded", "verified"}
+                    for item in selected
+                )
+                owner = evidence_by_id.get(completion.owner_ref or "")
+                state = (
+                    " ".join(
+                        owner.state.casefold()
+                        .replace("_", " ")
+                        .replace("-", " ")
+                        .split()
+                    )
+                    if owner
+                    else ""
+                )
+                if (
+                    not decision
+                    or owner is None
+                    or owner.source != "linear"
+                    or owner.id not in completion.evidence_refs
+                    or state not in ACTIVE_OWNER_STATES
+                ):
+                    raise ValueError(
+                        "captured_by_owner requires a recorded decision and an explicitly active Linear owner"
+                    )
+        return self
+
+
+class BackfillPlan(_StrictModel):
+    version: Literal[PLAN_VERSION]
+    entries: list[PlanEntry] = Field(max_length=10000)
+
+    @model_validator(mode="after")
+    def unique_tasks(self):
+        task_ids = [entry.task_id for entry in self.entries]
+        if len(set(task_ids)) != len(task_ids):
+            raise ValueError("task_id values must be unique")
+        return self
+
+
+def _text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= 128
 
 
 def validate_plan(plan: dict) -> list[str]:
     """Validate a reviewed evidence plan before touching the graph."""
-    if not isinstance(plan, dict) or plan.get("version") != PLAN_VERSION:
-        return [f"plan version must be {PLAN_VERSION}"]
-    entries = plan.get("entries")
-    if not isinstance(entries, list):
-        return ["entries must be a list"]
-    errors, seen = [], set()
-    for i, entry in enumerate(entries):
-        label = f"entries[{i}]"
-        if not isinstance(entry, dict):
-            errors.append(f"{label} must be an object")
-            continue
-        task_id = entry.get("task_id")
-        if not _text(task_id) or task_id in seen:
-            errors.append(f"{label}.task_id must be unique nonempty text")
-        else:
-            seen.add(task_id)
-        if type(entry.get("expected_version")) is not int or entry["expected_version"] < 0:
-            errors.append(f"{label}.expected_version must be a nonnegative integer")
-        evidence = entry.get("evidence", [])
-        if not isinstance(evidence, list):
-            errors.append(f"{label}.evidence must be a list")
-            evidence = []
-        evidence_ids = set()
-        for j, item in enumerate(evidence):
-            where = f"{label}.evidence[{j}]"
-            if not isinstance(item, dict):
-                errors.append(f"{where} must be an object")
-                continue
-            evidence_id = item.get("id")
-            if not _text(evidence_id) or evidence_id in evidence_ids:
-                errors.append(f"{where}.id must be unique nonempty text")
-            else:
-                evidence_ids.add(evidence_id)
-            if item.get("source") not in EVIDENCE_SOURCES:
-                errors.append(f"{where}.source must be linear, github_pr, or kindex_decision")
-            locator = item.get("locator", "")
-            parsed = urlparse(locator if isinstance(locator, str) else "")
-            if item.get("source") == "linear" and not (parsed.scheme == "https" and parsed.netloc == "linear.app" and "/issue/" in parsed.path):
-                errors.append(f"{where}.locator must identify an exact Linear issue URL")
-            if item.get("source") == "github_pr" and not (parsed.scheme == "https" and parsed.netloc == "github.com" and "/pull/" in parsed.path):
-                errors.append(f"{where}.locator must identify an exact GitHub pull request URL")
-            if item.get("source") == "kindex_decision" and not (
-                    isinstance(locator, str) and locator.startswith("kindex://node/")
-                    and _text(item.get("id")) and locator.removeprefix("kindex://node/") in item["id"]):
-                errors.append(f"{where}.locator must identify the exact Kindex decision node")
-            if not all(_text(item.get(key)) for key in ("locator", "state", "outcome", "observed_at")):
-                errors.append(f"{where} requires locator, state, outcome, and observed_at")
-            try:
-                datetime.fromisoformat(str(item.get("observed_at", "")).replace("Z", "+00:00"))
-            except ValueError:
-                errors.append(f"{where}.observed_at must be an ISO timestamp")
-        links = entry.get("links", [])
-        if not isinstance(links, list):
-            errors.append(f"{label}.links must be a list")
-            links = []
-        link_keys = set()
-        for j, link in enumerate(links):
-            where = f"{label}.links[{j}]"
-            if not isinstance(link, dict):
-                errors.append(f"{where} must be an object")
-                continue
-            if not _text(link.get("target_id")):
-                errors.append(f"{where}.target_id is required")
-            elif link.get("target_id") == task_id:
-                errors.append(f"{where} cannot link a task to itself")
-            key = (link.get("target_id"), link.get("relationship", "relates_to"))
-            if key in link_keys:
-                errors.append(f"{where} duplicates a target relationship")
-            link_keys.add(key)
-            if link.get("relationship", "relates_to") not in LINK_TYPES:
-                errors.append(f"{where}.relationship is unsupported")
-            refs = link.get("evidence_refs", [])
-            if not isinstance(refs, list) or not refs or any(ref not in evidence_ids for ref in refs):
-                errors.append(f"{where}.evidence_refs must name evidence in this entry")
-            if not _text(link.get("reason")):
-                errors.append(f"{where}.reason is required")
-        completion = entry.get("completion")
-        if completion is not None:
-            if not isinstance(completion, dict):
-                errors.append(f"{label}.completion must be an object")
-                continue
-            refs = completion.get("evidence_refs", [])
-            if (completion.get("scope_matches") is not True
-                    or completion.get("outcome_satisfied") is not True
-                    or not _text(completion.get("rationale"))
-                    or not isinstance(refs, list) or not refs
-                    or any(ref not in evidence_ids for ref in refs)):
-                errors.append(f"{label}.completion requires exact scope, satisfied outcome, rationale, and evidence")
-            mode = completion.get("mode", "terminal")
-            terminal = any(item.get("id") in refs and
-                           str(item.get("state", "")).lower() in TERMINAL_EVIDENCE.get(item.get("source"), set())
-                           for item in evidence)
-            if mode == "terminal" and not terminal:
-                errors.append(f"{label}.completion requires Linear Done or a merged GitHub PR")
-            elif mode == "captured_by_owner":
-                decision = any(item.get("id") in refs and item.get("source") == "kindex_decision"
-                               and str(item.get("state", "")).lower() in {"recorded", "verified"}
-                               for item in evidence)
-                owner_ref = completion.get("owner_ref")
-                owner = next((item for item in evidence if item.get("id") == owner_ref), None)
-                active_owner = (owner is not None and owner.get("source") == "linear"
-                                and owner_ref in refs
-                                and str(owner.get("state", "")).lower() not in {"canceled", "cancelled", "done", "completed"})
-                if mode != "captured_by_owner" or not decision or not active_owner:
-                    errors.append(f"{label}.completion requires Linear Done, a merged GitHub PR, or a recorded decision with an active Linear owner")
-            elif mode != "terminal":
-                errors.append(f"{label}.completion mode must be terminal when terminal work evidence is used")
-    return errors
+    try:
+        BackfillPlan.model_validate(plan)
+    except ValidationError as exc:
+        return [
+            f"{'.'.join(str(part) for part in item['loc'])}: {item['msg']}"
+            for item in exc.errors(include_url=False, include_input=False)
+        ]
+    return []
 
 
 def _edge(store: Store, source: str, target: str, relationship: str):
-    return store.conn.execute("SELECT * FROM edges WHERE from_id=? AND to_id=? AND type=?",
-                              (source, target, relationship)).fetchone()
+    return store.conn.execute(
+        "SELECT * FROM edges WHERE from_id=? AND to_id=? AND type=?",
+        (source, target, relationship),
+    ).fetchone()
+
+
+def _task_readiness(task: dict | None, entry: dict, actor: str) -> str:
+    if not task:
+        return "missing_task"
+    extra = task.get("extra") or {}
+    status = extra.get("task_status", "open")
+    if status in ("done", "cancelled"):
+        return "already_terminal"
+    if status not in ("open", "in_progress"):
+        return "invalid_task_status"
+    if int(extra.get("task_version", 0)) != entry["expected_version"]:
+        return "version_changed"
+    claim = extra.get("claim")
+    if claim and not tasks._claim_expired(claim) and claim.get("agent") != actor:
+        return "claimed"
+    return "ready"
+
+
+def _link_record(entry: dict, spec: dict) -> dict:
+    evidence = {item["id"]: item for item in entry.get("evidence", [])}
+    selected = [evidence[ref] for ref in spec["evidence_refs"]]
+    value = redact(
+        {
+            "task_id": entry["task_id"],
+            "target_id": spec["target_id"],
+            "relationship": spec["relationship"],
+            "reason": spec["reason"],
+            "evidence": selected,
+        }
+    )
+    digest = hashlib.sha256(
+        json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    ).hexdigest()
+    return {
+        "record_id": digest,
+        "reason": value["reason"],
+        "evidence": value["evidence"],
+    }
+
+
+def _unpack_provenance(value: str) -> tuple[str, list[dict]]:
+    """Flatten provenance written by this runner while retaining all prior text."""
+    prior, records = value or "", []
+    while prior:
+        try:
+            parsed = json.loads(prior)
+        except (TypeError, json.JSONDecodeError):
+            break
+        if (
+            not isinstance(parsed, dict)
+            or parsed.get("kind") != "kindex-task-backfill-v1"
+        ):
+            break
+        nested = parsed.get("prior_provenance", "")
+        if isinstance(parsed.get("records"), list):
+            records = parsed["records"] + records
+        elif parsed.get("record_id"):
+            records = [
+                {
+                    "record_id": parsed["record_id"],
+                    "reason": parsed.get("reason", ""),
+                    "evidence": parsed.get("evidence", []),
+                }
+            ] + records
+        prior = nested if isinstance(nested, str) else ""
+    return prior, records
+
+
+def _provenance_for(prior: str, record: dict) -> tuple[str, bool]:
+    original, records = _unpack_provenance(prior)
+    if any(
+        isinstance(item, dict) and item.get("record_id") == record["record_id"]
+        for item in records
+    ):
+        return prior, False
+    if len(records) >= MAX_PROVENANCE_RECORDS:
+        raise ValueError("edge provenance record limit reached")
+    serialized = json.dumps(
+        {
+            "kind": "kindex-task-backfill-v1",
+            "prior_provenance": original,
+            "records": [*records, record],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    if len(serialized.encode("utf-8")) > MAX_PROVENANCE_BYTES:
+        raise ValueError("edge provenance size limit reached")
+    return serialized, True
+
+
+def _edge_status(store: Store, entry: dict, spec: dict, target_type: str) -> str:
+    relationship = spec["relationship"]
+    forward = _edge(store, entry["task_id"], spec["target_id"], relationship)
+    if not forward:
+        return "add"
+    bidirectional = not (relationship == "depends_on" and target_type == "task")
+    edges = [forward]
+    if bidirectional:
+        reverse = _edge(store, spec["target_id"], entry["task_id"], relationship)
+        if reverse:
+            edges.append(reverse)
+        else:
+            return "enrich"
+    try:
+        record = _link_record(entry, spec)
+        changed = any(_provenance_for(edge["provenance"], record)[1] for edge in edges)
+    except ValueError:
+        return "provenance_limit"
+    return "enrich" if changed else "existing"
+
+
+def _write_evidence_edge(
+    store: Store, entry: dict, spec: dict, actor: str, *, target_type: str
+) -> str:
+    """Atomically add/enrich evidence while retaining existing edge metadata."""
+    conn = store.conn
+    record = _link_record(entry, spec)
+    relationship = spec["relationship"]
+    bidirectional = not (relationship == "depends_on" and target_type == "task")
+    now = _utc_now()
+    forward = _edge(store, entry["task_id"], spec["target_id"], relationship)
+    result_status = "added" if not forward else "existing"
+    provenance_changed = False
+    for left, right, weight in (
+        (entry["task_id"], spec["target_id"], 0.6),
+        *([(spec["target_id"], entry["task_id"], 0.48)] if bidirectional else []),
+    ):
+        existing = _edge(store, left, right, relationship)
+        if existing:
+            provenance, needs_update = _provenance_for(existing["provenance"], record)
+            if needs_update:
+                conn.execute(
+                    "UPDATE edges SET provenance=? WHERE from_id=? AND to_id=? AND type=?",
+                    (provenance, left, right, relationship),
+                )
+                provenance_changed = True
+            continue
+        provenance, _ = _provenance_for("", record)
+        conn.execute(
+            """INSERT INTO edges (from_id,to_id,type,weight,provenance,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?)""",
+            (left, right, relationship, weight, provenance, now, now),
+        )
+        provenance_changed = True
+        if left == entry["task_id"]:
+            result_status = "added" if not forward else "enriched"
+    if forward and provenance_changed:
+        result_status = "enriched"
+    store._log_in_transaction(
+        conn,
+        "add_edge",
+        f"{entry['task_id']}->{spec['target_id']}",
+        "",
+        actor,
+        {"type": relationship, "evidence_backfill": True},
+    )
+    return result_status
+
+
+def _record_resolution(store: Store, task: dict, entry: dict, actor: str) -> dict:
+    """Store completion or supersession evidence in task metadata idempotently."""
+    completion = entry["completion"]
+    evidence_by_id = {item["id"]: item for item in entry["evidence"]}
+    evidence = [evidence_by_id[ref] for ref in completion["evidence_refs"]]
+    payload = redact(
+        {
+            "kind": "kindex-task-resolution-v1",
+            "resolution": completion["resolution"],
+            "rationale": completion["rationale"],
+            "evidence": evidence,
+            "actor": actor,
+        }
+    )
+    record_id = hashlib.sha256(
+        json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    ).hexdigest()
+    record = {**payload, "record_id": record_id, "recorded_at": _utc_now()}
+    extra = task.get("extra") or {}
+    receipts = list(extra.get("backfill_resolutions", []))
+    if any(
+        isinstance(item, dict) and item.get("record_id") == record_id
+        for item in receipts
+    ):
+        return task
+    if len(receipts) >= MAX_PROVENANCE_RECORDS:
+        raise ValueError("task resolution record limit reached")
+    receipts.append(record)
+    extra["backfill_resolutions"] = receipts
+    task["extra"] = extra
+    return tasks._write_task(store, task)
 
 
 def _preview_entry(store: Store, entry: dict, actor: str) -> dict:
     task = tasks.get_task(store, entry["task_id"])
     if not task:
-        return {"task_id": entry["task_id"], "status": "missing_task", "links": []}
+        return {
+            "task_id": entry["task_id"],
+            "status": "missing_task",
+            "links": [],
+            "close": "missing_task" if entry.get("completion") else "none",
+        }
     extra = task.get("extra") or {}
-    version, status = int(extra.get("task_version", 0)), extra.get("task_status", "open")
-    if status in ("done", "cancelled"):
-        readiness = "already_terminal"
-    elif version != entry["expected_version"]:
-        readiness = "version_changed"
-    else:
-        claim = extra.get("claim")
-        readiness = ("claimed" if claim and not tasks._claim_expired(claim)
-                     and claim.get("agent") != actor else "ready")
+    readiness = _task_readiness(task, entry, actor)
     links = []
     for spec in entry.get("links", []):
-        target = store.get_node(spec["target_id"])
+        target = store.peek_node(spec["target_id"])
         if not target:
             links.append({"target_id": spec["target_id"], "status": "missing_target"})
         elif target.get("type") not in TARGET_TYPES:
-            links.append({"target_id": target["id"], "status": "unsupported_target_type"})
+            links.append(
+                {"target_id": target["id"], "status": "unsupported_target_type"}
+            )
         else:
-            relation = spec.get("relationship", "relates_to")
-            edge = _edge(store, task["id"], target["id"], relation)
-            edge_status = "add" if not edge else ("enrich" if not edge["provenance"] else "existing")
-            links.append({"target_id": target["id"], "target_type": target["type"],
-                          "relationship": relation, "status": edge_status})
-    if any(link["status"] in {"missing_target", "unsupported_target_type"} for link in links):
+            edge_status = _edge_status(store, entry, spec, target["type"])
+            links.append(
+                {
+                    "target_id": target["id"],
+                    "target_type": target["type"],
+                    "relationship": spec["relationship"],
+                    "status": edge_status,
+                }
+            )
+    if readiness == "ready" and any(
+        link["status"]
+        in {"missing_target", "unsupported_target_type", "provenance_limit"}
+        for link in links
+    ):
         readiness = "invalid_link_target"
-    completion = entry.get("completion")
-    close = "none" if completion is None else ("already_terminal" if readiness == "already_terminal" else readiness)
-    return {"task_id": task["id"], "title": task["title"], "status": readiness,
-            "task_status": status, "current_version": version, "links": links, "close": close}
+    if readiness == "ready":
+        for item in entry.get("evidence", []):
+            if item["source"] == "kindex_decision":
+                node_id = item["locator"].removeprefix("kindex://node/")
+                node = store.peek_node(node_id)
+                if not node or node.get("type") != "decision":
+                    readiness = "invalid_decision_evidence"
+                    break
+    close = "none" if entry.get("completion") is None else readiness
+    return {
+        "task_id": task["id"],
+        "title": task["title"],
+        "status": readiness,
+        "task_status": extra.get("task_status", "open"),
+        "current_version": int(extra.get("task_version", 0)),
+        "links": links,
+        "close": close,
+    }
 
 
 def run_backfill(store: Store, plan: dict, *, actor: str, apply: bool = False) -> dict:
@@ -183,112 +507,275 @@ def run_backfill(store: Store, plan: dict, *, actor: str, apply: bool = False) -
         errors.append("actor must be nonempty text")
     if errors:
         return {"ok": False, "errors": errors, "entries": []}
+    plan = BackfillPlan.model_validate(plan).model_dump(mode="python")
     results = []
+    planned = {"links": 0, "close": 0}
     for entry in plan["entries"]:
         result = _preview_entry(store, entry, actor)
-        for item in entry.get("evidence", []):
-            if item.get("source") != "kindex_decision":
-                continue
-            node_id = str(item.get("locator", "")).removeprefix("kindex://node/")
-            node = store.peek_node(node_id)
-            if not node or node.get("type") != "decision":
-                result["status"] = "invalid_decision_evidence"
-                result["evidence_error"] = item.get("id")
-                break
+        if result["status"] == "ready":
+            planned["links"] += sum(
+                link["status"] in {"add", "enrich"} for link in result["links"]
+            )
+            planned["close"] += int(entry.get("completion") is not None)
         if not apply or result["status"] != "ready":
             results.append(result)
             continue
-        for spec, preview in zip(entry.get("links", []), result["links"]):
-            if preview["status"] not in {"add", "enrich"}:
-                continue
-            evidence = [item for item in entry["evidence"] if item["id"] in spec["evidence_refs"]]
-            existing = _edge(store, entry["task_id"], spec["target_id"], spec.get("relationship", "relates_to"))
-            prior = existing["provenance"] if existing else ""
-            provenance = json.dumps({"kind": "kindex-task-backfill-v1", "prior_provenance": prior,
-                                     "reason": spec["reason"],
-                                     "evidence": evidence}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-            store.add_edge(entry["task_id"], spec["target_id"], spec.get("relationship", "relates_to"),
-                           weight=0.6, provenance=provenance)
-            preview["status"] = "added" if preview["status"] == "add" else "enriched"
-        if entry.get("completion"):
-            fresh = tasks.get_task(store, entry["task_id"])
-            fresh_extra = (fresh or {}).get("extra") or {}
-            if not fresh or fresh_extra.get("task_status", "open") in ("done", "cancelled"):
-                result["close"] = "already_terminal"
-            else:
-                try:
-                    tasks.update_task(store, entry["task_id"], actor=actor,
-                                      expected_version=entry["expected_version"], task_status="done")
-                    result["close"] = "completed"
-                except ValueError as exc:
-                    result["close"], result["close_detail"] = "conflict", str(exc)
+        initial_link_statuses = [link["status"] for link in result["links"]]
+        try:
+            with tasks.transaction(store):
+                fresh = tasks.get_task(store, entry["task_id"])
+                result = _preview_entry(store, entry, actor)
+                fresh_readiness = _task_readiness(fresh, entry, actor)
+                if fresh_readiness != "ready" or result["status"] != "ready":
+                    if fresh_readiness != "ready":
+                        result["status"] = fresh_readiness
+                    result["close"] = (
+                        result["status"] if entry.get("completion") else "none"
+                    )
+                    results.append(result)
+                    continue
+                extra = (fresh or {}).get("extra") or {}
+                task_dependencies = list(extra.get("dependencies", []))
+                new_dependencies = [
+                    spec["target_id"]
+                    for spec in entry.get("links", [])
+                    if spec["relationship"] == "depends_on"
+                    and (target := store.peek_node(spec["target_id"]))
+                    and target.get("type") == "task"
+                    and spec["target_id"] not in task_dependencies
+                ]
+                if new_dependencies:
+                    validated = tasks._dependencies(
+                        store, entry["task_id"], task_dependencies + new_dependencies
+                    )
+                    fresh = tasks.update_task(
+                        store,
+                        entry["task_id"],
+                        actor=actor,
+                        expected_version=int(extra.get("task_version", 0)),
+                        dependencies=validated,
+                    )
+                for spec, preview in zip(entry["links"], result["links"], strict=True):
+                    if preview["status"] not in {"add", "enrich"}:
+                        continue
+                    preview["status"] = _write_evidence_edge(
+                        store, entry, spec, actor, target_type=preview["target_type"]
+                    )
+                if entry.get("completion"):
+                    latest = tasks.get_task(store, entry["task_id"])
+                    latest_version = int(
+                        ((latest or {}).get("extra") or {}).get("task_version", 0)
+                    )
+                    latest = _record_resolution(store, latest, entry, actor)
+                    latest_version = int(
+                        ((latest or {}).get("extra") or {}).get(
+                            "task_version", latest_version
+                        )
+                    )
+                    resolution = entry["completion"]["resolution"]
+                    tasks.update_task(
+                        store,
+                        entry["task_id"],
+                        actor=actor,
+                        expected_version=latest_version,
+                        task_status="cancelled"
+                        if resolution == "superseded"
+                        else "done",
+                    )
+                    result["close"] = (
+                        "superseded" if resolution == "superseded" else "completed"
+                    )
+                latest = tasks.get_task(store, entry["task_id"])
+                if latest:
+                    result["current_version"] = int(
+                        (latest.get("extra") or {}).get("task_version", 0)
+                    )
+        except (ValueError, sqlite3.Error) as exc:
+            for link, preview_status in zip(
+                result.get("links", []), initial_link_statuses, strict=True
+            ):
+                link["status"] = preview_status
+            result["status"] = "conflict"
+            result["close"] = "conflict" if entry.get("completion") else "none"
+            result["error"] = str(exc)
         results.append(result)
     links = [link["status"] for item in results for link in item.get("links", [])]
-    closes = [item.get("close") for item in results if item.get("close") != "none"]
     summary = {
         "tasks_reviewed": len(results),
-        "links_planned": links.count("add") + links.count("enrich") + links.count("added") + links.count("enriched"),
+        "links_planned": planned["links"],
         "links_added": links.count("added"),
         "links_enriched": links.count("enriched"),
         "links_existing": links.count("existing"),
-        "tasks_ready_to_close": closes.count("ready"),
-        "tasks_closed": closes.count("completed"),
+        "tasks_ready_to_close": planned["close"],
+        "tasks_closed": sum(item.get("close") == "completed" for item in results),
+        "tasks_superseded": sum(item.get("close") == "superseded" for item in results),
         "tasks_skipped": sum(item.get("status") != "ready" for item in results),
     }
-    return {"ok": True, "mode": "apply" if apply else "dry_run", "summary": summary, "entries": results}
+    return {
+        "ok": True,
+        "mode": "apply" if apply else "dry_run",
+        "summary": summary,
+        "entries": results,
+    }
 
 
 def inventory_open_tasks(store: Store) -> dict:
-    """Inventory open and in-progress tasks with their current graph neighbors."""
+    """Inventory active open and in-progress tasks with graph neighbors."""
     inventory = []
     for task in tasks.list_tasks(store, status="all", limit=None):
         extra = task.get("extra") or {}
         status = extra.get("task_status", "open")
-        if status not in ("open", "in_progress"):
+        # Legacy task rows can retain task_status=open after being archived.
+        # Treat the graph node's active/archive state as the current lifecycle
+        # boundary; otherwise the backfill denominator includes retired rows.
+        if task.get("status") != "active" or status not in ("open", "in_progress"):
             continue
         neighbors = store.conn.execute(
-            """SELECT n.id, n.type, n.title, e.type AS relationship, e.provenance
-                 FROM edges e JOIN nodes n ON n.id=e.to_id
-                WHERE e.from_id=? ORDER BY n.type, n.id""", (task["id"],)
+            """SELECT n.id, n.type, n.title, e.type AS relationship, e.provenance,
+                      CASE WHEN e.from_id=? THEN 'outbound' ELSE 'inbound' END AS direction
+                 FROM edges e JOIN nodes n
+                   ON n.id=CASE WHEN e.from_id=? THEN e.to_id ELSE e.from_id END
+                WHERE e.from_id=? OR e.to_id=? ORDER BY n.type, n.id, e.type""",
+            (task["id"], task["id"], task["id"], task["id"]),
         ).fetchall()
-        inventory.append({
-            "task_id": task["id"], "title": task["title"], "status": status,
-            "version": int(extra.get("task_version", 0)),
-            "claim": extra.get("claim"),
-            "neighbors": [{"id": row["id"], "type": row["type"], "title": row["title"],
-                           "relationship": row["relationship"], "has_provenance": bool(row["provenance"])}
-                          for row in neighbors],
-        })
-    return {"ok": True, "mode": "inventory", "open_task_count": len(inventory), "tasks": inventory}
+        inventory.append(
+            {
+                "task_id": task["id"],
+                "title": task["title"],
+                "status": status,
+                "version": int(extra.get("task_version", 0)),
+                "claim": extra.get("claim"),
+                "dependencies": list(extra.get("dependencies", [])),
+                "neighbors": [
+                    {
+                        "id": row["id"],
+                        "type": row["type"],
+                        "title": row["title"],
+                        "relationship": row["relationship"],
+                        "direction": row["direction"],
+                        "has_provenance": bool(row["provenance"]),
+                    }
+                    for row in neighbors
+                ],
+            }
+        )
+    return {
+        "ok": True,
+        "mode": "inventory",
+        "open_task_count": len(inventory),
+        "tasks": inventory,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("plan", type=Path, nargs="?", help="reviewed JSON evidence plan")
-    parser.add_argument("--data-dir", required=True, help="selected Kindex data directory")
-    parser.add_argument("--project-path", help="project path used to resolve Kindex config")
+    parser.add_argument(
+        "plan", type=Path, nargs="?", help="reviewed JSON evidence plan"
+    )
+    parser.add_argument(
+        "--data-dir", required=True, help="selected Kindex data directory"
+    )
+    parser.add_argument(
+        "--project-path", help="project path used to resolve Kindex config"
+    )
     parser.add_argument("--actor", help="Kindex task actor; live claims must match")
-    parser.add_argument("--apply", action="store_true", help="apply eligible links and closures")
-    parser.add_argument("--inventory", action="store_true", help="print all open tasks and current neighbors")
+    parser.add_argument(
+        "--apply", action="store_true", help="apply eligible links and closures"
+    )
+    parser.add_argument(
+        "--inventory",
+        action="store_true",
+        help="print all open tasks and current neighbors",
+    )
+    parser.add_argument(
+        "--discover",
+        action="store_true",
+        help="run bounded read-only evidence discovery; this never writes a plan or graph",
+    )
+    parser.add_argument(
+        "--task-id",
+        action="append",
+        help="task ID to inspect with --discover; repeat for a frozen cohort",
+    )
+    parser.add_argument(
+        "--source-snapshot",
+        type=Path,
+        help="optional timestamped JSON snapshot of exact Linear/GitHub reads",
+    )
+    parser.add_argument(
+        "--discovery-top-k",
+        type=int,
+        default=8,
+        help="bounded local hits per discovery query (maximum 8)",
+    )
+    parser.add_argument(
+        "--discovery-queries",
+        type=int,
+        default=4,
+        help="bounded local searches per task (maximum 4)",
+    )
+    parser.add_argument(
+        "--include-inactive",
+        action="store_true",
+        help="include terminal tasks by explicit ID when replaying a frozen cohort",
+    )
     args = parser.parse_args(argv)
-    if not args.inventory and args.plan is None:
-        parser.error("plan is required unless --inventory is selected")
-    if args.inventory and args.apply:
-        parser.error("--inventory cannot be combined with --apply")
-    if not args.inventory and not _text(args.actor):
+    if not args.inventory and not args.discover and args.plan is None:
+        parser.error("plan is required unless --inventory or --discover is selected")
+    if args.inventory and (args.apply or args.discover):
+        parser.error("--inventory cannot be combined with --apply or --discover")
+    if args.discover and (args.apply or args.plan is not None):
+        parser.error("--discover cannot be combined with --apply or a reviewed plan")
+    if args.task_id and not args.discover:
+        parser.error("--task-id requires --discover")
+    if args.source_snapshot and not args.discover:
+        parser.error("--source-snapshot requires --discover")
+    if args.include_inactive and not args.discover:
+        parser.error("--include-inactive requires --discover")
+    if not args.inventory and not args.discover and not _text(args.actor):
         parser.error("--actor is required when reviewing or applying a plan")
     try:
         plan = json.loads(args.plan.read_text(encoding="utf-8")) if args.plan else None
     except (OSError, json.JSONDecodeError) as exc:
         print(json.dumps({"ok": False, "errors": [str(exc)]}), file=sys.stderr)
         return 2
-    config = load_config(project_path=args.project_path or args.data_dir, data_dir=args.data_dir)
-    store = Store(config, read_only=(args.inventory or not args.apply), manage_project_storage=False)
+    store = None
     try:
-        result = inventory_open_tasks(store) if args.inventory else run_backfill(
-            store, plan, actor=args.actor, apply=args.apply)
+        config = load_config(
+            project_path=args.project_path or Path.cwd(), data_dir=args.data_dir
+        )
+        store = Store(
+            config,
+            read_only=(args.inventory or not args.apply),
+            manage_project_storage=False,
+        )
+        result = (
+            inventory_open_tasks(store)
+            if args.inventory
+            else discover_tasks(
+                store,
+                task_ids=args.task_id,
+                source_snapshot=(
+                    load_source_snapshot(args.source_snapshot)
+                    if args.source_snapshot
+                    else None
+                ),
+                top_k=args.discovery_top_k,
+                max_queries=args.discovery_queries,
+                include_inactive=args.include_inactive,
+            )
+            if args.discover
+            else run_backfill(store, plan, actor=args.actor, apply=args.apply)
+        )
+    except (OSError, ValueError, sqlite3.Error, SchemaMigrationError) as exc:
+        print(
+            json.dumps({"ok": False, "errors": [str(exc)]}, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        return 2
     finally:
-        store.close()
+        if store is not None:
+            store.close()
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["ok"] else 2
 
