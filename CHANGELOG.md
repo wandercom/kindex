@@ -4,6 +4,14 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Fixed
+- `kin cron` no longer repeats its two most expensive passes when they have
+  nothing to do. Graph hygiene skips an orphan whose title search found no
+  connected node until its title changes or 24 hours pass, so auto-linking an
+  orphan to a newly connected node can now lag by up to a day. The stale
+  embedding scan judges freshness in bulk instead of joining to the vector
+  table once per node.
+
 ## [0.54.2] - 2026-11-12
 
 ### Fixed

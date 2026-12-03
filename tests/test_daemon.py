@@ -336,7 +336,7 @@ class TestGraphHygiene:
         daemon._graph_hygiene(s)
 
         misses = json.loads(s.get_meta(daemon._HYGIENE_MISSES_META))
-        misses["lonely"]["at"] -= daemon._HYGIENE_RETRY_SECONDS + 1
+        misses["items"]["lonely"]["at"] -= daemon._HYGIENE_RETRY_SECONDS + 1
         s.set_meta(daemon._HYGIENE_MISSES_META, json.dumps(misses))
         daemon._graph_hygiene(s)
 
@@ -352,19 +352,25 @@ class TestGraphHygiene:
         s.add_node("Another anchor", content="elsewhere", node_id="anchor2")
         s.add_edge("anchor", "anchor2")
         daemon._graph_hygiene(s)
-        assert "lonely" in json.loads(s.get_meta(daemon._HYGIENE_MISSES_META))
+        assert "lonely" in json.loads(s.get_meta(daemon._HYGIENE_MISSES_META))["items"]
 
         s.add_edge("lonely", "anchor")
         daemon._graph_hygiene(s)
-        assert "lonely" not in json.loads(s.get_meta(daemon._HYGIENE_MISSES_META))
+        assert "lonely" not in json.loads(s.get_meta(daemon._HYGIENE_MISSES_META))["items"]
         s.close()
 
-    def test_a_corrupt_miss_record_is_ignored(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("record", [
+        "not json",
+        '{"version": 99, "items": {"lonely": {"title": "Lonely quasar notes", "at": %f}}}',
+        '{"version": 1, "items": {"lonely": {"title": "Lonely quasar notes", "at": "soon"}}}',
+        '{"version": 1, "items": ["lonely"]}',
+    ])
+    def test_an_unreadable_miss_record_is_ignored(self, tmp_path, monkeypatch, record):
         from kindex import daemon
 
         s = Store(Config(data_dir=str(tmp_path)))
         s.add_node("Lonely quasar notes", content="nothing else mentions this", node_id="lonely")
-        s.set_meta(daemon._HYGIENE_MISSES_META, "not json")
+        s.set_meta(daemon._HYGIENE_MISSES_META, record.replace("%f", str(time.time())))
         searched = self._counting_search(s, monkeypatch)
 
         daemon._graph_hygiene(s)
