@@ -5,21 +5,10 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 ## [Unreleased]
 
 ### Added
-- Read-only task discovery combines exact task/neighbor references, indexed
-  history, and bounded subject searches with qualified provenance and
-  conservative completion/supersession classifications.
-
-### Fixed
-- The reviewed task backfill now validates plan shapes strictly, matches
-  decision evidence IDs exactly, and reports readiness only for entries that
-  can be applied. Per-task writes are atomic and recheck claims and versions
-  under lock; task dependencies use the canonical cycle-checked task model.
-- Replaying evidence links preserves existing edge weight, provenance, and
-  timestamps. The inventory includes inbound neighbors, and CLI database
-  failures return the documented JSON error envelope.
-- Completion evidence is retained as a task resolution receipt. Verified
-  completion and explicit supersession remain separate outcomes, with
-  superseded tasks cancelled rather than marked done.
+- Add evidence-based task graph backfill with strict reviewed plans, per-task
+  atomic claim/version checks, cycle-checked dependencies, idempotent edge and
+  resolution receipts, plus bounded read-only discovery over exact references,
+  indexed history, and subject search.
 
 ## [0.54.2] - 2026-11-12
 
