@@ -110,15 +110,6 @@ SUBJECT_TYPES = {
     "document",
     "question",
 }
-HISTORY_MARKERS = {
-    "handoff": re.compile(
-        r"\b(hand.?off|successor|follow.?up|assigned to)\b", re.IGNORECASE
-    ),
-    "stop_evidence": re.compile(
-        r"\b(stop report|stop receipt|complete.?task|terminal report)\b",
-        re.IGNORECASE,
-    ),
-}
 
 
 @dataclass(frozen=True)
@@ -499,7 +490,6 @@ class EvidenceCollector:
         for item in limited:
             item["routes"] = sorted(set(item["routes"]))
             item["match_scopes"] = sorted(set(item["match_scopes"]))
-            item["markers"] = sorted(set(item["markers"]))
         classification, reason = classify_discovery(task, limited, now=self.now)
         return {
             "task_id": task["id"],
@@ -596,11 +586,6 @@ class EvidenceCollector:
         ref = _node_ref(self.store, node["id"])
         record = self._base_record(task, ref, "kindex_node", route, scope)
         extra = node.get("extra") or {}
-        markers = [
-            name
-            for name, pattern in HISTORY_MARKERS.items()
-            if pattern.search(f"{node.get('title') or ''}\n{node.get('content') or ''}")
-        ]
         trust = node_trust_decision(self.store, node, at=self.now)
         self._merge_record(
             records,
@@ -617,7 +602,6 @@ class EvidenceCollector:
             source_title=redact_text(str(node.get("title") or "")[:240]),
             scope_context=_scope_for_node(task, node, relation=relation),
             excerpt=_excerpt(node),
-            markers=markers,
             referent_stale=bool(extra.get("referent_stale")),
             explicit_supersedes_task_id=extra.get("supersedes_task_id"),
             explicit_task_resolution=extra.get("task_resolution"),
@@ -646,7 +630,6 @@ class EvidenceCollector:
             "match_kind": match_kind,
             "match_scopes": [scope],
             "routes": [],
-            "markers": [],
             "collected_at": self.now.isoformat(timespec="seconds"),
         }
 
@@ -655,9 +638,7 @@ class EvidenceCollector:
         item["routes"].append(route)
         item["match_scopes"].extend(base.get("match_scopes", []))
         for name, value in fields.items():
-            if name == "markers":
-                item.setdefault(name, []).extend(value or [])
-            elif value is not None and (
+            if value is not None and (
                 name not in item or item[name] in (None, "", "unknown", "not_observed")
             ):
                 item[name] = value

@@ -126,9 +126,13 @@ def test_same_external_source_found_by_multiple_routes_is_deduplicated(store):
 def test_exact_task_id_history_supports_a_qualified_external_reference(store):
     task_id = create_task(store, "Check a handoff follow-up")
     store.add_node(
-        "Worker handoff",
+        "Worker history",
         node_type="session",
-        content=f"task_id={task_id}; follow-up PR wandercom/kindex#122",
+        content=(
+            f"task_id={task_id}; follow-up PR wandercom/kindex#122. "
+            "Stop report, stop receipt, CompleteTask, terminal report, "
+            "and successor status are historical prose only."
+        ),
         queue_embedding=False,
     )
 
@@ -143,6 +147,7 @@ def test_exact_task_id_history_supports_a_qualified_external_reference(store):
     )
     assert "indexed_task_id_history_ref" in pr["routes"]
     assert result["classification"] == "acted_on_still_open"
+    assert all("markers" not in item for item in result["evidence"])
 
 
 def test_cross_repo_similar_subject_is_context_not_completion(store):
