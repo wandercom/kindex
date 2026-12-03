@@ -6,6 +6,8 @@ import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from pydantic import BaseModel, ConfigDict
+
 from .privacy import safe_error
 from .privacy import redacting_print as print
 
@@ -763,13 +765,65 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
         return 0
 
 
+# An orphan whose title matched no connected node is searched again only
+# once its title changes or this long after the miss. The search ORs every
+# title token, so one query ranks much of the corpus, and the same orphans
+# missed on every five-minute pass: most of a cron run went to repeating them.
+_HYGIENE_RETRY_SECONDS = 24 * 3600
+_HYGIENE_MISSES_META = "graph_hygiene.misses.v1"
+_HYGIENE_MISSES_VERSION = 1
+
+
+class _HygieneMiss(BaseModel):
+    """One orphan whose title search found no connected node, and when."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    title: str
+    at: float
+
+
+def _load_hygiene_misses(store: "Store") -> dict[str, _HygieneMiss]:
+    """Read the miss record; anything unreadable is dropped, so that orphan is searched again."""
+    import json
+
+    try:
+        value = json.loads(store.get_meta(_HYGIENE_MISSES_META) or "{}")
+    except Exception:
+        return {}
+    if not isinstance(value, dict) or value.get("version") != _HYGIENE_MISSES_VERSION:
+        return {}
+    items = value.get("items")
+    if not isinstance(items, dict):
+        return {}
+    misses: dict[str, _HygieneMiss] = {}
+    for node_id, record in items.items():
+        try:
+            misses[node_id] = _HygieneMiss.model_validate(record)
+        except Exception:
+            continue
+    return misses
+
+
+def _write_hygiene_misses(store: "Store", misses: dict[str, _HygieneMiss]) -> None:
+    import json
+
+    store.set_meta(_HYGIENE_MISSES_META, json.dumps({
+        "version": _HYGIENE_MISSES_VERSION,
+        "items": {node_id: miss.model_dump() for node_id, miss in sorted(misses.items())},
+    }))
+
+
 def _graph_hygiene(store: "Store", verbose: bool = False) -> dict:
     """Archive stale orphans and auto-link viable ones.
 
     Stale: orphan with weight < 0.15 and not updated in 30+ days.
     Viable: orphan whose title FTS-matches existing connected nodes.
+    An orphan that found no match is not searched again until its title
+    changes or _HYGIENE_RETRY_SECONDS have passed.
     """
     import datetime as _dt
+    import time
 
     results = {"archived": 0, "linked": 0}
 
@@ -779,10 +833,19 @@ def _graph_hygiene(store: "Store", verbose: bool = False) -> dict:
         return results
 
     if not orphans:
+        try:
+            if _load_hygiene_misses(store):
+                _write_hygiene_misses(store, {})
+        except Exception:
+            pass  # Best effort, as below.
         return results
 
     now = _dt.datetime.now()
     stale_cutoff = now - _dt.timedelta(days=30)
+    now_ts = time.time()
+    misses = _load_hygiene_misses(store)
+    # Rebuilt from this pass: nodes no longer orphaned drop out.
+    still_missing: dict[str, _HygieneMiss] = {}
 
     for orphan in orphans:
         oid = orphan["id"]
@@ -815,6 +878,13 @@ def _graph_hygiene(store: "Store", verbose: bool = False) -> dict:
         if not title or len(title) < 3:
             continue
 
+        prior = misses.get(oid)
+        if (prior is not None and prior.title == title
+                and 0 <= now_ts - prior.at < _HYGIENE_RETRY_SECONDS):
+            still_missing[oid] = prior
+            continue
+
+        linked = False
         matches = store.fts_search(title, limit=5)
         for match in matches:
             mid = match["id"]
@@ -834,9 +904,18 @@ def _graph_hygiene(store: "Store", verbose: bool = False) -> dict:
                 provenance="auto-linked by graph hygiene",
             )
             results["linked"] += 1
+            linked = True
             if verbose:
                 print(f"  Linked orphan: {title} -> {match.get('title', mid)}")
             break  # One link is enough to de-orphan
+        if not linked:
+            still_missing[oid] = _HygieneMiss(title=title, at=now_ts)
+
+    if still_missing != misses:
+        try:
+            _write_hygiene_misses(store, still_missing)
+        except Exception:
+            pass  # Best effort: without the record the next pass searches again.
 
     return results
 
