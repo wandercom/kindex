@@ -16,11 +16,13 @@ Claude Code, Codex, Gemini CLI, Google Antigravity, OpenCode, Cursor, and other 
 
 > **Memory plugins capture what happened. Kindex captures what it means and how it connects.** Most memory tools are session archives with search. Kindex is a weighted knowledge graph with typed nodes, provenance, and decay, that surfaces constraints and decisions and manages exactly how much context to inject based on your available token budget.
 
-Kindex is the index for an individual and a codebase: your own graph, and the repository's git-tracked `.kin/`. [Kinbase](https://kinbase.tools) is the company product above it, in development: engineering direction, architecture, standards, ownership, and history, held by named authorities and composed into every coding session. Same engine, same protocol, physically separate stores.
+Kindex is the index for an individual and a codebase: your own graph and the repository's git-tracked `.kin/`. [Kinbase](https://kinbase.tools) separately manages company knowledge and scoped human rulings. Kindex can [submit repository evidence and read signed Kinbase records](docs/kinbase.md) when configured; it does not sign or ratify rulings. A signed record is evidence, not proof that it represents a current ruling. [Kinbase's ruling contract](https://github.com/wandercom/kinbase/blob/main/spec/amendment-003-ruling-contract.md) keeps conflicts unresolved and visible when no authority is in scope, and a ratified ruling outranks repeated observations.
 
 Docs: [kindex.tools](https://kindex.tools/) is the canonical public site, served by the companion Fly static app. This repo also publishes its `docs/` directory at [wandercom.github.io/kindex](https://wandercom.github.io/kindex/). Human setup lives in [docs/human-guide.md](docs/human-guide.md); agent operating rules live in [docs/mcp-agent-guide.md](docs/mcp-agent-guide.md).
 
 ## Install
+
+The current release, [v0.54.2](https://github.com/wandercom/kindex/releases/tag/v0.54.2), preserves an existing embedding index when provider or model settings do not match and reports coverage and freshness in `kin doctor` and `kin embed status`.
 
 Development preview: [Claude function hooks and signet-eval coexistence](docs/claude-function-hooks.md)
 adds repo-local durable tasks, secret minimization at Kindex-owned boundaries,
