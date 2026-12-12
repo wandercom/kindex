@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .privacy import safe_error
-from .schema import CROSS_COMPONENT_SUGGESTION_SOURCE
 from .privacy import redacting_print as print
+from .schema import CROSS_COMPONENT_SUGGESTION_SOURCE
 
 from .routing import (  # noqa: F401  (re-exported for backward compatibility)
     _encode_claude_project_dir,

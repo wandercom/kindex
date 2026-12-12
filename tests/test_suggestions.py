@@ -374,6 +374,22 @@ class TestRetireDepartedSuggestions:
         assert store.retire_departed_suggestions() == 0
         assert len(store.pending_suggestions()) == 1
 
+    def test_a_retired_pair_can_be_raised_again_once_its_node_returns(self, store):
+        store.add_node("Kept concept")
+        gone = store.add_node("Departed concept")
+        retired = store.add_suggestion(
+            "Kept concept", "Departed concept", source="cron-auto-suggest")
+        store.delete_node(gone)
+        assert store.retire_departed_suggestions() == 1
+
+        store.add_node("Departed concept")
+        assert not store.suggestion_exists(
+            "Kept concept", "Departed concept", status=None)
+        raised = store.add_suggestion(
+            "Kept concept", "Departed concept", source="cron-auto-suggest")
+        assert raised != retired
+        assert [s["id"] for s in store.pending_suggestions()] == [raised]
+
     def test_dream_retires_them_and_stops_warning(self, store, caplog, tmp_path):
         from kindex.config import Config
         from kindex.dream import dream_lightweight

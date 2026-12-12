@@ -241,7 +241,7 @@ CREATE TABLE IF NOT EXISTS suggestions (
     identity_kind TEXT NOT NULL DEFAULT 'title'
         CHECK (identity_kind IN ('title', 'node_id')),
     kind TEXT NOT NULL DEFAULT 'bridge',
-    status TEXT NOT NULL DEFAULT 'pending',  -- pending/accepted/rejected
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending/accepted/rejected/stale
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

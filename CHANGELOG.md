@@ -11,7 +11,8 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   producer took from a node. These could never apply, stayed in `kin suggest`,
   and drew a "suggestions were not auto-applied" warning on every run. Other
   titles may name a concept still to be added and stay pending. The dream
-  result reports `suggestions_retired`.
+  result reports `suggestions_retired`. A retired pair can be raised again
+  once both nodes are back.
 - A readable SQLite file without archive tables in the archive directory (a
   graph backup left there, say) no longer makes every node fail to archive
   with "Archive collision check failed". An unreadable file still refuses,

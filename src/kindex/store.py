@@ -1950,12 +1950,12 @@ class Store:
                       json_each(
                           CASE WHEN json_valid(n.aka) THEN n.aka ELSE '[]' END
                       ) alias"""))
-        departed = [
-            row["id"] for row in rows
-            if (row["concept_a"] not in node_ids or row["concept_b"] not in node_ids
-                if row["identity_kind"] == "node_id"
-                else row["title_a"] not in names or row["title_b"] not in names)
-        ]
+        def endpoint_left(row: sqlite3.Row) -> bool:
+            if row["identity_kind"] == "node_id":
+                return not {row["concept_a"], row["concept_b"]} <= node_ids
+            return not {row["title_a"], row["title_b"]} <= names
+
+        departed = [row["id"] for row in rows if endpoint_left(row)]
         if departed and not dry_run:
             self.conn.executemany(
                 "UPDATE suggestions SET status = 'stale' "
@@ -2016,8 +2016,16 @@ class Store:
         *,
         status: str | None = "pending",
     ) -> bool:
-        """Return true if a suggestion exists for this pair in either order."""
-        status_clause = "status = ? AND " if status is not None else ""
+        """Return true if a suggestion exists for this pair in either order.
+
+        ``status=None`` matches any state but ``stale``: a stale row was
+        retired because an endpoint had left the graph, so once both nodes
+        are back (restored from the archive, say) the pair may be raised
+        again.
+        """
+        status_clause = (
+            "status = ? AND " if status is not None else "status != 'stale' AND "
+        )
         params: tuple[Any, ...]
         if status is None:
             params = (concept_a, concept_b, concept_b, concept_a)
