@@ -4,6 +4,14 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Fixed
+- A suggestion that names a superseded node by title resolves to the node
+  that superseded it. The successor keeps the same title, so both matched,
+  and the suggestion was refused as ambiguous in `kin suggest --accept` and
+  warned about on every dream run. Only a superseded node whose successor
+  answers the same name gives way; two current nodes of one title, or a node
+  that reuses a retitled node's old title, are still ambiguous.
+
 ## [0.54.2] - 2026-11-12
 
 ### Fixed

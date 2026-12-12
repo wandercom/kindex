@@ -238,6 +238,21 @@ class TestAutoApplySuggestions:
         assert "no longer resolve" in reports[0].getMessage()
         assert len(store.pending_suggestions(limit=10)) == 2
 
+    def test_applies_to_the_successor_of_a_superseded_title(self, store, caplog):
+        from kindex.dream import auto_apply_suggestions
+        old = store.add_node("Kindex architecture overview", node_type="decision")
+        new = store.supersede_node(old, "Kindex architecture overview")
+        b = store.add_node("Kindex architecture overview details")
+        store.add_suggestion(
+            "Kindex architecture overview", "Kindex architecture overview details",
+            reason="test", source="cron-auto-suggest",
+        )
+
+        with caplog.at_level("WARNING", logger="kindex.dream"):
+            assert auto_apply_suggestions(store) == 1
+        assert not [r for r in caplog.records if "not auto-applied" in r.getMessage()]
+        assert b in {e["to_id"] for e in store.edges_from(new["id"])}
+
     def test_skips_archived_nodes(self, store):
         from kindex.dream import auto_apply_suggestions
         store.add_node("Same title", status="archived")
