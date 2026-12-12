@@ -47,6 +47,7 @@ from .schema import (
     NODE_ID_SUGGESTION_SOURCES,
     EDGE_TYPES,
     SCHEMA_VERSION,
+    CROSS_COMPONENT_SUGGESTION_SOURCE,
     STANDINGS,
     SEMANTIC_GRAPH_EXCLUDED_NODE_TYPES,
     SEMANTIC_METRICS_SCHEMA_VERSION,
@@ -1912,6 +1913,59 @@ class Store:
             if not _absent_schema(error):
                 raise
             return []
+
+    def retire_departed_suggestions(self, *, dry_run: bool = False) -> int:
+        """Mark pending suggestions whose endpoint has left the graph `stale`.
+
+        A ``node_id`` endpoint was checked when its row was written, and the
+        cross-component producer names only nodes in the graph. A missing
+        endpoint of either was deleted, archived, moved to another graph or
+        retitled, so the suggestion cannot resolve again and dream warned
+        about it on every run. Any other producer's title may name a concept
+        that has yet to be added, so those rows stay pending. Returns how
+        many rows were (or, with ``dry_run``, would be) retired.
+        """
+        try:
+            rows = self.conn.execute(
+                "SELECT id, identity_kind, concept_a, concept_b, "
+                "lower(concept_a) AS title_a, lower(concept_b) AS title_b "
+                "FROM suggestions WHERE status = 'pending' AND kind = 'bridge' "
+                "AND (identity_kind = 'node_id' OR "
+                "(identity_kind = 'title' AND source = ?))",
+                (CROSS_COMPONENT_SUGGESTION_SOURCE,),
+            ).fetchall()
+        except sqlite3.Error as error:
+            if not _absent_schema(error):
+                raise
+            return 0
+        if not rows:
+            return 0
+        node_ids = {row[0] for row in self.conn.execute("SELECT id FROM nodes")}
+        # Lowered in SQL, as resolve_suggestion_node compares them.
+        names = {row[0] for row in self.conn.execute(
+            "SELECT lower(title) FROM nodes")}
+        names.update(row[0] for row in self.conn.execute(
+            """SELECT lower(CAST(alias.value AS TEXT))
+                 FROM nodes n,
+                      json_each(
+                          CASE WHEN json_valid(n.aka) THEN n.aka ELSE '[]' END
+                      ) alias"""))
+        departed = [
+            row["id"] for row in rows
+            if (row["concept_a"] not in node_ids or row["concept_b"] not in node_ids
+                if row["identity_kind"] == "node_id"
+                else row["title_a"] not in names or row["title_b"] not in names)
+        ]
+        if departed and not dry_run:
+            self.conn.executemany(
+                "UPDATE suggestions SET status = 'stale' "
+                "WHERE id = ? AND status = 'pending'",
+                [(suggestion_id,) for suggestion_id in departed],
+            )
+            self.conn.commit()
+            self._log("retire_suggestions", "", "",
+                      details={"count": len(departed), "ids": departed[:50]})
+        return len(departed)
 
     def resolve_suggestion_node(
         self,

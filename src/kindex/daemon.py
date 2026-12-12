@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .privacy import safe_error
+from .schema import CROSS_COMPONENT_SUGGESTION_SOURCE
 from .privacy import redacting_print as print
 
 from .routing import (  # noqa: F401  (re-exported for backward compatibility)
@@ -752,7 +753,7 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
                     concept_a=s["concept_a"],
                     concept_b=s["concept_b"],
                     reason=s["reason"],
-                    source="cron-auto-suggest",
+                    source=CROSS_COMPONENT_SUGGESTION_SOURCE,
                 )
                 count += 1
                 if verbose:
