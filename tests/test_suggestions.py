@@ -250,6 +250,34 @@ class TestAcceptSuggestion:
         reopened.close()
 
 
+class TestResolveSuggestionNode:
+    def test_a_superseded_title_resolves_to_its_successor(self, store):
+        # supersede_node gives the successor the same 60-character title.
+        prefix = "Decision (2026-12-08, PR #12, branch cache-layout): the cache "
+        old = store.add_node(prefix[:60], content=prefix + "keys by tenant.",
+                             node_type="decision")
+        new = store.supersede_node(old, prefix + "keys by tenant and region.")
+        assert new["title"] == store.get_node(old)["title"]
+
+        assert store.resolve_suggestion_node(
+            prefix[:60].upper(), "title")["id"] == new["id"]
+
+    def test_two_current_nodes_of_one_title_stay_ambiguous(self, store):
+        old = store.add_node("Shared title", node_type="decision")
+        store.supersede_node(old, "Shared title")
+        store.add_node("Shared title")
+
+        with pytest.raises(ValueError, match="ambiguous"):
+            store.resolve_suggestion_node("Shared title", "title")
+
+    def test_a_superseded_alias_resolves_to_the_current_node(self, store):
+        old = store.add_node("Old name", aka=["Nickname"])
+        store.update_node(old, status="superseded")
+        current = store.add_node("New name", aka=["Nickname"])
+
+        assert store.resolve_suggestion_node("Nickname", "title")["id"] == current
+
+
 class TestRejectSuggestion:
     def test_reject_suggestion(self, store):
         """Reject and verify it's no longer pending."""
