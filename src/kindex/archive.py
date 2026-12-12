@@ -217,6 +217,13 @@ def _refuse_archive_collisions(
         try:
             if path != current_path:
                 conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+                tables = {row[0] for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'")}
+                if not tables & {"archived_nodes", "archived_edges"}:
+                    # A readable database with no archive tables (a graph
+                    # backup someone left here, say) holds no archived IDs.
+                    # Refusing on it blocked every node from archiving.
+                    continue
             if conn.execute(
                 "SELECT 1 FROM archived_nodes WHERE id = ?", (node_id,)
             ).fetchone():
@@ -233,7 +240,8 @@ def _refuse_archive_collisions(
         except sqlite3.Error as error:
             # An unreadable file is not evidence that the IDs are absent.
             raise ValueError(
-                "Archive collision check failed; source and archived evidence were preserved"
+                f"Archive collision check failed reading {path.name}; "
+                "source and archived evidence were preserved"
             ) from error
         finally:
             if conn is not current:

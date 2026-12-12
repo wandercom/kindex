@@ -4388,6 +4388,9 @@ def cmd_dream(args):
             print(f"  Merged:              {results.get('merged', 0)}")
             print(f"  Suggested:           {results.get('suggested', 0)}")
             print(f"  Suggestions applied: {results.get('suggestions_applied', 0)}")
+            if results.get("suggestions_retired"):
+                print(f"  Suggestions retired: {results['suggestions_retired']} "
+                      "(an endpoint left the graph)")
             proposals = results.get("domain_link_proposals", [])
             if "domain_link_proposals" in results:
                 capped = " (capped)" if results.get(
