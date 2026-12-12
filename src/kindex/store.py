@@ -5232,14 +5232,26 @@ def _column_definitions(schema_sql: str) -> dict[str, dict[str, str]]:
 
 
 def _current_versions(rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
-    """Drop superseded rows when another row of the same name remains.
+    """Drop each superseded row whose successor answers the same name.
 
-    A successor keeps its predecessor's title, so after one supersede two
-    rows answer the name. The superseded row is history: the name means the
-    one that replaced it. Rows that are all superseded are left as they are.
+    A successor keeps its predecessor's title when the change comes after
+    the first 60 characters, so after one supersede two rows answer the
+    name, and the name means the one that replaced it. A superseded row whose
+    successor took another title stays, so an unrelated node that reuses the
+    old title is still ambiguous with it.
     """
-    current = [row for row in rows if row["status"] != "superseded"]
-    return current or rows
+    ids = {row["id"] for row in rows}
+
+    def replaced_here(row: sqlite3.Row) -> bool:
+        if row["status"] != "superseded":
+            return False
+        try:
+            extra = json.loads(row["extra"] or "{}")
+        except (TypeError, ValueError):
+            return False
+        return isinstance(extra, dict) and extra.get("superseded_by") in ids
+
+    return [row for row in rows if not replaced_here(row)]
 
 
 def _absent_schema(error: sqlite3.Error) -> bool:

@@ -270,12 +270,32 @@ class TestResolveSuggestionNode:
         with pytest.raises(ValueError, match="ambiguous"):
             store.resolve_suggestion_node("Shared title", "title")
 
-    def test_a_superseded_alias_resolves_to_the_current_node(self, store):
+    def test_a_superseded_alias_resolves_to_its_successor(self, store):
         old = store.add_node("Old name", aka=["Nickname"])
-        store.update_node(old, status="superseded")
         current = store.add_node("New name", aka=["Nickname"])
+        store.update_node(old, status="superseded",
+                          extra={"superseded_by": current})
 
         assert store.resolve_suggestion_node("Nickname", "title")["id"] == current
+
+    def test_another_node_reusing_a_retitled_nodes_old_title_stays_ambiguous(
+        self, store
+    ):
+        old = store.add_node("Cache layout decision", node_type="decision")
+        store.supersede_node(old, "A different opening, then the cache layout")
+        store.add_node("Cache layout decision")
+
+        with pytest.raises(ValueError, match="ambiguous"):
+            store.resolve_suggestion_node("Cache layout decision", "title")
+
+    def test_a_chain_of_supersedes_resolves_to_the_last(self, store):
+        prefix = "Decision (2026-12-08, PR #12, branch cache-layout): the cache "
+        first = store.add_node(prefix[:60], content=prefix + "keys by tenant.",
+                               node_type="decision")
+        second = store.supersede_node(first, prefix + "keys by tenant and region.")
+        third = store.supersede_node(second["id"], prefix + "keys by region.")
+
+        assert store.resolve_suggestion_node(prefix[:60], "title")["id"] == third["id"]
 
 
 class TestRejectSuggestion:
