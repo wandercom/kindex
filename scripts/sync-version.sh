@@ -20,7 +20,10 @@ MCP_TOOLS=$(grep -cE '^@(_tool|_readonly_query_tool|mcp\.tool)\b' "$ROOT/src/kin
 sed_inplace() {
     local pattern="$1" file="$2" tmp
     tmp="$(mktemp "${file}.XXXXXX")"
-    sed -E "$pattern" "$file" > "$tmp" && mv "$tmp" "$file"
+    # Write back into the file instead of moving the mktemp (mode 600) over it: a rename
+    # dropped the plugin MCP launcher's exec bit at every release.
+    sed -E "$pattern" "$file" > "$tmp" && cat "$tmp" > "$file"
+    rm -f "$tmp"
 }
 
 if [ -z "$VERSION" ]; then
