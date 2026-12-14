@@ -2640,14 +2640,20 @@ def cmd_prime(args):
     from .attention import parse_hook_payload
     cursor_payload = None
     cursor_project = None
-    if (hook and normalize_adapter(getattr(args, "adapter", "claude")) == "cursor"
-            and not getattr(args, "project_path", None) and not sys.stdin.isatty()):
-        # Cursor runs user hooks in ~/.cursor: the session belongs to its native
-        # workspace, never the hook's cwd. One unambiguous root or no context.
-        cursor_payload = parse_hook_payload(sys.stdin.read())
+    if hook and normalize_adapter(getattr(args, "adapter", "claude")) == "cursor":
+        # Cursor runs user hooks in ~/.cursor: the session belongs to an explicit
+        # --project-path, else its native workspace, never the hook's cwd. One
+        # unambiguous root or no context.
+        cursor_payload = {} if sys.stdin.isatty() else parse_hook_payload(sys.stdin.read())
+        # Explicit paths were given relative to where the hook launched, so they
+        # are fixed before the process moves to the workspace.
+        for name in ("config", "data_dir", "project_path"):
+            if getattr(args, name, None):
+                setattr(args, name, os.path.abspath(os.path.expanduser(getattr(args, name))))
         try:
             cursor_project = hook_project_path(
-                {"workspace_roots": cursor_payload.get("workspace_roots")})
+                {"workspace_roots": cursor_payload.get("workspace_roots")},
+                getattr(args, "project_path", None))
         except ValueError:
             print("{}")
             return
