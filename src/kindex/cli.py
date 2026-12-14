@@ -2636,6 +2636,29 @@ def cmd_prime(args):
     if os.environ.get("KINDEX_REVIEW_WORKER") == "1":
         return
     hook = (getattr(args, "output_for", "stdout") or "stdout") == "hook"
+    from .agent_adapters import hook_project_path, normalize_adapter
+    from .attention import parse_hook_payload
+    cursor_payload = None
+    cursor_project = None
+    if hook and normalize_adapter(getattr(args, "adapter", "claude")) == "cursor":
+        # Cursor runs user hooks in ~/.cursor: the session belongs to an explicit
+        # --project-path, else its native workspace, never the hook's cwd. One
+        # unambiguous root or no context.
+        cursor_payload = {} if sys.stdin.isatty() else parse_hook_payload(sys.stdin.read())
+        # Explicit paths were given relative to where the hook launched, so they
+        # are fixed before the process moves to the workspace.
+        for name in ("config", "data_dir", "project_path"):
+            if getattr(args, name, None):
+                setattr(args, name, os.path.abspath(os.path.expanduser(getattr(args, name))))
+        try:
+            cursor_project = hook_project_path(
+                {"workspace_roots": cursor_payload.get("workspace_roots")},
+                getattr(args, "project_path", None))
+        except ValueError:
+            print("{}")
+            return
+        args.project_path = cursor_project
+        os.chdir(cursor_project)
     store = _hook_graph(args) if hook else _store(args)
     cfg = _config(args)
 
@@ -2659,7 +2682,11 @@ def cmd_prime(args):
     conversation_id = getattr(args, "conversation_id", None)
     adapter = normalize_adapter(getattr(args, "adapter", "claude"))
     hook_payload = {}
-    if output_for == "hook" and not conversation_id and not sys.stdin.isatty():
+    if cursor_payload is not None:
+        hook_payload = cursor_payload
+        conversation_id = conversation_id or resolve_conversation_id(
+            None, hook_payload, fallback_to_cwd=False)
+    elif output_for == "hook" and not conversation_id and not sys.stdin.isatty():
         hook_payload = parse_hook_payload(sys.stdin.read())
         conversation_id = resolve_conversation_id(
             None,
@@ -2689,6 +2716,7 @@ def cmd_prime(args):
         config=cfg,
         conversation_id=conversation_id,
         adapter=scope_adapter(adapter),
+        project_path=cursor_project,
     )
 
     if output_for == "hook":
@@ -2702,13 +2730,14 @@ def cmd_prime(args):
             pass
         body = notice + block
         quiet = str(getattr(cfg.attention, "display", "full")).lower() == "quiet"
-        if adapter in {"codex", "antigravity"}:
+        if adapter in {"codex", "antigravity", "cursor"}:
             # JSON adapters ingest context through client hook envelopes, so
             # always render the adapter-specific envelope.
             rendered = _hook_context_output(
                 body,
                 adapter=adapter,
-                event=("PreInvocation" if adapter == "antigravity" else "SessionStart"),
+                event={"antigravity": "PreInvocation", "cursor": "sessionStart"}.get(
+                    adapter, "SessionStart"),
                 suppress=quiet,
             )
             if rendered:
@@ -7897,7 +7926,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Regenerate the LLM prompt cache codebook")
     s.add_argument("--conversation-id", help="Conversation/session id for scoped reminders")
     s.add_argument("--adapter", default="claude",
-                   choices=["plain", "claude", "codex", "antigravity", "opencode"],
+                   choices=["plain", "claude", "codex", "antigravity", "opencode", "cursor"],
                    help="Hook output adapter for client hook protocols")
     s.add_argument("--agent-instance", help="Agent instance/conversation override key")
     _common(s)
@@ -8742,6 +8771,9 @@ def _degraded_hook_output(args, exc: BaseException) -> str:
             + (f"{remedy}; " if remedy else "")
             + "session starting without memory context")
     if command == "prime":
+        if normalize_adapter(getattr(args, "adapter", None)) == "cursor":
+            # Cursor reads sessionStart output as JSON; plain text would be dropped.
+            return render_hook_context(line, adapter="cursor", event="sessionStart") + "\n"
         return line + "\n"
     adapter = normalize_adapter(getattr(args, "adapter", None) or "plain")
     if _antigravity_repeat_invocation(adapter, getattr(args, "hook_payload", None)):

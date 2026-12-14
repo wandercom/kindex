@@ -902,7 +902,13 @@ def uninstall_opencode_hooks(config: "Config", dry_run: bool = False) -> list[st
 _CURSOR_SUPERVISOR_EVENTS = ("sessionStart", "beforeSubmitPrompt", "postToolUse", "afterMCPExecution", "afterAgentResponse", "stop")
 
 
-def _is_cursor_supervisor_hook(entry: Any) -> bool:
+_CURSOR_SUPERVISOR_ARGS = ["supervisor-hook", "--adapter", "cursor"]
+# Cursor's supervisor hook only speaks when the supervisor has something to say;
+# the session-start prime is what every other client gets on sessionStart.
+_CURSOR_PRIME_ARGS = ["prime", "--for", "hook", "--adapter", "cursor"]
+
+
+def _is_cursor_kindex_hook(entry: Any, args: list[str]) -> bool:
     """Recognize only the exact Kindex command, including earlier install paths."""
     if not isinstance(entry, dict) or not isinstance(entry.get("command"), str):
         return False
@@ -913,12 +919,16 @@ def _is_cursor_supervisor_hook(entry: Any) -> bool:
             if not parts[2].startswith(prefix):
                 return False
             parts = shlex.split(parts[2][len(prefix):])
-        if parts[-3:] != ["supervisor-hook", "--adapter", "cursor"]:
+        if parts[-len(args):] != args:
             return False
-        return (len(parts) == 4 and Path(parts[0]).name == "kin") or (
-            len(parts) == 6 and parts[1:3] == ["-m", "kindex.cli"])
+        return (len(parts) == len(args) + 1 and Path(parts[0]).name == "kin") or (
+            len(parts) == len(args) + 3 and parts[1:3] == ["-m", "kindex.cli"])
     except ValueError:
         return False
+
+
+def _is_cursor_supervisor_hook(entry: Any) -> bool:
+    return _is_cursor_kindex_hook(entry, _CURSOR_SUPERVISOR_ARGS)
 
 
 def _configure_cursor_hooks(config: "Config", *, uninstall: bool, dry_run: bool) -> list[str]:
@@ -932,17 +942,22 @@ def _configure_cursor_hooks(config: "Config", *, uninstall: bool, dry_run: bool)
         raise ValueError("Cursor hooks must be an object; existing configuration was not changed")
     if data.get("version", 1) != 1:
         raise ValueError("Unsupported Cursor hooks version; existing configuration was not changed")
-    command = _kin_hook_command(_find_kin_path(), ["supervisor-hook", "--adapter", "cursor"])
+    kin_path = _find_kin_path()
+    command = _kin_hook_command(kin_path, _CURSOR_SUPERVISOR_ARGS)
     for event in _CURSOR_SUPERVISOR_EVENTS:
         entries = hooks.get(event, [])
         if not isinstance(entries, list):
             raise ValueError(f"Cursor {event} hooks must be an array; configuration was not changed")
-        entries = [entry for entry in entries if not _is_cursor_supervisor_hook(entry)]
+        entries = [entry for entry in entries if not _is_cursor_supervisor_hook(entry)
+                   and not (event == "sessionStart"
+                            and _is_cursor_kindex_hook(entry, _CURSOR_PRIME_ARGS))]
         if not uninstall:
             entry = {"command": command, "timeout": 20}
             if event == "stop":
                 entry["loop_limit"] = 1
             entries.append(entry)
+        if not uninstall and event == "sessionStart":
+            entries.append({"command": _kin_hook_command(kin_path, _CURSOR_PRIME_ARGS), "timeout": 20})
         if entries:
             hooks[event] = entries
         else:
