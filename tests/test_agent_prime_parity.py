@@ -25,13 +25,78 @@ def test_cursor_install_adds_the_session_start_prime_once_and_uninstall_removes_
     install_cursor_hooks(config)
     install_cursor_hooks(config)
     hooks = json.loads((tmp_path / "cursor/hooks.json").read_text())["hooks"]
-    start = [entry["command"] for entry in hooks["sessionStart"]]
-    assert sum("prime --for hook --adapter cursor" in c for c in start) == 1
-    assert sum("supervisor-hook --adapter cursor" in c for c in start) == 1
-    assert not any("prime" in entry["command"] for entry in hooks["stop"])
+    start = [_kin_args(entry["command"]) for entry in hooks["sessionStart"]]
+    assert start.count(["prime", "--for", "hook", "--adapter", "cursor"]) == 1
+    assert start.count(["supervisor-hook", "--adapter", "cursor"]) == 1
+    assert all(_kin_args(e["command"])[0] != "prime" for e in hooks["stop"])
     uninstall_cursor_hooks(config)
     after = json.loads((tmp_path / "cursor/hooks.json").read_text()).get("hooks", {})
     assert "sessionStart" not in after
+
+
+def test_cursor_install_leaves_a_users_own_prime_hook_on_other_events(tmp_path):
+    (tmp_path / "cursor").mkdir()
+    config = Config(cursor_dir=str(tmp_path / "cursor"))
+    mine = {"command": "kin prime --for hook --adapter cursor", "timeout": 5}
+    (tmp_path / "cursor/hooks.json").write_text(json.dumps(
+        {"version": 1, "hooks": {"postToolUse": [mine]}}))
+    install_cursor_hooks(config)
+    uninstall_cursor_hooks(config)
+    hooks = json.loads((tmp_path / "cursor/hooks.json").read_text())["hooks"]
+    assert hooks["postToolUse"] == [mine]
+
+
+def _kin_args(command):
+    import shlex
+    inner = shlex.split(command)[-1]
+    return shlex.split(inner.split("exec ", 1)[1])[1:]
+
+
+def _prime_args(tmp_path, **extra):
+    from argparse import Namespace
+    return Namespace(output_for="hook", adapter="cursor", project_path=None, config=None,
+                     profile=None, data_dir=str(tmp_path / "graph"), codebook=False,
+                     topic=None, tokens=750, conversation_id=None, agent_instance=None,
+                     command="prime", **extra)
+
+
+def test_cursor_prime_uses_the_native_workspace_not_the_hook_cwd(tmp_path, monkeypatch):
+    import io
+    from kindex import cli, hooks
+    project = tmp_path / "project"
+    (project / ".git").mkdir(parents=True)
+    cursor_home = tmp_path / "home" / ".cursor"
+    cursor_home.mkdir(parents=True)
+    seen = {}
+
+    def fake_prime(store, **kwargs):
+        seen.update(project_path=kwargs.get("project_path"), cwd=os.getcwd())
+        return "## Kindex Context"
+    monkeypatch.setattr(hooks, "prime_context", fake_prime)
+    monkeypatch.chdir(cursor_home)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
+        {"hook_event_name": "sessionStart", "workspace_roots": [str(project)]})))
+    cli.cmd_prime(_prime_args(tmp_path))
+    assert Path(seen["project_path"]).resolve() == project.resolve()
+    assert Path(seen["cwd"]).resolve() == project.resolve()
+
+
+def test_cursor_prime_refuses_ambiguous_workspaces(tmp_path, monkeypatch, capsys):
+    import io
+    from kindex import cli
+    roots = []
+    for name in ("a", "b"):
+        (tmp_path / name / ".git").mkdir(parents=True)
+        roots.append(str(tmp_path / name))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"workspace_roots": roots})))
+    cli.cmd_prime(_prime_args(tmp_path))
+    assert json.loads(capsys.readouterr().out) == {}
+
+
+def test_degraded_cursor_prime_is_still_json(tmp_path):
+    from kindex import cli
+    out = cli._degraded_hook_output(_prime_args(tmp_path), RuntimeError("db corrupt"))
+    assert "degraded" in json.loads(out)["additional_context"]
 
 
 def test_prime_renders_cursor_session_start_context(tmp_path):
@@ -39,6 +104,7 @@ def test_prime_renders_cursor_session_start_context(tmp_path):
     done = subprocess.run(
         [sys.executable, "-m", "kindex.cli", "prime", "--for", "hook", "--adapter", "cursor",
          "--data-dir", str(tmp_path / "graph")],
+        input=json.dumps({"workspace_roots": [str(tmp_path)]}),
         capture_output=True, text=True, env=env, timeout=60, cwd=tmp_path)
     assert done.returncode == 0, done.stderr
     assert "Kindex" in json.loads(done.stdout)["additional_context"]

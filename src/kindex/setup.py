@@ -949,7 +949,8 @@ def _configure_cursor_hooks(config: "Config", *, uninstall: bool, dry_run: bool)
         if not isinstance(entries, list):
             raise ValueError(f"Cursor {event} hooks must be an array; configuration was not changed")
         entries = [entry for entry in entries if not _is_cursor_supervisor_hook(entry)
-                   and not _is_cursor_kindex_hook(entry, _CURSOR_PRIME_ARGS)]
+                   and not (event == "sessionStart"
+                            and _is_cursor_kindex_hook(entry, _CURSOR_PRIME_ARGS))]
         if not uninstall:
             entry = {"command": command, "timeout": 20}
             if event == "stop":
