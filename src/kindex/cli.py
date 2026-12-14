@@ -2702,13 +2702,14 @@ def cmd_prime(args):
             pass
         body = notice + block
         quiet = str(getattr(cfg.attention, "display", "full")).lower() == "quiet"
-        if adapter in {"codex", "antigravity"}:
+        if adapter in {"codex", "antigravity", "cursor"}:
             # JSON adapters ingest context through client hook envelopes, so
             # always render the adapter-specific envelope.
             rendered = _hook_context_output(
                 body,
                 adapter=adapter,
-                event=("PreInvocation" if adapter == "antigravity" else "SessionStart"),
+                event={"antigravity": "PreInvocation", "cursor": "sessionStart"}.get(
+                    adapter, "SessionStart"),
                 suppress=quiet,
             )
             if rendered:
@@ -7897,7 +7898,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Regenerate the LLM prompt cache codebook")
     s.add_argument("--conversation-id", help="Conversation/session id for scoped reminders")
     s.add_argument("--adapter", default="claude",
-                   choices=["plain", "claude", "codex", "antigravity", "opencode"],
+                   choices=["plain", "claude", "codex", "antigravity", "opencode", "cursor"],
                    help="Hook output adapter for client hook protocols")
     s.add_argument("--agent-instance", help="Agent instance/conversation override key")
     _common(s)
