@@ -8,8 +8,9 @@ shared decisions and constraints, and live coordination channels. It stores
 knowledge in a local SQLite graph plus the repository's git-tracked .kin/, exposes
 it through a CLI and MCP server, and gives agents explicit operating rules for
 using that graph without waiting for the user to ask. Kinbase
-(https://kinbase.tools) is the company product above it, in development, on the
-same engine and protocol with physically separate stores.
+(https://kinbase.tools) separately manages company knowledge and scoped human
+rulings. When configured, Kindex can submit repository evidence and read signed
+records; it does not sign or ratify rulings.
 
 Public surfaces:
 

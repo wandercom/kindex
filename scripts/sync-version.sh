@@ -18,9 +18,19 @@ MCP_TOOLS=$(grep -cE '^@(_tool|_readonly_query_tool|mcp\.tool)\b' "$ROOT/src/kin
 
 # In-place edit that works with BSD and GNU sed alike.
 sed_inplace() {
-    local pattern="$1" file="$2" tmp
+    local pattern="$1" file="$2" tmp mode
     tmp="$(mktemp "${file}.XXXXXX")"
-    sed -E "$pattern" "$file" > "$tmp" && mv "$tmp" "$file"
+    if ! sed -E "$pattern" "$file" > "$tmp"; then
+        rm -f "$tmp"
+        echo "sync-version: could not update $file" >&2
+        return 1
+    fi
+    # mktemp creates mode 600; give the copy the file's own mode before the atomic rename,
+    # or every release drops the plugin MCP launcher's exec bit.
+    # GNU stat first: BSD stat rejects -c, while GNU reads -f as file-system status.
+    mode="$(stat -c %a "$file" 2>/dev/null || stat -f %Lp "$file")"
+    chmod "$mode" "$tmp"
+    mv "$tmp" "$file"
 }
 
 if [ -z "$VERSION" ]; then

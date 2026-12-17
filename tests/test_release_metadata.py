@@ -164,3 +164,54 @@ def test_a_nested_unpacked_tree_is_checked_whole(tmp_path, monkeypatch):
     subprocess.run(["git", "init", "-q", str(outer)], check=True)
     monkeypatch.setattr(sys.modules[__name__], "ROOT", inner)
     assert _tracked_files("docs") == [inner / "docs" / "page.md"]
+
+
+def _sync_repo(tmp_path):
+    import shutil
+    import subprocess
+    repo = tmp_path / "repo"
+    (repo / "scripts/claude-plugin").mkdir(parents=True)
+    (repo / "src/kindex").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts/sync-version.sh", repo / "scripts/sync-version.sh")
+    (repo / "pyproject.toml").write_text('[project]\nversion = "9.9.9"\n')
+    (repo / "CHANGELOG.md").write_text("## [9.9.9] - 2099-01-01\n")
+    (repo / "src/kindex/mcp_server.py").write_text("")
+    (repo / "src/kindex/__init__.py").write_text('__version__ = "0.0.1"\n')
+    launcher = repo / "scripts/claude-plugin/kin-mcp"
+    launcher.write_text("exec uvx --from 'kindex[mcp]==0.0.1' kin-mcp \"$@\"\n")
+    launcher.chmod(0o755)
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "init"], check=True)
+    return repo, launcher
+
+
+def _sync(repo):
+    import subprocess
+    return subprocess.run(["bash", "scripts/sync-version.sh"], cwd=repo,
+                          capture_output=True, text=True, timeout=60)
+
+
+def test_sync_version_updates_versions_and_keeps_the_launcher_executable(tmp_path):
+    import os
+    repo, launcher = _sync_repo(tmp_path)
+    done = _sync(repo)
+    assert done.returncode == 0, done.stderr
+    assert "kindex[mcp]==9.9.9" in launcher.read_text()
+    assert '"9.9.9"' in (repo / "src/kindex/__init__.py").read_text()
+    assert os.access(launcher, os.X_OK)
+    assert not [p for p in launcher.parent.iterdir() if p.name != "kin-mcp"]
+
+
+def test_sync_version_fails_when_a_file_cannot_be_rewritten(tmp_path):
+    repo, launcher = _sync_repo(tmp_path)
+    version = repo / "src/kindex/__init__.py"
+    version.chmod(0o000)
+    try:
+        done = _sync(repo)
+    finally:
+        version.chmod(0o644)
+    assert done.returncode != 0
+    assert "could not update" in done.stderr
+    assert version.read_text() == '__version__ = "0.0.1"\n'
