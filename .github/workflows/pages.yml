@@ -48,7 +48,10 @@ jobs:
           ARTIFACT_NAME: github-pages-${{ github.run_attempt }}
         run: |
           for poll in {1..12}; do
-            if count=$(gh api --method GET               "/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts"               -f name="$ARTIFACT_NAME"               --jq '[.artifacts[] | select(.expired == false)] | length'); then
+            if count=$(gh api --method GET \
+              "/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+              -f name="$ARTIFACT_NAME" \
+              --jq '[.artifacts[] | select(.expired == false)] | length'); then
               if [ "$count" -eq 1 ]; then
                 exit 0
               fi
