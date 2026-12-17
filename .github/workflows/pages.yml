@@ -10,6 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
   pages: write
   id-token: write
@@ -36,7 +37,34 @@ jobs:
           rm -rf "$RUNNER_TEMP/site/reviews"
       - uses: actions/upload-pages-artifact@v5
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: ${{ runner.temp }}/site
           include-hidden-files: true
+      # Upload can finish before the artifact is visible to the deployment API.
+      # A rerun must not match the preceding attempt's artifact.
+      - name: Wait for the current Pages artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: github-pages-${{ github.run_attempt }}
+        run: |
+          for poll in {1..12}; do
+            if count=$(gh api --method GET               "/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts"               -f name="$ARTIFACT_NAME"               --jq '[.artifacts[] | select(.expired == false)] | length'); then
+              if [ "$count" -eq 1 ]; then
+                exit 0
+              fi
+              if [ "$count" -gt 1 ]; then
+                echo "::error::Multiple artifacts named $ARTIFACT_NAME for this attempt."
+                exit 1
+              fi
+            fi
+            if [ "$poll" -lt 12 ]; then
+              sleep 5
+            fi
+          done
+          echo "::error::Pages artifact $ARTIFACT_NAME did not become visible."
+          exit 1
+
       - id: deployment
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
