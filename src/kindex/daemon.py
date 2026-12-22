@@ -735,6 +735,28 @@ def _process_inbox(config: "Config", store: "Store", verbose: bool = False,
     return count
 
 
+def _legacy_title_row_names(store: "Store", s: dict) -> bool:
+    """True if a title-named row raised before cron wrote node ids names this
+    candidate's own two nodes.
+
+    A title row answers the pair only when both titles still resolve to one
+    node each, and those are the candidate's nodes: twins share a title, so an
+    old row naming it cannot say which twin it meant and must not hide a new
+    pair of them.
+    """
+    if not store.suggestion_exists(s["concept_a"], s["concept_b"],
+                                   status=None, identity_kind="title"):
+        return False
+    try:
+        node_a = store.resolve_suggestion_node(s["concept_a"], "title")
+        node_b = store.resolve_suggestion_node(s["concept_b"], "title")
+    except ValueError:
+        return False
+    if not node_a or not node_b:
+        return False
+    return {node_a["id"], node_b["id"]} == {s["id_a"], s["id_b"]}
+
+
 def _suggest_links(store: "Store", verbose: bool = False) -> int:
     """Find and store cross-component link suggestions."""
     try:
@@ -746,17 +768,34 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
             # Any earlier suggestion of the pair, in any state, answers it:
             # checking only the 100 newest pending rows re-inserted the same
             # pairs every pass once other sources had written 100 more, and
-            # re-suggested pairs the user had rejected.
-            if not store.suggestion_exists(s["concept_a"], s["concept_b"], status=None):
+            # re-suggested pairs the user had rejected. Pairs raised before
+            # these rows carried node ids are stored under their titles.
+            raised = (
+                store.suggestion_exists(s["id_a"], s["id_b"], status=None,
+                                        identity_kind="node_id")
+                or _legacy_title_row_names(store, s)
+            )
+            if raised:
+                continue
+            # Name the endpoints by node id, as the dream-cycle producers
+            # do: two distinct nodes can share a title, and a title row
+            # naming one of them is refused as ambiguous on every dream
+            # run and by `kin suggest --accept`.
+            try:
                 store.add_suggestion(
-                    concept_a=s["concept_a"],
-                    concept_b=s["concept_b"],
+                    concept_a=s["id_a"],
+                    concept_b=s["id_b"],
                     reason=s["reason"],
                     source="cron-auto-suggest",
+                    identity_kind="node_id",
                 )
-                count += 1
-                if verbose:
-                    print(f"  Suggested: {s['concept_a']} <-> {s['concept_b']}")
+            except ValueError:
+                # An endpoint deleted since the candidates were listed: skip
+                # this pair, not the rest of the batch.
+                continue
+            count += 1
+            if verbose:
+                print(f"  Suggested: {s['concept_a']} <-> {s['concept_b']}")
 
         return count
     except Exception:

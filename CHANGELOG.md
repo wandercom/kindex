@@ -4,6 +4,18 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Fixed
+- Cron's cross-component link suggestions (`cron-auto-suggest`) name their
+  endpoints by node id, as the dream-cycle producers do. They named titles, and
+  two distinct nodes can share one (MCP `add` titles a node with the first 60
+  characters of its text), so dream warned "title is ambiguous" on every run and
+  `kin suggest --accept` refused the row. A pair already raised under its titles,
+  including one the user rejected, is not raised again, provided both titles
+  still name exactly those two nodes: an old row naming a shared title no longer
+  hides a pair of the twins. A node deleted mid-run skips its pair, not the rest
+  of the batch, and neither the endpoint check nor dream's scan of pending rows
+  refreshes a node's `last_accessed` (#127).
+
 ## [0.54.3] - 2026-12-14
 
 ### Fixed

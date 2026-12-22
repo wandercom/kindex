@@ -1842,10 +1842,12 @@ class Store:
                 + ", ".join(SUGGESTION_IDENTITY_KINDS)
             )
         if identity_kind == "node_id":
+            # Checking an endpoint exists is not a use of the node: peek, so
+            # a background producer does not hold off its weight decay.
             missing = [
                 value
                 for value in (concept_a, concept_b)
-                if self.get_node(value) is None
+                if self.peek_node(value) is None
             ]
             if missing:
                 raise ValueError(
@@ -1917,10 +1919,17 @@ class Store:
         self,
         value: str,
         identity_kind: str,
+        *,
+        touch: bool = True,
     ) -> dict | None:
-        """Resolve one endpoint from the identity contract stored on its row."""
+        """Resolve one endpoint from the identity contract stored on its row.
+
+        ``touch=False`` reads a node-id endpoint without refreshing its
+        ``last_accessed``, for background scans that only inspect a
+        suggestion (title lookups never touch).
+        """
         if identity_kind == "node_id":
-            return self.get_node(value)
+            return self.get_node(value) if touch else self.peek_node(value)
         if identity_kind != "title":
             raise ValueError(
                 f"Unsupported suggestion identity kind: {identity_kind!r}"
@@ -1961,22 +1970,32 @@ class Store:
         concept_b: str,
         *,
         status: str | None = "pending",
+        identity_kind: str | None = None,
     ) -> bool:
-        """Return true if a suggestion exists for this pair in either order."""
-        status_clause = "status = ? AND " if status is not None else ""
-        params: tuple[Any, ...]
-        if status is None:
-            params = (concept_a, concept_b, concept_b, concept_a)
-        else:
-            params = (status, concept_a, concept_b, status, concept_b, concept_a)
+        """Return true if a suggestion exists for this pair in either order.
+
+        ``identity_kind`` limits the match to rows that name their endpoints
+        the same way: a node id and a title are different namespaces, and a
+        title row can carry text that equals some node's id.
+        """
+        clauses = ""
+        filters: tuple[Any, ...] = ()
+        if status is not None:
+            clauses += "status = ? AND "
+            filters += (status,)
+        if identity_kind is not None:
+            clauses += "identity_kind = ? AND "
+            filters += (identity_kind,)
+        params = (filters + (concept_a, concept_b)
+                  + filters + (concept_b, concept_a))
         row = self.conn.execute(
             f"""
             SELECT 1 FROM suggestions
-             WHERE {status_clause}kind = 'bridge'
+             WHERE {clauses}kind = 'bridge'
                AND concept_a = ? AND concept_b = ?
             UNION ALL
             SELECT 1 FROM suggestions
-             WHERE {status_clause}kind = 'bridge'
+             WHERE {clauses}kind = 'bridge'
                AND concept_a = ? AND concept_b = ?
             LIMIT 1
             """,

@@ -391,8 +391,12 @@ def auto_apply_suggestions(store: Store) -> int:
         # Resolve to actual nodes
         identity_kind = s.get("identity_kind", "title")
         try:
-            node_a = store.resolve_suggestion_node(concept_a, identity_kind)
-            node_b = store.resolve_suggestion_node(concept_b, identity_kind)
+            # A scan is not a use of the endpoints: peek, so pending rows
+            # do not hold off their nodes' weight decay on every run.
+            node_a = store.resolve_suggestion_node(
+                concept_a, identity_kind, touch=False)
+            node_b = store.resolve_suggestion_node(
+                concept_b, identity_kind, touch=False)
         except ValueError as exc:
             unresolved.append(f"suggestion {s['id']}: {exc}")
             continue

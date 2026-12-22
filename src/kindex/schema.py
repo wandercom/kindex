@@ -60,8 +60,11 @@ SESSION_PAUSE_REASON_DUPLICATE_MIGRATION = (
     "duplicate-active-session-migration-v12"
 )
 
-# These producers persist immutable node IDs in suggestions.concept_a/b.
-# All other producers persist display titles for legacy/API compatibility.
+# Migration allowlist, not a list of every node-id producer: the v14
+# migration relabels existing rows from these sources as identity_kind
+# 'node_id', because they wrote node IDs before the column existed. A producer
+# that moved to node IDs later (cron-auto-suggest) sets identity_kind on its
+# new rows and stays out of this set, so its older title rows keep 'title'.
 NODE_ID_SUGGESTION_SOURCES = frozenset({
     "dream-cycle",
     "dream-cycle-domain",
