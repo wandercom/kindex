@@ -175,6 +175,80 @@ def test_cron_does_not_re_raise_a_pair_rejected_under_its_titles(store, monkeypa
     assert store.conn.execute("SELECT count(*) FROM suggestions").fetchone()[0] == 1
 
 
+def _cron_candidates(monkeypatch, pairs):
+    from kindex import graph
+
+    monkeypatch.setattr(graph, "suggest_cross_component_links",
+                        lambda store, max_suggestions=5: pairs)
+
+
+def _pair(title_a, title_b, id_a, id_b):
+    return {"concept_a": title_a, "concept_b": title_b,
+            "id_a": id_a, "id_b": id_b, "reason": "gap"}
+
+
+def test_an_ambiguous_legacy_title_row_does_not_hide_a_twin_pair(store, monkeypatch):
+    from kindex import daemon
+
+    twins(store)
+    store.add_node("Release checklist", "c", node_id="checklist")
+    # Raised under titles before the upgrade: it cannot say which twin.
+    store.add_suggestion(TITLE, "Release checklist", source="cron-auto-suggest")
+    _cron_candidates(monkeypatch, [
+        _pair(TITLE, "Release checklist", "twin-a", "checklist"),
+        _pair(TITLE, "Release checklist", "twin-b", "checklist"),
+    ])
+    assert daemon._suggest_links(store) == 2
+    rows = store.conn.execute(
+        "SELECT concept_a, concept_b FROM suggestions "
+        "WHERE identity_kind = 'node_id'").fetchall()
+    assert {frozenset((r["concept_a"], r["concept_b"])) for r in rows} == {
+        frozenset(("twin-a", "checklist")), frozenset(("twin-b", "checklist"))}
+
+
+def test_a_title_row_does_not_answer_a_node_id_pair(store, monkeypatch):
+    from kindex import daemon
+
+    store.add_node("Alpha", "a", node_id="alpha")
+    store.add_node("Beta", "b", node_id="beta")
+    # A title row whose text happens to equal the candidate's node ids.
+    store.add_suggestion("alpha", "beta", source="manual")
+    assert not store.suggestion_exists("alpha", "beta", status=None,
+                                       identity_kind="node_id")
+    _cron_candidates(monkeypatch, [_pair("Alpha", "Beta", "alpha", "beta")])
+    assert daemon._suggest_links(store) == 1
+
+
+def test_a_deleted_endpoint_skips_its_pair_not_the_batch(store, monkeypatch):
+    from kindex import daemon
+
+    for name in ("a", "b", "c", "d"):
+        store.add_node(name.upper(), name, node_id=name)
+    _cron_candidates(monkeypatch, [
+        _pair("A", "GONE", "a", "gone"),
+        _pair("C", "D", "c", "d"),
+    ])
+    assert daemon._suggest_links(store) == 1
+    assert store.suggestion_exists("c", "d", status=None, identity_kind="node_id")
+
+
+def test_cron_and_dream_scans_do_not_refresh_last_accessed(store, monkeypatch):
+    from kindex import daemon
+    from kindex.dream import auto_apply_suggestions
+
+    store.add_node("Alpha", "a", node_id="alpha")
+    store.add_node("Zeta unrelated", "z", node_id="zeta")
+    old = "2000-01-01 00:00:00"
+    store.conn.execute("UPDATE nodes SET last_accessed = ?", (old,))
+    store.conn.commit()
+    _cron_candidates(monkeypatch, [_pair("Alpha", "Zeta unrelated", "alpha", "zeta")])
+    assert daemon._suggest_links(store) == 1
+    auto_apply_suggestions(store)
+    stamps = {r["id"]: r["last_accessed"] for r in store.conn.execute(
+        "SELECT id, last_accessed FROM nodes")}
+    assert stamps == {"alpha": old, "zeta": old}
+
+
 def test_old_accepted_suggestions_are_pruned(store):
     kept = store.add_suggestion("A", "B")
     old = store.add_suggestion("C", "D")
