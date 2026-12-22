@@ -746,13 +746,23 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
             # Any earlier suggestion of the pair, in any state, answers it:
             # checking only the 100 newest pending rows re-inserted the same
             # pairs every pass once other sources had written 100 more, and
-            # re-suggested pairs the user had rejected.
-            if not store.suggestion_exists(s["concept_a"], s["concept_b"], status=None):
+            # re-suggested pairs the user had rejected. Pairs raised before
+            # these rows carried node ids are stored under their titles.
+            raised = (
+                store.suggestion_exists(s["id_a"], s["id_b"], status=None)
+                or store.suggestion_exists(s["concept_a"], s["concept_b"], status=None)
+            )
+            if not raised:
+                # Name the endpoints by node id, as the dream-cycle producers
+                # do: two distinct nodes can share a title, and a title row
+                # naming one of them is refused as ambiguous on every dream
+                # run and by `kin suggest --accept`.
                 store.add_suggestion(
-                    concept_a=s["concept_a"],
-                    concept_b=s["concept_b"],
+                    concept_a=s["id_a"],
+                    concept_b=s["id_b"],
                     reason=s["reason"],
                     source="cron-auto-suggest",
+                    identity_kind="node_id",
                 )
                 count += 1
                 if verbose:

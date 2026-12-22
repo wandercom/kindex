@@ -81,20 +81,98 @@ def test_the_cli_refuses_an_ambiguous_title(store, tmp_path):
 def test_cron_does_not_re_suggest_a_pair_already_raised(store, monkeypatch):
     from kindex import daemon, graph
 
-    pairs = [{"concept_a": f"A{n}", "concept_b": f"B{n}", "reason": "gap"} for n in range(5)]
+    pairs = []
+    for n in range(5):
+        store.add_node(f"A{n}", "a", node_id=f"a{n}")
+        store.add_node(f"B{n}", "b", node_id=f"b{n}")
+        pairs.append({"concept_a": f"A{n}", "concept_b": f"B{n}",
+                      "id_a": f"a{n}", "id_b": f"b{n}", "reason": "gap"})
     monkeypatch.setattr(graph, "suggest_cross_component_links",
                         lambda store, max_suggestions=5: pairs)
     assert daemon._suggest_links(store) == 5
     for n in range(101):
         store.add_suggestion(f"X{n}", f"Y{n}", source="dream")
     store.conn.execute("UPDATE suggestions SET created_at = '2999-01-01' WHERE source = 'dream'")
-    store.conn.execute("UPDATE suggestions SET status = 'rejected' WHERE concept_a = 'A0'")
+    store.conn.execute("UPDATE suggestions SET status = 'rejected' WHERE concept_a = 'a0'")
     store.conn.commit()
     assert daemon._suggest_links(store) == 0
     assert daemon._suggest_links(store) == 0
     count = store.conn.execute(
         "SELECT count(*) FROM suggestions WHERE source = 'cron-auto-suggest'").fetchone()[0]
     assert count == 5
+
+
+def test_cron_suggests_nodes_that_share_a_title_by_node_id(store, caplog):
+    from kindex import daemon
+    from kindex.dream import auto_apply_suggestions
+
+    twins(store)
+    store.add_node("Deploy rule: tests gate every push to main", "third",
+                   node_id="third")
+    assert daemon._suggest_links(store) == 3
+    rows = store.conn.execute(
+        "SELECT concept_a, concept_b, identity_kind FROM suggestions "
+        "WHERE source = 'cron-auto-suggest'").fetchall()
+    assert {row["identity_kind"] for row in rows} == {"node_id"}
+    assert {frozenset((row["concept_a"], row["concept_b"])) for row in rows} == {
+        frozenset(("twin-a", "twin-b")),
+        frozenset(("twin-a", "third")),
+        frozenset(("twin-b", "third")),
+    }
+
+    with caplog.at_level("WARNING", logger="kindex.dream"):
+        applied = auto_apply_suggestions(store)
+    assert "ambiguous" not in caplog.text
+    assert applied == 1
+    assert {edge["to_id"] for edge in store.edges_from("twin-a", semantic_only=True)} \
+        | {edge["from_id"] for edge in store.edges_to("twin-a", semantic_only=True)} \
+        == {"twin-b"}
+
+
+def test_kin_suggest_accept_reaches_the_node_a_cron_suggestion_meant(store, tmp_path):
+    import os
+    import sys
+    from kindex import daemon
+
+    twins(store)
+    store.add_node("Deploy rule: tests gate every push to main", "third",
+                   node_id="third")
+    daemon._suggest_links(store)
+    suggestion_id = store.conn.execute(
+        "SELECT id FROM suggestions WHERE (concept_a = 'twin-b' AND concept_b = 'third') "
+        "OR (concept_a = 'third' AND concept_b = 'twin-b')").fetchone()["id"]
+    store.close()
+    env = dict(os.environ, HOME=str(tmp_path / "home"))
+    result = subprocess.run(
+        [sys.executable, "-m", "kindex.cli", "suggest", "--accept", str(suggestion_id),
+         "--data-dir", str(tmp_path / "kindex")],
+        capture_output=True, text=True, env=env, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert "Edge created" in result.stdout
+    graph = Store(Config(data_dir=str(tmp_path / "kindex")))
+    try:
+        linked = {edge["to_id"] for edge in graph.edges_from("twin-b")} \
+            | {edge["from_id"] for edge in graph.edges_to("twin-b")}
+        assert "third" in linked
+        assert not graph.edges_from("twin-a") and not graph.edges_to("twin-a")
+    finally:
+        graph.close()
+
+
+def test_cron_does_not_re_raise_a_pair_rejected_under_its_titles(store, monkeypatch):
+    from kindex import daemon, graph
+
+    store.add_node("Alpha", "a", node_id="alpha")
+    store.add_node("Beta", "b", node_id="beta")
+    rejected = store.add_suggestion("Alpha", "Beta", source="cron-auto-suggest")
+    store.update_suggestion(rejected, "rejected")
+    monkeypatch.setattr(
+        graph, "suggest_cross_component_links",
+        lambda store, max_suggestions=5: [{
+            "concept_a": "Alpha", "concept_b": "Beta",
+            "id_a": "alpha", "id_b": "beta", "reason": "gap"}])
+    assert daemon._suggest_links(store) == 0
+    assert store.conn.execute("SELECT count(*) FROM suggestions").fetchone()[0] == 1
 
 
 def test_old_accepted_suggestions_are_pruned(store):
