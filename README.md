@@ -163,11 +163,17 @@ require the launcher's `--allow-kinbase-submit`; `--no-kinbase` omits Kinbase en
 See [repository-bound MCP](docs/mcp-lite.md)
 for configuration and the isolation boundary.
 
-The MCP server exposes 50+ native tools to supported clients: `search`, `add`, `context`, `show`, `ask`, `learn`, `link`, `edit`, `supersede`, `list_nodes`, `status`, `suggest`, `candidate_*`, `verify`, `invalidate`, `stale_check`, `graph_stats`, `graph_merge`, `dream`, `changelog`, `ingest`, `tag_start`, `tag_update`, `tag_resume`, `query_context`, `task_claim`, `coord_*`, `lock_acquire`, `lock_release`, `remind_*`, `mode_*`, and more.
+The full MCP server exposes 87 tools, including `search`, `add`, `context`, `show`, `ask`, `learn`, `link`, `edit`, `supersede`, `list_nodes`, `status`, `suggest`, `candidate_*`, `verify`, `invalidate`, `stale_check`, `graph_stats`, `graph_merge`, `dream`, `changelog`, `ingest`, `tag_start`, `tag_update`, `tag_resume`, `query_context`, `context_evidence_manifest`, `task_claim`, `coord_*`, `lock_acquire`, `lock_release`, `remind_*` and `mode_*`.
 
 For explicitly scoped read-only query preparation and optional additive retained
 evidence, see [query context](docs/query-context.md). The supported pilot paths
 are `kin context-query` and full MCP `query_context`.
+
+When a reviewer already has the exact retained evidence UUIDs, use
+[`kin context-evidence` or full MCP `context_evidence_manifest`](docs/query-context.md#selected-evidence-manifest).
+This read-only check returns current source, metadata and span commitments
+without source text. Require `status == "complete"` before using the entries.
+An `incomplete` result always has an empty list, even when only one ref failed.
 
 Offline recall cues are an experimental, disabled-by-default lexical sidecar.
 Explicitly prepare a bounded batch with `kin recall-cues build --limit 100`
@@ -609,6 +615,10 @@ authentication, authorization, or proof of reviewer identity. Candidate source
 text is retained only as a SHA-256 digest, and accepted, rejected, or expired
 candidates are reduced to minimal receipts. Human candidate output is visibly
 delimited because its content is untrusted.
+
+Use [`kin candidate replay` or full MCP `candidate_replay`](docs/human-guide.md#replay-a-proposed-correction-without-promoting-it)
+to compare a pending proposal with one exact target and selected evidence.
+Replay records no use. Its receipt cannot approve the proposal.
 
 Verification is also explicit and records asserted local audit text:
 
@@ -1198,7 +1208,7 @@ Code structure lives in the same graph as your decisions, watches, and constrain
 
 **Operational**: constraint (invariants), directive (soft rules), checkpoint (pre-flight), watch (attention flags)
 
-## CLI Reference (70+ commands)
+## CLI Reference (80+ commands)
 
 ### Core
 | Command | Description |

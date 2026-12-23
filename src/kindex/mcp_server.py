@@ -21,6 +21,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field as _QueryField
 
+from . import evidence_manifest
 from .privacy import redact, redact_serialized, safe_error, redacting_print as print
 
 #: How long a reduced Kinbase sync may run inside one MCP tool call.
@@ -3460,7 +3461,7 @@ def tag_update(name: str = "", focus: str = "", description: str = "",
         return f"Error: {e}"
 
 
-def _readonly_query_tool(fn):
+def _readonly_query_tool(fn=None, *, refusal=None):
     """Register one strict tool without legacy health/degraded write effects.
 
     FastMCP's normal argument model ignores extras and preparses list strings.
@@ -3470,6 +3471,9 @@ def _readonly_query_tool(fn):
     from mcp.server.fastmcp.utilities.func_metadata import FuncMetadata
     from mcp.types import ToolAnnotations
     from pydantic import ConfigDict
+
+    if fn is None:
+        return functools.partial(_readonly_query_tool, refusal=refusal)
 
     wrapped = _safe_output(fn)
     tool = mcp._tool_manager.add_tool(
@@ -3486,12 +3490,39 @@ def _readonly_query_tool(fn):
                 raise ValueError("Tool arguments must be a JSON object")
             return data
 
+        if refusal is not None:
+            async def call_fn_with_arg_validation(self, *args, **kwargs):
+                # Framework validation precedes the handler and normally echoes
+                # rejected inputs, including unknown argument names and values.
+                try:
+                    return await super().call_fn_with_arg_validation(*args, **kwargs)
+                except ValueError:
+                    raise ValueError(refusal) from None
+
     previous = tool.fn_metadata
     tool.fn_metadata = StrictMetadata(
         arg_model=StrictArguments, output_schema=previous.output_schema,
         output_model=previous.output_model, wrap_output=previous.wrap_output)
     tool.parameters = StrictArguments.model_json_schema(by_alias=True)
     return wrapped
+
+
+def _query_host():
+    """Resolve the trusted read host without initializing a writable singleton."""
+    config = _practical_config()
+    scoped = _request_scope.get()
+    project = scoped.repo if scoped is not None else (config._project_path or _mcp_project_path())
+    return config, str(project)
+
+
+def _query_binding():
+    from .query_context import resolve_client_scope
+    from .sessions import normalize_project_path
+
+    config, project = _query_host()
+    descriptor = resolve_client_scope(configured=(
+        os.environ.get("KIN_CLIENT"), os.environ.get("KINDEX_CLIENT")))
+    return config, normalize_project_path(project), descriptor
 
 
 # The Field constraints are reflected in this tool's advertised schema as well
@@ -3515,18 +3546,10 @@ def query_context(
     budgets. Server configuration binds project/client; tool arguments cannot
     override either. Prepared context is not delivery, use or action permission.
     """
-    from .config import load_config
-    from .query_context import (QueryContextRequest, open_query_store,
-                                prepare_query_context, resolve_client_scope)
-    from .sessions import normalize_project_path
+    from .query_context import QueryContextRequest, open_query_store, prepare_query_context
     store = None
     try:
-        scoped = _request_scope.get()
-        config = scoped.config if scoped is not None else (_config if _config is not None else load_config())
-        project = normalize_project_path(str(
-            scoped.repo if scoped is not None else (config._project_path or _mcp_project_path())))
-        descriptor = resolve_client_scope(configured=(
-            os.environ.get("KIN_CLIENT"), os.environ.get("KINDEX_CLIENT")))
+        config, project, descriptor = _query_binding()
         request = QueryContextRequest(query=query, project_path=project, client_scope=descriptor,
             retrieval_max_bytes=retrieval_max_bytes, top_k=top_k, evaluation_time=evaluation_time,
             include_handoff=include_handoff, evidence_session_id=evidence_session_id,
@@ -3540,6 +3563,57 @@ def query_context(
     finally:
         if store is not None:
             store.close()
+
+
+@_readonly_query_tool(refusal="Candidate replay is unavailable")
+def candidate_replay(
+    candidate_id: str,
+    target_node_id: str,
+    evidence_node_ids: Annotated[list[str], _QueryField(min_length=1, max_length=12)],
+    evaluation_time: str,
+    replay_id: str,
+    expected_receipt_sha256: str | None = None,
+    evidence_session_id: str | None = None,
+    evidence_ids: Annotated[list[str] | None, _QueryField(min_length=1, max_length=12)] = None,
+) -> str:
+    """Compare one pending capture against exact IDs at an explicit RFC 3339 time.
+
+    The shadow receipt has no authority and cannot be used for candidate_accept.
+    """
+    from .proposal_replay import replay_selected
+
+    try:
+        config, project = _query_host()
+        return _json(replay_selected(
+            config, project_path=project,
+            candidate_id=candidate_id, target_node_id=target_node_id,
+            evidence_node_ids=evidence_node_ids, evaluation_time=evaluation_time,
+            replay_id=replay_id, expected_receipt_sha256=expected_receipt_sha256,
+            evidence_session_id=evidence_session_id, evidence_ids=evidence_ids,
+        ))
+    except (ValueError, sqlite3.Error, OSError, RuntimeError):
+        raise ValueError("Candidate replay is unavailable") from None
+
+
+@_readonly_query_tool(refusal="Evidence manifest is unavailable")
+def context_evidence_manifest(
+    evidence_session_id: evidence_manifest.EvidenceSessionID,
+    evidence_ids: evidence_manifest.EvidenceIDs,
+    manifest_max_bytes: evidence_manifest.ManifestBytes = 4096,
+) -> str:
+    """Check selected lowercase evidence UUIDs for one original session.
+
+    Only complete covers the requested set. The server binds the project and
+    client. The local commitments convey no permission, authority or content.
+    """
+    try:
+        config, project, descriptor = _query_binding()
+        return evidence_manifest._configured_manifest(
+            config, project_path=project, client_scope=descriptor,
+            evidence_session_id=evidence_session_id, evidence_ids=evidence_ids,
+            manifest_max_bytes=manifest_max_bytes)
+    except evidence_manifest._HOST_ERRORS:
+        raise ValueError("Evidence manifest is unavailable") from None
 
 
 @_tool()

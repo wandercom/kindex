@@ -127,6 +127,42 @@ capture:
   candidate_ttl_days: 7
 ```
 
+### Replay a proposed correction without promoting it
+
+Use a pending capture as a hypothetical replacement for one node's content.
+Supply exact IDs from one selected Kindex graph, an evaluation instant with a
+time zone, and a replay ID of your choosing.
+
+```bash
+kin candidate replay "$candidate" --target-node-id "$target" \
+  --evidence-node-id "$source" --at 2026-08-18T12:00:00Z --replay-id case-1 --json
+```
+
+The full MCP tool is `candidate_replay`. In Python, pass a store opened with
+`kindex.query_context.open_query_store(config)` to
+`kindex.proposal_replay.replay_proposal` with `candidate_id`, `target_node_id`,
+`evidence_node_ids`, `evaluation_time` and `replay_id`. Close the store after use.
+Repeat `--evidence-node-id` for up to 12 distinct sources. For retained spans,
+also supply `--evidence-session-id` and up to 12 `--evidence-id` UUIDs from that
+session. Include each span's source node explicitly. To check all selected spans
+without comparing a proposal, use the [selected evidence manifest](query-context.md#selected-evidence-manifest).
+
+Replay compares exact UTF-8 bytes in one read snapshot. Each side lists any
+matching evidence IDs. `changed` and `unchanged` describe content only. A
+`conflict`, `stale`, `missing` or `unknown` result includes reasons on the
+affected inputs. Replay never follows titles, aliases or replacement links.
+It declines unbound contradictions and limits inspection to 256 KiB of
+payload per candidate or node and 64 incident edges per node. The evaluation instant controls
+validity and expiry within the selected snapshot. It cannot reconstruct history.
+
+When all versions are available, `receipt.sha256` binds the comparison, graph,
+scope, replay identity, time, proposal and evidence. The capture source digest
+identifies the extraction input. It does not establish that the selected
+evidence supports the proposal. Repeat the request with
+`--expected-receipt-sha256` to detect drift. A mismatch returns `stale` and
+withholds the receipt. Replay records no use and grants no authority. Promotion
+still requires independent review and the token from `candidate show`.
+
 ## Use Trusted Projections Deliberately
 
 Ordinary search and context keep their existing recall behavior, including

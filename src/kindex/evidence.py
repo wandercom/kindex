@@ -300,6 +300,29 @@ def _validate_record(raw: dict, receipt: dict | None, owner: dict, store: Store)
     return record
 
 
+def _verified_register(store: Store, extra: dict, owner: dict) -> tuple[EvidenceRegister, list[dict]]:
+    """Verify the bounded register and its receipt bijection without loading sources."""
+    register = _register(extra, owner)
+    valid = []
+    seen_ids, seen_ops = set(), set()
+    for raw in register.records:
+        if not isinstance(raw, dict) or not isinstance(raw.get("operation_id"), str):
+            raise ValueError("Malformed evidence record")
+        record = _validate_record(raw, register.receipts.get(raw["operation_id"]), owner, store)
+        if record["evidence_id"] in seen_ids or record["operation_id"] in seen_ops:
+            raise ValueError("Duplicate evidence identity or operation")
+        seen_ids.add(record["evidence_id"])
+        seen_ops.add(record["operation_id"])
+        valid.append(record)
+    if set(register.receipts) != seen_ops:
+        raise ValueError("Orphan or missing evidence receipt")
+    return register, valid
+
+
+def _span_matches(body: bytes, record: dict) -> bool:
+    return body[record["start_byte"]:record["end_byte"]].decode("utf-8") == record["text"]
+
+
 class _Replay(Exception):
     def __init__(self, record: dict, receipt: dict):
         self.result = {"record": record, "receipt": receipt}
@@ -325,20 +348,7 @@ def retain_evidence(store: Store, *, session_id: str, project_path: str, source_
         owner, raw_extra = _owner(store, session_id, project)
         if raw_extra != extra or redact(extra) != extra:
             raise ValueError("Session extra cannot be preserved without normalization/redaction")
-        register = _register(extra, owner)
-        valid = []
-        seen_ids, seen_ops = set(), set()
-        for raw in register.records:
-            if not isinstance(raw, dict) or not isinstance(raw.get("operation_id"), str):
-                raise ValueError("Malformed evidence record")
-            record = _validate_record(raw, register.receipts.get(raw.get("operation_id")), owner, store)
-            if record["evidence_id"] in seen_ids or record["operation_id"] in seen_ops:
-                raise ValueError("Duplicate evidence identity or operation")
-            seen_ids.add(record["evidence_id"])
-            seen_ops.add(record["operation_id"])
-            valid.append(record)
-        if set(register.receipts) != seen_ops:
-            raise ValueError("Orphan or missing evidence receipt")
+        register, valid = _verified_register(store, extra, owner)
         request_hash = _hash({"owner": owner, "request": request})
         for record in valid:
             if record["operation_id"] == operation_id:
@@ -435,7 +445,7 @@ def inspect_evidence(store: Store, *, session_id: str, project_path: str,
                         entry.update(current_source="changed_version", reason="source_changed")
                     elif scope != record["source_scope"] or _hash(_metadata(source)) != record["metadata_sha256"]:
                         entry.update(current_source="metadata_changed", reason="metadata_changed")
-                    elif body[record["start_byte"]:record["end_byte"]].decode("utf-8") != record["text"]:
+                    elif not _span_matches(body, record):
                         entry.update(current_source="changed_version", reason="source_changed")
                     else:
                         entry["current_source"] = "same_version"
