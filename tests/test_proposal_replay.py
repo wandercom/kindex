@@ -138,15 +138,33 @@ def test_use_and_independent_review_are_separate_positive_controls(graph):
     assert writer.peek_node("target")["content"] == "port 80"
 
 
-def test_receipt_binds_exact_proposal_target_evidence_and_request(graph):
+@pytest.mark.parametrize(("replay_id", "canonical_id"), [
+    ("case-1", "case-1"),
+    ("A&B", r"A\u0026B"),
+    ("left<right", r"left\u003cright"),
+    ("left>right", r"left\u003eright"),
+])
+def test_receipt_binds_exact_proposal_target_evidence_and_request(graph, replay_id, canonical_id):
     writer, reader, request = graph
+    request = {**request, "replay_id": replay_id}
     original = replay(reader, request)
     receipt = original["receipt"]
     assert receipt["payload_digest"] == writer.get_capture_candidate(request["candidate_id"])["payload_digest"]
     assert receipt["source_digest"] == digest("port 443")
     unsigned = json.loads(json.dumps(original))
     del unsigned["receipt"]["sha256"]
-    assert digest(json.dumps(unsigned, sort_keys=True, separators=(",", ":"))) == receipt["sha256"]
+    # The native receipt hashes compact, sorted ASCII JSON with markup characters
+    # escaped losslessly. Both occurrences of this fixture ID must be bound.
+    assert original["replay_id"] == receipt["replay_id"] == replay_id
+    plain = json.dumps(unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                       allow_nan=False)
+    literal = f'"replay_id":{json.dumps(replay_id)}'
+    assert plain.count(literal) == 2
+    canonical = plain.replace(literal, f'"replay_id":"{canonical_id}"')
+    assert json.loads(canonical) == unsigned
+    expected = digest(canonical)
+    assert receipt["sha256"] == expected
+    assert replay(reader, request, expected_receipt_sha256=expected) == original
     for changes in ({"replay_id": "case-2"}, {"target_node_id": "decoy"},
                     {"evaluation_time": "2026-08-18T12:00:00.000001Z"},
                     {"evidence_node_ids": ["decoy"]}):
