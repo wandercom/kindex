@@ -185,15 +185,26 @@ def _owner(store: Store, session_id: str, project: str) -> tuple[dict, dict]:
     return owner, extra
 
 
+def _external_origin(node: dict) -> bool:
+    return "kinbase" in node["extra"] or (node.get("prov_source") or "").startswith("kinbase:")
+
+
 def _accepted_capture_origin(store: Store, node: dict) -> bool:
-    """A promoted source must still bind to the exact accepted candidate."""
+    """Bind the two promotion commitments to the exact accepted candidate."""
     extra = node["extra"]
     if "capture_candidate_id" not in extra and node.get("prov_activity") != "capture-review":
         return True
     candidate = extra.get("capture_candidate_id")
-    return isinstance(candidate, str) and bool(candidate) and store.conn.execute(
-        "SELECT 1 FROM capture_candidates WHERE id=? AND status='accepted' AND created_node_id=?",
-        (candidate, node["id"]),
+    payload = extra.get("payload_digest")
+    source = node.get("prov_source")
+    if (not isinstance(candidate, str) or not candidate
+            or not all(isinstance(value, str) and re.fullmatch(_DIGEST, value)
+                       for value in (payload, source))):
+        return False
+    return store.conn.execute(
+        "SELECT 1 FROM capture_candidates "
+        "WHERE id=? AND status='accepted' AND created_node_id=? AND payload_digest=? AND source_digest=?",
+        (candidate, node["id"], payload, source),
     ).fetchone() is not None
 
 

@@ -4,6 +4,10 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+- Read-only selected evidence manifests and shadow proposal replay. Their
+  commitments do not authorize promotion or establish delivery or use.
+
 ## [0.54.3] - 2026-12-14
 
 ### Fixed

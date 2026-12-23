@@ -588,3 +588,97 @@ def test_replay_hosts_use_generic_refusal_for_malformed_config(graph, tmp_path, 
         asyncio.run(mcp_server.mcp.call_tool("candidate_replay", request))
     assert "synthetic diagnostics" not in str(error.value)
     assert list(writer.conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("field", ["payload_digest", "source_digest"])
+def test_replay_withholds_a_promoted_source_when_accepted_digests_no_longer_match(graph, field):
+    writer, reader, request = graph
+    content = "Distinct evidence from a promoted synthetic source"
+    candidate = writer.add_capture_candidate(
+        title="Synthetic accepted source", content=content, source_digest=digest(content), now=NOW,
+    )
+    review = writer.accept_capture_candidate(
+        candidate, review_token=writer.candidate_review_token(candidate),
+        reviewed_by="fixture reviewer", prov_method="literal review", now=NOW,
+    )
+    source = review["created_node_id"]
+    writer.update_node(source, audience="team")
+    request["evidence_node_ids"] = [source]
+    proof = replay(reader, request)
+    assert proof["outcome"] == "changed" and proof["receipt"]
+    sql = {
+        "payload_digest": "UPDATE capture_candidates SET payload_digest=? WHERE id=?",
+        "source_digest": "UPDATE capture_candidates SET source_digest=? WHERE id=?",
+    }[field]
+    writer.conn.execute(sql, ("f" * 64, candidate))
+    writer.conn.commit()
+    before = list(writer.conn.iterdump())
+    result = replay(reader, request, expected_receipt_sha256=proof["receipt"]["sha256"])
+    assert result["outcome"] == "stale" and result["receipt"] is None
+    assert list(writer.conn.iterdump()) == before
+
+
+def test_new_mask_of_source_material_prevents_reusing_a_receipt(graph, tmp_path, monkeypatch):
+    from kindex import secret_mask
+
+    writer, reader, request = graph
+    source_text = "Unique synthetic source masking observation"
+    writer.update_node("source", content=source_text)
+    proof = replay(reader, request)
+    assert proof["receipt"] and proof["evidence"][0]["body_sha256"]
+    path = tmp_path / "synthetic-value.env"
+    path.write_text(f"FIXTURE_SECRET={source_text}\n")
+    monkeypatch.setattr(secret_mask, "_active", secret_mask.SecretMask([path]))
+    before = list(writer.conn.iterdump())
+    reply = replay(reader, request, expected_receipt_sha256=proof["receipt"]["sha256"])
+    assert reply["outcome"] == "stale" and reply["receipt"] is None
+    assert proof["evidence"][0]["body_sha256"] not in json.dumps(reply)
+    assert list(writer.conn.iterdump()) == before
+
+
+def test_kinbase_provenance_is_not_local_when_optional_marker_is_absent(graph):
+    writer, reader, request = graph
+    assert replay(reader, request)["receipt"]
+    writer.update_node("source", prov_source="kinbase:synthetic-with-no-extra", extra={})
+    before = list(writer.conn.iterdump())
+    result = replay(reader, request)
+    assert result["outcome"] == "unknown" and result["receipt"] is None
+    assert result["evidence"][0]["body_sha256"] is None
+    assert list(writer.conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("flag", [
+    "--target-node-id", "--at", "--replay-id", "--data-dir",
+    "--project-path", "--config", "--profile",
+])
+def test_replay_cli_refuses_ambiguous_singletons_before_selecting_graph(graph, tmp_path, flag):
+    writer, _, request = graph
+    data = str(writer.config.data_path)
+    config = tmp_path / "synthetic-config.yml"
+    config.write_text(f"profiles:\n  chosen:\n    data_dir: {data}\n")
+    writer.set_meta("kin_profile", "chosen")
+    options = {
+        "--target-node-id": "target", "--evidence-node-id": "source", "--at": NOW,
+        "--replay-id": "case-1", "--data-dir": data, "--project-path": str(tmp_path),
+        "--config": str(config), "--profile": "chosen",
+    }
+    alternate = {
+        "--target-node-id": "decoy", "--at": "2026-08-18T13:00:00.000000Z",
+        "--replay-id": "other-case", "--data-dir": str(tmp_path / "unused-data-dir"),
+        "--project-path": str(tmp_path / "unused-project"),
+        "--config": str(tmp_path / "unused-config.yml"), "--profile": "other-profile",
+    }[flag]
+    argv = [sys.executable, "-m", "kindex.cli", "candidate", "replay", request["candidate_id"]]
+    for key, value in options.items():
+        argv.extend((key, value))
+    argv.append("--json")
+    before = list(writer.conn.iterdump())
+    valid = subprocess.run(argv, capture_output=True, timeout=15)
+    assert valid.returncode == 0 and json.loads(valid.stdout)["receipt"]
+    # The valid option occurs last, so old last-one-wins behavior produces a receipt.
+    ambiguous = subprocess.run([*argv[:6], f"{flag}={alternate}", *argv[6:]],
+                               capture_output=True, timeout=15)
+    assert ambiguous.returncode == 2 and not ambiguous.stdout
+    assert alternate.encode() not in ambiguous.stderr
+    assert list(writer.conn.iterdump()) == before
+    assert not (tmp_path / "unused-data-dir").exists()

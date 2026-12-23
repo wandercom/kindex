@@ -212,9 +212,9 @@ def _observe(store, node_id, node, at, project, client):
     try:
         evidence._source_scope(node, project)
         _client_binding(node, client)
-        if "kinbase" in node["extra"]:
+        if evidence._external_origin(node):
             return Observation(id=node_id, status="unknown", reason="external_source")
-        if not evidence._accepted_capture_origin(store, node):
+        if redact(node) != node or not evidence._accepted_capture_origin(store, node):
             return Observation(id=node_id, status="unknown", reason="unavailable_node")
         validate_interval(node["valid_at"], node["invalid_at"])
         if "expires" in node["extra"]:
@@ -287,7 +287,7 @@ def _retained(store, request, project, client, observed, nodes):
                 pin.status, pin.reason = "missing", "missing_session"
             return pins
         _client_binding(owner_node, client)
-        _, records = evidence._selected_register(store, owner_node, project)
+        register, records = evidence._selected_register(store, owner_node, project)
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
         return pins
     by_id = {record["evidence_id"]: record for record in records}
@@ -302,6 +302,13 @@ def _retained(store, request, project, client, observed, nodes):
             continue
         if record["kind"] != "evidence":
             pin.reason = "prerequisite_context"
+            continue
+        material = (record, register.receipts[record["operation_id"]])
+        try:
+            unchanged = redact(material) == material
+        except (ValueError, TypeError, RecursionError):
+            unchanged = False
+        if not unchanged:
             continue
         node = nodes[key]
         body = node["content"].encode("utf-8")

@@ -475,6 +475,8 @@ def cmd_candidate(args):
     """Stage, replay or review quarantined automatic-capture candidates."""
     action = args.candidate_action
     candidate_id = getattr(args, "candidate_id", None)
+    if action == "replay" and getattr(args, "_candidate_repeated_option", False):
+        _replay_refusal()
     replay_options = ("target_node_id", "evidence_node_id", "evidence_session_id", "evidence_id",
                       "at", "replay_id", "expected_receipt_sha256")
     review_options = ("review_token", "by", "method", "code", "valid_at", "invalid_at")
@@ -494,8 +496,7 @@ def cmd_candidate(args):
                 evidence_session_id=args.evidence_session_id, evidence_ids=args.evidence_id,
             ))
         except _HOST_ERRORS:
-            print(_dumps({"error": "Replay unavailable"}), file=sys.stderr)
-            raise SystemExit(2) from None
+            _replay_refusal()
         print(result)
         return
     store = _store(args)
@@ -6330,6 +6331,20 @@ def cmd_context_query(args):
             store.close()
 
 
+def _replay_refusal():
+    print(_dumps({"error": "Replay unavailable"}), file=sys.stderr)
+    raise SystemExit(2) from None
+
+
+class _CandidateOption(argparse.Action):
+    """Track singleton duplicates until the candidate action has been parsed."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            namespace._candidate_repeated_option = True
+        setattr(namespace, self.dest, values)
+
+
 def _manifest_refusal():
     print(_dumps({"error": "Evidence manifest is unavailable"}), file=sys.stderr)
     raise SystemExit(2)
@@ -7572,11 +7587,11 @@ def cmd_project(args):
     print(_dumps({"project_path": str(root), **decision}))
 
 
-def _common(p):
-    p.add_argument("--config", help="Explicit config file (bypasses layering)")
-    p.add_argument("--data-dir", help="Override data directory")
-    p.add_argument("--profile", help="Use a named kindex profile (overrides auto-resolution)")
-    p.add_argument("--project-path", help="Project root/path for .kin config lookup")
+def _common(p, *, action="store"):
+    p.add_argument("--config", action=action, help="Explicit config file (bypasses layering)")
+    p.add_argument("--data-dir", action=action, help="Override data directory")
+    p.add_argument("--profile", action=action, help="Use a named kindex profile (overrides auto-resolution)")
+    p.add_argument("--project-path", action=action, help="Project root/path for .kin config lookup")
     p.add_argument("--json", action="store_true", help="JSON output")
 
 
@@ -7705,19 +7720,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--limit", type=int, default=20)
     s.add_argument("--review-token", help="Freshness token returned by candidate show")
     replay = s.add_argument_group("Read-only shadow replay")
-    replay.add_argument("--target-node-id", help="Exact baseline node ID")
+    replay.add_argument("--target-node-id", action=_CandidateOption, help="Exact baseline node ID")
     replay.add_argument("--evidence-node-id", action="append", help="Exact evidence node ID (repeatable)")
-    replay.add_argument("--evidence-session-id", help="Owner of selected retained evidence")
+    replay.add_argument("--evidence-session-id", action=_CandidateOption, help="Owner of selected retained evidence")
     replay.add_argument("--evidence-id", action="append", help="Retained evidence UUID (repeatable)")
-    replay.add_argument("--at", help="Required RFC 3339 evaluation instant")
-    replay.add_argument("--replay-id", help="Caller-supplied replay identity")
-    replay.add_argument("--expected-receipt-sha256", help="Recheck a previous shadow receipt")
+    replay.add_argument("--at", action=_CandidateOption, help="Required RFC 3339 evaluation instant")
+    replay.add_argument("--replay-id", action=_CandidateOption, help="Caller-supplied replay identity")
+    replay.add_argument("--expected-receipt-sha256", action=_CandidateOption, help="Recheck a previous shadow receipt")
     s.add_argument("--by", help="Asserted reviewer identifier")
     s.add_argument("--method", help="Asserted verification method")
     s.add_argument("--code", help="Bounded machine disposition code")
     s.add_argument("--valid-at", help="Validity start (timezone-aware RFC 3339)")
     s.add_argument("--invalid-at", help="Exclusive validity end (timezone-aware RFC 3339)")
-    _common(s)
+    _common(s, action=_CandidateOption)
     s.set_defaults(func=cmd_candidate)
 
     s = sub.add_parser("verify", help="Assert verification and optional valid time for a node")

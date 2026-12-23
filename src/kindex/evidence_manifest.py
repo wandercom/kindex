@@ -121,8 +121,7 @@ def _accepted_source(store: Store, node: dict | None) -> bool:
     if not node or node["audience"] not in ("public", "team") or node["status"] != "active":
         return False
     extra = node["extra"]
-    if (not isinstance(extra, dict) or "kinbase" in extra
-            or (node.get("prov_source") or "").startswith("kinbase:")
+    if (not isinstance(extra, dict) or evidence._external_origin(node)
             or extra.get("superseded_by") or extra.get("expired_at")):
         return False
     expires = extra.get("expires")
@@ -146,6 +145,9 @@ def _entries(store: Store, request: EvidenceManifestRequest, evaluation: str) ->
         node = store.peek_node(record["source_ref"]["node_id"])
         if not _accepted_source(store, node):
             return []
+        material = (node, record, register.receipts[record["operation_id"]])
+        if redact(material) != material:
+            return []
         state, reason, _ = query_context._source_state(
             store, node, request.project_path, request.client_scope, evaluation)
         if reason:
@@ -155,9 +157,6 @@ def _entries(store: Store, request: EvidenceManifestRequest, evaluation: str) ->
         snapshot = state["snapshot"]
         if (any(record[key] != value for key, value in snapshot.items())
                 or not evidence._span_matches(state["body"], record)):
-            return []
-        material = (node, record, register.receipts[record["operation_id"]])
-        if redact(material) != material:
             return []
         entries.append(EvidenceManifestEntry(
             evidence_id=record["evidence_id"], node_id=node["id"],
