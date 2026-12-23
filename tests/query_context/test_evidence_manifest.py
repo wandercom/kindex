@@ -335,3 +335,30 @@ def test_denied_sqlite_read_is_host_unavailability_not_an_incomplete_selection(e
     with pytest.raises((sqlite3.Error, ValueError)):
         prepare(env, [pin], store=store)
     assert tuple(env.rw.conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("invalid_at", ["", None])
+def test_exact_capture_does_not_make_invalid_boundary_admissible(env, invalid_at):
+    node = env.source("native validity control", audience="team")
+    # Exercise the persisted shape rather than the writer, which refuses empty values.
+    env.rw.conn.execute("UPDATE nodes SET invalid_at=? WHERE id=?", (invalid_at, node))
+    env.rw.conn.commit()
+    pin = env.pin(node, "native validity")
+    before = tuple(env.rw.conn.iterdump())
+    result = prepare(env, [pin])
+    if invalid_at is None:
+        assert result["status"] == "complete"
+    else:
+        check_manifest(result, 1, [])
+    assert tuple(env.rw.conn.iterdump()) == before
+
+
+def test_selected_owner_provenance_requires_local_origin_without_optional_marker(env):
+    node = env.source("stable native evidence", audience="team")
+    pin = env.pin(node, "stable native")
+    assert prepare(env, [pin])["status"] == "complete"
+    assert "kinbase" not in env.rw.peek_node(env.session)["extra"]
+    env.rw.update_node(env.session, prov_source="kinbase:synthetic-retained-owner")
+    before = tuple(env.rw.conn.iterdump())
+    check_manifest(prepare(env, [pin]), 1, [])
+    assert tuple(env.rw.conn.iterdump()) == before

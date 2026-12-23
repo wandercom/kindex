@@ -264,3 +264,20 @@ def test_real_full_mcp_stdio(env):
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=30))
     assert tuple(env.rw.conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("selector", ["--data-dir", "--project-path", "--config", "--profile"])
+def test_manifest_refuses_duplicate_graph_options_before_config(monkeypatch, capsys, selector):
+    from kindex import cli as command
+
+    monkeypatch.setattr(command, "_config", lambda _: pytest.fail("configuration opened"))
+    monkeypatch.setattr(sys, "argv", [
+        "kin", "context-evidence", "--evidence-session-id", "fixture-session",
+        "--evidence-id", str(uuid4()), f"{selector}=first-fixture", selector, "second-fixture",
+    ])
+    with pytest.raises(SystemExit) as stopped:
+        command.main()
+    assert stopped.value.code == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert json.loads(captured.err) == {"error": ERROR}

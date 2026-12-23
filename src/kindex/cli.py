@@ -8538,7 +8538,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--manifest-bytes", action=_ManifestOption, type=_manifest_bytes, metavar="N",
                    help="Canonical JSON byte ceiling (512..8192, default 4096)")
     s.add_argument("--client", action=_ManifestOption, help="Local client matching the process binding")
-    _common(s)
+    _common(s, action=_ManifestOption)
     s.set_defaults(func=cmd_context_evidence)
 
     # Explicit source-bound evidence, with no alternate database locator input.

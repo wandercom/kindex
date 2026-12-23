@@ -473,7 +473,7 @@ def test_cli_and_registered_mcp_are_query_only(graph, monkeypatch, tmp_path):
     assert list(writer.conn.iterdump()) == before
 
 
-@pytest.mark.parametrize("damage", ["archive_session", "omitted_receipt_status"])
+@pytest.mark.parametrize("damage", ["archive_session", "omitted_receipt_status", "external_origin"])
 def test_retained_replay_refuses_withdrawn_session_or_noncanonical_register(graph, tmp_path, damage):
     writer, reader, request = graph
     project = str(tmp_path)
@@ -490,11 +490,15 @@ def test_retained_replay_refuses_withdrawn_session_or_noncanonical_register(grap
     expected = replay(reader, request)["receipt"]["sha256"]
     if damage == "archive_session":
         writer.update_node(session, status="archived")
+    elif damage == "external_origin":
+        writer.update_node(session, prov_source="kinbase:synthetic-owner")
     else:
         extra = writer.peek_node(session)["extra"]
         del extra["retained_evidence_v2"]["receipts"]["synthetic-op"]["status"]
         writer.update_node(session, extra=extra)
     before = list(writer.conn.iterdump())
+    fresh = replay(reader, request)
+    assert fresh["outcome"] == "unknown" and fresh["receipt"] is None
     result = replay(reader, request, expected_receipt_sha256=expected)
     assert result["outcome"] == "stale" and result["receipt"] is None
     assert list(writer.conn.iterdump()) == before
@@ -682,3 +686,18 @@ def test_replay_cli_refuses_ambiguous_singletons_before_selecting_graph(graph, t
     assert alternate.encode() not in ambiguous.stderr
     assert list(writer.conn.iterdump()) == before
     assert not (tmp_path / "unused-data-dir").exists()
+
+
+def test_persisted_expiration_cannot_corroborate_a_proposal(graph):
+    writer, reader, request = graph
+    current = replay(reader, request)
+    assert current["proposed"]["matching_evidence_ids"] == ["source"]
+    writer.update_node("source", extra={"expired_at": "2026-08-17T12:00:00Z"})
+    assert writer.peek_node("source")["status"] == "active"
+    before = list(writer.conn.iterdump())
+    expired = replay(reader, request)
+    assert expired["outcome"] == "stale"
+    assert expired["evidence"][0]["reason"] == "expired"
+    assert expired["proposed"]["matching_evidence_ids"] == []
+    assert expired["receipt"] and not expired["authoritative"]
+    assert list(writer.conn.iterdump()) == before

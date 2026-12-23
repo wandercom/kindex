@@ -233,7 +233,7 @@ def _observe(store, node_id, node, at, project, client):
     status, reason = "current", decision.reason
     if not decision.eligible:
         status = "unknown" if reason == "unverified" else "stale"
-    elif node_expired(node, today=at.date().isoformat()):
+    elif node["extra"].get("expired_at") is not None or node_expired(node, today=at.date().isoformat()):
         status, reason = "stale", "expired"
     elif node["extra"].get("superseded_by"):
         status, reason = "stale", "superseded"

@@ -347,7 +347,7 @@ def _selected_register(store: Store, session: dict, project: str) -> tuple[Evide
     if session["status"] != "active":
         raise ValueError("Retained evidence session is not active")
     owner, extra = _owner(store, session["id"], project)
-    if "kinbase" in extra or STORAGE_KEY not in extra:
+    if _external_origin({**session, "extra": extra}) or STORAGE_KEY not in extra:
         raise ValueError("Retained evidence register is unavailable")
     register, records = _verified_register(store, extra, owner)
     expected = register.model_copy(update={

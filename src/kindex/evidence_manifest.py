@@ -23,7 +23,7 @@ from .privacy import redact
 from .query_context import TrustedClientScope
 from .schema import SCHEMA_VERSION
 from .store import Store, _absent_schema
-from .trust import normalize_rfc3339
+from .trust import normalize_rfc3339, validate_interval
 
 _UUID = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 EvidenceID = Annotated[str, Field(pattern=_UUID)]
@@ -122,8 +122,9 @@ def _accepted_source(store: Store, node: dict | None) -> bool:
         return False
     extra = node["extra"]
     if (not isinstance(extra, dict) or evidence._external_origin(node)
-            or extra.get("superseded_by") or extra.get("expired_at")):
+            or extra.get("superseded_by") or extra.get("expired_at") is not None):
         return False
+    validate_interval(node["valid_at"], node["invalid_at"])
     expires = extra.get("expires")
     if expires is not None and date.fromisoformat(expires).isoformat() != expires:
         return False
