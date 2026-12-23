@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import re
 import tomllib
 from pathlib import Path
+
+import pytest
 
 import kindex
 from kindex.archive import DEFAULT_ARCHIVE_MIN_AGE_DAYS
@@ -89,11 +92,29 @@ def test_public_command_counts_match_registered_surfaces():
     )
 
     assert f"{tool_count} MCP Tools" in docs
-    assert tool_count == 85
+    assert f"full MCP server exposes {tool_count} tools" in (ROOT / "README.md").read_text()
+    assert tool_count == 87
+    assert "candidate_replay" in card_tools
+    assert "context_evidence_manifest" in card_tools
     assert len(card_tools) == len(set(card_tools)), "Server card lists duplicate MCP tools"
     assert set(card_tools) == set(tool_names)
+    assert "context-evidence" in choices
     assert len(choices) >= 80
     assert "80+ CLI Commands" in docs
+
+
+def test_full_mcp_catalog_matches_server_card():
+    """Check what full clients can actually discover, including both read tools."""
+    pytest.importorskip("mcp")
+    from kindex.mcp_server import mcp
+
+    card = json.loads((ROOT / "docs/.well-known/mcp/server-card.json").read_text())
+    tools = asyncio.run(mcp.list_tools())
+    assert sorted(tool.name for tool in tools) == sorted(card["capabilities"]["tools"])
+    by_name = {tool.name: tool for tool in tools}
+    for name in ("candidate_replay", "context_evidence_manifest"):
+        assert by_name[name].annotations.readOnlyHint is True
+        assert by_name[name].inputSchema["additionalProperties"] is False
 
 
 def test_documented_archive_age_matches_the_runtime_default():

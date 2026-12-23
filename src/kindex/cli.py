@@ -23,6 +23,8 @@ class _ArgumentParser(argparse.ArgumentParser):
         from .privacy import redact_text
         words = self.prog.split()
         command = words[1] if len(words) > 1 else (sys.argv[1] if len(sys.argv) > 1 else "")
+        if command == "context-evidence":
+            _manifest_refusal()
         if command in _HOOK_SURFACE_COMMANDS:
             # argparse exits 2, which a host reads as "block this action";
             # a malformed hook command is an error to show, not a veto.
@@ -470,10 +472,34 @@ def _print_candidate_human(candidate: dict) -> None:
 
 
 def cmd_candidate(args):
-    """Stage or review quarantined automatic-capture candidates."""
-    store = _store(args)
+    """Stage, replay or review quarantined automatic-capture candidates."""
     action = args.candidate_action
     candidate_id = getattr(args, "candidate_id", None)
+    if action == "replay" and getattr(args, "_candidate_repeated_option", False):
+        _replay_refusal()
+    replay_options = ("target_node_id", "evidence_node_id", "evidence_session_id", "evidence_id",
+                      "at", "replay_id", "expected_receipt_sha256")
+    review_options = ("review_token", "by", "method", "code", "valid_at", "invalid_at")
+    incompatible = review_options if action == "replay" else replay_options
+    if any(getattr(args, name, None) is not None for name in incompatible):
+        print("Shadow replay and candidate review options cannot be combined.", file=sys.stderr)
+        raise SystemExit(2)
+    if action == "replay":
+        from .evidence_manifest import _HOST_ERRORS
+        from .proposal_replay import replay_selected, replay_wire
+
+        try:
+            result = replay_wire(replay_selected(
+                _config(args), candidate_id=candidate_id, target_node_id=args.target_node_id,
+                evidence_node_ids=args.evidence_node_id, evaluation_time=args.at,
+                replay_id=args.replay_id, expected_receipt_sha256=args.expected_receipt_sha256,
+                evidence_session_id=args.evidence_session_id, evidence_ids=args.evidence_id,
+            ))
+        except _HOST_ERRORS:
+            _replay_refusal()
+        print(result)
+        return
+    store = _store(args)
     operation_instant = (
         operation_now() if action in ("accept", "reject", "prune") else None
     )
@@ -6305,6 +6331,58 @@ def cmd_context_query(args):
             store.close()
 
 
+def _replay_refusal():
+    print(_dumps({"error": "Replay unavailable"}), file=sys.stderr)
+    raise SystemExit(2) from None
+
+
+class _CandidateOption(argparse.Action):
+    """Track singleton duplicates until the candidate action has been parsed."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            namespace._candidate_repeated_option = True
+        setattr(namespace, self.dest, values)
+
+
+def _manifest_refusal():
+    print(_dumps({"error": "Evidence manifest is unavailable"}), file=sys.stderr)
+    raise SystemExit(2)
+
+
+class _ManifestOption(argparse.Action):
+    """Reject ambiguous repeated selectors instead of using the last value."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            _manifest_refusal()
+        setattr(namespace, self.dest, values)
+
+
+def _manifest_bytes(value: str) -> int:
+    if not value.isascii() or not value.isdecimal():
+        _manifest_refusal()
+    return int(value)
+
+
+def cmd_context_evidence(args):
+    """Emit one exact selected-evidence manifest or a generic refusal."""
+    from .evidence_manifest import _HOST_ERRORS, _configured_manifest
+    from .query_context import resolve_client_scope
+
+    try:
+        descriptor = resolve_client_scope(explicit=args.client, configured=(
+            os.environ.get("KIN_CLIENT"), os.environ.get("KINDEX_CLIENT")))
+        config = _config(args)
+        result = _configured_manifest(
+            config, project_path=str(config._project_path or os.getcwd()), client_scope=descriptor,
+            evidence_session_id=args.evidence_session_id, evidence_ids=args.evidence_id,
+            manifest_max_bytes=args.manifest_bytes if args.manifest_bytes is not None else 4096)
+    except _HOST_ERRORS:
+        _manifest_refusal()
+    print(result)
+
+
 def cmd_evidence(args):
     """Use only the graph selected by the existing CLI config adapter."""
     from .evidence import (source_snapshot, retain_evidence, inspect_evidence,
@@ -7509,11 +7587,11 @@ def cmd_project(args):
     print(_dumps({"project_path": str(root), **decision}))
 
 
-def _common(p):
-    p.add_argument("--config", help="Explicit config file (bypasses layering)")
-    p.add_argument("--data-dir", help="Override data directory")
-    p.add_argument("--profile", help="Use a named kindex profile (overrides auto-resolution)")
-    p.add_argument("--project-path", help="Project root/path for .kin config lookup")
+def _common(p, *, action="store"):
+    p.add_argument("--config", action=action, help="Explicit config file (bypasses layering)")
+    p.add_argument("--data-dir", action=action, help="Override data directory")
+    p.add_argument("--profile", action=action, help="Use a named kindex profile (overrides auto-resolution)")
+    p.add_argument("--project-path", action=action, help="Project root/path for .kin config lookup")
     p.add_argument("--json", action="store_true", help="JSON output")
 
 
@@ -7622,16 +7700,16 @@ def build_parser() -> argparse.ArgumentParser:
     # quarantined automatic-capture review
     s = sub.add_parser(
         "candidate",
-        help="Stage, list, inspect, review, prune, or erase quarantined captures",
+        help="Stage, list, inspect, replay, review, prune, or erase quarantined captures",
         description=(
-            "Stage, list, inspect, review, prune, or erase quarantined captures. "
+            "Stage, list, inspect, replay, review, prune, or erase quarantined captures. "
             "`candidate create` reads exactly one bounded JSON object from stdin; "
             "capture content is never accepted as command-line arguments."
         ),
     )
     s.add_argument(
         "candidate_action",
-        choices=["create", "list", "show", "accept", "reject", "prune", "erase"],
+        choices=["create", "list", "show", "replay", "accept", "reject", "prune", "erase"],
     )
     s.add_argument("candidate_id", nargs="?")
     s.add_argument(
@@ -7641,12 +7719,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument("--limit", type=int, default=20)
     s.add_argument("--review-token", help="Freshness token returned by candidate show")
+    replay = s.add_argument_group("Read-only shadow replay")
+    replay.add_argument("--target-node-id", action=_CandidateOption, help="Exact baseline node ID")
+    replay.add_argument("--evidence-node-id", action="append", help="Exact evidence node ID (repeatable)")
+    replay.add_argument("--evidence-session-id", action=_CandidateOption, help="Owner of selected retained evidence")
+    replay.add_argument("--evidence-id", action="append", help="Retained evidence UUID (repeatable)")
+    replay.add_argument("--at", action=_CandidateOption, help="Required RFC 3339 evaluation instant")
+    replay.add_argument("--replay-id", action=_CandidateOption, help="Caller-supplied replay identity")
+    replay.add_argument("--expected-receipt-sha256", action=_CandidateOption, help="Recheck a previous shadow receipt")
     s.add_argument("--by", help="Asserted reviewer identifier")
     s.add_argument("--method", help="Asserted verification method")
     s.add_argument("--code", help="Bounded machine disposition code")
     s.add_argument("--valid-at", help="Validity start (timezone-aware RFC 3339)")
     s.add_argument("--invalid-at", help="Exclusive validity end (timezone-aware RFC 3339)")
-    _common(s)
+    _common(s, action=_CandidateOption)
     s.set_defaults(func=cmd_candidate)
 
     s = sub.add_parser("verify", help="Assert verification and optional valid time for a node")
@@ -8442,6 +8528,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--at", help="One timezone-aware RFC3339 evaluation instant")
     _common(s)
     s.set_defaults(func=cmd_context_query)
+
+    s = sub.add_parser("context-evidence", allow_abbrev=False,
+                       help="Check exact retained evidence IDs and emit one all-or-none manifest")
+    s.add_argument("--evidence-session-id", required=True, action=_ManifestOption, metavar="ID",
+                   help="Original stable session ID")
+    s.add_argument("--evidence-id", required=True, action="append", metavar="UUID",
+                   help="Canonical lowercase evidence UUID, repeat for up to 12 unique IDs")
+    s.add_argument("--manifest-bytes", action=_ManifestOption, type=_manifest_bytes, metavar="N",
+                   help="Canonical JSON byte ceiling (512..8192, default 4096)")
+    s.add_argument("--client", action=_ManifestOption, help="Local client matching the process binding")
+    _common(s, action=_ManifestOption)
+    s.set_defaults(func=cmd_context_evidence)
 
     # Explicit source-bound evidence, with no alternate database locator input.
     evidence = sub.add_parser("evidence", help="Retain and inspect session evidence")

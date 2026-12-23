@@ -2982,7 +2982,7 @@ class Store:
     # ── Automatic-capture candidate state ──────────────────────────────
 
     @staticmethod
-    def _candidate_to_dict(row: sqlite3.Row | dict) -> dict:
+    def _candidate_to_dict(row: sqlite3.Row | dict, *, strict: bool = False) -> dict:
         candidate = dict(row)
         for key in ("domains", "connections", "conflict_ids", "conflict_codes"):
             value = candidate.get(key)
@@ -2990,8 +2990,17 @@ class Store:
                 try:
                     candidate[key] = json.loads(value)
                 except (json.JSONDecodeError, TypeError):
+                    if strict:
+                        raise ValueError("Malformed candidate review data") from None
                     candidate[key] = []
         return candidate
+
+    @staticmethod
+    def _candidate_payload_digest(candidate: dict) -> str:
+        """Commit exactly the canonical payload staged for review."""
+        payload = {key: candidate[key] for key in
+                   ("title", "content", "node_type", "domains", "connections")}
+        return hashlib.sha256(_canonical_dumps(payload).encode("utf-8")).hexdigest()
 
     @staticmethod
     def _canonical_connections(connections: list[dict] | None) -> list[dict]:
@@ -3111,9 +3120,7 @@ class Store:
             "domains": clean_domains,
             "connections": clean_connections,
         }
-        payload_digest = hashlib.sha256(
-            _canonical_dumps(payload).encode("utf-8")
-        ).hexdigest()
+        payload_digest = self._candidate_payload_digest(payload)
         candidate_id = _uuid()
 
         conn = self.conn
@@ -3195,11 +3202,16 @@ class Store:
             ).fetchall()
         return [self._candidate_to_dict(row) for row in rows]
 
-    def get_capture_candidate(self, candidate_id: str) -> dict | None:
+    def get_capture_candidate(self, candidate_id: str, *, strict: bool = False) -> dict | None:
         row = self.conn.execute(
             "SELECT * FROM capture_candidates WHERE id = ?", (candidate_id,)
         ).fetchone()
-        return self._candidate_to_dict(row) if row is not None else None
+        return self._candidate_to_dict(row, strict=strict) if row is not None else None
+
+    @staticmethod
+    def _candidate_review_state(candidate: dict) -> dict:
+        return {key: candidate.get(key) for key in
+                ("id", "payload_digest", "status", "updated_at", "expires_at")}
 
     @staticmethod
     def _node_review_state(row: sqlite3.Row | dict) -> dict:
@@ -3281,10 +3293,7 @@ class Store:
                     contradiction_rows[edge["id"]] = dict(edge)
 
         subject = {
-            "candidate": {
-                key: candidate.get(key)
-                for key in ("id", "payload_digest", "status", "updated_at", "expires_at")
-            },
+            "candidate": self._candidate_review_state(candidate),
             "same_title_nodes": [
                 self._node_review_state(row)
                 for row in sorted(same_title, key=lambda item: item["id"])
