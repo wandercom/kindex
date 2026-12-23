@@ -5,6 +5,7 @@ consistency check, never an acceptance token, authority or observation of use.
 """
 from __future__ import annotations
 
+import json
 import os
 from contextlib import closing
 from datetime import datetime
@@ -13,7 +14,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from . import evidence
-from .privacy import redact
+from .privacy import redact, redact_serialized
 from .query_context import (
     QueryContextRequest,
     TrustedClientScope,
@@ -22,6 +23,7 @@ from .query_context import (
     query_read_snapshot,
     resolve_client_scope,
 )
+from .schema import SCHEMA_VERSION
 from .store import _SHA256_RE, Store, _validate_expires, node_expired
 from .trust import (
     _base_trust_decision,
@@ -212,6 +214,8 @@ def _observe(store, node_id, node, at, project, client):
         _client_binding(node, client)
         if "kinbase" in node["extra"]:
             return Observation(id=node_id, status="unknown", reason="external_source")
+        if not evidence._accepted_capture_origin(store, node):
+            return Observation(id=node_id, status="unknown", reason="unavailable_node")
         validate_interval(node["valid_at"], node["invalid_at"])
         if "expires" in node["extra"]:
             _validate_expires(node["extra"]["expires"])
@@ -261,11 +265,11 @@ def _check_conflicts(store, observations):
             peers.add(peer)
             if peer in observations:
                 contradictions[row["id"]] = dict(row)
-        item.conflict_ids = sorted(peers & current)
-        if item.conflict_ids:
-            item.status, item.reason = "conflict", "mutual_contradiction"
-        elif peers - observations.keys():
+        if peers - observations.keys():
             item.status, item.reason = "unknown", "unbound_contradiction"
+        elif bound := peers & current:
+            item.conflict_ids = sorted(bound)
+            item.status, item.reason = "conflict", "mutual_contradiction"
     return [contradictions[key] for key in sorted(contradictions)]
 
 
@@ -283,9 +287,8 @@ def _retained(store, request, project, client, observed, nodes):
                 pin.status, pin.reason = "missing", "missing_session"
             return pins
         _client_binding(owner_node, client)
-        owner, extra = evidence._owner(store, session, project)
-        _, records = evidence._verified_register(store, extra, owner)
-    except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+        _, records = evidence._selected_register(store, owner_node, project)
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
         return pins
     by_id = {record["evidence_id"]: record for record in records}
     for pin in pins:
@@ -303,7 +306,8 @@ def _retained(store, request, project, client, observed, nodes):
         node = nodes[key]
         body = node["content"].encode("utf-8")
         pin.version_sha256 = record["record_sha256"]
-        if (record["source_scope"] != "project" or record["metadata"] != evidence._metadata(node)
+        if (record["source_scope"] != "project"
+                or record["metadata_sha256"] != evidence._hash(evidence._metadata(node))
                 or record["source_sha256"] != observed[key].body_sha256
                 or record["source_byte_length"] != len(body)
                 or record["text"].encode("utf-8") != body[record["start_byte"]:record["end_byte"]]):
@@ -336,6 +340,8 @@ def replay_proposal(store: Store, *, candidate_id: str, target_node_id: str,
         raise TypeError("A trusted client descriptor is required")
     client = TrustedClientScope.model_validate(client)
     with query_read_snapshot(store, project) as graph:
+        if store.get_meta("schema_version") != str(SCHEMA_VERSION):
+            raise ValueError("Candidate replay is unavailable")
         proposed, digests = _proposal(store, candidate_id, at, client)
         ids = list(dict.fromkeys([target_node_id, *request.evidence_node_ids]))
         nodes, limited = _peek_sources(store, ids)
@@ -350,8 +356,10 @@ def replay_proposal(store: Store, *, candidate_id: str, target_node_id: str,
         if request.evidence_ids:
             sources.extend(_retained(store, request, project, client, observed, nodes))
 
-    blocked = next((item for item in (proposed, baseline, *sources)
-                    if item.status not in ("current", "pending")), None)
+    sides = (proposed, baseline, *sources)
+    blocked = next((item for item in sides if item.reason == "unbound_contradiction"), None)
+    if blocked is None:
+        blocked = next((item for item in sides if item.status not in ("current", "pending")), None)
     if blocked:
         outcome, reason = blocked.status, blocked.reason
     else:
@@ -368,7 +376,7 @@ def replay_proposal(store: Store, *, candidate_id: str, target_node_id: str,
            for item in (proposed, baseline, *sources)):
         if expected_receipt_sha256 is not None:
             result.outcome, result.reason = "stale", "review_mismatch"
-        return result.model_dump(mode="json")
+        return _public_result(result)
     bindings = {
         **digests, **identity, "graph_id": graph,
         "evidence_session_id": request.evidence_session_id,
@@ -386,7 +394,24 @@ def replay_proposal(store: Store, *, candidate_id: str, target_node_id: str,
         result.outcome, result.reason = "stale", "review_mismatch"
     else:
         result.receipt = ReviewReceipt(**bindings, sha256=digest)
-    return result.model_dump(mode="json")
+    return _public_result(result)
+
+
+def _public_result(result: ProposalReplay) -> dict:
+    payload = result.model_dump(mode="json")
+    replay_wire(payload)
+    return payload
+
+
+def replay_wire(result: dict) -> str:
+    """Refuse a replay whose exact output the existing privacy boundary would rewrite."""
+    try:
+        rendered = json.dumps(result, allow_nan=False)
+        if redact_serialized(rendered) == rendered:
+            return rendered
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        pass
+    raise ValueError("Candidate replay is unavailable")
 
 
 def replay_selected(config, *, project_path=None, **request):

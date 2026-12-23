@@ -185,6 +185,18 @@ def _owner(store: Store, session_id: str, project: str) -> tuple[dict, dict]:
     return owner, extra
 
 
+def _accepted_capture_origin(store: Store, node: dict) -> bool:
+    """A promoted source must still bind to the exact accepted candidate."""
+    extra = node["extra"]
+    if "capture_candidate_id" not in extra and node.get("prov_activity") != "capture-review":
+        return True
+    candidate = extra.get("capture_candidate_id")
+    return isinstance(candidate, str) and bool(candidate) and store.conn.execute(
+        "SELECT 1 FROM capture_candidates WHERE id=? AND status='accepted' AND created_node_id=?",
+        (candidate, node["id"]),
+    ).fetchone() is not None
+
+
 def _ref(store: Store, value: dict, *, project: str) -> dict:
     if not isinstance(value, dict) or set(value) - set(DurableSourceRef.model_fields):
         raise ValueError("Malformed native source locator")
@@ -317,6 +329,24 @@ def _verified_register(store: Store, extra: dict, owner: dict) -> tuple[Evidence
     if set(register.receipts) != seen_ops:
         raise ValueError("Orphan or missing evidence receipt")
     return register, valid
+
+
+def _selected_register(store: Store, session: dict, project: str) -> tuple[EvidenceRegister, list[dict]]:
+    """Read the original active session's exact persisted evidence register."""
+    if session["status"] != "active":
+        raise ValueError("Retained evidence session is not active")
+    owner, extra = _owner(store, session["id"], project)
+    if "kinbase" in extra or STORAGE_KEY not in extra:
+        raise ValueError("Retained evidence register is unavailable")
+    register, records = _verified_register(store, extra, owner)
+    expected = register.model_copy(update={
+        "records": records,
+        "receipts": {record["operation_id"]: _receipt(record) for record in records},
+    })
+    # Defaults and Python's numeric equality must not repair persisted data.
+    if _json(expected.model_dump()) != _json(extra[STORAGE_KEY]):
+        raise ValueError("Retained evidence register is not canonical")
+    return register, records
 
 
 def _span_matches(body: bytes, record: dict) -> bool:

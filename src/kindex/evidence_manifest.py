@@ -128,15 +128,7 @@ def _accepted_source(store: Store, node: dict | None) -> bool:
     expires = extra.get("expires")
     if expires is not None and date.fromisoformat(expires).isoformat() != expires:
         return False
-    # A promoted capture must bind back to the accepted candidate for this node.
-    # Never read quarantined candidate content to fill a missing source.
-    if "capture_candidate_id" in extra or node.get("prov_activity") == "capture-review":
-        candidate = extra.get("capture_candidate_id")
-        return isinstance(candidate, str) and bool(candidate) and store.conn.execute(
-            "SELECT 1 FROM capture_candidates WHERE id=? AND status='accepted' AND created_node_id=?",
-            (candidate, node["id"]),
-        ).fetchone() is not None
-    return True
+    return evidence._accepted_capture_origin(store, node)
 
 
 def _entries(store: Store, request: EvidenceManifestRequest, evaluation: str) -> list[EvidenceManifestEntry]:
@@ -144,18 +136,7 @@ def _entries(store: Store, request: EvidenceManifestRequest, evaluation: str) ->
     if not session or session["status"] != "active":
         return []
     query_context._client_binding(session, request.client_scope)
-    owner, extra = evidence._owner(store, request.evidence_session_id, request.project_path)
-    if "kinbase" in extra or evidence.STORAGE_KEY not in extra:
-        return []
-    register, records = evidence._verified_register(store, extra, owner)
-    # Compare canonical JSON so neither construction defaults nor Python's
-    # numeric equality (2.0 == 2) can repair a damaged capture on read.
-    expected = register.model_copy(update={
-        "records": records,
-        "receipts": {r["operation_id"]: evidence._receipt(r) for r in records},
-    })
-    if _canonical(expected.model_dump()) != _canonical(extra[evidence.STORAGE_KEY]):
-        return []
+    register, records = evidence._selected_register(store, session, request.project_path)
     by_id = {record["evidence_id"]: record for record in records}
     entries = []
     for evidence_id in request.evidence_ids:
@@ -211,6 +192,7 @@ def prepare_evidence_manifest(store: Store, *, evidence_session_id: str, evidenc
         except sqlite3.Error as error:
             if _absent_schema(error):
                 raise ValueError("Evidence manifest requires the current schema") from None
+            raise
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError, OSError):
             # No record-specific failure, including malformed persisted data,
             # may identify a hidden row or leave a partial commitment.

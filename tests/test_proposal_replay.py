@@ -471,3 +471,120 @@ def test_cli_and_registered_mcp_are_query_only(graph, monkeypatch, tmp_path):
         asyncio.run(server.call_tool(tool.name, request))
     assert not missing.exists()
     assert list(writer.conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("damage", ["archive_session", "omitted_receipt_status"])
+def test_retained_replay_refuses_withdrawn_session_or_noncanonical_register(graph, tmp_path, damage):
+    writer, reader, request = graph
+    project = str(tmp_path)
+    session = start_tag(writer, "synthetic replay", project_path=project)
+    writer.update_node("source", extra={"project_path": project})
+    snap = source_snapshot(writer, "source", project_path=project)
+    pin = retain_evidence(
+        writer, session_id=session, project_path=project, source_ref=snap["source_ref"],
+        expected_source_sha256=snap["source_sha256"],
+        expected_metadata_sha256=snap["metadata_sha256"],
+        start_byte=0, end_byte=8, operation_id="synthetic-op",
+    )["record"]["evidence_id"]
+    request.update(project_path=project, evidence_session_id=session, evidence_ids=[pin])
+    expected = replay(reader, request)["receipt"]["sha256"]
+    if damage == "archive_session":
+        writer.update_node(session, status="archived")
+    else:
+        extra = writer.peek_node(session)["extra"]
+        del extra["retained_evidence_v2"]["receipts"]["synthetic-op"]["status"]
+        writer.update_node(session, extra=extra)
+    before = list(writer.conn.iterdump())
+    result = replay(reader, request, expected_receipt_sha256=expected)
+    assert result["outcome"] == "stale" and result["receipt"] is None
+    assert list(writer.conn.iterdump()) == before
+
+
+def test_promoted_replay_witness_loses_validity_without_its_acceptance(graph):
+    writer, reader, request = graph
+    body = "Synthetic promoted observation"
+    candidate = writer.add_capture_candidate(
+        title="Reviewed synthetic source", content=body, source_digest=digest(body), now=NOW,
+    )
+    review = writer.accept_capture_candidate(
+        candidate, review_token=writer.candidate_review_token(candidate),
+        reviewed_by="synthetic reviewer", prov_method="literal comparison", now=NOW,
+    )
+    source = review["created_node_id"]
+    writer.update_node(source, audience="team")
+    request["evidence_node_ids"] = [source]
+    expected = replay(reader, request)["receipt"]["sha256"]
+    writer.conn.execute("UPDATE capture_candidates SET created_node_id=NULL WHERE id=?", (candidate,))
+    writer.conn.commit()
+    before = list(writer.conn.iterdump())
+    result = replay(reader, request, expected_receipt_sha256=expected)
+    assert result["outcome"] == "stale" and result["receipt"] is None
+    assert list(writer.conn.iterdump()) == before
+
+
+def test_selected_contradiction_does_not_cover_an_unselected_peer(graph):
+    writer, reader, request = graph
+    writer.add_edge("target", "source", "contradicts", bidirectional=False)
+    exact = replay(reader, request)
+    assert exact["outcome"] == "conflict" and exact["receipt"]
+    writer.add_edge("target", "other", "contradicts", bidirectional=False)
+    before = list(writer.conn.iterdump())
+    reply = replay(reader, request)
+    assert reply["outcome"] == "unknown" and reply["receipt"] is None
+    assert "other" not in reply["baseline"]["conflict_ids"]
+    assert list(writer.conn.iterdump()) == before
+
+
+def test_output_mask_does_not_allow_a_changed_digest_commitment(graph, tmp_path, monkeypatch):
+    from kindex import secret_mask
+
+    writer, reader, request = graph
+    initial = replay(reader, request)
+    assert initial["receipt"]
+    fixture = tmp_path / "mask-fixture.env"
+    fixture.write_text(f'FIXTURE_SECRET={initial["baseline"]["body_sha256"]}\n')
+    monkeypatch.setattr(secret_mask, "_active", secret_mask.SecretMask([fixture]))
+    before = list(writer.conn.iterdump())
+    with pytest.raises(ValueError, match="unavailable"):
+        replay(reader, request)
+    assert list(writer.conn.iterdump()) == before
+
+
+def test_open_replay_reader_rejects_an_incompatible_new_schema(graph):
+    writer, reader, request = graph
+    assert replay(reader, request)["receipt"]
+    writer.set_meta("schema_version", "999999")
+    before = list(writer.conn.iterdump())
+    with pytest.raises(ValueError):
+        replay(reader, request)
+    assert list(writer.conn.iterdump()) == before
+
+
+def test_replay_hosts_use_generic_refusal_for_malformed_config(graph, tmp_path, monkeypatch):
+    import yaml
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    from kindex import mcp_server
+
+    writer, _, request = graph
+    config = tmp_path / "fixture-invalid.yml"
+    config.write_text("root: [synthetic diagnostics must be suppressed\n")
+    before = list(writer.conn.iterdump())
+    argv = [
+        sys.executable, "-m", "kindex.cli", "candidate", "replay", request["candidate_id"],
+        "--target-node-id", "target", "--evidence-node-id", "source", "--replay-id", "case-1",
+        "--at", NOW, "--json", "--data-dir", str(writer.config.data_path), "--config", str(config),
+    ]
+    result = subprocess.run(argv, capture_output=True, timeout=15)
+    assert result.returncode == 2 and not result.stdout
+    message = json.loads(result.stderr)
+    assert set(message) == {"error"} and "unavailable" in message["error"].lower()
+
+    def broken_config():
+        return yaml.safe_load(config.read_text()), str(tmp_path)
+
+    monkeypatch.setattr(mcp_server, "_query_host", broken_config)
+    with pytest.raises(ToolError, match="Candidate replay is unavailable") as error:
+        asyncio.run(mcp_server.mcp.call_tool("candidate_replay", request))
+    assert "synthetic diagnostics" not in str(error.value)
+    assert list(writer.conn.iterdump()) == before

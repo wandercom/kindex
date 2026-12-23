@@ -316,3 +316,22 @@ def test_open_connection_rechecks_schema_without_repair(env):
         prepare(env, [str(uuid4())], store=store)
     assert not store.conn.in_transaction
     assert tuple(env.rw.conn.iterdump()) == before
+
+
+def test_denied_sqlite_read_is_host_unavailability_not_an_incomplete_selection(env):
+    import sqlite3
+
+    pin = env.pin(env.source("ordinary synthetic source", audience="team"), "ordinary")
+    store = env.ro()
+    assert prepare(env, [pin], store=store)["status"] == "complete"
+    before = tuple(env.rw.conn.iterdump())
+
+    def deny_nodes_read(action, table, *_):
+        if action == sqlite3.SQLITE_READ and table == "nodes":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    store.conn.set_authorizer(deny_nodes_read)
+    with pytest.raises((sqlite3.Error, ValueError)):
+        prepare(env, [pin], store=store)
+    assert tuple(env.rw.conn.iterdump()) == before

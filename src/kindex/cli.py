@@ -483,20 +483,20 @@ def cmd_candidate(args):
         print("Shadow replay and candidate review options cannot be combined.", file=sys.stderr)
         raise SystemExit(2)
     if action == "replay":
-        from .proposal_replay import replay_selected
+        from .evidence_manifest import _HOST_ERRORS
+        from .proposal_replay import replay_selected, replay_wire
 
         try:
-            result = replay_selected(
+            result = replay_wire(replay_selected(
                 _config(args), candidate_id=candidate_id, target_node_id=args.target_node_id,
                 evidence_node_ids=args.evidence_node_id, evaluation_time=args.at,
                 replay_id=args.replay_id, expected_receipt_sha256=args.expected_receipt_sha256,
                 evidence_session_id=args.evidence_session_id, evidence_ids=args.evidence_id,
-            )
-        except (ValueError, sqlite3.Error) as exc:
-            message = safe_error(exc) if isinstance(exc, ValueError) else "Replay unavailable"
-            print(_dumps({"error": message}), file=sys.stderr)
+            ))
+        except _HOST_ERRORS:
+            print(_dumps({"error": "Replay unavailable"}), file=sys.stderr)
             raise SystemExit(2) from None
-        print(_dumps(result))
+        print(result)
         return
     store = _store(args)
     operation_instant = (

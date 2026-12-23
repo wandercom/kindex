@@ -3580,18 +3580,18 @@ def candidate_replay(
 
     The shadow receipt has no authority and cannot be used for candidate_accept.
     """
-    from .proposal_replay import replay_selected
+    from .proposal_replay import replay_selected, replay_wire
 
     try:
         config, project = _query_host()
-        return _json(replay_selected(
+        return replay_wire(replay_selected(
             config, project_path=project,
             candidate_id=candidate_id, target_node_id=target_node_id,
             evidence_node_ids=evidence_node_ids, evaluation_time=evaluation_time,
             replay_id=replay_id, expected_receipt_sha256=expected_receipt_sha256,
             evidence_session_id=evidence_session_id, evidence_ids=evidence_ids,
         ))
-    except (ValueError, sqlite3.Error, OSError, RuntimeError):
+    except evidence_manifest._HOST_ERRORS:
         raise ValueError("Candidate replay is unavailable") from None
 
 
