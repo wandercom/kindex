@@ -291,3 +291,58 @@ def test_describe_validity_checked_after_its_exact_adjudication(fixture, scope, 
         assert result["error"]["code"] == "authorization_mismatch"
     assert len(seen) == (1 if expire_at_adjudication == 3 else 0)
     empty(store, scope)
+
+def _stale_concept(store):
+    node = store.add_node("Synthetic stale read", queue_embedding=False)
+    store.conn.execute("UPDATE nodes SET last_accessed='2000-01-01T00:00:00+00:00' WHERE id=?", (node,))
+    store.conn.commit()
+    return node
+
+
+def test_callback_get_node_releases_lock_then_competing_create(fixture, scope):
+    store, signet = fixture
+    node = _stale_concept(store)
+    contender = integrations.open_project_store(scope)
+    seen = []
+    try:
+        def callback(_):
+            assert store.conn.in_transaction
+            assert store.get_node(node)
+            assert not store.conn.in_transaction
+            seen.append(execute(contender, scope))
+            return True
+        result = execute(store, scope, callback=callback)
+        assert seen[0]["ok"]
+        markers = tasks.list_tasks(store, status="all", limit=None)
+        assert len(markers) == 1, (result, len(markers))
+        assert result["error"]["code"] == "transaction_conflict"
+        assert task_service.lookup_completed(store, "create", args(), scope)["task"]["id"] == seen[0]["task"]["id"]
+    finally:
+        contender.close()
+
+
+@pytest.mark.parametrize("method,replace", [
+    ("commit", False), ("rollback", False), ("commit", True), ("rollback", True),
+])
+def test_callback_loses_original_transaction(fixture, scope, method, replace):
+    store, signet = fixture
+    def callback(_):
+        getattr(store.conn, method)()
+        if replace:
+            store.conn.execute("BEGIN IMMEDIATE")
+        return True
+    result = execute(store, scope, callback=callback)
+    assert result["error"]["code"] == "transaction_conflict"
+    empty(store, scope)
+    assert not store.conn.in_transaction
+
+
+def test_callback_peek_preserves_owned_transaction(fixture, scope):
+    store, signet = fixture
+    node = _stale_concept(store)
+    def callback(_):
+        assert store.peek_node(node)
+        assert store.conn.in_transaction
+        return True
+    result = execute(store, scope, callback=callback)
+    assert result["ok"] and len(tasks.list_tasks(store, status="all", limit=None)) == 1

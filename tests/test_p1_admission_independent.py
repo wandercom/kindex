@@ -345,3 +345,96 @@ def test_describe_validity_paired_with_completed_adjudication(env,monkeypatch,st
         refused(lambda:opt(env,permit),{"invalid_protocol","authorization_mismatch","policy_revision_changed","policy_denied"})
         assert len(seen)==(1 if stage==3 else 0)
         empty(env)
+
+
+def stale_fixture_node(store):
+    node=store.add_node("Fixture unrelated concept",queue_embedding=False)
+    store.conn.execute("UPDATE nodes SET last_accessed=? WHERE id=?",("2000-01-01T00:00:00Z",node))
+    store.conn.commit()
+    return node
+
+
+def test_readonly_peek_preserves_original_admission_transaction(env):
+    store=env[0]
+    node=stale_fixture_node(store)
+    seen=[]
+    def callback(_):
+        assert store.conn.in_transaction
+        assert store.peek_node(node)["id"]==node
+        assert store.conn.in_transaction
+        seen.append(node)
+        return True
+    result=opt(env,callback)
+    assert result["ok"],result
+    assert seen==[node] and len(tasks.list_tasks(store,status="all",limit=None))==1
+
+
+def test_get_node_access_write_releases_transaction_and_refuses_marker(env):
+    store=env[0]
+    node=stale_fixture_node(store)
+    def callback(_):
+        assert store.conn.in_transaction
+        assert store.get_node(node)["id"]==node
+        return True
+    refused(lambda:opt(env,callback),{"transaction_conflict"})
+    # The callback's own incidental access touch is not the requested marker.
+    # No new marker, durable operation receipt, outcome or provider result is acceptable.
+    empty(env)
+    assert store.peek_node(node)["id"]==node
+
+
+@pytest.mark.parametrize("change",["commit","rollback","commit-replace","rollback-replace","commit-then-raise"])
+def test_admission_requires_same_continuously_owned_transaction(env,change):
+    store=env[0]
+    seen=[]
+    def callback(_):
+        assert store.conn.in_transaction
+        seen.append(change)
+        if change.startswith("commit"):store.conn.commit()
+        else:store.conn.rollback()
+        if change.endswith("replace"):
+            store.conn.execute("BEGIN IMMEDIATE")
+            assert store.conn.in_transaction
+        if change.endswith("raise"):raise RuntimeError("private-fixture-callback-detail")
+        return True
+    result=refused(lambda:opt(env,callback),{"transaction_conflict"})
+    assert seen==[change] and "private-fixture-callback-detail" not in result
+    empty(env)
+
+
+def test_get_node_transaction_loss_cannot_duplicate_competing_same_operation(env):
+    store,scope,p=env
+    node=stale_fixture_node(store)
+    item={k:v for k,v in args().items() if k!='external_id'}
+    first_left=threading.Event()
+    second_done=threading.Event()
+    def first():
+        local=Store(store.config)
+        try:
+            def touches(_):
+                assert local.conn.in_transaction
+                try:assert local.get_node(node)["id"]==node
+                finally:first_left.set()
+                if not local.conn.in_transaction:assert second_done.wait(5)
+                return True
+            return opt((local,scope,p),touches,item=item)
+        finally:local.close()
+    def second():
+        assert first_left.wait(5)
+        local=Store(store.config)
+        try:return opt((local,scope,p),lambda _:True,item=item)
+        finally:
+            local.close()
+            second_done.set()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a=pool.submit(first)
+        b=pool.submit(second)
+        first_result=a.result(timeout=8)
+        second_result=b.result(timeout=8)
+    assert len(tasks.list_tasks(store,status="all",limit=None))==1, (first_result,second_result)
+    assert first_result["ok"] is False and first_result["error"]["code"]=="transaction_conflict",first_result
+    assert second_result["ok"] and not second_result["replayed"],second_result
+    all_tasks=tasks.list_tasks(store,status="all",limit=None)
+    assert len(all_tasks)==1,all_tasks
+    replay=lookup_completed(store,"create",item,scope)
+    assert replay and replay["task"]["id"]==second_result["task"]["id"]

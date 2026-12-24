@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -339,7 +340,24 @@ def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str 
                     raise TaskServiceError("authorization_mismatch", "Operation already committed under different authorization")
                 return {**receipt["result"], "replayed": True}
             if _pre_effect is not None:
-                _pre_effect()  # Restriction only, after BEGIN IMMEDIATE and durable replay check.
+                # A trusted restriction callback can inadvertently invoke a Store
+                # helper that commits (including an access-tracking read). A
+                # fresh private savepoint proves the original transaction still
+                # exists; in_transaction alone accepts commit followed by BEGIN.
+                conn = store.conn
+                sentinel = "task_admission_" + uuid.uuid4().hex
+                conn.execute(f"SAVEPOINT {sentinel}")
+                try:
+                    _pre_effect()
+                finally:
+                    try:
+                        if store.conn is not conn or not conn.in_transaction:
+                            raise TaskServiceError("transaction_conflict", "Task admission lost its owned transaction")
+                        conn.execute(f"RELEASE SAVEPOINT {sentinel}")
+                        if not conn.in_transaction:
+                            raise TaskServiceError("transaction_conflict", "Task admission lost its owned transaction")
+                    except sqlite3.Error:
+                        raise TaskServiceError("transaction_conflict", "Task admission lost its owned transaction") from None
             result = redact({"ok": True, "operation_id": operation_id, "replayed": False,
                              **_apply(store, operation, clean, scoped, source_tool=source_tool)})
             store.conn.execute("INSERT INTO meta(key,value) VALUES (?,?)",
