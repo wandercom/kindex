@@ -404,3 +404,256 @@ def test_final_guard_precommit_expiry_rolls_back(fixture,scope,monkeypatch):
                    final_permit_guard=lambda _:integrations.FinalPermitLimit("a"*64,clock[0]+1))
     assert result["error"]["code"]=="final_permit_denied"
     empty(store,scope)
+
+
+def _commit_proof():
+    from kindex import commit_proof as cp
+    return integrations.FinalPermitProof(
+        tenant="fixture",request_id="r1",request_version=1,effect_digest="a"*64,source_ref="b"*64,
+        attempt_id="a1",fence=1,runner_subject="p1-runner",runner_epoch=1,host_id="mini",host_epoch=1,
+        boot_id="boot",key_id="key",key_epoch=1,adapter_sha="c"*64,project_digest="d"*64,
+        store_digest="e"*64,store_incarnation="store1",account_digest="f"*64,
+        args_digest=cp.digest(args()),clock_epoch="clock",clock_uncertainty_ms=1,guard_proof_digest="1"*64)
+
+
+def _bound_execute(store,scope,proof=None,**kw):
+    return execute(store,{**scope,"include_global":False},callback=lambda _:True,
+                   final_permit_guard=lambda _:integrations.FinalPermitLimit("2"*64,time.monotonic()+5,
+                                                                                proof=proof or _commit_proof()),
+                   require_commit_proof=True,**kw)
+
+
+def test_bound_commit_exact_read_only_projection_and_replay(fixture,scope):
+    store,signet=fixture
+    scoped={**scope,"include_global":False}
+    result=_bound_execute(store,scope)
+    assert result["ok"] and result["commit_proof_state"]=="committed",result
+    calls=len(signet.calls)
+    total=store.conn.total_changes
+    proof=task_service.lookup_committed_proof(store,"create",args(),scoped)
+    assert proof["state"]=="committed",proof
+    assert proof["binding"]["proof"]["attempt_id"]=="a1"
+    assert proof["binding"]["permit_digest"]=="2"*64
+    assert proof["marker_task_id"]==result["task"]["id"]
+    assert len(signet.calls)==calls and store.conn.total_changes==total
+    assert task_service.lookup_committed_proof(store,"create",args(),scoped,expected_binding_digest=proof["binding_digest"])==proof
+    with pytest.raises(task_service.TaskServiceError):
+        task_service.lookup_committed_proof(store,"create",args(),scoped,expected_binding_digest="3"*64)
+    replay=_bound_execute(store,scope)
+    assert replay["replayed"] and replay["commit_proof_state"] == "replay_unverified"
+    assert task_service.lookup_committed_proof(store,"create",args(),scoped)==proof
+
+
+def test_bound_commit_observation_missing_is_unknown(fixture,scope,monkeypatch):
+    store,_=fixture
+    monkeypatch.setattr(task_service,"_observe_commit",lambda *a:"outcome_unknown")
+    result=_bound_execute(store,scope)
+    assert result["ok"] and result["commit_proof_state"]=="outcome_unknown"
+    proof=task_service.lookup_committed_proof(store,"create",args(),{**scope,"include_global":False})
+    assert proof["state"]=="outcome_unknown" and proof["observation"] is None
+    assert _bound_execute(store,scope)["replayed"]
+    assert task_service.lookup_committed_proof(store,"create",args(),{**scope,"include_global":False})==proof
+
+
+def test_bound_commit_mismatch_refuses(fixture,scope):
+    from dataclasses import replace
+    store,_=fixture
+    result=_bound_execute(store,scope,replace(_commit_proof(),args_digest="3"*64))
+    assert result["error"]["code"]=="invalid_admission"
+    empty(store,scope)
+
+
+def test_bound_legacy_read_is_historical(fixture,scope):
+    store,_=fixture
+    scoped={**scope,"include_global":False}
+    assert execute(store,scoped,callback=lambda _:True)["ok"]
+    assert task_service.lookup_committed_proof(store,"create",args(),scoped)=={"state":"legacy","operation_id":"p1-marker"}
+    assert _bound_execute(store,scope)["replayed"]
+
+
+def test_bound_postcommit_delay_preserves_real_marker_unknown(fixture,scope,monkeypatch):
+    store,_=fixture
+    wall=time.time()
+    mono=time.monotonic()
+    class Clock:
+        time=staticmethod(lambda:wall)
+        monotonic=staticmethod(lambda:mono)
+    monkeypatch.setattr(task_service,"time",Clock)
+    monkeypatch.setattr(integrations,"time",Clock)
+    transaction=tasks.transaction
+    @contextmanager
+    def delayed(target):
+        nonlocal mono
+        own = not target.conn.in_transaction
+        with transaction(target):
+            yield
+        if own:
+            mono += 5
+    monkeypatch.setattr(tasks,"transaction",delayed)
+    result=execute(store,{**scope,"include_global":False},callback=lambda _:True,
+                   final_permit_guard=lambda _:integrations.FinalPermitLimit("2"*64,mono+5,proof=_commit_proof()),
+                   require_commit_proof=True)
+    assert result["ok"] and result["commit_proof_state"]=="outcome_unknown"
+    proof=task_service.lookup_committed_proof(store,"create",args(),{**scope,"include_global":False})
+    assert proof["state"]=="outcome_unknown" and proof["observation"] is not None
+    assert len(tasks.list_tasks(store,status="all",limit=None))==1
+
+
+def test_bound_flush_delay_does_not_shift_commit_return(fixture,scope,monkeypatch):
+    store,_=fixture
+    wall=time.time()
+    mono=time.monotonic()
+    class Clock:
+        time=staticmethod(lambda:wall)
+        monotonic=staticmethod(lambda:mono)
+    monkeypatch.setattr(task_service,"time",Clock)
+    monkeypatch.setattr(integrations,"time",Clock)
+    def flush(*_):
+        nonlocal mono
+        mono += 100
+        return 1
+    monkeypatch.setattr(integrations,"_flush",flush)
+    result=execute(store,{**scope,"include_global":False},callback=lambda _:True,
+                   final_permit_guard=lambda _:integrations.FinalPermitLimit("2"*64,mono+5,proof=_commit_proof()),
+                   require_commit_proof=True)
+    assert result["ok"] and result["commit_proof_state"]=="committed"
+    proof=task_service.lookup_committed_proof(store,"create",args(),{**scope,"include_global":False})
+    assert proof["state"]=="committed" and proof["observation"]["monotonic_ns"]<proof["binding"]["expires_monotonic_ns"]
+
+
+def test_bound_historical_survives_marker_edit_and_exact_permit_tuple(fixture,scope):
+    store,_=fixture
+    scoped={**scope,"include_global":False}
+    result=_bound_execute(store,scope)
+    assert result["binding_digest"]
+    reader=lambda **kw:task_service.lookup_committed_proof(store,"create",args(),scoped,**kw)
+    expected={"expected_permit_digest":"2"*64,"expected_attempt_id":"a1","expected_fence":1}
+    assert reader(**expected)["marker_state"]=="present"
+    store.conn.execute("UPDATE nodes SET title=? WHERE id=?",("changed marker",result["task"]["id"]))
+    store.conn.commit()
+    proof=reader(**expected)
+    assert proof["state"]=="committed" and proof["marker_state"]=="changed"
+    with pytest.raises(task_service.TaskServiceError):
+        reader(**{**expected,"expected_fence":2})
+    store.conn.execute("BEGIN")
+    with pytest.raises(task_service.TaskServiceError) as error:
+        reader(**expected)
+    assert error.value.code=="transaction_conflict"
+    store.conn.rollback()
+
+
+def test_bound_wall_regression_uses_monotonic_anchor(fixture,scope,monkeypatch):
+    store,signet=fixture
+    wall=float(signet.expires)-2
+    mono=time.monotonic()
+    class Clock:
+        time=staticmethod(lambda:wall)
+        monotonic=staticmethod(lambda:mono)
+    monkeypatch.setattr(task_service,"time",Clock)
+    monkeypatch.setattr(integrations,"time",Clock)
+    original=task_service._apply
+    def apply(*a,**kw):
+        nonlocal wall,mono
+        result=original(*a,**kw)
+        wall-=20
+        mono+=3
+        return result
+    monkeypatch.setattr(task_service,"_apply",apply)
+    result=execute(store,{**scope,"include_global":False},callback=lambda _:True,
+                   final_permit_guard=lambda _:integrations.FinalPermitLimit("2"*64,mono+5,proof=_commit_proof()),
+                   require_commit_proof=True)
+    assert not result["ok"] and result["error"]["code"]=="authorization_mismatch"
+    empty(store,scope)
+
+
+def test_bound_clock_rollback_during_final_guard_cannot_extend_cap(fixture,scope,monkeypatch):
+    store,signet=fixture
+    wall=float(signet.expires)-5
+    mono=200.0
+    class Clock:
+        time=staticmethod(lambda:wall)
+        monotonic=staticmethod(lambda:mono)
+    monkeypatch.setattr(integrations,"time",Clock)
+    monkeypatch.setattr(task_service,"time",Clock)
+    def guard(_):
+        nonlocal wall,mono
+        wall-=1
+        mono+=6
+        return integrations.FinalPermitLimit("2"*64,220.,proof=_commit_proof())
+    result=execute(store,{**scope,"include_global":False},callback=lambda _:True,
+                   final_permit_guard=guard,require_commit_proof=True)
+    assert not result["ok"] and result["error"]["code"]=="authorization_mismatch"
+    empty(store,scope)
+
+
+def test_bound_exact_sanitized_receipt_digest(fixture,scope):
+    import json
+    from kindex import commit_proof as cp
+    store,_=fixture
+    assert _bound_execute(store,scope)["ok"]
+    scoped={**scope,"include_global":False}
+    proof=task_service.lookup_committed_proof(store,"create",args(),scoped)
+    row=store.conn.execute("SELECT key,value FROM meta WHERE key LIKE 'task.outcome.%'").fetchone()
+    data=json.loads(row["value"])
+    assert proof["binding"]["persisted_receipt_digest"]==cp.digest(data["authorization_receipt"])
+    data["authorization_receipt"]["evidence"]="different"
+    store.conn.execute("UPDATE meta SET value=? WHERE key=?",(json.dumps(data),row["key"]))
+    store.conn.commit()
+    with pytest.raises(task_service.TaskServiceError) as error:
+        task_service.lookup_committed_proof(store,"create",args(),scoped)
+    assert error.value.code=="authorization_mismatch"
+
+
+def test_bound_clock_pairing_interval_is_conservative():
+    from kindex import commit_proof as cp
+    class Clock:
+        def __init__(self, end):
+            self.mono=200.
+            self.end=end
+        def monotonic(self):
+            return self.mono
+        def time(self):
+            self.mono=self.end
+            return 100.
+    assert cp.sample(Clock(200.),0)=={"wall_upper_ms":100000,"monotonic_ns":200000000000}
+    assert cp.sample(Clock(206.),0)=={"wall_upper_ms":106000,"monotonic_ns":206000000000}
+    with pytest.raises(ValueError):
+        cp.sample(Clock(199.),0)
+
+
+@pytest.mark.parametrize("survivor",["both","outcome","observation"])
+def test_bound_missing_operation_surviving_exact_rows_refused(fixture,scope,survivor):
+    store,_=fixture
+    scoped={**scope,"include_global":False}
+    store.conn.execute("SELECT 1")
+    assert task_service.lookup_committed_proof(store,"create",args(),scoped) is None
+    assert _bound_execute(store,scope)["ok"]
+    store.conn.execute("DELETE FROM meta WHERE key LIKE 'task.operation.%'")
+    if survivor=="outcome":
+        store.conn.execute("DELETE FROM meta WHERE key LIKE 'task.proof-observation.%'")
+    elif survivor=="observation":
+        store.conn.execute("DELETE FROM meta WHERE key LIKE 'task.outcome.%'")
+    store.conn.commit()
+    with pytest.raises(task_service.TaskServiceError) as error:
+        task_service.lookup_committed_proof(store,"create",args(),scoped)
+    assert error.value.code=="authorization_mismatch"
+
+
+def test_bound_unopened_store_cannot_initialize_proof(tmp_path):
+    from kindex.config import Config
+    from kindex.store import Store
+    store=Store(Config(data_dir=str(tmp_path),user="fixture"),manage_project_storage=False)
+    scoped={"project_path":str(tmp_path),"session_id":"fixture","agent":"fixture","include_global":False}
+    assert not store.db_path.exists()
+    try:
+        with pytest.raises(task_service.TaskServiceError) as error:
+            task_service.lookup_committed_proof(store,"create",args(),scoped)
+        assert error.value.code=="invalid_admission"
+        assert not store.db_path.exists()
+        store.conn.execute("SELECT 1")
+        assert task_service.lookup_committed_proof(store,"create",args(),scoped) is None
+        store.close()
+        with pytest.raises(task_service.TaskServiceError):
+            task_service.lookup_committed_proof(store,"create",args(),scoped)
+    finally:
+        store.close()
