@@ -11,7 +11,7 @@ import hashlib
 import json
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import tasks
 from .privacy import redact, safe_error
@@ -299,7 +299,8 @@ def _reconcile(store, args: dict, scope: dict, *, source_tool: str = "") -> dict
     return {"tasks": results, "cancelled": cancelled, "namespace": namespace}
 
 
-def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str = "") -> dict:
+def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str = "",
+            _pre_effect: Callable[[], None] | None = None) -> dict:
     """Execute once; retries return the committed result without reapplying it.
 
     Mutations require args.operation_id. That ID is bound to operation, sanitized
@@ -313,6 +314,8 @@ def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str 
             raise TaskServiceError("invalid_operation", "Unknown task operation")
         if not isinstance(args, dict):
             raise TaskServiceError("invalid_argument", "args must be an object")
+        if _pre_effect is not None and (operation != "create" or not callable(_pre_effect)):
+            raise TaskServiceError("invalid_admission", "Invalid internal pinned task admission")
         scoped = _scope(store, scope)
         clean = redact(args)
         if operation not in MUTATIONS:
@@ -321,6 +324,8 @@ def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str 
             raise TaskServiceError("transaction_conflict", "Task service must own its commit transaction")
         operation_id = _identifier(clean.get("operation_id"), "operation_id")
         auth, auth_binding = _authorization(scope.get("authorization_receipt"), operation_id)
+        if _pre_effect is not None and auth_binding is None:
+            raise TaskServiceError("invalid_admission", "Internal pre-effect admission requires verified authorization")
         suffix = _operation_key(scoped, operation_id)
         key = "task.operation." + suffix
         digest = _request_digest(operation, clean, scoped)
@@ -333,6 +338,8 @@ def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str 
                 if auth_binding is not None and receipt.get("authorization_binding") != auth_binding:
                     raise TaskServiceError("authorization_mismatch", "Operation already committed under different authorization")
                 return {**receipt["result"], "replayed": True}
+            if _pre_effect is not None:
+                _pre_effect()  # Restriction only, after BEGIN IMMEDIATE and durable replay check.
             result = redact({"ok": True, "operation_id": operation_id, "replayed": False,
                              **_apply(store, operation, clean, scoped, source_tool=source_tool)})
             store.conn.execute("INSERT INTO meta(key,value) VALUES (?,?)",

@@ -6,6 +6,8 @@ no Personal fallback, and no host-specific execution inside the task service.
 """
 from __future__ import annotations
 
+from copy import deepcopy
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -16,6 +18,7 @@ import sqlite3
 import subprocess
 import time
 import uuid
+from typing import Callable
 
 from .privacy import POLICY_VERSION, redact, redact_text, safe_error
 
@@ -30,6 +33,79 @@ class IntegrationError(ValueError):
     def __init__(self, code: str, message: str):
         self.code = code
         super().__init__(message)
+
+
+@dataclass(frozen=True, slots=True)
+class PreEffectAdmission:
+    """Immutable evidence of a verified Signet intent, never a grant/result."""
+    protocol_version: int
+    owner: str
+    operation: str
+    operation_id: str
+    source_tool: str
+    target_tool: str
+    policy_revision: str
+    adapter_revision: str
+    scope_digest: str
+    input_digest: str
+    source_input_digest: str
+    receipt_digest: str
+    authorized_at: int
+    expires_at: int
+
+
+def _admission_identifier(value):
+    return type(value) is str and re.fullmatch(HOST_IDENTIFIER_PATTERN, value) is not None
+
+
+def _verified_receipt(decision, request, scope, revision):
+    receipt = decision.get("receipt")
+    _envelope(receipt)
+    if (receipt.get("operation_id") != request["operation_id"] or receipt.get("policy_revision") != revision
+            or decision.get("policy_revision") != revision
+            or receipt.get("scope") != _host_scope(scope)
+            or receipt.get("scope_digest") != _digest(_host_scope(scope))
+            or receipt.get("input_digest") != _digest(request["input"])
+            or ("source_input_digest" in receipt and receipt["source_input_digest"] != _digest(request["source_input"]))
+            or receipt.get("source_tool") != request["source_tool"] or receipt.get("target_tool") != request["target_tool"]
+            or type(receipt.get("expires_at")) is not int or receipt["expires_at"] < time.time()):
+        raise IntegrationError("authorization_mismatch", "Signet-eval authorization does not match this operation, input, scope, or validity window")
+    return receipt
+
+
+def _pinned_state(state, revision):
+    if state["policy_owner"] != "signet-eval":
+        raise IntegrationError("owner_changed", "Selected policy owner is no longer active")
+    actual = state["signet_eval"]
+    if actual["policy_revision"] != revision:
+        raise IntegrationError("policy_revision_changed", "Signet-eval policy revision changed")
+    if (not _admission_identifier(actual.get("adapter_revision"))
+            or actual["valid_until"] <= time.time()
+            or "create" not in actual["capabilities"]["task_enforcement"]["targets"]):
+        raise IntegrationError("authorization_mismatch", "Signet-eval admission capability is stale or invalid")
+    return actual["adapter_revision"], actual["valid_until"]
+
+
+def _admission_context(receipt, request, adapter, capability_valid_until):
+    now = time.time()
+    # A valid intent receipt cannot extend the exact authority capability
+    # declaration used for its adjudication. Reject equality after the call.
+    if (now >= capability_valid_until
+            or receipt.get("adapter_revision") != adapter
+            or receipt.get("evidence") != "authorized_intent"
+            or receipt.get("source_input_digest") != _digest(request["source_input"])
+            or type(receipt.get("authorized_at")) is not int
+            or not 0 <= receipt["authorized_at"] <= now < receipt["expires_at"]
+            or not 0 < receipt["expires_at"] - receipt["authorized_at"] <= 30):
+        raise IntegrationError("authorization_mismatch", "Signet-eval admission receipt is stale or invalid")
+    return PreEffectAdmission(
+        protocol_version=PROTOCOL_VERSION, owner="signet-eval", operation="create",
+        operation_id=request["operation_id"], source_tool=request["source_tool"],
+        target_tool=request["target_tool"], policy_revision=request["policy_revision"],
+        adapter_revision=adapter, scope_digest=receipt["scope_digest"],
+        input_digest=receipt["input_digest"], source_input_digest=receipt["source_input_digest"],
+        receipt_digest=_digest(receipt), authorized_at=receipt["authorized_at"],
+        expires_at=receipt["expires_at"])
 
 
 class NoWorktree(IntegrationError):
@@ -259,8 +335,22 @@ def reconcile_outcomes(scope: dict, max_attempts: int = 16) -> dict:
         store.close()
 
 
-def execute_task(store, operation, args, scope, *, source_tool="kindex.task", expected_owner=None, source_input=None):
+def execute_task(store, operation, args, scope, *, source_tool="kindex.task", expected_owner=None, source_input=None,
+                 expected_policy_revision: str | None = None,
+                 pre_effect_admission: Callable[[PreEffectAdmission], bool] | None = None):
     from .task_service import execute, MUTATIONS, lookup_completed, TaskServiceError
+    opt_in = expected_policy_revision is not None or pre_effect_admission is not None
+    if opt_in:
+        if (operation != "create" or expected_owner != "signet-eval"
+                or not _admission_identifier(expected_policy_revision)
+                or not isinstance(args, dict) or not _admission_identifier(args.get("operation_id"))
+                or not _admission_identifier(source_tool)
+                or not isinstance(scope, dict) or "authorization_receipt" in scope
+                or (pre_effect_admission is not None and not callable(pre_effect_admission))):
+            raise IntegrationError("invalid_admission", "Invalid internal pinned task admission")
+        # The trusted callback receives only a frozen context. Freeze the JSON
+        # input independently as well, in case its caller retains a live alias.
+        scope, args, source_input = deepcopy((scope, args, source_input))
     # Exact source input crosses only the trusted local policy stdin, so source
     # rules retain native names (subject/taskId) and secret-value predicates.
     # Neither package may log/store that source object. Task effects are redacted
@@ -268,7 +358,10 @@ def execute_task(store, operation, args, scope, *, source_tool="kindex.task", ex
     source_input = args if source_input is None else source_input
     if not isinstance(source_input, dict):
         raise IntegrationError("invalid_argument", "Task source input must be an object")
+    original_id = args.get("operation_id") if opt_in else None
     args = redact(args)
+    if opt_in and args.get("operation_id") != original_id:
+        raise IntegrationError("invalid_admission", "Invalid internal pinned operation identity")
     if operation in MUTATIONS:
         try:
             previous = lookup_completed(store, operation, args, scope)
@@ -280,9 +373,11 @@ def execute_task(store, operation, args, scope, *, source_tool="kindex.task", ex
             return _with_audit_status(store, scope, previous)
     state = describe(scope)
     owner = state["policy_owner"]
+    adapter, capability_valid_until = _pinned_state(state, expected_policy_revision) if opt_in else (None, None)
     if expected_owner is not None and expected_owner != owner:
         raise IntegrationError("owner_changed", "Selected policy owner is no longer active or changed; refresh the session explicitly")
     actual_scope = dict(scope)
+    pre_effect = None
     if owner == "signet-eval":
         if operation not in state["signet_eval"]["capabilities"]["task_enforcement"]["targets"]:
             raise IntegrationError("unsupported_operation", "Selected signet-eval owner does not support this task operation")
@@ -301,21 +396,45 @@ def execute_task(store, operation, args, scope, *, source_tool="kindex.task", ex
             _envelope(decision)
         if not decision or decision.get("decision") != "allow":
             return {"ok": False, "error": {"code": "policy_denied", "message": "signet-eval did not authorize this task operation"}}
-        receipt = decision.get("receipt")
-        _envelope(receipt)
-        if (receipt.get("operation_id") != operation_id or receipt.get("policy_revision") != revision
-                or decision.get("policy_revision") != revision
-                or receipt.get("scope") != _host_scope(scope)
-                or receipt.get("scope_digest") != _digest(_host_scope(scope))
-                or receipt.get("input_digest") != _digest(request["input"])
-                or ("source_input_digest" in receipt and receipt["source_input_digest"] != _digest(source_input))
-                or receipt.get("source_tool") != source_tool or receipt.get("target_tool") != request["target_tool"]
-                or type(receipt.get("expires_at")) is not int or receipt["expires_at"] < time.time()):
-            raise IntegrationError("authorization_mismatch", "Signet-eval authorization does not match this operation, input, scope, or validity window")
+        receipt = _verified_receipt(decision, request, scope, revision)
+        if opt_in:
+            context = _admission_context(receipt, request, adapter, capability_valid_until)
+            # Called only under the existing target write transaction, after
+            # checking the current durable operation receipt (no replay hook).
+            def check_current():
+                try:
+                    current, current_valid_until = _pinned_state(describe(scope), expected_policy_revision)
+                    if current != adapter or time.time() >= context.expires_at:
+                        raise IntegrationError("authorization_mismatch", "Signet-eval admission changed or expired")
+                    latest = _signet("adjudicate", deepcopy(request))
+                    if latest is not None:
+                        _envelope(latest)
+                    if not latest or latest.get("decision") != "allow":
+                        raise IntegrationError("policy_denied", "Signet-eval no longer authorizes this task operation")
+                    latest_receipt = _verified_receipt(latest, request, scope, revision)
+                    if _admission_context(latest_receipt, request, current, current_valid_until) != context:
+                        raise IntegrationError("authorization_mismatch", "Signet-eval admission changed or expired")
+                except IntegrationError as error:
+                    raise TaskServiceError(error.code, "Pinned task admission is no longer current") from None
+                except Exception:
+                    raise TaskServiceError("authorization_mismatch", "Pinned task admission is unavailable") from None
+
+            def pre_effect():
+                check_current()
+                if pre_effect_admission is not None:
+                    try:
+                        accepted = pre_effect_admission(context) is True
+                    except Exception:
+                        accepted = False
+                    if not accepted:
+                        raise TaskServiceError("pre_effect_denied", "Trusted pre-effect admission refused") from None
+                    check_current()
+
         if operation in MUTATIONS:
             actual_scope["authorization_receipt"] = receipt
-    result = execute(store, operation, args, actual_scope, source_tool=source_tool)
-    if owner == "signet-eval":
+    result = execute(store, operation, args, actual_scope, source_tool=source_tool,
+                     **({"_pre_effect": pre_effect} if opt_in else {}))
+    if owner == "signet-eval" and (not opt_in or result.get("ok") is True):
         return _with_audit_status(store, scope, result)
     return result
 
