@@ -35,7 +35,11 @@ authority token.
 
 Reports distinguish unobserved and ambiguous outcomes from negative judgments,
 show protected-evidence recall even when those IDs fall outside the candidate
-window, and identify candidate coverage. Useful recall is restricted to
+window, and identify candidate coverage. A caller-attested known eligible total
+must be at least the distinct union of candidate, baseline and protected IDs;
+otherwise the case contradicts its own observed coverage. If external IDs or
+denied aliases cannot be counted in the eligible population, leave the total
+unknown rather than infer completeness. Useful recall is restricted to
 unambiguous judged-useful IDs in the supplied window; it is not corpus recall.
 The canonical request digest identifies the exact normalized request and is
 neither a signature nor proof of input authenticity.

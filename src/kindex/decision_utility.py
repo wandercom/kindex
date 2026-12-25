@@ -97,8 +97,13 @@ class DecisionUtilityRequest(_Strict):
             raise ValueError("Baseline kind and selection cap disagree")
         if len(self.baseline_ids) > self.top_k:
             raise ValueError("Baseline exceeds requested selection cap")
-        if self.eligible_total is not None and self.eligible_total < len(ids):
-            raise ValueError("Eligible total smaller than candidate window")
+        # A known total cannot certify complete coverage if the case itself
+        # names additional baseline or protected IDs outside the window.
+        # This is a consistency lower bound, not a trust/eligibility ruling;
+        # callers with uncountable external identities must leave it unknown.
+        observed_ids = ids | set(self.baseline_ids) | set(self.protected_ids)
+        if self.eligible_total is not None and self.eligible_total < len(observed_ids):
+            raise ValueError("Eligible total smaller than observed identity union")
         return self
 
 
