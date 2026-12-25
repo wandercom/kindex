@@ -7,7 +7,7 @@ no Personal fallback, and no host-specific execution inside the task service.
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
@@ -21,6 +21,7 @@ import time
 import uuid
 from typing import Callable
 
+from .commit_proof import FinalPermitProof, _BindingSeed, valid_proof, digest as proof_digest, is_int, sample as proof_sample
 from .privacy import POLICY_VERSION, redact, redact_text, safe_error
 
 PROTOCOL_VERSION = 1
@@ -67,6 +68,7 @@ class FinalPermitLimit:
     """Locally verified permit fingerprint and exclusive monotonic deadline."""
     permit_digest: str
     expires_monotonic: float
+    proof: FinalPermitProof | None = None
 
 
 def _admission_identifier(value):
@@ -353,8 +355,13 @@ def reconcile_outcomes(scope: dict, max_attempts: int = 16) -> dict:
 def execute_task(store, operation, args, scope, *, source_tool="kindex.task", expected_owner=None, source_input=None,
                  expected_policy_revision: str | None = None,
                  pre_effect_admission: Callable[[PreEffectAdmission], bool] | None = None,
-                 final_permit_guard: Callable[[FinalPermitAdmission], FinalPermitLimit] | None = None):
+                 final_permit_guard: Callable[[FinalPermitAdmission], FinalPermitLimit] | None = None,
+                 require_commit_proof: bool = False):
     from .task_service import execute, MUTATIONS, lookup_completed, TaskServiceError, _CommitDeadline
+    if type(require_commit_proof) is not bool or (require_commit_proof and (
+        final_permit_guard is None or not isinstance(scope, dict) or scope.get("include_global") is not False
+        or not isinstance(args, dict) or args.get("scope") != "contextual")):
+        raise IntegrationError("invalid_admission", "Invalid internal commit proof admission")
     opt_in = expected_policy_revision is not None or pre_effect_admission is not None or final_permit_guard is not None
     if opt_in:
         if (operation != "create" or expected_owner != "signet-eval"
@@ -387,6 +394,8 @@ def execute_task(store, operation, args, scope, *, source_tool="kindex.task", ex
         if previous is not None:
             # Confirm an already committed effect even when its admission has
             # expired. This is a read, not a new grant or repeated effect.
+            if require_commit_proof:
+                previous["commit_proof_state"] = "replay_unverified"
             return _with_audit_status(store, scope, previous)
     state = describe(scope)
     owner = state["policy_owner"]
@@ -417,6 +426,12 @@ def execute_task(store, operation, args, scope, *, source_tool="kindex.task", ex
         receipt = _verified_receipt(decision, request, scope, revision)
         if opt_in:
             context = _admission_context(receipt, request, adapter, capability_valid_until)
+            anchor = None
+            if require_commit_proof:
+                try:
+                    anchor = proof_sample(time, 0)
+                except (ValueError, TypeError, OverflowError):
+                    raise IntegrationError("invalid_admission", "Trusted local clock unavailable") from None
             # Called only under the existing target write transaction, after
             # checking the current durable operation receipt (no replay hook).
             def check_current():
@@ -457,6 +472,13 @@ def execute_task(store, operation, args, scope, *, source_tool="kindex.task", ex
                 def final_guard():
                     if time.time() >= min(valid_until, context.expires_at):
                         raise TaskServiceError("authorization_mismatch", "Pinned task admission expired")
+                    if anchor is not None:
+                        try:
+                            now = proof_sample(time, 0, anchor)
+                        except (ValueError, TypeError, OverflowError):
+                            raise TaskServiceError("final_permit_denied", "Trusted local clock unavailable") from None
+                        if now["wall_upper_ms"] >= min(valid_until, context.expires_at) * 1000:
+                            raise TaskServiceError("authorization_mismatch", "Pinned task admission expired")
                     try:
                         limit = final_permit_guard(FinalPermitAdmission(context, valid_until))
                         valid = (type(limit) is FinalPermitLimit
@@ -470,7 +492,20 @@ def execute_task(store, operation, args, scope, *, source_tool="kindex.task", ex
                         valid = False
                     if not valid:
                         raise TaskServiceError("final_permit_denied", "Trusted final permit restriction refused")
-                    deadline = _CommitDeadline(min(valid_until, context.expires_at), limit.expires_monotonic)
+                    seed = None
+                    if require_commit_proof:
+                        cutoff = math.floor(limit.expires_monotonic * 1_000_000_000)
+                        if (not valid_proof(limit.proof) or not is_int(cutoff, 1)
+                                or limit.proof.args_digest != proof_digest(args)):
+                            raise TaskServiceError("invalid_admission", "Invalid internal commit proof binding")
+                        anchored = {**anchor, "wall_upper_ms": anchor["wall_upper_ms"] + limit.proof.clock_uncertainty_ms}
+                        if not is_int(anchored["wall_upper_ms"]):
+                            raise TaskServiceError("invalid_admission", "Invalid internal commit proof clock")
+                        seed = _BindingSeed(limit.proof, limit.permit_digest, cutoff,
+                                            tuple(asdict(context).items()), valid_until, tuple(anchored.items()))
+                    elif limit.proof is not None:
+                        raise TaskServiceError("invalid_admission", "Commit proof requires explicit opt-in")
+                    deadline = _CommitDeadline(min(valid_until, context.expires_at), limit.expires_monotonic, seed)
                     deadline.check()
                     return deadline
 
@@ -478,7 +513,8 @@ def execute_task(store, operation, args, scope, *, source_tool="kindex.task", ex
             actual_scope["authorization_receipt"] = receipt
     result = execute(store, operation, args, actual_scope, source_tool=source_tool,
                      **({"_pre_effect": pre_effect} if opt_in else {}),
-                     **({"_final_guard": final_guard} if final_guard is not None else {}))
+                     **({"_final_guard": final_guard} if final_guard is not None else {}),
+                     **({"_require_commit_proof": True} if require_commit_proof else {}))
     if owner == "signet-eval" and (not opt_in or result.get("ok") is True):
         return _with_audit_status(store, scope, result)
     return result

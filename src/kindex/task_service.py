@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from . import tasks
+from . import tasks, commit_proof as cp
 from .privacy import redact, safe_error
 
 MUTATIONS = frozenset({"create", "update", "complete", "cancel", "claim", "release", "reconcile"})
@@ -70,12 +70,27 @@ class _CommitDeadline:
     """Internal pure clock gate; not a caller callback or authorization."""
     expires_at: int
     expires_monotonic: float
+    seed: cp._BindingSeed | None = None
 
-    def check(self) -> None:
+    def check(self, anchor=None) -> None:
         if time.time() >= self.expires_at:
             raise TaskServiceError("authorization_mismatch", "Pinned task admission expired")
         if time.monotonic() >= self.expires_monotonic:
             raise TaskServiceError("final_permit_denied", "Trusted final permit expired")
+        if self.seed is not None:
+            self.proof_sample(anchor)
+
+    def proof_sample(self, anchor=None):
+        try:
+            observed = cp.sample(time, self.seed.proof.clock_uncertainty_ms,
+                                 dict(self.seed.admission_anchor) if anchor is None else anchor)
+        except (ValueError, TypeError, OverflowError):
+            raise TaskServiceError("final_permit_denied", "Trusted local clock unavailable") from None
+        if observed["wall_upper_ms"] >= self.expires_at * 1000:
+            raise TaskServiceError("authorization_mismatch", "Pinned task admission expired")
+        if observed["monotonic_ns"] >= self.seed.expires_monotonic_ns:
+            raise TaskServiceError("final_permit_denied", "Trusted final permit expired")
+        return observed
 
 
 def _operation_key(scoped: dict, operation_id: str) -> str:
@@ -107,6 +122,127 @@ def lookup_completed(store, operation: str, args: dict, scope: dict) -> dict | N
     if receipt["request_digest"] != _request_digest(operation, clean, scoped):
         raise TaskServiceError("operation_conflict", "operation_id already committed with different arguments")
     return {**receipt["result"], "replayed": True}
+
+
+def lookup_committed_proof(store, operation: str, args: dict, scope: dict, *,
+                           expected_binding_digest: str | None = None, expected_permit_digest: str | None = None,
+                           expected_attempt_id: str | None = None, expected_fence: int | None = None) -> dict | None:
+    """Read one owned snapshot of exact opaque evidence, never flush or mutate."""
+    # Store.conn is lazy and can initialize/migrate a writable database.
+    # The caller must already have opened its qualified exact Store.
+    if getattr(store, "_conn", None) is None:
+        raise TaskServiceError("invalid_admission", "Commit proof requires an already-open store")
+    if store.conn.in_transaction:
+        raise TaskServiceError("transaction_conflict", "Commit proof requires an independent read snapshot")
+    store.conn.execute("BEGIN")
+    try:
+        return _lookup_committed_proof(store, operation, args, scope,
+                                       expected_binding_digest, expected_permit_digest, expected_attempt_id, expected_fence)
+    finally:
+        store.conn.rollback()
+
+
+def _lookup_committed_proof(store, operation, args, scope, expected_binding_digest,
+                            expected_permit_digest, expected_attempt_id, expected_fence):
+    supplied = any(v is not None for v in (expected_permit_digest, expected_attempt_id, expected_fence))
+    if (operation != "create" or not isinstance(args, dict) or args.get("scope") != "contextual"
+            or not isinstance(scope, dict) or scope.get("include_global") is not False
+            or (expected_binding_digest is not None and not cp.is_digest(expected_binding_digest))
+            or (supplied and not (cp.is_digest(expected_permit_digest) and cp.is_id(expected_attempt_id)
+                                  and cp.is_int(expected_fence, 1)))):
+        raise TaskServiceError("invalid_admission", "Invalid scoped commit proof lookup")
+    scoped, clean = _scope(store, scope), redact(args)
+    operation_id = _identifier(clean.get("operation_id"), "operation_id")
+    suffix = _operation_key(scoped, operation_id)
+    row = store.conn.execute("SELECT value FROM meta WHERE key=?", ("task.operation." + suffix,)).fetchone()
+    if not row:
+        orphan = store.conn.execute("SELECT 1 FROM meta WHERE key IN (?,?) LIMIT 1",
+                                    ("task.outcome." + suffix, "task.proof-observation." + suffix)).fetchone()
+        if orphan is not None:
+            raise TaskServiceError("authorization_mismatch", "Committed operation binding is missing")
+        return None
+    request_digest = _request_digest(operation, clean, scoped)
+    try:
+        receipt = json.loads(row["value"])
+        if receipt["request_digest"] != request_digest:
+            raise TaskServiceError("operation_conflict", "operation_id already committed with different arguments")
+        if "commit_binding" not in receipt and "binding_digest" not in receipt:
+            outcome_row = store.conn.execute("SELECT value FROM meta WHERE key=?", ("task.outcome." + suffix,)).fetchone()
+            observation_row = store.conn.execute("SELECT 1 FROM meta WHERE key=?", ("task.proof-observation." + suffix,)).fetchone()
+            if (expected_binding_digest is not None or supplied or observation_row is not None
+                    or (outcome_row is not None and "binding_digest" in json.loads(outcome_row["value"]))):
+                raise TaskServiceError("authorization_mismatch", "Expected commit binding is unavailable")
+            return {"state": "legacy", "operation_id": operation_id}
+        binding, binding_digest = receipt["commit_binding"], receipt["binding_digest"]
+        result = receipt["result"]
+        if (not cp.valid_binding(binding) or not cp.is_digest(binding_digest)
+                or cp.binding_digest(binding) != binding_digest
+                or (expected_binding_digest is not None and expected_binding_digest != binding_digest)
+                or (supplied and (binding["permit_digest"] != expected_permit_digest
+                                  or binding["proof"]["attempt_id"] != expected_attempt_id
+                                  or binding["proof"]["fence"] != expected_fence))
+                or binding["request_digest"] != request_digest
+                or binding["args_digest"] != cp.digest(clean) or binding["target_scope_digest"] != cp.digest(scoped)
+                or binding["admission"]["operation_id"] != operation_id or result["operation_id"] != operation_id
+                or binding["marker_task_id"] != result["task"]["id"]
+                or binding["result_digest"] != cp.result_digest(result)
+                or any(receipt["authorization_binding"].get(k) != binding["admission"][k]
+                       for k in ("operation_id", "input_digest", "scope_digest", "policy_revision"))):
+            raise TaskServiceError("authorization_mismatch", "Commit binding does not match operation")
+    except TaskServiceError:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise TaskServiceError("authorization_mismatch", "Commit binding is invalid") from None
+    try:
+        outcome_row = store.conn.execute("SELECT value FROM meta WHERE key=?", ("task.outcome." + suffix,)).fetchone()
+        outcome = json.loads(outcome_row["value"])
+        if (outcome["binding_digest"] != binding_digest or outcome["scope"] != scoped
+                or outcome["operation_id"] != operation_id or outcome["result"] != result
+                or cp.digest(outcome["authorization_receipt"]) != binding["persisted_receipt_digest"]
+                or any(outcome["authorization_receipt"].get(k) != binding["admission"][k]
+                       for k in ("operation_id", "input_digest", "scope_digest", "source_input_digest",
+                                 "policy_revision", "adapter_revision", "authorized_at", "expires_at",
+                                 "source_tool", "target_tool"))):
+            raise TaskServiceError("authorization_mismatch", "Committed outcome does not match binding")
+    except TaskServiceError:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise TaskServiceError("authorization_mismatch", "Committed outcome binding is unavailable") from None
+    observed_row = store.conn.execute("SELECT value FROM meta WHERE key=?",
+                                     ("task.proof-observation." + suffix,)).fetchone()
+    observation = None
+    try:
+        if observed_row:
+            candidate = json.loads(observed_row["value"])
+            if cp.valid_observation(candidate, binding, binding_digest):
+                observation = candidate
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    marker = tasks.get_task(store, binding["marker_task_id"])
+    matched = marker is not None and task_record(marker) == result["task"]
+    state = "committed" if observation is not None and cp.before_deadline(observation, binding) else "outcome_unknown"
+    return {"state": state, "marker_state": "missing" if marker is None else "present" if matched else "changed",
+            "operation_id": operation_id, "binding": binding,
+            "binding_digest": binding_digest, "marker_task_id": binding["marker_task_id"],
+            "result_digest": binding["result_digest"], "observation": observation}
+
+
+def _observe_commit(store, suffix, binding, binding_digest):
+    """First postcommit sample and best-effort separate durable observation."""
+    try:
+        observed = cp.sample(time, binding["proof"]["clock_uncertainty_ms"], binding["admission_observation"])
+        observed.update(binding_digest=binding_digest, result_digest=binding["result_digest"],
+                        clock_epoch=binding["proof"]["clock_epoch"])
+        observed["observation_digest"] = cp.digest(observed)
+        if not cp.valid_observation(observed, binding, binding_digest):
+            return "outcome_unknown"
+        with tasks.transaction(store):
+            store.conn.execute("INSERT INTO meta(key,value) VALUES (?,?)",
+                               ("task.proof-observation." + suffix, _json(observed)))
+        return "committed" if cp.before_deadline(observed, binding) else "outcome_unknown"
+    except Exception:
+        # The marker already committed; failure to record timing cannot undo it.
+        return "outcome_unknown"
 
 
 def _authorization(value: Any, operation_id: str) -> tuple[dict | None, dict | None]:
@@ -317,7 +453,8 @@ def _reconcile(store, args: dict, scope: dict, *, source_tool: str = "") -> dict
 
 def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str = "",
             _pre_effect: Callable[[], None] | None = None,
-            _final_guard: Callable[[], _CommitDeadline] | None = None) -> dict:
+            _final_guard: Callable[[], _CommitDeadline] | None = None,
+            _require_commit_proof: bool = False) -> dict:
     """Execute once; retries return the committed result without reapplying it.
 
     Mutations require args.operation_id. That ID is bound to operation, sanitized
@@ -326,6 +463,7 @@ def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str 
     Error responses do not persist partial work. get/list need no operation ID.
     """
     operation_id = redact(args.get("operation_id")) if isinstance(args, dict) else None
+    committing_proof = False
     try:
         if operation not in MUTATIONS | {"get", "list"}:
             raise TaskServiceError("invalid_operation", "Unknown task operation")
@@ -347,6 +485,7 @@ def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str 
         suffix = _operation_key(scoped, operation_id)
         key = "task.operation." + suffix
         digest = _request_digest(operation, clean, scoped)
+        binding = None
         with tasks.transaction(store):
             saved = store.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
             if saved:
@@ -355,7 +494,8 @@ def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str 
                     raise TaskServiceError("operation_conflict", "operation_id already committed with different arguments")
                 if auth_binding is not None and receipt.get("authorization_binding") != auth_binding:
                     raise TaskServiceError("authorization_mismatch", "Operation already committed under different authorization")
-                return {**receipt["result"], "replayed": True}
+                return {**receipt["result"], "replayed": True,
+                        **({"commit_proof_state": "replay_unverified"} if _require_commit_proof else {})}
             def guarded_restriction(callback):
                 # A trusted restriction may accidentally commit through a
                 # Store helper. Private savepoint proves original transaction
@@ -377,35 +517,57 @@ def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str 
             if _pre_effect is not None:
                 guarded_restriction(_pre_effect)
             deadline = None
+            admission_sample = None
             if _final_guard is not None:
                 deadline = guarded_restriction(_final_guard)
                 if type(deadline) is not _CommitDeadline:
                     raise TaskServiceError("invalid_admission", "Invalid internal permit deadline")
                 deadline.check()
+                if deadline.seed is not None:
+                    admission_sample = dict(deadline.seed.admission_anchor)
             result = redact({"ok": True, "operation_id": operation_id, "replayed": False,
                              **_apply(store, operation, clean, scoped, source_tool=source_tool)})
-            store.conn.execute("INSERT INTO meta(key,value) VALUES (?,?)",
-                               (key, _json({"request_digest": digest, "result": result,
-                                            "authorization_binding": auth_binding})))
+            operation_record = {"request_digest": digest, "result": result, "authorization_binding": auth_binding}
+            binding_ref = {}
+            if deadline is not None and deadline.seed is not None:
+                binding = cp.create_binding(deadline.seed, digest, cp.digest(scoped), admission_sample,
+                                            deadline.proof_sample(admission_sample), result, cp.digest(auth))
+                if not cp.valid_binding(binding):
+                    raise TaskServiceError("invalid_admission", "Invalid committed proof binding")
+                binding_ref = {"binding_digest": cp.binding_digest(binding)}
+                operation_record.update(commit_binding=binding, **binding_ref)
+            store.conn.execute("INSERT INTO meta(key,value) VALUES (?,?)", (key, _json(operation_record)))
             if auth is not None:
                 store.conn.execute("INSERT INTO meta(key,value) VALUES (?,?)", (
                     "task.outcome." + suffix,
                     _json({"operation_id": operation_id, "scope": scoped,
                            "authorization_receipt": auth, "result": result,
-                           "acknowledged": False})))
+                           "acknowledged": False, **binding_ref})))
             if deadline is not None:
-                deadline.check()
+                deadline.check(admission_sample)
+            committing_proof = binding is not None
+        if binding is not None:
+            result["binding_digest"] = binding_ref["binding_digest"]
+            try:
+                result["commit_proof_state"] = _observe_commit(store, suffix, binding, binding_ref["binding_digest"])
+            except Exception:
+                result["commit_proof_state"] = "outcome_unknown"
         return result
-    except TaskServiceError as exc:
-        return {"ok": False, "operation_id": operation_id,
-                "error": {"code": exc.code, "message": safe_error(exc)}}
-    except (ValueError, TypeError, KeyError) as exc:
-        return {"ok": False, "operation_id": operation_id,
-                "error": {"code": getattr(exc, "code", "invalid_argument"),
-                          "message": safe_error(exc)}}
-    except sqlite3.Error:
-        return {"ok": False, "operation_id": operation_id,
-                "error": {"code": "unavailable", "message": "Durable task storage is unavailable; no task fallback was created"}}
+    except Exception as exc:
+        if committing_proof:
+            return {"ok": False, "operation_id": operation_id, "commit_proof_state": "outcome_unknown",
+                    "error": {"code": "outcome_unknown", "message": "Commit outcome requires exact readback"}}
+        if isinstance(exc, TaskServiceError):
+            return {"ok": False, "operation_id": operation_id,
+                    "error": {"code": exc.code, "message": safe_error(exc)}}
+        if isinstance(exc, (ValueError, TypeError, KeyError)):
+            return {"ok": False, "operation_id": operation_id,
+                    "error": {"code": getattr(exc, "code", "invalid_argument"), "message": safe_error(exc)}}
+        if isinstance(exc, sqlite3.Error):
+            return {"ok": False, "operation_id": operation_id,
+                    "error": {"code": "unavailable", "message": "Durable task storage is unavailable; no task fallback was created"}}
+        raise
+
 
 
 def pending_outcomes(store, scope: dict) -> list[dict]:
