@@ -3945,7 +3945,9 @@ class Store:
 
     def fts_search(self, query: str, limit: int = 20,
                    include_archived: bool = False,
-                   candidate_filter: Callable[[dict], bool] | None = None) -> list[dict]:
+                   candidate_filter: Callable[[dict], bool] | None = None,
+                   private_query_diagnostics: bool = False,
+                   query_diagnostics: dict | None = None) -> list[dict]:
         """Full-text search using FTS5 BM25 ranking.
 
         Archived and superseded nodes are fenced from default results;
@@ -3990,9 +3992,14 @@ class Store:
             # broken FTS index announces itself rather than silently
             # returning plausible wrong results (R5.1/I4).
             import sys
-            print(f"Warning: FTS search degraded to LIKE fallback for "
-                  f"query {fts_query!r} (fence: {fts_fence})",
-                  file=sys.stderr)
+            if query_diagnostics is not None:
+                query_diagnostics["fts_degraded"] = True
+            if private_query_diagnostics:
+                print("Warning: FTS search degraded to LIKE fallback", file=sys.stderr)
+            else:
+                print(f"Warning: FTS search degraded to LIKE fallback for "
+                      f"query {fts_query!r} (fence: {fts_fence})",
+                      file=sys.stderr)
 
         if candidate_filter is None:
             try:

@@ -50,3 +50,40 @@ not be conflated with human-evaluated utility or duplicated.
 
 No activation, threshold rollout, schema migration, record deletion or
 reclassification is implemented by U0.
+
+## U1: prospective selected-graph capture
+
+The library callable **prepare_decision_utility_capture** in
+**kindex.decision_utility_capture** takes a **DecisionUtilityCaptureRequest**
+and a native read-only Store opened from an explicitly selected configuration
+with **kindex.query_context.open_query_store**. Select a known graph and
+canonical owning project using the existing documented data-directory/project
+routing. It does not discover a graph or create, migrate, stamp, or fall back
+to another graph. It owns a fresh SQLite read transaction.
+
+The capture uses the existing trusted-only full/abridged legacy recent-decision
+selector, including cap-before-trust underfill, and the existing query ensemble
+with vectors disabled. The caller-supplied requested time must be close to
+actual observation; trust/expiry/recency use the actual captured instant.
+Exact scoped decisions are bound to their source fingerprint. Baseline slots
+denied selected project/client scope or otherwise ineligible are represented
+by opaque position aliases, never foreign source identifiers. Query-only and
+baseline-only candidates are bounded; a baseline-only zero relevance is
+explicitly marked unscored, not inferred irrelevant.
+
+The packet contains no raw query, source text or project path. Its digests
+are linkable integrity identifiers, not confidentiality; archive it privately.
+An FTS fallback is explicitly **degraded**, not a normal prepared case.
+An **empty** capture is not a U0 case either. Internal failures return a
+generic error without transmitting the source query in a chained exception.
+The actual capture completion time, not the requested instant, is the
+later U0 prospective snapshot cutoff for held-out judgments. The packet records
+the requested/evaluation/completion instants and exact canonical hash, but
+cannot authenticate the clock, caller, labels, or historical state.
+
+U1 does not persist the packet or create feedback. The owner must first archive
+the prepared packet, then authorize independent, blinded prospective human
+judgments. U0 uses the archived candidate rows, baseline IDs/kind, snapshot
+hash and capture completion timestamp unchanged. The evaluator can then report
+usefulness against a bounded, version-specific candidate window; it still
+cannot establish full corpus recall or authorize ranking changes.
