@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -52,6 +53,20 @@ class PreEffectAdmission:
     receipt_digest: str
     authorized_at: int
     expires_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class FinalPermitAdmission:
+    """Final verified policy context for a trusted local restriction only."""
+    admission: PreEffectAdmission
+    capability_valid_until: int
+
+
+@dataclass(frozen=True, slots=True)
+class FinalPermitLimit:
+    """Locally verified permit fingerprint and exclusive monotonic deadline."""
+    permit_digest: str
+    expires_monotonic: float
 
 
 def _admission_identifier(value):
@@ -337,16 +352,18 @@ def reconcile_outcomes(scope: dict, max_attempts: int = 16) -> dict:
 
 def execute_task(store, operation, args, scope, *, source_tool="kindex.task", expected_owner=None, source_input=None,
                  expected_policy_revision: str | None = None,
-                 pre_effect_admission: Callable[[PreEffectAdmission], bool] | None = None):
-    from .task_service import execute, MUTATIONS, lookup_completed, TaskServiceError
-    opt_in = expected_policy_revision is not None or pre_effect_admission is not None
+                 pre_effect_admission: Callable[[PreEffectAdmission], bool] | None = None,
+                 final_permit_guard: Callable[[FinalPermitAdmission], FinalPermitLimit] | None = None):
+    from .task_service import execute, MUTATIONS, lookup_completed, TaskServiceError, _CommitDeadline
+    opt_in = expected_policy_revision is not None or pre_effect_admission is not None or final_permit_guard is not None
     if opt_in:
         if (operation != "create" or expected_owner != "signet-eval"
                 or not _admission_identifier(expected_policy_revision)
                 or not isinstance(args, dict) or not _admission_identifier(args.get("operation_id"))
                 or not _admission_identifier(source_tool)
                 or not isinstance(scope, dict) or "authorization_receipt" in scope
-                or (pre_effect_admission is not None and not callable(pre_effect_admission))):
+                or (pre_effect_admission is not None and not callable(pre_effect_admission))
+                or (final_permit_guard is not None and (not callable(final_permit_guard) or pre_effect_admission is None))):
             raise IntegrationError("invalid_admission", "Invalid internal pinned task admission")
         # The trusted callback receives only a frozen context. Freeze the JSON
         # input independently as well, in case its caller retains a live alias.
@@ -378,6 +395,7 @@ def execute_task(store, operation, args, scope, *, source_tool="kindex.task", ex
         raise IntegrationError("owner_changed", "Selected policy owner is no longer active or changed; refresh the session explicitly")
     actual_scope = dict(scope)
     pre_effect = None
+    final_guard = None
     if owner == "signet-eval":
         if operation not in state["signet_eval"]["capabilities"]["task_enforcement"]["targets"]:
             raise IntegrationError("unsupported_operation", "Selected signet-eval owner does not support this task operation")
@@ -414,13 +432,17 @@ def execute_task(store, operation, args, scope, *, source_tool="kindex.task", ex
                     latest_receipt = _verified_receipt(latest, request, scope, revision)
                     if _admission_context(latest_receipt, request, current, current_valid_until) != context:
                         raise IntegrationError("authorization_mismatch", "Signet-eval admission changed or expired")
+                    return current_valid_until
                 except IntegrationError as error:
                     raise TaskServiceError(error.code, "Pinned task admission is no longer current") from None
                 except Exception:
                     raise TaskServiceError("authorization_mismatch", "Pinned task admission is unavailable") from None
 
+            valid_until = capability_valid_until
+
             def pre_effect():
-                check_current()
+                nonlocal valid_until
+                prior_valid_until = check_current()
                 if pre_effect_admission is not None:
                     try:
                         accepted = pre_effect_admission(context) is True
@@ -428,12 +450,35 @@ def execute_task(store, operation, args, scope, *, source_tool="kindex.task", ex
                         accepted = False
                     if not accepted:
                         raise TaskServiceError("pre_effect_denied", "Trusted pre-effect admission refused") from None
-                    check_current()
+                    final_valid_until = check_current()
+                    valid_until = min(capability_valid_until, prior_valid_until, final_valid_until)
+
+            if final_permit_guard is not None:
+                def final_guard():
+                    if time.time() >= min(valid_until, context.expires_at):
+                        raise TaskServiceError("authorization_mismatch", "Pinned task admission expired")
+                    try:
+                        limit = final_permit_guard(FinalPermitAdmission(context, valid_until))
+                        valid = (type(limit) is FinalPermitLimit
+                                 and type(limit.permit_digest) is str
+                                 and re.fullmatch(r"[a-f0-9]{64}", limit.permit_digest) is not None
+                                 and limit.permit_digest != "0" * 64
+                                 and type(limit.expires_monotonic) in (int, float)
+                                 and math.isfinite(limit.expires_monotonic)
+                                 and limit.expires_monotonic > time.monotonic())
+                    except Exception:
+                        valid = False
+                    if not valid:
+                        raise TaskServiceError("final_permit_denied", "Trusted final permit restriction refused")
+                    deadline = _CommitDeadline(min(valid_until, context.expires_at), limit.expires_monotonic)
+                    deadline.check()
+                    return deadline
 
         if operation in MUTATIONS:
             actual_scope["authorization_receipt"] = receipt
     result = execute(store, operation, args, actual_scope, source_tool=source_tool,
-                     **({"_pre_effect": pre_effect} if opt_in else {}))
+                     **({"_pre_effect": pre_effect} if opt_in else {}),
+                     **({"_final_guard": final_guard} if final_guard is not None else {}))
     if owner == "signet-eval" and (not opt_in or result.get("ok") is True):
         return _with_audit_status(store, scope, result)
     return result

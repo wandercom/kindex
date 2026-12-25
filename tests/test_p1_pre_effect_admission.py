@@ -346,3 +346,61 @@ def test_callback_peek_preserves_owned_transaction(fixture, scope):
         return True
     result = execute(store, scope, callback=callback)
     assert result["ok"] and len(tasks.list_tasks(store, status="all", limit=None)) == 1
+
+def test_final_guard_after_exact_last_adjudication(fixture, scope):
+    store, signet = fixture
+    seen=[]
+    def guard(context):
+        assert store.conn.in_transaction
+        assert isinstance(context, integrations.FinalPermitAdmission)
+        assert context.capability_valid_until == signet.expires
+        assert context.admission.receipt_digest
+        assert len([c for c,_ in signet.calls if c=="adjudicate"]) == 3
+        seen.append(context)
+        return integrations.FinalPermitLimit("a"*64, time.monotonic()+5)
+    result=execute(store, scope, callback=lambda _:True, final_permit_guard=guard)
+    assert result["ok"] and len(seen)==1
+    repeated=execute(store, scope, callback=lambda _:False, final_permit_guard=guard)
+    assert repeated["replayed"] and len(seen)==1
+
+
+@pytest.mark.parametrize("wrong",[None,True,1,("a"*64,1),integrations.FinalPermitLimit("0"*64,1e18),
+    integrations.FinalPermitLimit("a"*64,float("inf")),integrations.FinalPermitLimit("a"*64,False)])
+def test_final_guard_wrong_refuses(fixture,scope,wrong):
+    store,_=fixture
+    result=execute(store,scope,callback=lambda _:True,final_permit_guard=lambda _:wrong)
+    assert result["error"]["code"]=="final_permit_denied"
+    empty(store,scope)
+
+
+def test_final_guard_not_called_after_prior_callback_loses_transaction(fixture,scope):
+    store,_=fixture
+    seen=[]
+    def callback(_):
+        store.conn.commit()
+        store.conn.execute("BEGIN IMMEDIATE")
+        return True
+    result=execute(store,scope,callback=callback,final_permit_guard=lambda v:seen.append(v))
+    assert result["error"]["code"]=="transaction_conflict" and not seen
+    empty(store,scope)
+
+
+def test_final_guard_precommit_expiry_rolls_back(fixture,scope,monkeypatch):
+    store,_=fixture
+    original=task_service._apply
+    real_mono=time.monotonic
+    clock=[real_mono()]
+    class Clock:
+        time=staticmethod(time.time)
+        monotonic=staticmethod(lambda:clock[0])
+    monkeypatch.setattr(integrations,"time",Clock)
+    monkeypatch.setattr(task_service,"time",Clock)
+    def apply(*a,**kw):
+        result=original(*a,**kw)
+        clock[0]+=1
+        return result
+    monkeypatch.setattr(task_service,"_apply",apply)
+    result=execute(store,scope,callback=lambda _:True,
+                   final_permit_guard=lambda _:integrations.FinalPermitLimit("a"*64,clock[0]+1))
+    assert result["error"]["code"]=="final_permit_denied"
+    empty(store,scope)

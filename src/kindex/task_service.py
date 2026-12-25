@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import time
+from dataclasses import dataclass
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -61,6 +63,19 @@ def _identifier(value: Any, label: str) -> str:
     if any(ord(c) < 32 for c in value):
         raise TaskServiceError("invalid_argument", f"{label} must not contain control characters")
     return value
+
+
+@dataclass(frozen=True, slots=True)
+class _CommitDeadline:
+    """Internal pure clock gate; not a caller callback or authorization."""
+    expires_at: int
+    expires_monotonic: float
+
+    def check(self) -> None:
+        if time.time() >= self.expires_at:
+            raise TaskServiceError("authorization_mismatch", "Pinned task admission expired")
+        if time.monotonic() >= self.expires_monotonic:
+            raise TaskServiceError("final_permit_denied", "Trusted final permit expired")
 
 
 def _operation_key(scoped: dict, operation_id: str) -> str:
@@ -301,7 +316,8 @@ def _reconcile(store, args: dict, scope: dict, *, source_tool: str = "") -> dict
 
 
 def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str = "",
-            _pre_effect: Callable[[], None] | None = None) -> dict:
+            _pre_effect: Callable[[], None] | None = None,
+            _final_guard: Callable[[], _CommitDeadline] | None = None) -> dict:
     """Execute once; retries return the committed result without reapplying it.
 
     Mutations require args.operation_id. That ID is bound to operation, sanitized
@@ -315,7 +331,8 @@ def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str 
             raise TaskServiceError("invalid_operation", "Unknown task operation")
         if not isinstance(args, dict):
             raise TaskServiceError("invalid_argument", "args must be an object")
-        if _pre_effect is not None and (operation != "create" or not callable(_pre_effect)):
+        if (_pre_effect is not None and (operation != "create" or not callable(_pre_effect))
+                or _final_guard is not None and (_pre_effect is None or not callable(_final_guard))):
             raise TaskServiceError("invalid_admission", "Invalid internal pinned task admission")
         scoped = _scope(store, scope)
         clean = redact(args)
@@ -339,16 +356,15 @@ def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str 
                 if auth_binding is not None and receipt.get("authorization_binding") != auth_binding:
                     raise TaskServiceError("authorization_mismatch", "Operation already committed under different authorization")
                 return {**receipt["result"], "replayed": True}
-            if _pre_effect is not None:
-                # A trusted restriction callback can inadvertently invoke a Store
-                # helper that commits (including an access-tracking read). A
-                # fresh private savepoint proves the original transaction still
-                # exists; in_transaction alone accepts commit followed by BEGIN.
+            def guarded_restriction(callback):
+                # A trusted restriction may accidentally commit through a
+                # Store helper. Private savepoint proves original transaction
+                # custody, including commit followed by replacement BEGIN.
                 conn = store.conn
                 sentinel = "task_admission_" + uuid.uuid4().hex
                 conn.execute(f"SAVEPOINT {sentinel}")
                 try:
-                    _pre_effect()
+                    return callback()
                 finally:
                     try:
                         if store.conn is not conn or not conn.in_transaction:
@@ -358,6 +374,14 @@ def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str 
                             raise TaskServiceError("transaction_conflict", "Task admission lost its owned transaction")
                     except sqlite3.Error:
                         raise TaskServiceError("transaction_conflict", "Task admission lost its owned transaction") from None
+            if _pre_effect is not None:
+                guarded_restriction(_pre_effect)
+            deadline = None
+            if _final_guard is not None:
+                deadline = guarded_restriction(_final_guard)
+                if type(deadline) is not _CommitDeadline:
+                    raise TaskServiceError("invalid_admission", "Invalid internal permit deadline")
+                deadline.check()
             result = redact({"ok": True, "operation_id": operation_id, "replayed": False,
                              **_apply(store, operation, clean, scoped, source_tool=source_tool)})
             store.conn.execute("INSERT INTO meta(key,value) VALUES (?,?)",
@@ -369,6 +393,8 @@ def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str 
                     _json({"operation_id": operation_id, "scope": scoped,
                            "authorization_receipt": auth, "result": result,
                            "acknowledged": False})))
+            if deadline is not None:
+                deadline.check()
         return result
     except TaskServiceError as exc:
         return {"ok": False, "operation_id": operation_id,
