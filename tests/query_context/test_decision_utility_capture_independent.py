@@ -12,10 +12,14 @@ from kindex.recall_cues import source_fingerprint
 AT = '2030-01-02T12:00:00Z'
 QUERY = 'auroracable'
 
+def _parse_iso(value):
+    # Python 3.10 fromisoformat requires an explicit UTC offset, not Z.
+    return datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+
 @pytest.fixture(autouse=True)
 def capture_clock(monkeypatch):
     # Public amendment01 explicitly directs patching only capture module clock.
-    base = datetime.fromisoformat(AT)
+    base = _parse_iso(AT)
     values = [base]
     class FixtureDatetime(datetime):
         @classmethod
@@ -105,8 +109,8 @@ def report(result, env, req):
     assert result['graph_id'] == req.graph_id
     assert result['context'] == req.context and result['episode_id'] == req.episode_id
     assert result['snapshot_at'] == req.snapshot_at
-    assert datetime.fromisoformat(result['captured_at']) == datetime.fromisoformat(AT)
-    assert datetime.fromisoformat(result['capture_completion_at']) >= datetime.fromisoformat(result['captured_at'])
+    assert _parse_iso(result['captured_at']) == _parse_iso(AT)
+    assert _parse_iso(result['capture_completion_at']) >= _parse_iso(result['captured_at'])
     assert result['trusted_only'] is True and result['capture_format_version']==1
     assert result['fts_degraded'] is False
     assert result['ranking_mode']=='ensemble-no-vectors-trusted-one-hop'
@@ -124,7 +128,7 @@ def report(result, env, req):
         'recall_cues':env.cfg.recall_cues.model_dump(mode='json'),
         'mode':'ensemble-no-vectors-trusted-one-hop'}
     assert result['ranking_config_sha256'] == sha(canonical(ranking))
-    assert result['recency_clock'] == datetime.fromisoformat(req.snapshot_at).astimezone().isoformat()
+    assert result['recency_clock'] == _parse_iso(req.snapshot_at).astimezone().isoformat()
     assert result['snapshot_sha256'] == sha(canonical({k:v for k,v in result.items() if k!='snapshot_sha256'}))
     assert [c['node_id'] for c in result['candidates']] == sorted(c['node_id'] for c in result['candidates'])
     for c in result['candidates']:
@@ -179,7 +183,7 @@ def test_actual_legacy_baseline_slots_no_scope_leak_or_cap_backfill(env):
 def test_real_native_query_confidence_and_candidate_rank_exact_relevance_fingerprint(env):
     allowed=dataset(env);req=request(env);ro=query_context.open_query_store(env.cfg)
     try:
-        clock=datetime.fromisoformat(req.snapshot_at).astimezone().replace(tzinfo=None)
+        clock=_parse_iso(req.snapshot_at).astimezone().replace(tzinfo=None)
         expected=retrieve.hybrid_search(ro,QUERY,top_k=6,ranking='ensemble',use_vectors=False,
             expand_graph=True,graph_hops=1,trusted_only=True,include_archived=False,
             include_expired=False,evaluation_time=req.snapshot_at,recency_time=clock,
@@ -262,7 +266,7 @@ def test_prospective_clock_bounds_fresh_transaction_and_completion_before_export
     req=request(env)
     capture_clock(0,2)
     result=capture(env,req);report(result,env,req)
-    assert datetime.fromisoformat(result['capture_completion_at'])==datetime.fromisoformat(AT)+timedelta(seconds=2)
+    assert _parse_iso(result['capture_completion_at'])==_parse_iso(AT)+timedelta(seconds=2)
     from kindex.store import Store
     original=Store.all_nodes
     reads=[]
@@ -351,8 +355,8 @@ def test_caller_within_skew_cannot_shift_actual_trust_admission(env,capture_cloc
     req=request(env,snapshot_at='2030-01-02T12:00:02Z')
     capture_clock(0)
     result=capture(env,req)
-    assert datetime.fromisoformat(result['snapshot_at'])==datetime.fromisoformat(req.snapshot_at)
-    assert datetime.fromisoformat(result['captured_at'])==datetime.fromisoformat(AT)
+    assert _parse_iso(result['snapshot_at'])==_parse_iso(req.snapshot_at)
+    assert _parse_iso(result['captured_at'])==_parse_iso(AT)
     assert result['baseline_ids']==['matching-0']
     assert {c['node_id'] for c in result['candidates']}=={'matching-0'}
     capture_clock(2)
