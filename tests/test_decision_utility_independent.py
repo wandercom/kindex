@@ -260,6 +260,8 @@ def test_three_arms_protected_evaluation_and_candidate_window_coverage():
     assert r["relevance_ids"]==["log","binding"]
     assert r["proposed_ids"]==["other","log"]
     assert r["relevance_metrics"]["protected_recall"]==1.0
+    assert (r["relevance_metrics"]["useful"],r["relevance_metrics"]["not_useful"],r["relevance_metrics"]["useful_recall"])==(2,0,1.0)
+    assert (r["proposed_metrics"]["useful"],r["proposed_metrics"]["not_useful"],r["proposed_metrics"]["useful_recall"])==(1,1,.5)
     assert r["proposed_metrics"]["protected_recall"]==.5
     assert r["baseline_metrics"]["protected_recall"]==0.0
     assert r["eligible_total"]==8 and r["candidate_count"]==4 and r["window_coverage"]==.5
@@ -317,7 +319,7 @@ def test_protected_denominator_counts_relevant_missed_candidates_and_actual_form
     r=evaluate(candidates=c,top_k=3,baseline_kind="abridged",
                baseline_ids=["outside-binding","ordinary","outside-other"],
                protected_ids=["binding-in","outside-binding","outside-second"],
-               eligible_total=4,
+               eligible_total=5,
                holdout=[feedback("binding-in","h-in",HELD,"useful",POST),
                         feedback("outside-binding","h-out",HELD,"useful",POST)])
     assert r["baseline_ids"]==["outside-binding","ordinary","outside-other"]
@@ -352,3 +354,45 @@ def test_exact_baseline_kind_cap_and_canonical_request_integrity_digest():
                         cutoff_at="2026-01-01T19:00:00-05:00")
     assert normalized["request_sha256"]==r["request_sha256"]
     assert normalized["cutoff_at"]==CUT
+
+
+def test_eligible_total_cannot_be_below_distinct_observed_union():
+    cases=[
+        (["a"],["b"],[],2),
+        (["a"],[],["b"],2),
+        (["a"],["a","b"],["b","c"],3),
+        (["a","c"],["b","c","d"],["a","b","e"],5),
+    ]
+    for ids,baseline,protected,bound in cases:
+        c=[candidate(n,i+1,.5) for i,n in enumerate(ids)]
+        kw=dict(candidates=c,baseline_ids=baseline,protected_ids=protected)
+        rejects(request(**kw,eligible_total=bound-1))
+        exact=evaluate(**kw,eligible_total=bound)
+        assert exact["candidate_count"]==len(ids)
+        assert exact["window_coverage"]==pytest.approx(len(ids)/bound)
+        assert exact["eligible_total"]==bound
+        unknown=evaluate(**kw,eligible_total=None)
+        assert unknown["eligible_total"] is None and unknown["window_coverage"] is None
+        bad=DecisionUtilityRequest.model_construct(**request(**kw,eligible_total=bound-1))
+        with pytest.raises((ValueError,ValidationError)):
+            shadow_decision_utility(bad)
+    # Exact superseded fixture denominator4 is inconsistent with five distinct IDs.
+    rejects(request(candidates=[candidate("binding-in",2,.8),candidate("ordinary",1,.9)],
+                    baseline_kind="abridged",top_k=3,
+                    baseline_ids=["outside-binding","ordinary","outside-other"],
+                    protected_ids=["binding-in","outside-binding","outside-second"],
+                    eligible_total=4))
+
+
+def test_training_cutoff_distinct_from_snapshot_boundary():
+    # This feedback is between training cutoff and pre-outcome snapshot.
+    rejects(request(training=[feedback(event="late-train",episode="ep",at="2026-01-02T00:15:00Z")]))
+    r=evaluate(training=[feedback(event="at-cut",episode="ep",at=CUT)])
+    assert rows(r)["a"]["positive"]==1
+
+
+def test_holdout_equal_snapshot_is_ineligible_but_one_microsecond_later_valid():
+    rejects(request(holdout=[feedback(event="at-snapshot",episode=HELD,at=SNAP)]))
+    r=evaluate(holdout=[feedback(event="after-snapshot",episode=HELD,at="2026-01-02T00:30:00.000001Z")])
+    assert r["useful_candidate_count"]==1
+    assert r["proposed_metrics"]["useful_recall"]==1.0
