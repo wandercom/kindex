@@ -299,6 +299,85 @@ class TestGraphHygiene:
         assert results["linked"] == 0
         s.close()
 
+    def _counting_search(self, s, monkeypatch):
+        searched = []
+        real = s.fts_search
+
+        def fts_search(query, *args, **kwargs):
+            searched.append(query)
+            return real(query, *args, **kwargs)
+
+        monkeypatch.setattr(s, "fts_search", fts_search)
+        return searched
+
+    def test_a_missed_orphan_is_not_searched_again_until_its_title_changes(self, tmp_path, monkeypatch):
+        """An orphan with no match is skipped on later passes until its title changes."""
+        from kindex.daemon import _graph_hygiene
+
+        s = Store(Config(data_dir=str(tmp_path)))
+        s.add_node("Lonely quasar notes", content="nothing else mentions this", node_id="lonely")
+        searched = self._counting_search(s, monkeypatch)
+
+        _graph_hygiene(s)
+        _graph_hygiene(s)
+        assert searched == ["Lonely quasar notes"]
+
+        s.update_node("lonely", title="Lonely quasar notes, revised")
+        _graph_hygiene(s)
+        assert searched == ["Lonely quasar notes", "Lonely quasar notes, revised"]
+        s.close()
+
+    def test_a_missed_orphan_is_searched_again_after_the_retry_window(self, tmp_path, monkeypatch):
+        from kindex import daemon
+
+        s = Store(Config(data_dir=str(tmp_path)))
+        s.add_node("Lonely quasar notes", content="nothing else mentions this", node_id="lonely")
+        searched = self._counting_search(s, monkeypatch)
+        daemon._graph_hygiene(s)
+
+        misses = json.loads(s.get_meta(daemon._HYGIENE_MISSES_META))
+        misses["items"]["lonely"]["at"] -= daemon._HYGIENE_RETRY_SECONDS + 1
+        s.set_meta(daemon._HYGIENE_MISSES_META, json.dumps(misses))
+        daemon._graph_hygiene(s)
+
+        assert searched == ["Lonely quasar notes", "Lonely quasar notes"]
+        s.close()
+
+    def test_the_miss_record_forgets_nodes_that_are_no_longer_orphans(self, tmp_path):
+        from kindex import daemon
+
+        s = Store(Config(data_dir=str(tmp_path)))
+        s.add_node("Lonely quasar notes", content="nothing else mentions this", node_id="lonely")
+        s.add_node("Unrelated anchor", content="elsewhere", node_id="anchor")
+        s.add_node("Another anchor", content="elsewhere", node_id="anchor2")
+        s.add_edge("anchor", "anchor2")
+        daemon._graph_hygiene(s)
+        assert "lonely" in json.loads(s.get_meta(daemon._HYGIENE_MISSES_META))["items"]
+
+        s.add_edge("lonely", "anchor")
+        daemon._graph_hygiene(s)
+        assert "lonely" not in json.loads(s.get_meta(daemon._HYGIENE_MISSES_META))["items"]
+        s.close()
+
+    @pytest.mark.parametrize("record", [
+        "not json",
+        '{"version": 99, "items": {"lonely": {"title": "Lonely quasar notes", "at": %f}}}',
+        '{"version": 1, "items": {"lonely": {"title": "Lonely quasar notes", "at": "soon"}}}',
+        '{"version": 1, "items": ["lonely"]}',
+    ])
+    def test_an_unreadable_miss_record_is_ignored(self, tmp_path, monkeypatch, record):
+        from kindex import daemon
+
+        s = Store(Config(data_dir=str(tmp_path)))
+        s.add_node("Lonely quasar notes", content="nothing else mentions this", node_id="lonely")
+        s.set_meta(daemon._HYGIENE_MISSES_META, record.replace("%f", str(time.time())))
+        searched = self._counting_search(s, monkeypatch)
+
+        daemon._graph_hygiene(s)
+
+        assert searched == ["Lonely quasar notes"]
+        s.close()
+
     def test_does_not_archive_recent_orphan(self, tmp_path):
         """Recent orphan with low weight should not be archived."""
         from kindex.daemon import _graph_hygiene
