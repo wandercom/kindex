@@ -4,6 +4,10 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+- Read-only selected evidence manifests and shadow proposal replay. Their
+  commitments do not authorize promotion or establish delivery or use.
+
 ### Fixed
 - A suggestion that names a superseded node by title resolves to the node
   that superseded it. The successor keeps the same title, so both matched,
@@ -11,6 +15,21 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   warned about on every dream run. Only a superseded node whose successor
   answers the same name gives way; two current nodes of one title, or a node
   that reuses a retitled node's old title, are still ambiguous.
+
+## [0.54.3] - 2026-12-14
+
+### Fixed
+- The Claude plugin's MCP launcher (`scripts/claude-plugin/kin-mcp`) is executable
+  again. Without the exec bit Claude Code failed to start the plugin's `kindex`
+  server (EACCES), agents concluded Kindex was down, fell back to the `kin` CLI,
+  and Signet's Kindex edit gate (which counts MCP calls) refused every edit.
+- `scripts/sync-version.sh` keeps each file's mode. It renamed a `mktemp` copy
+  (mode 600) over every file it versioned, which is how the launcher lost its exec
+  bit at release; `test_claude_plugin_launchers_are_executable` now guards it.
+- Cursor sessions now get the session-start prime like Claude, Codex, Antigravity
+  and OpenCode. `kin setup-cursor-hooks` adds `kin prime --for hook --adapter cursor`
+  on `sessionStart` beside the supervisor hook, and `kin prime` renders Cursor's
+  `additional_context` envelope. Reinstalling is idempotent; uninstall removes both.
 
 ## [0.54.2] - 2026-11-12
 

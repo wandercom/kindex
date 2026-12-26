@@ -196,7 +196,8 @@ def test_cursor_installer_dryrun_idempotence_preservation_and_uninstall(cursor):
     assert installed["version"] == 1
     for event in EVENTS:
         previous = original["hooks"].get(event, [])
-        assert len(installed["hooks"][event]) == len(previous) + 1
+        # sessionStart also gets the session-start prime, after the supervisor.
+        assert len(installed["hooks"][event]) == len(previous) + (2 if event == "sessionStart" else 1)
         assert all(entry in installed["hooks"][event] for entry in previous)
         new_entries = [entry for entry in installed["hooks"][event] if entry not in previous]
         assert isinstance(new_entries[0]["command"], str)
