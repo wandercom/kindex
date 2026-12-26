@@ -266,9 +266,9 @@
       </div>
     </div>
     <div class="badges">
-      <span class="badge green">v0.54.2</span>
+      <span class="badge green">v0.54.3</span>
       <span class="badge orange">MCP Plugin</span>
-      <span class="badge blue">85 MCP Tools</span>
+      <span class="badge blue">87 MCP Tools</span>
       <span class="badge purple">80+ CLI Commands</span>
       <span class="badge">BSL 1.1</span>
       <span class="badge">Free</span>
@@ -701,13 +701,15 @@ work_policy:
 <section>
   <div class="container">
     <h2>CLI Reference</h2>
-    <p style="color: var(--text-dim); margin-bottom: 24px;">70+ commands organized by function. All support <code>--data-dir</code>, <code>--config</code>, <code>--profile</code>, and <code>--json</code> flags.</p>
+    <p style="color: var(--text-dim); margin-bottom: 24px;">80+ commands organized by function. Common flags include <code>--data-dir</code>, <code>--config</code>, <code>--profile</code>, and <code>--json</code>.</p>
 
     <div class="cmd-group">
       <h3>Core</h3>
       <table>
         <tr><td><code>kin search &lt;query&gt;</code></td><td>Hybrid FTS5 + graph search with RRF merging (<code>--trusted-only</code>)</td></tr>
         <tr><td><code>kin context</code></td><td>Formatted context block for AI injection (<code>--level</code>, <code>--tokens</code>, <code>--trusted-only</code>)</td></tr>
+        <tr><td><code>kin context-evidence</code></td><td>Check selected retained evidence UUIDs and return an <a href="query-context.md#selected-evidence-manifest">all-or-none manifest</a> without source text</td></tr>
+        <tr><td><code>kin candidate replay</code></td><td><a href="human-guide.md#replay-a-proposed-correction-without-promoting-it">Compare a pending proposal</a> with one target and selected evidence without recording use or promoting it</td></tr>
         <tr><td><code>kin add &lt;text&gt;</code></td><td>Quick capture with auto-extraction and linking</td></tr>
         <tr><td><code>kin show &lt;id&gt;</code></td><td>Full node details with edges, provenance, and state</td></tr>
         <tr><td><code>kin list</code></td><td>List nodes (--type, --status, --mine, --limit)</td></tr>
@@ -828,7 +830,7 @@ work_policy:
       Business Source License 1.1 &middot;
       Free
     </p>
-    <p style="margin-top: 8px;">v0.54.2 &middot; MCP Plugin &middot; 85 MCP Tools &middot; 80+ CLI Commands &middot; CI Verified</p>
+    <p style="margin-top: 8px;">v0.54.3 &middot; MCP Plugin &middot; 87 MCP Tools &middot; 80+ CLI Commands &middot; CI Verified</p>
     <p style="margin-top: 8px;">A <a href="https://github.com/wandercom">Wander</a> project. &copy; 2026 Wander. Business Source License 1.1.</p>
     <p style="margin-top: 8px;">
       <a href="https://kindex.tools">kindex.tools</a> &middot;

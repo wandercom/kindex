@@ -4,6 +4,10 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+- Read-only selected evidence manifests and shadow proposal replay. Their
+  commitments do not authorize promotion or establish delivery or use.
+
 ### Fixed
 - Dream marks a pending suggestion `stale` once an endpoint has left the graph
   (deleted, archived, moved to another graph or retitled), when that endpoint
@@ -17,6 +21,21 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   graph backup left there, say) no longer makes every node fail to archive
   with "Archive collision check failed". An unreadable file still refuses,
   and the failure now names it.
+
+## [0.54.3] - 2026-12-14
+
+### Fixed
+- The Claude plugin's MCP launcher (`scripts/claude-plugin/kin-mcp`) is executable
+  again. Without the exec bit Claude Code failed to start the plugin's `kindex`
+  server (EACCES), agents concluded Kindex was down, fell back to the `kin` CLI,
+  and Signet's Kindex edit gate (which counts MCP calls) refused every edit.
+- `scripts/sync-version.sh` keeps each file's mode. It renamed a `mktemp` copy
+  (mode 600) over every file it versioned, which is how the launcher lost its exec
+  bit at release; `test_claude_plugin_launchers_are_executable` now guards it.
+- Cursor sessions now get the session-start prime like Claude, Codex, Antigravity
+  and OpenCode. `kin setup-cursor-hooks` adds `kin prime --for hook --adapter cursor`
+  on `sessionStart` beside the supervisor hook, and `kin prime` renders Cursor's
+  `additional_context` envelope. Reinstalling is idempotent; uninstall removes both.
 
 ## [0.54.2] - 2026-11-12
 

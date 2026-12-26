@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import re
 import tomllib
 from pathlib import Path
+
+import pytest
 
 import kindex
 from kindex.archive import DEFAULT_ARCHIVE_MIN_AGE_DAYS
@@ -89,11 +92,29 @@ def test_public_command_counts_match_registered_surfaces():
     )
 
     assert f"{tool_count} MCP Tools" in docs
-    assert tool_count == 85
+    assert f"full MCP server exposes {tool_count} tools" in (ROOT / "README.md").read_text()
+    assert tool_count == 87
+    assert "candidate_replay" in card_tools
+    assert "context_evidence_manifest" in card_tools
     assert len(card_tools) == len(set(card_tools)), "Server card lists duplicate MCP tools"
     assert set(card_tools) == set(tool_names)
+    assert "context-evidence" in choices
     assert len(choices) >= 80
     assert "80+ CLI Commands" in docs
+
+
+def test_full_mcp_catalog_matches_server_card():
+    """Check what full clients can actually discover, including both read tools."""
+    pytest.importorskip("mcp")
+    from kindex.mcp_server import mcp
+
+    card = json.loads((ROOT / "docs/.well-known/mcp/server-card.json").read_text())
+    tools = asyncio.run(mcp.list_tools())
+    assert sorted(tool.name for tool in tools) == sorted(card["capabilities"]["tools"])
+    by_name = {tool.name: tool for tool in tools}
+    for name in ("candidate_replay", "context_evidence_manifest"):
+        assert by_name[name].annotations.readOnlyHint is True
+        assert by_name[name].inputSchema["additionalProperties"] is False
 
 
 def test_documented_archive_age_matches_the_runtime_default():
@@ -164,3 +185,54 @@ def test_a_nested_unpacked_tree_is_checked_whole(tmp_path, monkeypatch):
     subprocess.run(["git", "init", "-q", str(outer)], check=True)
     monkeypatch.setattr(sys.modules[__name__], "ROOT", inner)
     assert _tracked_files("docs") == [inner / "docs" / "page.md"]
+
+
+def _sync_repo(tmp_path):
+    import shutil
+    import subprocess
+    repo = tmp_path / "repo"
+    (repo / "scripts/claude-plugin").mkdir(parents=True)
+    (repo / "src/kindex").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts/sync-version.sh", repo / "scripts/sync-version.sh")
+    (repo / "pyproject.toml").write_text('[project]\nversion = "9.9.9"\n')
+    (repo / "CHANGELOG.md").write_text("## [9.9.9] - 2099-01-01\n")
+    (repo / "src/kindex/mcp_server.py").write_text("")
+    (repo / "src/kindex/__init__.py").write_text('__version__ = "0.0.1"\n')
+    launcher = repo / "scripts/claude-plugin/kin-mcp"
+    launcher.write_text("exec uvx --from 'kindex[mcp]==0.0.1' kin-mcp \"$@\"\n")
+    launcher.chmod(0o755)
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "init"], check=True)
+    return repo, launcher
+
+
+def _sync(repo):
+    import subprocess
+    return subprocess.run(["bash", "scripts/sync-version.sh"], cwd=repo,
+                          capture_output=True, text=True, timeout=60)
+
+
+def test_sync_version_updates_versions_and_keeps_the_launcher_executable(tmp_path):
+    import os
+    repo, launcher = _sync_repo(tmp_path)
+    done = _sync(repo)
+    assert done.returncode == 0, done.stderr
+    assert "kindex[mcp]==9.9.9" in launcher.read_text()
+    assert '"9.9.9"' in (repo / "src/kindex/__init__.py").read_text()
+    assert os.access(launcher, os.X_OK)
+    assert not [p for p in launcher.parent.iterdir() if p.name != "kin-mcp"]
+
+
+def test_sync_version_fails_when_a_file_cannot_be_rewritten(tmp_path):
+    repo, launcher = _sync_repo(tmp_path)
+    version = repo / "src/kindex/__init__.py"
+    version.chmod(0o000)
+    try:
+        done = _sync(repo)
+    finally:
+        version.chmod(0o644)
+    assert done.returncode != 0
+    assert "could not update" in done.stderr
+    assert version.read_text() == '__version__ = "0.0.1"\n'
