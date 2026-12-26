@@ -4,17 +4,7 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
-### Added
-- Read-only selected evidence manifests and shadow proposal replay. Their
-  commitments do not authorize promotion or establish delivery or use.
-
 ### Fixed
-- `kin cron` no longer repeats its two most expensive passes when they have
-  nothing to do. Graph hygiene skips an orphan whose title search found no
-  connected node until its title changes or 24 hours pass, so auto-linking an
-  orphan to a newly connected node can now lag by up to a day. The stale
-  embedding scan judges freshness in bulk instead of joining to the vector
-  table once per node.
 - Dream marks a pending suggestion `stale` once an endpoint has left the graph
   (deleted, archived, moved to another graph or retitled), when that endpoint
   must once have existed: a `node_id` endpoint, or a title the cross-component
@@ -27,6 +17,26 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   graph backup left there, say) no longer makes every node fail to archive
   with "Archive collision check failed". An unreadable file still refuses,
   and the failure now names it.
+
+## [0.55.0] - 2026-12-26
+
+### Added
+- Read-only selected evidence manifests and shadow proposal replay. Their
+  commitments do not authorize promotion or establish delivery or use.
+- Chronological shadow evaluation for decision utility and read-only capture of
+  prospective evidence.
+- Opt-in task admission bound to current Signet receipts, with local proof and
+  read-only observation records; no new grant of authority.
+- Synthetic channel, topic, and decider fixtures and an owner-local versioned
+  draft metadata plan editor. These are not live authorization or channel changes.
+
+### Fixed
+- `kin cron` no longer repeats its two most expensive passes when they have
+  nothing to do. Graph hygiene skips an orphan whose title search found no
+  connected node until its title changes or 24 hours pass, so auto-linking an
+  orphan to a newly connected node can now lag by up to a day. The stale
+  embedding scan judges freshness in bulk instead of joining to the vector
+  table once per node.
 
 ## [0.54.3] - 2026-12-14
 
