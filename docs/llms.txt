@@ -1,6 +1,6 @@
 # Kindex
 
-Kindex is a local-first persistent knowledge graph and MCP server that Claude Code, Codex, Gemini CLI, Google Antigravity, OpenCode, Cursor, and other MCP-capable agents all read and write. Every agent is smart inside its own silo; Kindex lets them work together: continuity across sessions and restarts, handoffs between vendors, shared decisions and constraints, and live coordination channels. Kindex is the individual and codebase index (a personal SQLite graph plus the repository's git-tracked .kin/). Kinbase (https://kinbase.tools) is the company product above it, in development: organization-wide direction, architecture, standards, and ownership held by named authorities. Same engine, same protocol, physically separate stores.
+Kindex is a local-first persistent knowledge graph and MCP server that Claude Code, Codex, Gemini CLI, Google Antigravity, OpenCode, Cursor, and other MCP-capable agents all read and write. Every agent is smart inside its own silo; Kindex lets them work together: continuity across sessions and restarts, handoffs between vendors, shared decisions and constraints, and live coordination channels. Kindex is the individual and codebase index (a personal SQLite graph plus the repository's git-tracked .kin/). Kinbase (https://kinbase.tools) separately manages company knowledge and scoped human rulings. When configured, Kindex can submit repository evidence and read signed records; it does not sign or ratify rulings.
 
 Core docs:
 
