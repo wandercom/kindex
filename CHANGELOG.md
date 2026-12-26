@@ -4,9 +4,17 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-12-26
+
 ### Added
 - Read-only selected evidence manifests and shadow proposal replay. Their
   commitments do not authorize promotion or establish delivery or use.
+- Chronological shadow evaluation for decision utility and read-only capture of
+  prospective evidence.
+- Opt-in task admission bound to current Signet receipts, with local proof and
+  read-only observation records; no new grant of authority.
+- Synthetic channel, topic, and decider fixtures and an owner-local versioned
+  draft metadata plan editor. These are not live authorization or channel changes.
 
 ### Fixed
 - `kin cron` no longer repeats its two most expensive passes when they have
