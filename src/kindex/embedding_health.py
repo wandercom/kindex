@@ -7,7 +7,6 @@ is intentionally irrelevant: metadata-only edits do not invalidate embeddings.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import sqlite3
 
 from .privacy import safe_error
 
@@ -21,7 +20,7 @@ def embedding_coverage(store) -> dict:
     """
     from .vectors import (
         _embedding_rows_fresh, _embedding_text_for_node, _get_embedding_dim,
-        _hash_text, embedding_fingerprint, select_reindex_nodes,
+        _hash_text, _load_sqlite_vec, embedding_fingerprint, select_reindex_nodes,
     )
 
     current = embedding_fingerprint(store.config)
@@ -99,15 +98,7 @@ def embedding_coverage(store) -> dict:
 
         # Load the extension once for reading an existing virtual table. Never
         # call ensure_vec_table: diagnosis must not create/reset vector state.
-        try:
-            store.conn.execute("SELECT vec_version()").fetchone()
-        except sqlite3.OperationalError:
-            import sqlite_vec
-            store.conn.enable_load_extension(True)
-            try:
-                sqlite_vec.load(store.conn)
-            finally:
-                store.conn.enable_load_extension(False)
+        _load_sqlite_vec(store)
         vector_ids = {row[0] for row in store.conn.execute("SELECT node_id FROM node_vectors")}
         by_node = {}
         latest = None
