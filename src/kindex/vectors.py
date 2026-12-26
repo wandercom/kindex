@@ -1738,18 +1738,30 @@ def _drain_embedding_queue(store: Store, config: Config | None = None, *,
                                   None if not report_coverage else False)}
 
 
+def _load_sqlite_vec(store: Store) -> None:
+    """Load sqlite-vec into the store's connection unless it is loaded already."""
+    import sqlite3
+
+    try:
+        store.conn.execute("SELECT vec_version()").fetchone()
+        return
+    except sqlite3.OperationalError:
+        pass
+    import sqlite_vec
+    store.conn.enable_load_extension(True)
+    try:
+        sqlite_vec.load(store.conn)
+    finally:
+        store.conn.enable_load_extension(False)
+
+
 def _node_embedding_fresh(store: Store, node: dict, fingerprint: str) -> bool:
     text = _embedding_text_for_node(node)
     if not text:
         return True
     text_hash = _hash_text(text)
     try:
-        import sqlite_vec
-        store.conn.enable_load_extension(True)
-        try:
-            sqlite_vec.load(store.conn)
-        finally:
-            store.conn.enable_load_extension(False)
+        _load_sqlite_vec(store)
         rows = store.conn.execute(
             """SELECT m.text_hash, m.fingerprint, m.chunk_index, m.chunk_count,
                       v.node_id AS stored_vector
@@ -1828,6 +1840,7 @@ def select_reindex_nodes(
     fingerprint = embedding_fingerprint(store.config)
     ids = [row[0] for row in store.conn.execute(
         q.replace("SELECT *", "SELECT id", 1), params)]
+    stored = _stored_vector_ids(store)
     nodes: list[dict] = []
     page = 500
     for first in range(0, len(ids), page):
@@ -1835,17 +1848,60 @@ def select_reindex_nodes(
         placeholders = ",".join("?" for _ in chunk)
         by_id = {row["id"]: row for row in store.conn.execute(
             f"SELECT * FROM nodes WHERE id IN ({placeholders})", chunk)}
-        for node_id in chunk:
-            row = by_id.get(node_id)
-            if row is None:
-                continue
-            node = store._row_to_dict(row)
-            if _node_embedding_fresh(store, node, fingerprint):
+        page_nodes = [store._row_to_dict(by_id[node_id]) for node_id in chunk if node_id in by_id]
+        fresh = _fresh_node_ids(store, page_nodes, fingerprint, stored)
+        for node in page_nodes:
+            if node["id"] in fresh:
                 continue
             nodes.append(node)
             if limit and len(nodes) >= limit:
                 return nodes
     return nodes
+
+
+def _stored_vector_ids(store: Store) -> set[str]:
+    """Every vector id in the vec0 table, read in one scan (empty if none)."""
+    try:
+        _load_sqlite_vec(store)
+        return {row[0] for row in store.conn.execute("SELECT node_id FROM node_vectors")}
+    except Exception:
+        return set()
+
+
+def _fresh_node_ids(store: Store, nodes: list[dict], fingerprint: str,
+                    stored: set[str]) -> set[str]:
+    """Ids of the nodes _node_embedding_fresh would call fresh, judged in bulk.
+
+    _node_embedding_fresh joins node_vector_meta to the vec0 table, and
+    SQLite scans the virtual table for that join once per node: milliseconds
+    each, so a pass over every active node took tens of seconds. Here the
+    metadata is read in one query and vector presence comes from ``stored``.
+    """
+    if not nodes:
+        return set()
+    placeholders = ",".join("?" for _ in nodes)
+    meta: dict[str, list[dict]] = {}
+    try:
+        for row in store.conn.execute(
+            f"""SELECT node_id, vector_id, text_hash, fingerprint, chunk_index, chunk_count
+                FROM node_vector_meta WHERE node_id IN ({placeholders})""",
+            [node["id"] for node in nodes],
+        ):
+            meta.setdefault(row["node_id"], []).append({
+                "text_hash": row["text_hash"],
+                "fingerprint": row["fingerprint"],
+                "chunk_index": row["chunk_index"],
+                "chunk_count": row["chunk_count"],
+                "stored_vector": row["vector_id"] if row["vector_id"] in stored else None,
+            })
+    except Exception:
+        meta = {}
+    fresh = set()
+    for node in nodes:
+        text = _embedding_text_for_node(node)
+        if not text or _embedding_rows_fresh(meta.get(node["id"], []), _hash_text(text), fingerprint):
+            fresh.add(node["id"])
+    return fresh
 
 
 def estimate_reindex_cost(nodes: list[dict], config: Config | None = None) -> dict:
