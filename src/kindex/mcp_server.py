@@ -2965,6 +2965,9 @@ def dream(
     lines.append(f"  Merged: {results.get('merged', 0)}")
     lines.append(f"  Suggested: {results.get('suggested', 0)}")
     lines.append(f"  Suggestions applied: {results.get('suggestions_applied', 0)}")
+    if results.get("suggestions_retired"):
+        lines.append(f"  Suggestions retired: {results['suggestions_retired']} "
+                     "(an endpoint left the graph)")
     proposals = results.get("domain_link_proposals", [])
     if "domain_link_proposals" in results:
         capped = " (capped)" if results.get("domain_link_proposals_capped") else ""

@@ -8,6 +8,20 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 - Read-only selected evidence manifests and shadow proposal replay. Their
   commitments do not authorize promotion or establish delivery or use.
 
+### Fixed
+- Dream marks a pending suggestion `stale` once an endpoint has left the graph
+  (deleted, archived, moved to another graph or retitled), when that endpoint
+  must once have existed: a `node_id` endpoint, or a title the cross-component
+  producer took from a node. These could never apply, stayed in `kin suggest`,
+  and drew a "suggestions were not auto-applied" warning on every run. Other
+  titles may name a concept still to be added and stay pending. The dream
+  result reports `suggestions_retired`. A retired pair can be raised again
+  once both nodes are back.
+- A readable SQLite file without archive tables in the archive directory (a
+  graph backup left there, say) no longer makes every node fail to archive
+  with "Archive collision check failed". An unreadable file still refuses,
+  and the failure now names it.
+
 ## [0.54.3] - 2026-12-14
 
 ### Fixed
