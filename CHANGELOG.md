@@ -4,10 +4,6 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
-### Added
-- Read-only selected evidence manifests and shadow proposal replay. Their
-  commitments do not authorize promotion or establish delivery or use.
-
 ### Fixed
 - A suggestion that names a superseded node by title resolves to the node
   that superseded it. The successor keeps the same title, so both matched,
@@ -15,6 +11,20 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   warned about on every dream run. Only a superseded node whose successor
   answers the same name gives way; two current nodes of one title, or a node
   that reuses a retitled node's old title, are still ambiguous.
+
+## [0.55.0] - 2026-12-26
+
+### Added
+- Read-only selected evidence manifests and shadow proposal replay. Their
+  commitments do not authorize promotion or establish delivery or use.
+- Chronological shadow evaluation for decision utility and read-only capture of
+  prospective evidence.
+- Opt-in task admission bound to current Signet receipts, with local proof and
+  read-only observation records; no new grant of authority.
+- Synthetic channel, topic, and decider fixtures and an owner-local versioned
+  draft metadata plan editor. These are not live authorization or channel changes.
+
+### Fixed
 - `kin cron` no longer repeats its two most expensive passes when they have
   nothing to do. Graph hygiene skips an orphan whose title search found no
   connected node until its title changes or 24 hours pass, so auto-linking an
