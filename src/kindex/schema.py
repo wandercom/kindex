@@ -67,6 +67,8 @@ NODE_ID_SUGGESTION_SOURCES = frozenset({
     "dream-cycle-domain",
 })
 SUGGESTION_IDENTITY_KINDS = ("title", "node_id")
+# Cross-component link suggestions name the titles of two nodes in the graph.
+CROSS_COMPONENT_SUGGESTION_SOURCE = "cron-auto-suggest"
 
 # Edge types — bidirectional by convention
 EDGE_TYPES = (
@@ -239,7 +241,7 @@ CREATE TABLE IF NOT EXISTS suggestions (
     identity_kind TEXT NOT NULL DEFAULT 'title'
         CHECK (identity_kind IN ('title', 'node_id')),
     kind TEXT NOT NULL DEFAULT 'bridge',
-    status TEXT NOT NULL DEFAULT 'pending',  -- pending/accepted/rejected
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending/accepted/rejected/stale
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

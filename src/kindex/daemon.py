@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict
 
 from .privacy import safe_error
 from .privacy import redacting_print as print
+from .schema import CROSS_COMPONENT_SUGGESTION_SOURCE
 
 from .routing import (  # noqa: F401  (re-exported for backward compatibility)
     _encode_claude_project_dir,
@@ -754,7 +755,7 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
                     concept_a=s["concept_a"],
                     concept_b=s["concept_b"],
                     reason=s["reason"],
-                    source="cron-auto-suggest",
+                    source=CROSS_COMPONENT_SUGGESTION_SOURCE,
                 )
                 count += 1
                 if verbose:

@@ -288,6 +288,22 @@ class TestResolveSuggestionNode:
         with pytest.raises(ValueError, match="ambiguous"):
             store.resolve_suggestion_node("Cache layout decision", "title")
 
+    @pytest.mark.parametrize("wrap", [
+        lambda node_id: [node_id],
+        lambda node_id: {"id": node_id},
+        lambda node_id: None,
+    ], ids=["list", "object", "null"])
+    @pytest.mark.parametrize("by_alias", [False, True], ids=["title", "alias"])
+    def test_a_malformed_successor_link_stays_ambiguous(self, store, wrap, by_alias):
+        aka = ["Shared name"] if by_alias else []
+        current = store.add_node("Current" if by_alias else "Shared name", aka=aka)
+        store.add_node("Old" if by_alias else "Shared name", aka=aka,
+                       status="superseded",
+                       extra={"superseded_by": wrap(current)})
+
+        with pytest.raises(ValueError, match="ambiguous"):
+            store.resolve_suggestion_node("Shared name", "title")
+
     def test_a_chain_of_supersedes_resolves_to_the_last(self, store):
         prefix = "Decision (2026-12-08, PR #12, branch cache-layout): the cache "
         first = store.add_node(prefix[:60], content=prefix + "keys by tenant.",
@@ -372,3 +388,84 @@ class TestSuggestCLI:
         assert isinstance(data, list)
         assert len(data) == 1
         assert data[0]["concept_a"] == "X"
+
+
+class TestRetireDepartedSuggestions:
+    def test_a_cross_component_suggestion_whose_node_left_is_stale(self, store):
+        kept = store.add_node("Kept concept")
+        gone = store.add_node("Departed concept")
+        store.add_node("Other concept")
+        departed = store.add_suggestion(
+            "Kept concept", "Departed concept", source="cron-auto-suggest")
+        live = store.add_suggestion(
+            "Kept concept", "Other concept", source="cron-auto-suggest")
+        store.delete_node(gone)
+
+        assert store.retire_departed_suggestions(dry_run=True) == 1
+        assert {s["id"] for s in store.pending_suggestions()} == {departed, live}
+
+        assert store.retire_departed_suggestions() == 1
+        assert [s["id"] for s in store.pending_suggestions()] == [live]
+        status = store.conn.execute(
+            "SELECT status FROM suggestions WHERE id = ?", (departed,)).fetchone()[0]
+        assert status == "stale"
+        assert store.retire_departed_suggestions() == 0
+        assert store.get_node(kept) is not None
+
+    def test_a_node_id_suggestion_whose_node_left_is_stale(self, store):
+        a = store.add_node("First concept")
+        b = store.add_node("Second concept")
+        store.add_suggestion(a, b, source="dream-cycle", identity_kind="node_id")
+        store.delete_node(b)
+
+        assert store.retire_departed_suggestions() == 1
+        assert store.pending_suggestions() == []
+
+    def test_an_alias_still_resolves(self, store):
+        store.add_node("Kept concept")
+        store.add_node("Renamed concept", aka=["Original concept"])
+        store.add_suggestion(
+            "Kept concept", "original CONCEPT", source="cron-auto-suggest")
+
+        assert store.retire_departed_suggestions() == 0
+        assert len(store.pending_suggestions()) == 1
+
+    def test_a_title_another_producer_names_stays_pending(self, store):
+        # It may name a concept someone has yet to add.
+        store.add_node("Kept concept")
+        store.add_suggestion("Kept concept", "Concept to add", source="mcp-learn")
+
+        assert store.retire_departed_suggestions() == 0
+        assert len(store.pending_suggestions()) == 1
+
+    def test_a_retired_pair_can_be_raised_again_once_its_node_returns(self, store):
+        store.add_node("Kept concept")
+        gone = store.add_node("Departed concept")
+        retired = store.add_suggestion(
+            "Kept concept", "Departed concept", source="cron-auto-suggest")
+        store.delete_node(gone)
+        assert store.retire_departed_suggestions() == 1
+
+        store.add_node("Departed concept")
+        assert not store.suggestion_exists(
+            "Kept concept", "Departed concept", status=None)
+        raised = store.add_suggestion(
+            "Kept concept", "Departed concept", source="cron-auto-suggest")
+        assert raised != retired
+        assert [s["id"] for s in store.pending_suggestions()] == [raised]
+
+    def test_dream_retires_them_and_stops_warning(self, store, caplog, tmp_path):
+        from kindex.config import Config
+        from kindex.dream import dream_lightweight
+
+        store.add_node("Kept concept")
+        gone = store.add_node("Departed concept")
+        store.add_suggestion(
+            "Kept concept", "Departed concept", source="cron-auto-suggest")
+        store.delete_node(gone)
+
+        with caplog.at_level("WARNING", logger="kindex.dream"):
+            results = dream_lightweight(Config(data_dir=str(tmp_path)), store)
+        assert results["suggestions_retired"] == 1
+        assert not [r for r in caplog.records if "not auto-applied" in r.getMessage()]
+        assert store.pending_suggestions() == []

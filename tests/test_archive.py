@@ -151,6 +151,38 @@ class TestArchiveNodes:
         assert len(edges) >= 1
         conn.close()
 
+    def test_a_database_that_is_not_an_archive_does_not_block_archiving(
+        self, setup
+    ):
+        from kindex.archive import archive_dir, archive_failures, archive_nodes
+
+        cfg, store = setup
+        store.add_node("To archive", node_id="arc1")
+        # A graph backup left in the archive directory: readable, holding the
+        # same node ID in its own nodes table, and no archive tables.
+        backup = sqlite3.connect(str(archive_dir(cfg) / "graph-backup.db"))
+        backup.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, title TEXT)")
+        backup.execute("INSERT INTO nodes VALUES ('arc1', 'To archive')")
+        backup.commit()
+        backup.close()
+
+        assert archive_nodes(cfg, store, ["arc1"]) == 1
+        assert store.get_node("arc1") is None
+        assert archive_failures(store)[0] == 0
+
+    def test_an_unreadable_archive_file_still_refuses_and_is_named(self, setup):
+        from kindex.archive import archive_dir, archive_failures, archive_nodes
+
+        cfg, store = setup
+        store.add_node("To archive", node_id="arc1")
+        (archive_dir(cfg) / "damaged.db").write_bytes(b"not a database" * 512)
+
+        assert archive_nodes(cfg, store, ["arc1"]) == 0
+        assert store.get_node("arc1") is not None
+        count, failures = archive_failures(store)
+        assert count == 1
+        assert "damaged.db" in failures[0].error
+
     def test_empty_list(self, setup):
         from kindex.archive import archive_nodes
 
