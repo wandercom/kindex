@@ -47,6 +47,7 @@ from .schema import (
     NODE_ID_SUGGESTION_SOURCES,
     EDGE_TYPES,
     SCHEMA_VERSION,
+    CROSS_COMPONENT_SUGGESTION_SOURCE,
     STANDINGS,
     SEMANTIC_GRAPH_EXCLUDED_NODE_TYPES,
     SEMANTIC_METRICS_SCHEMA_VERSION,
@@ -1913,6 +1914,59 @@ class Store:
                 raise
             return []
 
+    def retire_departed_suggestions(self, *, dry_run: bool = False) -> int:
+        """Mark pending suggestions whose endpoint has left the graph `stale`.
+
+        A ``node_id`` endpoint was checked when its row was written, and the
+        cross-component producer names only nodes in the graph. A missing
+        endpoint of either was deleted, archived, moved to another graph or
+        retitled, so the suggestion cannot resolve again and dream warned
+        about it on every run. Any other producer's title may name a concept
+        that has yet to be added, so those rows stay pending. Returns how
+        many rows were (or, with ``dry_run``, would be) retired.
+        """
+        try:
+            rows = self.conn.execute(
+                "SELECT id, identity_kind, concept_a, concept_b, "
+                "lower(concept_a) AS title_a, lower(concept_b) AS title_b "
+                "FROM suggestions WHERE status = 'pending' AND kind = 'bridge' "
+                "AND (identity_kind = 'node_id' OR "
+                "(identity_kind = 'title' AND source = ?))",
+                (CROSS_COMPONENT_SUGGESTION_SOURCE,),
+            ).fetchall()
+        except sqlite3.Error as error:
+            if not _absent_schema(error):
+                raise
+            return 0
+        if not rows:
+            return 0
+        node_ids = {row[0] for row in self.conn.execute("SELECT id FROM nodes")}
+        # Lowered in SQL, as resolve_suggestion_node compares them.
+        names = {row[0] for row in self.conn.execute(
+            "SELECT lower(title) FROM nodes")}
+        names.update(row[0] for row in self.conn.execute(
+            """SELECT lower(CAST(alias.value AS TEXT))
+                 FROM nodes n,
+                      json_each(
+                          CASE WHEN json_valid(n.aka) THEN n.aka ELSE '[]' END
+                      ) alias"""))
+        def endpoint_left(row: sqlite3.Row) -> bool:
+            if row["identity_kind"] == "node_id":
+                return not {row["concept_a"], row["concept_b"]} <= node_ids
+            return not {row["title_a"], row["title_b"]} <= names
+
+        departed = [row["id"] for row in rows if endpoint_left(row)]
+        if departed and not dry_run:
+            self.conn.executemany(
+                "UPDATE suggestions SET status = 'stale' "
+                "WHERE id = ? AND status = 'pending'",
+                [(suggestion_id,) for suggestion_id in departed],
+            )
+            self.conn.commit()
+            self._log("retire_suggestions", "", "",
+                      details={"count": len(departed), "ids": departed[:50]})
+        return len(departed)
+
     def resolve_suggestion_node(
         self,
         value: str,
@@ -1962,8 +2016,16 @@ class Store:
         *,
         status: str | None = "pending",
     ) -> bool:
-        """Return true if a suggestion exists for this pair in either order."""
-        status_clause = "status = ? AND " if status is not None else ""
+        """Return true if a suggestion exists for this pair in either order.
+
+        ``status=None`` matches any state but ``stale``: a stale row was
+        retired because an endpoint had left the graph, so once both nodes
+        are back (restored from the archive, say) the pair may be raised
+        again.
+        """
+        status_clause = (
+            "status = ? AND " if status is not None else "status != 'stale' AND "
+        )
         params: tuple[Any, ...]
         if status is None:
             params = (concept_a, concept_b, concept_b, concept_a)
