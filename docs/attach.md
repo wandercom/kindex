@@ -4,7 +4,7 @@ Kindex has one installer per part per harness (`kin setup-*`) and a private
 registry of hook and tool-call receipts. Nothing put them side by side, so nobody
 could say which bot is covered. `kin attach` does that, read-only:
 
-    kin attach (--check | --plan) [--days N] [--now TIME]
+    kin attach (--check | --plan) [--days N] [--now TIME] [--config FILE]
 
 - `--check` reports, for Claude Code, Codex, Cursor, Antigravity and Muse (always
   in that order), three parts each (`mcp`, `hooks`, `instructions`) and how much
@@ -12,7 +12,8 @@ could say which bot is covered. `kin attach` does that, read-only:
 - `--plan` lists the existing installer commands that would fill the gaps, and
   the files each would write. It runs none of them.
 - `--now` is the clock, `YYYY-MM-DDTHH:MM:SS` followed by `Z`, an offset such as
-  `+02:00`, or nothing (UTC). Output times are UTC.
+  `+02:00`, or nothing (UTC). Offsets allow hours 00–23 and minutes 00–59.
+  Output times are UTC and must fall in years 0001 through 9999.
 - `--json` is accepted and changes nothing; output is always one JSON object.
 
 It attaches nothing and enforces nothing. It writes no file, makes no directory,
@@ -20,6 +21,13 @@ runs no program, uses no network and does not open the graph. Every report or
 plan exits 0, whatever it says; only a usage error (neither or both of
 `--check`/`--plan`, a bad `--days` or `--now`, an unresolvable `--config` or
 `--profile`) exits 2.
+
+Attach reads only the explicit `--config FILE` when supplied. Otherwise it
+uses the first available user config, checking `~/.config/kindex/kin.yaml`
+then `~/.config/conv/conv.yaml`, with defaults for missing settings.
+It skips project configuration and Git discovery. Empty files, comments alone, a bare
+`---` or a YAML null value supply no settings. Invalid YAML, multiple documents
+and other non-mapping values give a usage error naming the file without excerpts.
 
 ## Example
 
@@ -283,7 +291,8 @@ nothing else was edited.
       ],
       "writes": [
         "/home/demo/.claude.json"
-      ]
+      ],
+      "also_writes": []
     },
     {
       "harness": "claude",
@@ -294,6 +303,9 @@ nothing else was edited.
       ],
       "writes": [
         "/home/demo/.claude/settings.json"
+      ],
+      "also_writes": [
+        "/home/demo/.claude/kindex-adapter.json"
       ]
     },
     {
@@ -306,7 +318,8 @@ nothing else was edited.
       ],
       "writes": [
         "/home/demo/.claude/CLAUDE.md"
-      ]
+      ],
+      "also_writes": []
     },
     {
       "harness": "codex",
@@ -319,7 +332,8 @@ nothing else was edited.
       ],
       "writes": [
         "/home/demo/.codex/AGENTS.md"
-      ]
+      ],
+      "also_writes": []
     },
     {
       "harness": "cursor",
@@ -330,7 +344,8 @@ nothing else was edited.
       ],
       "writes": [
         "/home/demo/.cursor/hooks.json"
-      ]
+      ],
+      "also_writes": []
     },
     {
       "harness": "cursor",
@@ -342,7 +357,8 @@ nothing else was edited.
       ],
       "writes": [
         "/home/demo/.cursor/rules/kindex.mdc"
-      ]
+      ],
+      "also_writes": []
     },
     {
       "harness": "antigravity",
@@ -354,7 +370,8 @@ nothing else was edited.
       "writes": [
         "/home/demo/.gemini/config/mcp_config.json",
         "/home/demo/.gemini/antigravity-cli/mcp_config.json"
-      ]
+      ],
+      "also_writes": []
     },
     {
       "harness": "antigravity",
@@ -365,7 +382,8 @@ nothing else was edited.
       ],
       "writes": [
         "/home/demo/.gemini/config/hooks.json"
-      ]
+      ],
+      "also_writes": []
     },
     {
       "harness": "antigravity",
@@ -377,7 +395,8 @@ nothing else was edited.
       ],
       "writes": [
         "/home/demo/.gemini/GEMINI.md"
-      ]
+      ],
+      "also_writes": []
     },
     {
       "harness": "muse",
@@ -388,7 +407,8 @@ nothing else was edited.
       ],
       "writes": [
         "/home/demo/.config/muse/settings.json"
-      ]
+      ],
+      "also_writes": []
     },
     {
       "harness": "muse",
@@ -401,7 +421,8 @@ nothing else was edited.
       ],
       "writes": [
         "/home/demo/.codex/AGENTS.md"
-      ]
+      ],
+      "also_writes": []
     }
   ],
   "not_planned": [
@@ -427,17 +448,35 @@ A part is worked out in this order, stopping at the first that holds.
 | `state` | Meaning | `why` |
 | --- | --- | --- |
 | `present` | The rule holds. | `""`; `plugin` (Claude only: `enabledPlugins` holds `kindex@kindex` or `kindex-modern@skills-dir` as `true`); `shared-rules` (Muse `instructions`, borrowed from the Codex or Claude file) |
-| `unreadable` | A file of the part exists but is not UTF-8 text or, where JSON is expected, not a JSON object, and nothing made the part `present`. | `not-parsed` |
+| `unreadable` | A parent blocks the path, the file cannot be read as required, or the installer cannot use the JSON structure. | `not-parsed` takes precedence over `wrong-shape` |
 | `partial` | Some hook events are covered and some not, or only one of the two Antigravity MCP files has the entry. `missing` lists the uncovered events, or the files without the entry. | `""` |
-| `absent` | None of the above. | `no-file` (no file of the part exists), `no-entry`, or `legacy-key` (Muse settings has a top-level `mcp_servers`, which Muse treats as voiding all MCP servers) |
+| `absent` | None of the above. | `no-file` (no file of the part exists), `no-entry`, `installer-skips` (Codex), or `legacy-key` (Muse settings has a top-level `mcp_servers`, which Muse treats as voiding all MCP servers) |
 | `unsupported` | Muse `hooks`: Kindex installs none. | `no-native-hooks` |
 
-What counts as the entry: an MCP file has `mcpServers.kindex` (Codex: a line that
-is exactly `[mcp_servers.kindex]`); a hook event is covered when a string under a
-`command` key beneath it runs `kin <subcommand>`; instructions are present when the
-text holds one of Kindex's block markers; Cursor's `rules/kindex.mdc` only has to be
-a regular file. A JSON file that is an object but holds the wrong kind of value
-where the entry is looked for simply has no entry.
+An MCP file needs `mcpServers.kindex`. Codex needs a line equal to
+`[mcp_servers.kindex]` after trimming whitespace. If the text occurs only inside
+other lines, even in a comment, the installer skips it (`installer-skips`).
+Instructions need a Kindex block marker. Cursor's `rules/kindex.mdc` only needs
+to be a regular file.
+
+A hook event needs a `command` string beneath it that runs `kin S` for the
+required subcommand S. The program must be `kin` or a path ending in `/kin`
+followed by S, or a Python interpreter followed by `-m kindex.cli S`.
+Quoted paths and installer scripts inside `bash -lc` count, including commands
+after `exec` or a pipe. Arguments like `echo kin prime` and longer names like
+`kin prime-extra` do not count. Cursor needs `supervisor-hook` on all six events
+and also `prime` on `sessionStart`.
+
+`not-parsed` includes invalid UTF-8 and JSON that fails to parse as an object.
+`wrong-shape` applies when an existing `mcpServers` in Cursor, either Antigravity
+file or Muse, or `hooks` in a Claude, Codex or Cursor hooks file is not an
+object. A non-object `mcpServers` in the Claude HOME file still gives
+`absent` / `no-entry` and a `claude mcp add` step unless the plugin covers it.
+When Cursor needs a hooks repair, each existing event among the six must be
+an array and any `version` must be the number 1. Full coverage wins even if
+these shape checks would fail. Claude's plugin and Muse's legacy key take precedence.
+Claude and Codex can repair individual event values, and Antigravity can
+replace its `kindex` hooks key.
 
 `attached` is true when `mcp` is `present` and `hooks` is `present` or
 `unsupported`.
@@ -455,18 +494,37 @@ A tool call counts when its kind is `use`, its outcome `success` or `observed`,
 and its initiator missing or `agent`. A use event whose details cannot be parsed
 has no outcome and is not counted. Calls with no named client are stored as
 `unknown` and shown under `unattributed`. The registry is
-`health.sqlite3` in the health directory, opened with SQLite `mode=ro` with a
-one-second lock timeout and a two-second query deadline, and only if the file
-exists. `registry.state` is `unreadable` when the file is not a SQLite database
-with the `scopes` and `events` tables, or the query is refused or times out.
+`health.sqlite3` in the health directory. Attach reads the SQLite header first.
+Rollback-journal databases use SQLite `mode=ro` with normal locking and a
+one-second lock timeout. Both modes have a two-second query deadline.
+A short header, invalid database, missing `scopes` or `events` table, refused
+query or timeout gives `registry.state` of `unreadable`.
+
+WAL databases use `mode=ro&immutable=1` to avoid creating sidecars. The
+`-wal` file must be absent or empty before and after the query. Otherwise
+the registry is `unreadable` because committed events may still be in the log.
+These checks can miss a writer that opens, writes and checkpoints entirely
+between them. A nonregular monitoring config gives
+`monitoring_enabled: null` without opening it.
 
 ### Plan
 
 One step for each part that is `partial`, or `absent` with `no-file` or
 `no-entry`, in harness order then `mcp`, `hooks`, `instructions`. `writes` is the
 part's files that lack the entry. `not_planned` holds every `unreadable`,
-`unsupported` and `legacy-key` part, in the same order, with its `why`. A
+`unsupported`, `installer-skips` and `legacy-key` part, in the same order, with its `why`. A
 `present` part is in neither list.
+
+Each step lists other files it creates or replaces under `also_writes`.
+Claude hooks write `kindex-adapter.json` and Codex hooks write `kindex-hooks.json`.
+When the primary file already exists, the second path is a backup beside it,
+`settings.kindex-backup-D.json` or `hooks.kindex-backup-D.json` respectively.
+D is the first 12 hex digits of the SHA-256 of the file's bytes at plan time.
+All other steps have an empty list. Directories are omitted.
+
+An explicit `--config` and its expanded absolute path are appended to each
+`kin` command. The Claude MCP command stays unchanged. Graph selectors
+`--profile` and `--data-dir` are omitted because these installers write no graph.
 
 ## Limits
 

@@ -6710,11 +6710,14 @@ def cmd_attach(args):
     import time
     from . import attach
     from .supervisor_health import health_dir
-    cfg = _config(args)
+    try:
+        cfg = attach.read_config(args.config, args.profile)
+    except ValueError as error:
+        raise ConfigResolutionError(str(error)) from error
     now = args.now if args.now is not None else time.time()
     days = args.days if args.days is not None else attach.DEFAULT_DAYS
     if args.plan:
-        report = attach.plan(cfg, Path.home(), now, _KINDEX_BLOCK_MARKERS)
+        report = attach.plan(cfg, Path.home(), now, _KINDEX_BLOCK_MARKERS, args.config)
     else:
         report = attach.check(cfg, Path.home(), health_dir(), now, days, _KINDEX_BLOCK_MARKERS)
     print(json.dumps(report.to_json(), indent=2))

@@ -11,9 +11,11 @@ command string and no error message is ever copied into it.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shlex
 import sqlite3
 import stat
 import time
@@ -121,6 +123,7 @@ class Step(BaseModel):
     part: PartName
     command: list[str]
     writes: list[str]
+    also_writes: list[str]
 
 
 class NotPlanned(BaseModel):
@@ -164,7 +167,9 @@ class PartSpec(BaseModel):
     plugin: bool = False            # the plugin rule can also satisfy it; the settings file must be the last path
     legacy_key: str = ""            # a top-level key that voids the part
     root: str = ""                  # hooks: root key
-    events: tuple[tuple[str, str], ...] = ()   # hooks: (event, kin subcommand)
+    events: tuple[tuple[str, str] | tuple[str, str, str], ...] = ()  # event, required subcommands
+    strict_hooks: bool = False      # version 1 and event arrays
+    record_file: str = ""           # installer record plus backup of an existing target
     command: tuple[str, ...] = ()   # the existing installer; empty: no step
 
 
@@ -193,7 +198,7 @@ HARNESSES: tuple[HarnessSpec, ...] = (
             events=(("SessionStart", "prime"), ("PreCompact", "compact-hook"),
                     ("UserPromptSubmit", "prompt-check"), ("PreToolUse", "attention-hook"),
                     ("Stop", "compact-hook")),
-            command=("kin", "setup-hooks")),
+            record_file="kindex-adapter" + _JSON, command=("kin", "setup-hooks")),
         instructions=PartSpec(
             kind="text", paths=(("home_claude", "CLAUDE.md"),),
             command=("kin", "setup-claude-md", "--install"))),
@@ -206,7 +211,7 @@ HARNESSES: tuple[HarnessSpec, ...] = (
             kind="hooks", paths=(("codex", "hooks" + _JSON),), root="hooks",
             events=(("SessionStart", "prime"), ("UserPromptSubmit", "attention-hook"),
                     ("PostToolUse", "attention-hook")),
-            command=("kin", "setup-codex-hooks")),
+            record_file="kindex-hooks" + _JSON, command=("kin", "setup-codex-hooks")),
         instructions=PartSpec(
             kind="text", paths=(("codex", "AGENTS.md"),),
             command=("kin", "setup-agents-md", "--install", "--global"))),
@@ -217,9 +222,11 @@ HARNESSES: tuple[HarnessSpec, ...] = (
             command=("kin", "setup-cursor-mcp")),
         hooks=PartSpec(
             kind="hooks", paths=(("cursor", "hooks" + _JSON),), root="hooks",
-            events=tuple((event, "supervisor-hook") for event in (
-                "sessionStart", "beforeSubmitPrompt", "postToolUse",
-                "afterMCPExecution", "afterAgentResponse", "stop")),
+            strict_hooks=True,
+            events=(("sessionStart", "supervisor-hook", "prime"),
+                    ("beforeSubmitPrompt", "supervisor-hook"), ("postToolUse", "supervisor-hook"),
+                    ("afterMCPExecution", "supervisor-hook"), ("afterAgentResponse", "supervisor-hook"),
+                    ("stop", "supervisor-hook")),
             command=("kin", "setup-cursor-hooks")),
         instructions=PartSpec(
             kind="exists", paths=(("cursor", "rules/kindex.mdc"),),
@@ -253,6 +260,37 @@ HARNESSES: tuple[HarnessSpec, ...] = (
 HARNESS_NAMES = tuple(spec.name for spec in HARNESSES)
 # Registry agent that holds Muse, and every tool call with no named client.
 UNATTRIBUTED_AGENT = "unknown"
+
+
+def read_config(config_path: str | None, profile: str | None):
+    """Harness directories are user settings. Avoid project discovery (which runs Git)."""
+    import yaml
+    from .config import Config, _contained_resolve, _effective_global_paths, _resolve_path, _resolve_profile
+
+    if config_path:
+        path = _resolve_path(config_path)
+        if not path.is_file():
+            raise ValueError(f"Kindex config file not found: {config_path}")
+    else:
+        candidates = map(_contained_resolve, _effective_global_paths())
+        path = next((p for p in candidates if p is not None and p.is_file()), None)
+    if path is None:
+        return _resolve_profile(Config(), profile, None)
+
+    problem = f"Invalid Kindex config file: {path}"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise ValueError(problem) from None
+    try:
+        documents = list(yaml.safe_load_all(raw))
+    except (yaml.YAMLError, ValueError, OverflowError, RecursionError):
+        raise ValueError(problem) from None
+    data = documents[0] if documents and documents[0] is not None else {}
+    if len(documents) > 1 or not isinstance(data, dict):
+        raise ValueError(problem)
+    selected = data.pop("profile", None)
+    return _resolve_profile(Config.model_validate(data), profile, selected, profiles_base=path.parent)
 
 
 class Dirs(BaseModel):
@@ -296,7 +334,7 @@ _UNREADABLE = _Loaded("unreadable")
 def _regular_file(path: Path) -> Literal["missing", "unreadable", "ok"]:
     try:
         info = os.stat(path)
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError:
         return "missing"
     except OSError:
         return "unreadable"
@@ -340,18 +378,42 @@ def _load(kind: str, path: Path) -> _Loaded:
 # Judging a part
 # ---------------------------------------------------------------------------
 
-def _command_pattern(subcommand: str) -> re.Pattern:
-    return re.compile(r"(?:(?:^|[\s/'\"])kin|kindex\.cli)['\"]*\s+" + re.escape(subcommand) + r"(?:[\s'\"]|$)")
+def _invokes(command: str, subcommand: str, *, wrapper: bool = True) -> bool:
+    """Recognize program positions, including the installers' bash scripts."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";|")
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    words = []
+    for token in [*tokens, ";"]:
+        if token not in (";", "|", "||"):
+            words.append(token)
+            continue
+        if words[:1] == ["exec"]:
+            words = words[1:]
+        if len(words) >= 2:
+            program = words[0].rsplit("/", 1)[-1]
+            if program == "kin" and words[1] == subcommand:
+                return True
+            if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", program) and words[1:4] == ["-m", "kindex.cli", subcommand]:
+                return True
+            if wrapper and program == "bash" and words[1] == "-lc" and len(words) >= 3:
+                if _invokes(words[2], subcommand, wrapper=False):
+                    return True
+        words = []
+    return False
 
 
-def _runs(node: object, pattern: re.Pattern) -> bool:
+def _runs(node: object, subcommand: str) -> bool:
     """Any string stored under a key named ``command`` anywhere beneath ``node``."""
     pending = [node]
     while pending:
         current = pending.pop()
         if isinstance(current, dict):
             for key, value in current.items():
-                if key == "command" and isinstance(value, str) and pattern.search(value):
+                if key == "command" and isinstance(value, str) and _invokes(value, subcommand):
                     return True
                 if isinstance(value, (dict, list)):
                     pending.append(value)
@@ -364,8 +426,8 @@ def _covered_events(spec: PartSpec, data: dict) -> list[str]:
     root = data.get(spec.root)
     if not isinstance(root, dict):
         return []
-    return [event for event, subcommand in spec.events
-            if event in root and _runs(root[event], _command_pattern(subcommand))]
+    return [event for event, *commands in spec.events
+            if event in root and all(_runs(root[event], command) for command in commands)]
 
 
 def _has_entry(spec: PartSpec, loaded: _Loaded, markers: tuple[str, ...]) -> bool:
@@ -388,6 +450,19 @@ def _plugin_enabled(loaded: _Loaded) -> bool:
     return isinstance(plugins, dict) and any(plugins.get(name) is True for name in _PLUGINS)
 
 
+def _wrong_shape(spec: PartSpec, data: dict) -> bool:
+    if spec.kind == "json-entry":
+        return spec.command[0] == "kin" and not isinstance(data.get("mcpServers", {}), dict)
+    if spec.root == "hooks" and not isinstance(data.get("hooks", {}), dict):
+        return True
+    if spec.strict_hooks:
+        version = data.get("version", 1)
+        hooks = data.get("hooks", {})
+        return (isinstance(version, bool) or version != 1
+                or any(not isinstance(hooks.get(event, []), list) for event, *_ in spec.events))
+    return False
+
+
 def judge(spec: PartSpec, dirs: Dirs, markers: tuple[str, ...]) -> Part:
     """Work a part out: present, then unreadable, then partial, then absent."""
     if spec.kind == "none":
@@ -407,7 +482,7 @@ def judge(spec: PartSpec, dirs: Dirs, markers: tuple[str, ...]) -> Part:
         covered = _covered_events(spec, loaded[0].value) if loaded[0].status == "ok" else []
         satisfied = len(covered) == len(spec.events)
         some = bool(covered)
-        missing = [event for event, _ in spec.events if event not in covered]
+        missing = [event for event, *_ in spec.events if event not in covered]
     else:
         have = [_has_entry(spec, item, markers) for item in loaded[:ruled]]
         satisfied = any(have) if spec.any_path else all(have)
@@ -420,6 +495,11 @@ def judge(spec: PartSpec, dirs: Dirs, markers: tuple[str, ...]) -> Part:
         return part("present", "plugin")
     if any(item.status == "unreadable" for item in loaded):
         return part("unreadable", "not-parsed")
+    if spec.kind in ("hooks", "json-entry") and any(
+            item.status == "ok" and _wrong_shape(spec, item.value) for item in loaded[:ruled]):
+        return part("unreadable", "wrong-shape")
+    if spec.kind == "toml-entry" and loaded[0].status == "ok" and "[mcp_servers.kindex]" in loaded[0].value:
+        return part("absent", "installer-skips")
     if some:
         return part("partial", "", missing)
     if all(item.status == "missing" for item in loaded):
@@ -445,12 +525,34 @@ _EVENT_QUERY = (
     "WHERE e.at >= ? AND e.at <= ? AND e.kind IN ('hook','use') AND s.agent IN ({marks})")
 
 
+def _wal_empty(path: Path) -> bool:
+    try:
+        info = path.with_name(path.name + "-wal").stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size == 0
+
+
 def _read_events(path: Path, low: float, high: float) -> Optional[list[_Event]]:
     """The window's hook and use events, or None when the file is not a registry."""
+    try:
+        with path.open("rb") as source:
+            header = source.read(20)
+    except OSError:
+        return None
+    if len(header) < 20:
+        return None
+    wal = header[18:20] == b"\x02\x02"
+    # Immutable reads create no sidecars but ignore committed frames in the WAL.
+    if wal and not _wal_empty(path):
+        return None
     agents = (*HARNESS_NAMES, UNATTRIBUTED_AGENT)
     query = _EVENT_QUERY.format(marks=",".join("?" * len(agents)))
+    uri = path.as_uri() + ("?mode=ro&immutable=1" if wal else "?mode=ro")
     try:
-        connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=_REGISTRY_TIMEOUT)
+        connection = sqlite3.connect(uri, uri=True, timeout=_REGISTRY_TIMEOUT)
     except sqlite3.Error:
         return None
     deadline = time.monotonic() + _REGISTRY_DEADLINE
@@ -461,6 +563,8 @@ def _read_events(path: Path, low: float, high: float) -> Optional[list[_Event]]:
         return None
     finally:
         connection.close()
+    if wal and not _wal_empty(path):
+        return None
     return [_Event(*row) for row in rows
             if isinstance(row[3], (int, float)) and not isinstance(row[3], bool)]
 
@@ -509,7 +613,9 @@ def _no_evidence(why: str) -> Use:
 # ---------------------------------------------------------------------------
 
 def _monitoring_enabled() -> Optional[bool]:
-    from .supervisor_health import settings
+    from .supervisor_health import health_dir, settings
+    if _regular_file(health_dir() / ("config" + _JSON)) == "unreadable":
+        return None
     try:
         return settings()["enabled"]
     except (OSError, ValueError, RecursionError):
@@ -567,7 +673,20 @@ def _writes(spec: PartSpec, part: Part) -> list[str]:
     return part.paths[:count]
 
 
-def plan(cfg, home: Path, now: float, markers: tuple[str, ...]) -> PlanReport:
+def _also_writes(spec: PartSpec, part: Part) -> list[str]:
+    if not spec.record_file:
+        return []
+    target = Path(part.paths[0])
+    extra = [str(target.with_name(spec.record_file))]
+    source = _read_text(target)
+    if source.status == "ok":
+        digest = hashlib.sha256(source.value.encode("utf-8")).hexdigest()[:12]
+        extra.append(str(target.with_name(f"{target.stem}.kindex-backup-{digest}" + _JSON)))
+    return extra
+
+
+def plan(cfg, home: Path, now: float, markers: tuple[str, ...],
+         config_path: str | None = None) -> PlanReport:
     """The plan, from the parts the report judges. It runs nothing."""
     dirs = Dirs.from_config(cfg, home)
     steps: list[Step] = []
@@ -577,9 +696,12 @@ def plan(cfg, home: Path, now: float, markers: tuple[str, ...]) -> PlanReport:
             part_spec = spec.part(name)
             needs_step = part.state == "partial" or (part.state == "absent" and part.why in ("no-file", "no-entry"))
             if needs_step and part_spec.command:
-                steps.append(Step(harness=spec.name, part=name, command=list(part_spec.command),
-                                  writes=_writes(part_spec, part)))
-            elif part.state in ("unreadable", "unsupported") or (part.state == "absent" and part.why == "legacy-key"):
+                command = list(part_spec.command)
+                if command[0] == "kin" and config_path:
+                    command.extend(["--config", str(Path(config_path).expanduser().resolve())])
+                steps.append(Step(harness=spec.name, part=name, command=command,
+                                  writes=_writes(part_spec, part), also_writes=_also_writes(part_spec, part)))
+            elif part.state in ("unreadable", "unsupported") or part.why in ("legacy-key", "installer-skips"):
                 not_planned.append(NotPlanned(harness=spec.name, part=name, why=part.why))
     return PlanReport(at=_iso(now), steps=steps, not_planned=not_planned, limits=list(LIMITS))
 
@@ -588,7 +710,7 @@ def plan(cfg, home: Path, now: float, markers: tuple[str, ...]) -> PlanReport:
 # Command-line values
 # ---------------------------------------------------------------------------
 
-_NOW_FORM = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})?")
+_NOW_FORM = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?")
 
 
 def parse_days(text: str) -> int:
@@ -612,4 +734,9 @@ def parse_now(text: str) -> float:
         parsed = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
     except ValueError:
         raise ValueError(problem) from None
-    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).timestamp()
+    aware = parsed.replace(tzinfo=parsed.tzinfo or timezone.utc)
+    try:
+        utc = aware.astimezone(timezone.utc)
+    except OverflowError:
+        raise ValueError(problem) from None
+    return utc.timestamp()
