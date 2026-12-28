@@ -5,6 +5,15 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 ## [Unreleased]
 
 ### Fixed
+- Cross-component link suggestions from the cron cycle name their nodes by
+  id, so a pair of nodes that share a title can be accepted (before, the title
+  named both and the suggestion could never apply). A pending title-keyed row
+  that can never resolve is retired in its favour; a pair already answered
+  under its titles is not raised again; superseded nodes are not suggested.
+  `kin suggest` and MCP `suggest` show such rows as `Title (id)`. As for any
+  pair whose titles are at least 0.7 similar, the dream cycle may now apply a
+  same-titled pair on its own. Raising, resolving and listing suggestions no
+  longer refresh a node's `last_accessed`. (#127)
 - Dream marks a pending suggestion `stale` once an endpoint has left the graph
   (deleted, archived, moved to another graph or retitled), when that endpoint
   must once have existed: a `node_id` endpoint, or a title the cross-component

@@ -242,6 +242,85 @@ def test_listing_suggestions_does_not_touch_nodes(store, tmp_path):
         reopened.close()
 
 
+def test_cron_does_not_suggest_a_superseded_node(store):
+    from kindex import daemon
+
+    twins(store)
+    store.update_node("twin-a", status="superseded",
+                      extra={"superseded_by": "twin-b"})
+    assert daemon._suggest_links(store) == 0
+    assert store.pending_suggestions() == []
+
+
+def test_retiring_a_title_row_keeps_an_answer_given_meanwhile(store, monkeypatch):
+    from kindex.schema import CROSS_COMPONENT_SUGGESTION_SOURCE
+
+    twins(store)
+    sid = store.add_suggestion(TITLE, TITLE,
+                               source=CROSS_COMPONENT_SUGGESTION_SOURCE)
+    real = store.resolve_suggestion_node
+
+    def answered_meanwhile(value, identity_kind):
+        # The user rejects the row after it was read as pending.
+        store.update_suggestion(sid, "rejected")
+        return real(value, identity_kind)
+
+    monkeypatch.setattr(store, "resolve_suggestion_node", answered_meanwhile)
+    assert store.retire_unresolvable_title_suggestions(
+        TITLE, TITLE, source=CROSS_COMPONENT_SUGGESTION_SOURCE) == 0
+    status = store.conn.execute(
+        "SELECT status FROM suggestions WHERE id = ?", (sid,)).fetchone()[0]
+    assert status == "rejected"
+
+
+def test_raising_and_resolving_id_suggestions_does_not_touch_nodes(store):
+    from kindex import daemon
+
+    twins(store)
+    store.conn.execute("UPDATE nodes SET last_accessed = '2000-01-01T00:00:00'")
+    store.conn.commit()
+    # Raising checks both ids exist; the dream cycle re-resolves pending rows
+    # on every pass. Neither is use of the node.
+    assert daemon._suggest_links(store) == 1
+    (row,) = store.pending_suggestions()
+    assert row["identity_kind"] == "node_id"
+    for key in ("concept_a", "concept_b"):
+        assert store.resolve_suggestion_node(row[key], "node_id") is not None
+    values = {row[0] for row in store.conn.execute(
+        "SELECT last_accessed FROM nodes WHERE id IN ('twin-a', 'twin-b')")}
+    assert values == {"2000-01-01T00:00:00"}
+
+
+def test_dream_applies_a_same_titled_cron_suggestion(store):
+    # Same titles score 1.0, above the auto-apply bar: once the pair is named
+    # by node id, the dream cycle links it as it does any close-titled pair.
+    from kindex import daemon
+    from kindex.dream import auto_apply_suggestions
+
+    twins(store)
+    assert daemon._suggest_links(store) == 1
+    assert auto_apply_suggestions(store) == 1
+    linked = {(e["from_id"], e["to_id"]) for e in store.edges_from("twin-a")} | {
+        (e["from_id"], e["to_id"]) for e in store.edges_from("twin-b")}
+    assert linked & {("twin-a", "twin-b"), ("twin-b", "twin-a")}
+    assert store.pending_suggestions() == []
+
+
+def test_mcp_lists_a_node_id_suggestion_by_title(store):
+    from kindex import daemon, mcp_server
+
+    twins(store)
+    assert daemon._suggest_links(store) == 1
+    mcp_server._store = store
+    mcp_server._config = store.config
+    try:
+        listed = mcp_server.suggest()
+    finally:
+        mcp_server._store = None
+    assert f"{TITLE} (twin-a)" in listed
+    assert f"{TITLE} (twin-b)" in listed
+
+
 def test_old_accepted_suggestions_are_pruned(store):
     kept = store.add_suggestion("A", "B")
     old = store.add_suggestion("C", "D")

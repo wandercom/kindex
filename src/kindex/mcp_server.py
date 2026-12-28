@@ -2403,17 +2403,31 @@ def suggest(limit: int = 10, graph: str = "auto") -> str:
                             break
                 if len(suggestions) >= _bounded(limit):
                     break
+            # Node-id endpoints read as their titles beside the ref, without
+            # touching last_accessed: listing is not use.
+            titles = {
+                name: store.peek_nodes([
+                    s[key] for source, s in suggestions
+                    if source == name and s.get("identity_kind") == "node_id"
+                    for key in ("concept_a", "concept_b")])
+                for name, store in sources.items()}
     except ValueError as exc:
         return f"Error: {exc}"
     if not suggestions:
         return "No pending suggestions."
 
+    def endpoint(source: str, s: dict, key: str) -> str:
+        if s.get("identity_kind") != "node_id":
+            return s[key]
+        ref = _display_ref(source, s[key])
+        node = titles.get(source, {}).get(s[key])
+        return f"{node['title']} ({ref})" if node else ref
+
     lines = [f"{len(suggestions)} pending suggestion(s):\n"]
     for source, s in suggestions:
-        endpoint = lambda key: (_display_ref(source, s[key])
-                                if s.get("identity_kind") == "node_id" else s[key])
         label = f"{source} #" if len(sources) > 1 or source == "global" else "#"
-        lines.append(f"  {label}{s['id']}: {endpoint('concept_a')} <-> {endpoint('concept_b')}")
+        lines.append(f"  {label}{s['id']}: {endpoint(source, s, 'concept_a')} "
+                     f"<-> {endpoint(source, s, 'concept_b')}")
         if s.get("reason"):
             lines.append(f"      Reason: {s['reason']}")
     return "\n".join(lines)

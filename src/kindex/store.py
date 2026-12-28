@@ -1846,7 +1846,7 @@ class Store:
             missing = [
                 value
                 for value in (concept_a, concept_b)
-                if self.get_node(value) is None
+                if self.peek_node(value) is None
             ]
             if missing:
                 raise ValueError(
@@ -1974,7 +1974,10 @@ class Store:
     ) -> dict | None:
         """Resolve one endpoint from the identity contract stored on its row."""
         if identity_kind == "node_id":
-            return self.get_node(value)
+            # Resolving an endpoint is not use of the node: the dream cycle
+            # re-resolves pending rows every pass, and get_node would refresh
+            # last_accessed on nodes nobody touched.
+            return self.peek_node(value)
         if identity_kind != "title":
             raise ValueError(
                 f"Unsupported suggestion identity kind: {identity_kind!r}"
@@ -2079,13 +2082,18 @@ class Store:
                 self.resolve_suggestion_node(row["concept_b"], "title")
             except ValueError:
                 retired.append(row["id"])
+        count = 0
+        for sid in retired:
+            # A user may answer the row between the read and this write: only
+            # a row that is still pending is retired, and only those count.
+            count += self.conn.execute(
+                "UPDATE suggestions SET status = 'stale' "
+                "WHERE id = ? AND status = 'pending'",
+                (sid,),
+            ).rowcount
         if retired:
-            self.conn.executemany(
-                "UPDATE suggestions SET status = 'stale' WHERE id = ?",
-                [(sid,) for sid in retired],
-            )
             self.conn.commit()
-        return len(retired)
+        return count
 
     def update_suggestion(self, suggestion_id: int, status: str) -> None:
         """Update suggestion status (accepted/rejected)."""

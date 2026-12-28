@@ -757,6 +757,13 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
             # pending title row whose titles are ambiguous: it can never be
             # accepted, so it is retired and the pair raised by id instead.
             if by_id:
+                # A superseded node is history: a link to it would attach new
+                # knowledge to what replaced it. A title row resolves the name
+                # to the successor; an id row would keep the predecessor.
+                nodes = store.peek_nodes([id_a, id_b])
+                if any(nodes.get(i, {}).get("status") == "superseded"
+                       for i in (id_a, id_b)):
+                    continue
                 store.retire_unresolvable_title_suggestions(
                     s["concept_a"], s["concept_b"],
                     source=CROSS_COMPONENT_SUGGESTION_SOURCE)
