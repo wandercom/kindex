@@ -4,6 +4,7 @@ Use the shipped writers for normal states and explicit damaged or incomplete
 files for the states they cannot produce. No harness or graph is required.
 """
 
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -106,7 +107,24 @@ def report(mode="check", *args, now=NOW + "Z"):
 PRESENT = ("present", "")
 EMPTY = ("absent", "no-entry")
 BAD = ("unreadable", "not-parsed")
+WRONG = ("unreadable", "wrong-shape")  # R6
+SKIPS = ("absent", "installer-skips")  # R7
 SHARED = ("present", "shared-rules")
+
+
+def also_writes(name, part, files):
+    """R8: the other files the planned command writes, derived from the ruling."""
+    if (name, part) == ("claude", "hooks"):
+        record, backup = "kindex-adapter" + ".json", "settings.kindex-backup-{}" + ".json"
+    elif (name, part) == ("codex", "hooks"):
+        record, backup = "kindex-hooks" + ".json", "hooks.kindex-backup-{}" + ".json"
+    else:
+        return []
+    target = files[0]
+    found = [target.parent / record]
+    if target.exists():
+        found.append(target.parent / backup.format(hashlib.sha256(target.read_bytes()).hexdigest()[:12]))
+    return list(map(str, found))
 
 
 def compare(expected, *args, config=None):
@@ -116,6 +134,10 @@ def compare(expected, *args, config=None):
     steps, skipped = [], []
     attached = 0
     locations = paths(config or Config())
+    config_words = []
+    if "--config" in args:
+        given = Path(args[args.index("--config") + 1])
+        config_words = ["--config", str(given.expanduser().resolve())]
     for name, row in zip(NAMES, data["harnesses"]):
         for part, files, command in zip(PARTS, locations[name], COMMANDS[name]):
             default = ("absent", "no-file") if command else ("unsupported", "no-native-hooks")
@@ -128,14 +150,19 @@ def compare(expected, *args, config=None):
             assert sorted(actual["missing"]) == sorted(missing)
             if state == "present":
                 continue
-            if why in {"not-parsed", "legacy-key", "no-native-hooks"}:
+            if why in {"not-parsed", "legacy-key", "no-native-hooks",
+                       "wrong-shape", "installer-skips"}:  # R6, R7: not planned
                 skipped.append(dict(harness=name, part=part, why=why))
             else:
                 # Only Antigravity MCP can write two targets (readings 1, 9).
                 writes = list(map(str, files[:1]))
                 if (name, part) == ("antigravity", "mcp"):
                     writes = missing or list(map(str, files))
-                steps.append(dict(harness=name, part=part, command=command.split(), writes=writes))
+                words = command.split()
+                if words[0] == "kin":
+                    words += config_words  # R3: kin steps end with --config FILE
+                steps.append(dict(harness=name, part=part, command=words, writes=writes,
+                                  also_writes=also_writes(name, part, files)))  # R8
         covered = (row["mcp"]["state"] == "present"
                    and row["hooks"]["state"] in {"present", "unsupported"})
         assert row["attached"] is covered
@@ -267,7 +294,8 @@ def test_legacy_and_unreadable_files_are_skipped_while_bad_entry_shapes_are_repa
     put(p["antigravity"][0][0], {})
     compare({
         ("muse", "mcp"): ("absent", "legacy-key"), ("muse", "instructions"): BAD,
-        ("cursor", "mcp"): EMPTY, ("cursor", "hooks"): EMPTY,
+        # R6a, R6b: a non-object container is wrong-shape, no longer repairable.
+        ("cursor", "mcp"): WRONG, ("cursor", "hooks"): WRONG,
         ("claude", "mcp"): BAD, ("claude", "hooks"): BAD,
         ("codex", "mcp"): BAD, ("codex", "hooks"): BAD, ("codex", "instructions"): BAD,
         ("antigravity", "mcp"): EMPTY,
@@ -304,8 +332,9 @@ def test_missing_events_are_specific_to_each_adapter_and_root(home):
         ("claude", "mcp"): EMPTY,
         ("claude", "hooks"): ("partial", "", "SessionStart", "PreCompact",
                               "UserPromptSubmit", "PreToolUse"),
-        ("cursor", "hooks"): ("partial", "", "sessionStart", "beforeSubmitPrompt",
-                              "postToolUse", "afterMCPExecution", "afterAgentResponse"),
+        # R6c: Cursor's `stop` event is an object, not an array, and the file is
+        # not fully covered, so it is wrong-shape rather than partial.
+        ("cursor", "hooks"): WRONG,
         ("antigravity", "hooks"): ("partial", "", "PreToolUse", "Stop"),
     })
 
@@ -336,7 +365,8 @@ def test_config_redirects_detection_and_planned_writes_and_codex_requires_whole_
     put(config.codex_path / "AGENTS.md", "unrelated")
     toml = paths(config)["codex"][0][0]
     put(toml, "# [mcp_servers.kindex]")
-    facts = {("codex", "mcp"): EMPTY, ("codex", "hooks"): PRESENT,
+    # R7: the text is there but no line equals it, so the installer would skip it.
+    facts = {("codex", "mcp"): SKIPS, ("codex", "hooks"): PRESENT,
              ("codex", "instructions"): EMPTY, ("muse", "instructions"): EMPTY}
     compare(facts, "--config", str(file), config=config)
     put(toml, "  [mcp_servers.kindex]  \n")
