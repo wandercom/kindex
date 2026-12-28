@@ -6694,6 +6694,35 @@ def cmd_integration_doctor(args):
     print(json.dumps(result, indent=2))
 
 
+def _attach_value(name):
+    """An argparse type for `kin attach`, importing the module only when a value is parsed."""
+    def convert(text):
+        from . import attach
+        try:
+            return getattr(attach, name)(text)
+        except ValueError as error:
+            raise argparse.ArgumentTypeError(str(error)) from None
+    return convert
+
+
+def cmd_attach(args):
+    """Report (or plan) which harnesses have Kindex attached, read-only."""
+    import time
+    from . import attach
+    from .supervisor_health import health_dir
+    try:
+        cfg = attach.read_config(args.config, args.profile)
+    except ValueError as error:
+        raise ConfigResolutionError(str(error)) from error
+    now = args.now if args.now is not None else time.time()
+    days = args.days if args.days is not None else attach.DEFAULT_DAYS
+    if args.plan:
+        report = attach.plan(cfg, Path.home(), now, _KINDEX_BLOCK_MARKERS, args.config)
+    else:
+        report = attach.check(cfg, Path.home(), health_dir(), now, days, _KINDEX_BLOCK_MARKERS)
+    print(json.dumps(report.to_json(), indent=2))
+
+
 def cmd_integration_reconcile(args):
     """Bounded delivery recovery; never repeat the committed task effect."""
     from .integrations import reconcile_outcomes
@@ -8202,6 +8231,17 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("integration-doctor", help="Inspect adapter ownership and qualification")
     _common(s)
     s.set_defaults(func=cmd_integration_doctor)
+
+    s = sub.add_parser("attach", help="Report (or plan) where Kindex is attached and used; read-only")
+    mode = s.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true", help="Report each harness's parts and recorded use")
+    mode.add_argument("--plan", action="store_true", help="List the existing commands that would fill the gaps")
+    s.add_argument("--days", type=_attach_value("parse_days"), default=None,
+                   help="Days of use to count, 1 to 30 (default 7; unused with --plan)")
+    s.add_argument("--now", type=_attach_value("parse_now"), default=None,
+                   help="RFC 3339 clock, e.g. 2026-12-28T10:00:00Z (no offset: UTC)")
+    _common(s)
+    s.set_defaults(func=cmd_attach)
 
     reconcile_parser = sub.add_parser("integration-reconcile", help="Retry pending audit outcomes across this worktree's sessions; never repeat task effects")
     reconcile_parser.add_argument("--project-path", help="Explicit Git worktree (defaults to cwd)")
