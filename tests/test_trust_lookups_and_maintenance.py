@@ -97,6 +97,151 @@ def test_cron_does_not_re_suggest_a_pair_already_raised(store, monkeypatch):
     assert count == 5
 
 
+def test_cron_names_cross_component_pairs_by_node_id(store):
+    """Issue #127: two nodes can share a title; a title-keyed suggestion
+    between them could never be accepted, so cron records node ids."""
+    from kindex import daemon
+
+    twins(store)
+    assert daemon._suggest_links(store) == 1
+    row = store.conn.execute(
+        "SELECT concept_a, concept_b, identity_kind FROM suggestions "
+        "WHERE source = 'cron-auto-suggest'").fetchone()
+    assert row["identity_kind"] == "node_id"
+    assert {row["concept_a"], row["concept_b"]} == {"twin-a", "twin-b"}
+    # The same pair is not raised again on the next pass.
+    assert daemon._suggest_links(store) == 0
+
+
+def test_a_same_titled_cron_suggestion_can_be_accepted(store, tmp_path):
+    import os
+    import sys
+    from kindex import daemon
+
+    twins(store)
+    assert daemon._suggest_links(store) == 1
+    sid = store.conn.execute(
+        "SELECT id FROM suggestions WHERE source = 'cron-auto-suggest'").fetchone()[0]
+    store.close()
+    env = dict(os.environ, HOME=str(tmp_path / "home"))
+    cli = [sys.executable, "-m", "kindex.cli", "suggest"]
+    data_dir = ["--data-dir", str(tmp_path / "kindex")]
+
+    listed = subprocess.run(cli + data_dir, capture_output=True, text=True,
+                            env=env, timeout=60)
+    assert listed.returncode == 0, listed.stderr
+    assert f"{TITLE} (twin-a)" in listed.stdout
+    assert f"{TITLE} (twin-b)" in listed.stdout
+
+    accepted = subprocess.run(cli + ["--accept", str(sid)] + data_dir,
+                              capture_output=True, text=True, env=env, timeout=60)
+    assert accepted.returncode == 0, accepted.stderr
+    assert "ambiguous" not in accepted.stderr
+
+    from kindex.config import Config
+    from kindex.store import Store
+    reopened = Store(Config(data_dir=str(tmp_path / "kindex")))
+    try:
+        edge = reopened.conn.execute(
+            "SELECT from_id, to_id FROM edges WHERE "
+            "(from_id = 'twin-a' AND to_id = 'twin-b') OR "
+            "(from_id = 'twin-b' AND to_id = 'twin-a')").fetchone()
+        assert edge is not None
+    finally:
+        reopened.close()
+
+
+def test_cron_does_not_re_raise_a_pair_answered_by_title(store):
+    """A pair suggested before cron kept node ids is keyed by its titles;
+    rejecting it there still answers it."""
+    from kindex import daemon
+
+    store.add_node("Billing ledger design", node_id="node-a")
+    store.add_node("Billing ledger rollout", node_id="node-b")
+    legacy = store.add_suggestion("Billing ledger design", "Billing ledger rollout",
+                                  source="cron-auto-suggest")
+    store.update_suggestion(legacy, "rejected")
+    assert daemon._suggest_links(store) == 0
+    count = store.conn.execute(
+        "SELECT count(*) FROM suggestions WHERE source = 'cron-auto-suggest'").fetchone()[0]
+    assert count == 1
+
+
+def test_a_stuck_pending_title_row_is_replaced_by_a_node_id_row(store):
+    """A pending title row between same-titled nodes, written before #127,
+    can never be accepted; cron retires it and raises the pair by id."""
+    from kindex import daemon
+
+    twins(store)
+    stuck = store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
+    assert daemon._suggest_links(store) == 1
+    status = store.conn.execute(
+        "SELECT status FROM suggestions WHERE id = ?", (stuck,)).fetchone()[0]
+    assert status == "stale"
+    pending = [s for s in store.pending_suggestions() if s["source"] == "cron-auto-suggest"]
+    assert len(pending) == 1
+    assert pending[0]["identity_kind"] == "node_id"
+    assert {pending[0]["concept_a"], pending[0]["concept_b"]} == {"twin-a", "twin-b"}
+
+
+def test_a_rejected_title_row_still_answers_the_pair(store):
+    """The user's decision stands even when its titles were ambiguous."""
+    from kindex import daemon
+
+    twins(store)
+    rejected = store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
+    store.update_suggestion(rejected, "rejected")
+    assert daemon._suggest_links(store) == 0
+    status = store.conn.execute(
+        "SELECT status FROM suggestions WHERE id = ?", (rejected,)).fetchone()[0]
+    assert status == "rejected"
+
+
+def test_a_title_row_does_not_answer_ids_spelled_the_same(store):
+    """Titles and node ids are different namespaces."""
+    from kindex import daemon
+
+    # Unrelated nodes whose *ids* equal an old rejected pair's *titles*.
+    store.add_node("Billing ledger design", node_id="alpha")
+    store.add_node("Billing ledger rollout", node_id="beta")
+    old = store.add_suggestion("alpha", "beta", source="cron-auto-suggest")
+    store.update_suggestion(old, "rejected")
+    assert not store.suggestion_exists("alpha", "beta", status=None,
+                                       identity_kind="node_id")
+    assert daemon._suggest_links(store) == 1
+    row = store.conn.execute(
+        "SELECT identity_kind FROM suggestions WHERE status = 'pending' "
+        "AND source = 'cron-auto-suggest'").fetchone()
+    assert row["identity_kind"] == "node_id"
+
+
+def test_listing_suggestions_does_not_touch_nodes(store, tmp_path):
+    import os
+    import sys
+    from kindex import daemon
+
+    twins(store)
+    assert daemon._suggest_links(store) == 1
+    store.conn.execute("UPDATE nodes SET last_accessed = '2000-01-01T00:00:00'")
+    store.conn.commit()
+    store.close()
+    env = dict(os.environ, HOME=str(tmp_path / "home"))
+    listed = subprocess.run(
+        [sys.executable, "-m", "kindex.cli", "suggest",
+         "--data-dir", str(tmp_path / "kindex")],
+        capture_output=True, text=True, env=env, timeout=60)
+    assert listed.returncode == 0, listed.stderr
+    from kindex.config import Config
+    from kindex.store import Store
+    reopened = Store(Config(data_dir=str(tmp_path / "kindex")))
+    try:
+        values = {row[0] for row in reopened.conn.execute(
+            "SELECT last_accessed FROM nodes WHERE id IN ('twin-a', 'twin-b')")}
+        assert values == {"2000-01-01T00:00:00"}
+    finally:
+        reopened.close()
+
+
 def test_old_accepted_suggestions_are_pruned(store):
     kept = store.add_suggestion("A", "B")
     old = store.add_suggestion("C", "D")

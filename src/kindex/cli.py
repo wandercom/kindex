@@ -3014,10 +3014,19 @@ def cmd_suggest(args):
         print(_dumps(suggestions, indent=2))
     else:
         print(f"# Bridge Opportunities ({len(suggestions)} pending)\n")
+        def endpoint(value, identity_kind):
+            # A node-id endpoint reads as its title with the id, so two nodes
+            # that share a title can still be told apart. Listing is not use:
+            # peek_node leaves last_accessed alone.
+            if identity_kind != "node_id":
+                return value
+            node = store.peek_node(value)
+            return f"{node['title']} ({value})" if node else value
+
         for s in suggestions:
             sid = s["id"]
-            ca = s["concept_a"]
-            cb = s["concept_b"]
+            ca = endpoint(s["concept_a"], s.get("identity_kind"))
+            cb = endpoint(s["concept_b"], s.get("identity_kind"))
             reason = s.get("reason", "")
             source = s.get("source", "")
             created = (s.get("created_at") or "")[:16]

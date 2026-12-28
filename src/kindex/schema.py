@@ -67,7 +67,10 @@ NODE_ID_SUGGESTION_SOURCES = frozenset({
     "dream-cycle-domain",
 })
 SUGGESTION_IDENTITY_KINDS = ("title", "node_id")
-# Cross-component link suggestions name the titles of two nodes in the graph.
+# Cross-component link suggestions. Rows written before #127 name the titles
+# of two nodes (identity_kind='title'); newer rows name their node ids. The
+# source stays out of NODE_ID_SUGGESTION_SOURCES, whose migration would
+# relabel the older title rows as ids.
 CROSS_COMPONENT_SUGGESTION_SOURCE = "cron-auto-suggest"
 
 # Edge types — bidirectional by convention

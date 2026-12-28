@@ -2014,22 +2014,33 @@ class Store:
         concept_b: str,
         *,
         status: str | None = "pending",
+        identity_kind: str | None = None,
     ) -> bool:
         """Return true if a suggestion exists for this pair in either order.
 
         ``status=None`` matches any state but ``stale``: a stale row was
         retired because an endpoint had left the graph, so once both nodes
         are back (restored from the archive, say) the pair may be raised
-        again.
+        again. ``identity_kind`` limits the match to rows that name their
+        endpoints that way, so a title never matches a node id that happens
+        to be spelled the same.
         """
+        if identity_kind is not None and identity_kind not in SUGGESTION_IDENTITY_KINDS:
+            raise ValueError(
+                "Suggestion identity_kind must be one of: "
+                + ", ".join(SUGGESTION_IDENTITY_KINDS)
+            )
         status_clause = (
             "status = ? AND " if status is not None else "status != 'stale' AND "
         )
-        params: tuple[Any, ...]
-        if status is None:
-            params = (concept_a, concept_b, concept_b, concept_a)
-        else:
-            params = (status, concept_a, concept_b, status, concept_b, concept_a)
+        if identity_kind is not None:
+            status_clause += "identity_kind = ? AND "
+        lead: tuple[Any, ...] = tuple(
+            value for value in (status, identity_kind) if value is not None
+        )
+        params: tuple[Any, ...] = (
+            lead + (concept_a, concept_b) + lead + (concept_b, concept_a)
+        )
         row = self.conn.execute(
             f"""
             SELECT 1 FROM suggestions
@@ -2044,6 +2055,37 @@ class Store:
             params,
         ).fetchone()
         return row is not None
+
+    def retire_unresolvable_title_suggestions(
+        self, title_a: str, title_b: str, *, source: str,
+    ) -> int:
+        """Mark stale the pending title-keyed rows for this pair that can
+        never be accepted because an endpoint title names several nodes.
+
+        Only pending rows of ``source`` are touched: a decision the user
+        already made (accepted or rejected) stands. Returns the count retired.
+        """
+        rows = self.conn.execute(
+            "SELECT id, concept_a, concept_b FROM suggestions "
+            "WHERE status = 'pending' AND kind = 'bridge' AND identity_kind = 'title' "
+            "AND source = ? AND ((concept_a = ? AND concept_b = ?) "
+            "OR (concept_a = ? AND concept_b = ?))",
+            (source, title_a, title_b, title_b, title_a),
+        ).fetchall()
+        retired = []
+        for row in rows:
+            try:
+                self.resolve_suggestion_node(row["concept_a"], "title")
+                self.resolve_suggestion_node(row["concept_b"], "title")
+            except ValueError:
+                retired.append(row["id"])
+        if retired:
+            self.conn.executemany(
+                "UPDATE suggestions SET status = 'stale' WHERE id = ?",
+                [(sid,) for sid in retired],
+            )
+            self.conn.commit()
+        return len(retired)
 
     def update_suggestion(self, suggestion_id: int, status: str) -> None:
         """Update suggestion status (accepted/rejected)."""

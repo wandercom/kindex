@@ -746,20 +746,51 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
         suggestions = suggest_cross_component_links(store, max_suggestions=5)
         count = 0
         for s in suggestions:
+            id_a, id_b = s.get("id_a"), s.get("id_b")
+            by_id = bool(id_a and id_b)
             # Any earlier suggestion of the pair, in any state, answers it:
             # checking only the 100 newest pending rows re-inserted the same
             # pairs every pass once other sources had written 100 more, and
-            # re-suggested pairs the user had rejected.
-            if not store.suggestion_exists(s["concept_a"], s["concept_b"], status=None):
+            # re-suggested pairs the user had rejected. Rows written before
+            # this producer kept node ids name the pair by its titles, so a
+            # pair answered under either name is not raised again -- except a
+            # pending title row whose titles are ambiguous: it can never be
+            # accepted, so it is retired and the pair raised by id instead.
+            if by_id:
+                store.retire_unresolvable_title_suggestions(
+                    s["concept_a"], s["concept_b"],
+                    source=CROSS_COMPONENT_SUGGESTION_SOURCE)
+            if store.suggestion_exists(s["concept_a"], s["concept_b"], status=None,
+                                       identity_kind="title"):
+                continue
+            if by_id and store.suggestion_exists(id_a, id_b, status=None,
+                                                 identity_kind="node_id"):
+                continue
+            if by_id:
+                # Two nodes can share a title (titles are cut from the first
+                # 60 characters of text), and a title-keyed suggestion between
+                # them can never be accepted. Node ids always resolve.
+                try:
+                    store.add_suggestion(
+                        concept_a=id_a,
+                        concept_b=id_b,
+                        reason=s["reason"],
+                        source=CROSS_COMPONENT_SUGGESTION_SOURCE,
+                        identity_kind="node_id",
+                    )
+                except ValueError:
+                    # An endpoint left the graph since the scan; skip the pair.
+                    continue
+            else:
                 store.add_suggestion(
                     concept_a=s["concept_a"],
                     concept_b=s["concept_b"],
                     reason=s["reason"],
                     source=CROSS_COMPONENT_SUGGESTION_SOURCE,
                 )
-                count += 1
-                if verbose:
-                    print(f"  Suggested: {s['concept_a']} <-> {s['concept_b']}")
+            count += 1
+            if verbose:
+                print(f"  Suggested: {s['concept_a']} <-> {s['concept_b']}")
 
         return count
     except Exception:
