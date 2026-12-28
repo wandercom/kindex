@@ -118,18 +118,25 @@ class CheckReport(BaseModel):
         return {"schema": data.pop("schema_"), **data}
 
 
+class ThroughLink(BaseModel):
+    path: str
+    resolves_to: str
+
+
 class Step(BaseModel):
     harness: str
     part: PartName
     command: list[str]
     writes: list[str]
     also_writes: list[str]
+    through_links: Optional[list[ThroughLink]] = None   # only for a step that writes through a link
 
 
 class NotPlanned(BaseModel):
     harness: str
     part: str
     why: str
+    path: Optional[str] = None      # not-writable only: the file or directory that cannot be written
 
 
 class PlanReport(BaseModel):
@@ -141,7 +148,8 @@ class PlanReport(BaseModel):
     limits: list[str]
 
     def to_json(self) -> dict:
-        data = self.model_dump()
+        # A key that does not apply is absent, not null.
+        data = self.model_dump(exclude_none=True)
         return {"schema": data.pop("schema_"), **data}
 
 
@@ -174,6 +182,8 @@ class PartSpec(BaseModel):
     record_file: str = ""           # installer record plus backup of an existing target
     refuse_links: bool = False
     record_commands: bool = False   # require a JSON object with optional string commands
+    swaps: bool = False             # the installer makes a new file beside the old one and swaps them
+    replaces_dangling_link: bool = False  # the installer removes a link that points to nothing
     command: tuple[str, ...] = ()   # the existing installer; empty: no step
 
 
@@ -200,7 +210,7 @@ HARNESSES: tuple[HarnessSpec, ...] = (
         hooks=PartSpec(
             kind="hooks", plugin=True, paths=(("claude", "settings" + _JSON),), root="hooks",
             inspect_events="all", command_handlers_only=True,
-            refuse_links=True, record_commands=True,
+            refuse_links=True, record_commands=True, swaps=True,
             events=(("SessionStart", "prime"), ("PreCompact", "compact-hook"),
                     ("UserPromptSubmit", "prompt-check"), ("PreToolUse", "attention-hook"),
                     ("Stop", "compact-hook")),
@@ -243,7 +253,7 @@ HARNESSES: tuple[HarnessSpec, ...] = (
         mcp=PartSpec(
             kind="json-entry",
             paths=(("antigravity", "mcp_config" + _JSON), ("antigravity_cli", "mcp_config" + _JSON)),
-            command=("kin", "setup-antigravity-mcp")),
+            replaces_dangling_link=True, command=("kin", "setup-antigravity-mcp")),
         hooks=PartSpec(
             kind="hooks", paths=(("antigravity", "hooks" + _JSON),), root="kindex",
             events=(("PreInvocation", "agent-prime-hook"), ("PreToolUse", "attention-hook"),
@@ -744,6 +754,39 @@ def _also_writes(spec: PartSpec, part: Part) -> list[str]:
     return extra
 
 
+class _Landing(NamedTuple):
+    target: str    # the file the installer's bytes go to
+    blocked: str   # the file or directory the installer may not write, or ""
+
+
+def _landing(spec: PartSpec, named: str) -> _Landing:
+    """Where the installer's bytes go for a path its step names, and what stops them.
+
+    The operating system is asked; nothing is opened, made or changed.
+    """
+    dangling = os.path.islink(named) and not os.path.exists(named)
+    if spec.swaps or (dangling and spec.replaces_dangling_link):
+        # A new file takes the name, so only links above it are followed.
+        target = os.path.join(os.path.realpath(os.path.dirname(named)), os.path.basename(named))
+    elif dangling:
+        # The installer would follow the link; a plan does not offer that.
+        return _Landing(named, named)
+    else:
+        target = os.path.realpath(named)
+        if os.path.exists(target):
+            return _Landing(target, "" if os.access(target, os.W_OK) else target)
+    # A new file: the installer makes the missing directories below the nearest one that exists.
+    folder = os.path.dirname(target)
+    while not os.path.exists(folder) and folder != os.path.dirname(folder):
+        folder = os.path.dirname(folder)
+    return _Landing(target, "" if os.access(folder, os.W_OK | os.X_OK) else folder)
+
+
+def _followed(paths: list[str], resolved: dict[str, str]) -> list[str]:
+    """Each path, directly followed by the file a link leads it to."""
+    return [item for path in paths for item in (path, resolved.get(path)) if item]
+
+
 def plan(cfg, home: Path, now: float, markers: tuple[str, ...],
          config_path: str | None = None) -> PlanReport:
     """The plan, from the parts the report judges. It runs nothing."""
@@ -756,10 +799,21 @@ def plan(cfg, home: Path, now: float, markers: tuple[str, ...],
             needs_step = part.state == "partial" or (part.state == "absent" and part.why in ("no-file", "no-entry"))
             if needs_step and part_spec.command:
                 command = list(part_spec.command)
+                writes, also_writes = _writes(part_spec, part), _also_writes(part_spec, part)
+                # How `claude mcp add` writes is not known, so its step is never refused or marked here.
+                named = writes + also_writes if command[0] == "kin" else []
+                landings = {path: _landing(part_spec, path) for path in named}
+                blocked = next((landing.blocked for landing in landings.values() if landing.blocked), "")
+                if blocked:
+                    not_planned.append(NotPlanned(harness=spec.name, part=name, why="not-writable", path=blocked))
+                    continue
+                resolved = {path: landing.target for path, landing in landings.items() if landing.target != path}
+                links = [ThroughLink(path=path, resolves_to=target) for path, target in resolved.items()]
                 if command[0] == "kin" and config_path:
                     command.extend(["--config", str(Path(config_path).expanduser().resolve())])
                 steps.append(Step(harness=spec.name, part=name, command=command,
-                                  writes=_writes(part_spec, part), also_writes=_also_writes(part_spec, part)))
+                                  writes=_followed(writes, resolved), also_writes=_followed(also_writes, resolved),
+                                  through_links=links or None))
             elif part.state in ("unreadable", "unsupported") or part.why in ("legacy-key", "installer-skips"):
                 not_planned.append(NotPlanned(harness=spec.name, part=name, why=part.why))
     return PlanReport(at=_iso(now), steps=steps, not_planned=not_planned, limits=list(LIMITS))

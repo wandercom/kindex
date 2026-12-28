@@ -535,11 +535,12 @@ between them. A nonregular monitoring config gives
 ### Plan
 
 One step for each part that is `partial`, or `absent` with `no-file` or
-`no-entry`, in harness order then `mcp`, `hooks`, `instructions`. `writes` is the
-part's files that lack the entry. In the same order, `not_planned` lists each
+`no-entry`, in harness order then `mcp`, `hooks`, `instructions`, unless its
+installer could not write what the step names (`not-writable`, below). `writes`
+is the part's files that lack the entry. In the same order, `not_planned` lists each
 `unreadable` part (`not-parsed`, `linked`, `record-unreadable` or `wrong-shape`),
-each `unsupported` part and each part marked `installer-skips` or `legacy-key`,
-with its `why`. A `present` part is in neither list.
+each `unsupported` part, each part marked `installer-skips` or `legacy-key`
+and each `not-writable` part, with its `why`. A `present` part is in neither list.
 
 Each step lists other files it creates or replaces under `also_writes`.
 Claude hooks write `kindex-adapter.json` and Codex hooks write `kindex-hooks.json`.
@@ -552,6 +553,146 @@ An explicit `--config` and its expanded absolute path are appended to each
 `kin` command. The Claude MCP command stays unchanged. Graph selectors
 `--profile` and `--data-dir` are omitted because these installers write no graph.
 
+#### `not-writable`: a step the installer could not finish
+
+When the plan is made, each part that would get a `kin` step is held against
+what its installer needs to write. A part whose installer would stop on a
+permission error has no step. It is in `not_planned` with `why` `not-writable`
+and a fourth key, `path`: the absolute path of the one file or directory that
+cannot be written. Every other `not_planned` entry has exactly `harness`, `part`
+and `why`. This entry is real output from a made-up HOME where the Codex
+`config.toml` was read-only, with the prefix replaced as in the example:
+
+```json
+{
+  "harness": "codex",
+  "part": "mcp",
+  "why": "not-writable",
+  "path": "/home/demo/.codex/config.toml"
+}
+```
+
+What an installer needs depends on how it writes.
+
+- Every installer but `kin setup-hooks` writes each file in place. For each
+  path the step names, `writes` first and then `also_writes`: a file that exists
+  must itself be writable, and its directory does not matter (a writable file in
+  a read-only directory is written, so the step stays planned); for a file that
+  does not exist, the nearest directory above it that exists must be writable,
+  because the installer makes the missing directories below it. `path` is the
+  first that fails: that file, or that directory.
+- The Codex hook step names up to three paths: the hooks file, its record
+  `kindex-hooks.json` and, when the hooks file exists, the backup beside it. All
+  three are held to the rule above. So a writable hooks file in a read-only
+  directory is `not-writable` with the directory as `path`, because the backup
+  cannot be made; and a read-only record is `not-writable` with the record as
+  `path`, because the installer would rewrite the hooks file and then stop on
+  the record.
+- `kin setup-hooks` (Claude) never writes in place. It makes a new file beside
+  the old one and swaps them, for the settings file, its record and the backup.
+  It needs the directory of the settings file to be writable, or the nearest
+  directory above that exists when that one does not, and nothing else. A
+  read-only settings file or record in a writable directory is replaced, so the
+  step stays planned. A writable settings file in a read-only directory is
+  `not-writable` with the directory as `path`.
+- The Claude `mcp` step runs `claude mcp add`, which is not a Kindex installer.
+  How that program writes is not known, so its step is never refused as
+  `not-writable` and never marked as writing through a link.
+
+"Writable" is what the operating system answers at that moment: the user
+running `kin attach` may write the file, or may create a file in the directory
+(write and search permission). Nothing is created, opened for writing or changed
+to find out.
+
+The reasons a part already has are decided first, as before: `not-parsed`,
+`linked`, `record-unreadable`, `wrong-shape`, `installer-skips`, `legacy-key`
+and `no-native-hooks`. `not-writable` is only ever given to a part that would
+otherwise have had a step. A `present` part is never looked at this way,
+whatever its permissions.
+
+#### `through_links`: a step that writes through a link
+
+A path a step names resolves elsewhere when following links, in its last name or
+in a directory above it, leads to a different path. Outside the Claude settings
+file and its record, the installers follow such a link, finish, and the bytes
+change in the file the link leads to. The step stays planned and says so: in
+`writes` (or `also_writes`, for the Codex record) the path as named is followed
+directly by the absolute path of the file the bytes go to, and the step has one
+more key, `through_links`, a list of `{"path": ..., "resolves_to": ...}` with
+one entry per such path, in the order they appear. A link to a link is followed
+to the end, and a relative link is resolved; every path is absolute. A step with
+no such path has no `through_links` key. This step is real output from a made-up
+HOME where the Cursor `mcp.json` was a link to `elsewhere/real.json`:
+
+```json
+{
+  "harness": "cursor",
+  "part": "mcp",
+  "command": [
+    "kin",
+    "setup-cursor-mcp"
+  ],
+  "writes": [
+    "/home/demo/.cursor/mcp.json",
+    "/home/demo/elsewhere/real.json"
+  ],
+  "also_writes": [],
+  "through_links": [
+    {
+      "path": "/home/demo/.cursor/mcp.json",
+      "resolves_to": "/home/demo/elsewhere/real.json"
+    }
+  ]
+}
+```
+
+- Write permission is asked of the file the bytes go to, never of the link. A
+  link to a read-only file is `not-writable` with the resolved file as `path`. A
+  link to a writable file in a read-only directory stays planned and marked.
+  Where the directory above the file is a link to a read-only directory and the
+  file is missing, `path` is that directory as resolved.
+- The Codex backup is made beside the link, not beside the file it points to. It
+  is named as before and must be writable there.
+- A link that points to nothing makes the part `not-writable`: no step, and
+  `path` is the link itself as the plan names it, not where it points. This
+  holds for `writes` and for the Codex record alike, whether or not the
+  directory the link points into exists or is writable. An in-place installer
+  would follow the link and make the file when that directory is there; the plan
+  does not offer that, for the reason given under the next heading.
+- One installer does not follow a link that points to nothing.
+  `kin setup-antigravity-mcp` removes such a link at either of its two files and
+  writes a regular file in its place. That step is planned as if no file were
+  there: no second path, no `through_links`, and the link's own directory must
+  be writable. A link to an existing file at those paths is followed like
+  everywhere else.
+- Unchanged: the Claude settings file or its record as a link is `unreadable` /
+  `linked`, with no step. A link to a directory, or one that leads back to
+  itself, is `not-parsed`. Cursor's `rules/kindex.mdc` as a link to an existing
+  file is `present`.
+
+#### The plan refuses some steps the installer would finish
+
+This is deliberate. Refusing to plan a step that would replace someone's file,
+or make a file somewhere the plan did not name, is the safer side.
+
+- The first Antigravity MCP file, the Antigravity hooks file and the Muse
+  settings file, each holding no bytes at all, `null`, `[]`, `5` or `"x"`, are
+  `unreadable` / `not-parsed`. They have no step and are in `not_planned` with
+  `not-parsed`. The installer would read such a file as empty and replace it.
+- A Claude record whose `commands` is a string, an object or an array of
+  numbers is `unreadable` / `record-unreadable`, though `kin setup-hooks` would
+  finish.
+- A link that points to nothing is `not-writable`, as above, though an in-place
+  installer would finish when the directory it points into can be written.
+
+#### What `--check` does not show
+
+Neither of the two. A file that cannot be written, or a link, says nothing about
+whether Kindex is attached; it only matters to someone about to run the step. So
+both are worked out when the plan is made, and `--check` reports the same
+`state`, `why`, `paths` and `missing` for each part, the same `attached` and the
+same summary as it would without them.
+
 ## Limits
 
 - **Nothing here was run against real harness files.** Every run, by hand and in
@@ -562,11 +703,16 @@ An explicit `--config` and its expanded absolute path are appended to each
 - Only user-level files are read, not a repository's own.
 - The registry is opt-in, and a tool call with no named client is unattributed.
   Muse use cannot be attributed at all.
-- Outside Claude hook settings and their record, installers can follow links,
-  including links at instruction files and the Codex record. The plan names
-  the link, and running the step can change its target.
-- The plan does not guarantee write access. An unwritable directory or file
-  can still cause a planned step to fail.
+- The `claude mcp add` step is not checked for write access or for links. How
+  that program writes is not known.
+- Write access is the operating system's answer when the plan is made, and it
+  can change before the step is run. Permissions the mode bits do not show
+  (access lists, a read-only volume, file flags) are not covered: a planned
+  step can still fail on them.
+- Not specified for `not-writable`, so either answer may come out: a Codex
+  backup file that already exists (the installer then leaves it alone); a
+  directory that may be written but not searched, or searched but not listed;
+  a link in a directory above the file that points to nothing.
 - In a part's `paths`, a directory or other non-regular file where a regular
   file is expected is `unreadable`. A zero-length file is not specified.
 - The output never contains a file's contents, a command string or an error
