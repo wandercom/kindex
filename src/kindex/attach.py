@@ -335,6 +335,30 @@ class Dirs(BaseModel):
     def path(self, ref: tuple[str, str]) -> Path:
         return getattr(self, ref[0]) / ref[1]
 
+    def named(self, cfg) -> "Dirs":
+        """These directories as a plan names them: each harness directory as configured.
+
+        A directory the configuration has no ``<key>_dir`` setting for keeps its path.
+        """
+        return self.model_copy(update={
+            key: _as_configured(getattr(cfg, key + "_dir", ""), self.home, getattr(self, key))
+            for key in type(self).model_fields})
+
+
+def _as_configured(configured: str, home: Path, resolved: Path) -> Path:
+    """A harness directory as the configuration writes it: ``~`` is HOME, no link is followed.
+
+    It is only a name. Where it would not lead to ``resolved``, which is where the
+    configuration says the directory is, or is not a plain absolute path, ``resolved`` is kept.
+    """
+    from .config import active_root
+
+    text = str(configured)
+    name = home / text[1:].lstrip("/") if text.startswith("~") else Path(text)
+    if active_root() is not None or not name.is_absolute() or ".." in name.parts:
+        return resolved
+    return name if os.path.realpath(name) == str(resolved) else resolved
+
 
 # ---------------------------------------------------------------------------
 # Reading files: every failure is a state, never an exception
@@ -759,13 +783,14 @@ class _Landing(NamedTuple):
     blocked: str   # the file or directory the installer may not write, or ""
 
 
-def _landing(spec: PartSpec, named: str) -> _Landing:
+def _landing(spec: PartSpec, named: str, backup: bool = False) -> _Landing:
     """Where the installer's bytes go for a path its step names, and what stops them.
 
-    The operating system is asked; nothing is opened, made or changed.
+    The operating system is asked; nothing is opened, made or changed. A ``backup``
+    is copied in place, whatever the installer does with the files beside it.
     """
     dangling = os.path.islink(named) and not os.path.exists(named)
-    if spec.swaps or (dangling and spec.replaces_dangling_link):
+    if (spec.swaps and not (backup and dangling)) or (dangling and spec.replaces_dangling_link):
         # A new file takes the name, so only links above it are followed.
         target = os.path.join(os.path.realpath(os.path.dirname(named)), os.path.basename(named))
     elif dangling:
@@ -782,6 +807,15 @@ def _landing(spec: PartSpec, named: str) -> _Landing:
     return _Landing(target, "" if os.access(folder, os.W_OK | os.X_OK) else folder)
 
 
+def _names(spec: PartSpec, part: Part, also_writes: list[str], named: Dirs) -> list[str]:
+    """The name a step gives each path it writes, then each it also writes: the harness directory as configured."""
+    plain = [str(named.path(ref)) for ref in spec.paths]
+    renamed = part.model_copy(update={"paths": plain, "missing": [
+        plain[index] for index, path in enumerate(part.paths) if path in part.missing]})
+    # The record and the backup are beside the first path.
+    return _writes(spec, renamed) + [str(Path(plain[0]).with_name(os.path.basename(path))) for path in also_writes]
+
+
 def _followed(paths: list[str], resolved: dict[str, str]) -> list[str]:
     """Each path, directly followed by the file a link leads it to."""
     return [item for path in paths for item in (path, resolved.get(path)) if item]
@@ -791,6 +825,7 @@ def plan(cfg, home: Path, now: float, markers: tuple[str, ...],
          config_path: str | None = None) -> PlanReport:
     """The plan, from the parts the report judges. It runs nothing."""
     dirs = Dirs.from_config(cfg, home)
+    named_dirs = dirs.named(cfg)
     steps: list[Step] = []
     not_planned: list[NotPlanned] = []
     for spec in HARNESSES:
@@ -802,15 +837,21 @@ def plan(cfg, home: Path, now: float, markers: tuple[str, ...],
                 writes, also_writes = _writes(part_spec, part), _also_writes(part_spec, part)
                 # How `claude mcp add` writes is not known, so its step is never refused or marked here.
                 named = writes + also_writes if command[0] == "kin" else []
-                landings = {path: _landing(part_spec, path) for path in named}
+                backup = also_writes[1:]   # after the record: the backup of a file that exists
+                landings = {path: _landing(part_spec, path, path in backup) for path in named}
                 blocked = next((landing.blocked for landing in landings.values() if landing.blocked), "")
                 if blocked:
                     not_planned.append(NotPlanned(harness=spec.name, part=name, why="not-writable", path=blocked))
                     continue
-                resolved = {path: landing.target for path, landing in landings.items() if landing.target != path}
+                # Read and judged where the configuration resolves; named as it is configured.
+                names = _names(part_spec, part, also_writes, named_dirs)
+                # The installer leaves alone a backup that is already there, so nothing goes through it.
+                resolved = {given: landings[path].target for given, path in zip(names, named)
+                            if landings[path].target != given and not (path in backup and os.path.exists(path))}
                 links = [ThroughLink(path=path, resolves_to=target) for path, target in resolved.items()]
                 if command[0] == "kin" and config_path:
                     command.extend(["--config", str(Path(config_path).expanduser().resolve())])
+                writes, also_writes = names[:len(writes)], names[len(writes):]
                 steps.append(Step(harness=spec.name, part=name, command=command,
                                   writes=_followed(writes, resolved), also_writes=_followed(also_writes, resolved),
                                   through_links=links or None))
