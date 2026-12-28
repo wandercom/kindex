@@ -9,6 +9,7 @@ from test_attach_review141_helpers_independent import (
     NAMES, NOW, PARTS, Box, attach, ok_json, part, paths, put,
 )
 from test_attach_review141b_helpers_independent import claude_record, codex_record
+from test_attach_review143_helpers_independent import assert_config_plan
 
 ORDER = [(h, p) for h in NAMES for p in PARTS]
 SHARED = ("muse", "instructions")
@@ -61,7 +62,7 @@ def key(entry):
     return entry["harness"], entry["part"]
 
 
-def assert_loop(before, after, directory, affected, present=None):
+def assert_loop(before, after, directory, affected, present=None, *, config_loop=False):
     """R1–3. Reject overbroad refusal, wrong prefix, and hidden repair steps."""
     old, previous = before
     check, plan = after
@@ -90,6 +91,10 @@ def assert_loop(before, after, directory, affected, present=None):
     def unaffected(entries):
         return [e for e in entries if key(e) not in affected and key(e) != present]
 
+    if config_loop:
+        # Review 143 R1. .config also blocks configuration for kin installers.
+        assert_config_plan(previous, plan, directory, affected)
+        return
     assert plan["steps"] == unaffected(previous["steps"])
     refusals = unaffected(previous["not_planned"]) + [
         {"harness": h, "part": p, "why": "link-loop", "path": str(directory)}
@@ -129,7 +134,7 @@ def test_directory_loop(tmp_path, directory, affected, shape):
         peer = link.with_name("peer")
         os.symlink(peer.name, link)
         os.symlink(link.name, peer)
-    assert_loop(before, reports(box), link, affected)
+    assert_loop(before, reports(box), link, affected, config_loop=directory == ".config")
 
 
 @pytest.mark.parametrize("child,names", [
@@ -234,10 +239,12 @@ def test_user_config_falls_through(tmp_path, location):
     for name in PARTS:
         files = part(check, "cursor", name)["paths"]
         assert files and all(path.startswith(str(target) + "/") for path in files)
-    offers = [entry for entry in plan["steps"] if entry["harness"] == "cursor"]
-    assert [entry["part"] for entry in offers] == list(PARTS)
-    for entry in offers:
-        assert entry["writes"] == part(check, "cursor", entry["part"])["paths"]
+    # Review 143 R1. Cursor sees the fallback, but its installers stop earlier.
+    assert not any(entry["harness"] == "cursor" for entry in plan["steps"])
+    assert [e for e in plan["not_planned"] if e["harness"] == "cursor"] == [
+        {"harness": "cursor", "part": name, "why": "config-link-loop", "path": str(link)}
+        for name in PARTS
+    ]
 
 
 @pytest.mark.parametrize("below", [False, True], ids=["file", "ancestor"])
