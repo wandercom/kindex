@@ -28,6 +28,11 @@ then `~/.config/conv/conv.yaml`, with defaults for missing settings.
 It skips project configuration and Git discovery. Empty files, comments alone, a bare
 `---` or a YAML null value supply no settings. Invalid YAML, multiple documents
 and other non-mapping values give a usage error naming the file without excerpts.
+A user config file that is a link loop, or lies below a directory that is one
+(`link-loop`, below), is not available: it is skipped like one that does not
+exist, and the next is tried, then the defaults. An explicit `--config FILE` in
+that state is the usage error of a file that does not exist, naming the file as
+given.
 
 ## Example
 
@@ -448,7 +453,7 @@ A part is worked out in this order, stopping at the first that holds.
 | `state` | Meaning | `why` |
 | --- | --- | --- |
 | `present` | The rule holds. | `""`; `plugin` (Claude only: `enabledPlugins` holds `kindex@kindex` or `kindex-modern@skills-dir` as `true`); `shared-rules` (Muse `instructions`, borrowed from the Codex or Claude file) |
-| `unreadable` | A path is blocked, a file cannot be read as required, or the installer refuses a link, record or JSON structure. | First match wins in this order — `not-parsed`, `linked`, `record-unreadable`, `wrong-shape` |
+| `unreadable` | A directory on the way to a file is a link loop, a path is blocked, a file cannot be read as required, or the installer refuses a link, record or JSON structure. | First match wins in this order — `link-loop`, `not-parsed`, `linked`, `record-unreadable`, `wrong-shape` |
 | `partial` | Some hook events are covered and some not, or only one of the two Antigravity MCP files has the entry. `missing` lists the uncovered events, or the files without the entry. | `""` |
 | `absent` | None of the above. | `no-file` (no file of the part exists), `no-entry`, `installer-skips` (Codex), or `legacy-key` (Muse settings has a top-level `mcp_servers`, which Muse treats as voiding all MCP servers) |
 | `unsupported` | Muse `hooks`: Kindex installs none. | `no-native-hooks` |
@@ -466,6 +471,59 @@ Quoted paths and installer scripts inside `bash -lc` count, including commands
 after `exec` or a pipe. Arguments like `echo kin prime` and longer names like
 `kin prime-extra` do not count. Cursor needs `supervisor-hook` on all six events
 and also `prime` on `sessionStart`.
+
+`link-loop` means a directory on the way to one of the part's files is a link
+loop: a link to itself, or links that lead back to each other, so that
+following them never ends and the operating system answers "too many levels of
+symbolic links". Nothing below such a directory can be read. It is decided
+after `present` and before every other `unreadable` reason. A part whose rule
+holds from the files that can be read stays `present`, with the `why` it has
+without the loop: Claude `mcp` when the HOME file holds the entry, and Muse
+`instructions` when the one of its two files that can be read holds a Kindex
+block.
+
+For `link-loop`, `paths` does not list the part's files. It holds each looping
+directory once, in the order of the part's files, and `missing` is empty. The
+looping directory is the shortest leading part of the directory's name that
+loops. The name is the one a plan step uses (below): HOME, resolved, then the
+harness directory as configured, with no link below HOME followed. This is the
+Cursor `mcp` part in real output from a made-up HOME where `.cursor` was a link
+to itself, with the prefix replaced as in the example:
+
+```json
+{
+  "state": "unreadable",
+  "why": "link-loop",
+  "paths": [
+    "/home/demo/.cursor"
+  ],
+  "missing": []
+}
+```
+
+- `<HOME>/.cursor` is also the looping directory when `.cursor` is one of two
+  links that point at each other, or a link to a self-link somewhere else: the
+  name that cannot be followed is reported, not where the loop closes.
+- A directory set in a config file to a path below a self-link gives the
+  self-link, as written there.
+- Which parts a looping directory reaches follows from their files. `.claude`
+  reaches the three Claude parts and Muse `instructions`, which reads the Claude
+  instructions file; `.codex` the three Codex parts and Muse `instructions`;
+  `.cursor` the three Cursor parts; `.gemini` the three Antigravity parts,
+  `.gemini/config` alone its `mcp` and `hooks`, `.gemini/antigravity-cli` alone
+  its `mcp`; `.config/muse`, or `.config` above it, Muse `mcp`. Muse `hooks` stays
+  `unsupported`.
+- Every part with no file below a looping directory is worked out as it would
+  be with the link taken away.
+- When HOME itself is a link loop, or lies below one, nothing below HOME can be
+  read. Every part with a file below HOME is `link-loop` with the looping
+  directory of HOME's own path, the user config files are skipped and the
+  defaults apply, and the registry is read only when `KIN_HEALTH_DIR` names a
+  directory outside HOME.
+- Only a directory on the way counts. A loop at a file in the part's `paths`,
+  at a hook record, or below the harness directory (Cursor's `rules`) keeps the
+  reason it had: `not-parsed`, `linked` for the Claude record, or
+  `record-unreadable` for the Codex record.
 
 `not-parsed` includes invalid UTF-8 and JSON that fails to parse as an object.
 It applies only to files in the part's `paths`. A Claude settings link to a
@@ -532,15 +590,38 @@ These checks can miss a writer that opens, writes and checkpoints entirely
 between them. A nonregular monitoring config gives
 `monitoring_enabled: null` without opening it.
 
+When the health directory (`KIN_HEALTH_DIR`, or `~/.kindex/health`) is a link
+loop, or lies below a directory that is one, the registry cannot be read:
+`registry.path` is the health directory as given followed by `health.sqlite3`,
+`registry.state` is `unreadable` and `monitoring_enabled` is `null`. Use is then
+`no-evidence` / `registry-unreadable` as for any unreadable registry. The parts
+are not affected, and neither is `--plan`, which does not read the registry.
+
 ### Plan
 
 One step for each part that is `partial`, or `absent` with `no-file` or
 `no-entry`, in harness order then `mcp`, `hooks`, `instructions`, unless its
 installer could not write what the step names (`not-writable`, below). `writes`
 is the part's files that lack the entry. In the same order, `not_planned` lists each
-`unreadable` part (`not-parsed`, `linked`, `record-unreadable` or `wrong-shape`),
-each `unsupported` part, each part marked `installer-skips` or `legacy-key`
-and each `not-writable` part, with its `why`. A `present` part is in neither list.
+`unreadable` part (`link-loop`, `not-parsed`, `linked`, `record-unreadable` or
+`wrong-shape`), each `unsupported` part, each part marked `installer-skips` or
+`legacy-key` and each `not-writable` part, with its `why`. A `present` part is
+in neither list.
+
+A `link-loop` part has no step: no installer could write below a directory
+that cannot be followed. Its `not_planned` entry has a fourth key, `path`, the
+looping directory (the first one, when the part's files lie below more than
+one). This entry is real output from the made-up HOME above, where `.cursor`
+was a link to itself:
+
+```json
+{
+  "harness": "cursor",
+  "part": "mcp",
+  "why": "link-loop",
+  "path": "/home/demo/.cursor"
+}
+```
 
 Each step lists other files it creates or replaces under `also_writes`.
 Claude hooks write `kindex-adapter.json` and Codex hooks write `kindex-hooks.json`.
@@ -559,7 +640,8 @@ When the plan is made, each part that would get a `kin` step is held against
 what its installer needs to write. A part whose installer would stop on a
 permission error has no step. It is in `not_planned` with `why` `not-writable`
 and a fourth key, `path`: the absolute path of the one file or directory that
-cannot be written. Every other `not_planned` entry has exactly `harness`, `part`
+cannot be written. A `link-loop` entry has `path` too, for the looping
+directory (above). Every other `not_planned` entry has exactly `harness`, `part`
 and `why`. This entry is real output from a made-up HOME where the Codex
 `config.toml` was read-only, with the prefix replaced as in the example:
 
@@ -611,11 +693,11 @@ running `kin attach` may write the file, or may create a file in the directory
 (write and search permission). Nothing is created, opened for writing or changed
 to find out.
 
-The reasons a part already has are decided first, as before: `not-parsed`,
-`linked`, `record-unreadable`, `wrong-shape`, `installer-skips`, `legacy-key`
-and `no-native-hooks`. `not-writable` is only ever given to a part that would
-otherwise have had a step. A `present` part is never looked at this way,
-whatever its permissions.
+The reasons a part already has are decided first, as before: `link-loop`,
+`not-parsed`, `linked`, `record-unreadable`, `wrong-shape`, `installer-skips`,
+`legacy-key` and `no-native-hooks`. `not-writable` is only ever given to a part
+that would otherwise have had a step. A `present` part is never looked at this
+way, whatever its permissions.
 
 #### `through_links`: a step that writes through a link
 
@@ -760,6 +842,12 @@ same summary as it would without them.
   whether `path` shows the directory as named or as resolved.
 - Not specified for the name a step gives a path: a harness directory
   configured as a relative path, or with `..` in it.
+- Not specified for `link-loop`: a harness directory configured as a relative
+  path, or with `..` in it; a chain of links longer than the operating system
+  follows that is not a loop, which gets the same answer from it; how a part
+  that is `present` beside a loop spells the file below the looping directory
+  in `paths`; whether links above the looping name in HOME's own path are
+  followed in the reported path.
 - In a part's `paths`, a directory or other non-regular file where a regular
   file is expected is `unreadable`. A zero-length file is not specified, except
   for the first Antigravity MCP file, the Antigravity hooks file and the Muse

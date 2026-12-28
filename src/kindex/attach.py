@@ -11,6 +11,7 @@ command string and no error message is ever copied into it.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -136,7 +137,8 @@ class NotPlanned(BaseModel):
     harness: str
     part: str
     why: str
-    path: Optional[str] = None      # not-writable only: the file or directory that cannot be written
+    # not-writable: the file or directory that cannot be written; link-loop: the looping directory
+    path: Optional[str] = None
 
 
 class PlanReport(BaseModel):
@@ -285,11 +287,12 @@ def read_config(config_path: str | None, profile: str | None):
     from .config import Config, _contained_resolve, _effective_global_paths, _resolve_path, _resolve_profile
 
     if config_path:
-        path = _resolve_path(config_path)
-        if not path.is_file():
+        # A file whose name loops is not there to read, and is not asked for its resolution.
+        path = None if _looping(_named(config_path, Path.home())) else _resolve_path(config_path)
+        if path is None or not path.is_file():
             raise ValueError(f"Kindex config file not found: {config_path}")
     else:
-        candidates = map(_contained_resolve, _effective_global_paths())
+        candidates = (_contained_resolve(p) for p in _effective_global_paths() if not _looping(p))
         path = next((p for p in candidates if p is not None and p.is_file()), None)
     if path is None:
         return _resolve_profile(Config(), profile, None)
@@ -326,14 +329,27 @@ class Dirs(BaseModel):
 
     @classmethod
     def from_config(cls, cfg, home: Path) -> "Dirs":
-        home = Path(home).resolve()
-        return cls(home=home, home_claude=home / ".claude", claude=cfg.claude_path,
-                   codex=cfg.codex_path, cursor=cfg.cursor_path,
-                   antigravity=cfg.antigravity_path, antigravity_cli=cfg.antigravity_cli_path,
-                   gemini=cfg.gemini_path, muse=cfg.muse_path)
+        from .config import active_root
+
+        # A name that loops is kept as it is and never asked for its resolution.
+        home = Path(home)
+        home = home if _looping(home) else home.resolve()
+
+        def directory(key: str) -> Path:
+            name = _named(getattr(cfg, key + "_dir"), home)
+            return name if active_root() is None and _looping(name) else getattr(cfg, key + "_path")
+
+        return cls(home=home, home_claude=home / ".claude", claude=directory("claude"),
+                   codex=directory("codex"), cursor=directory("cursor"),
+                   antigravity=directory("antigravity"), antigravity_cli=directory("antigravity_cli"),
+                   gemini=directory("gemini"), muse=directory("muse"))
 
     def path(self, ref: tuple[str, str]) -> Path:
         return getattr(self, ref[0]) / ref[1]
+
+    def loop(self, ref: tuple[str, str]) -> Optional[Path]:
+        """The looping directory a file's directory lies below, or None. No name below that one is looked at."""
+        return _looping(getattr(self, ref[0]))
 
     def named(self, cfg) -> "Dirs":
         """These directories as a plan names them: each harness directory as configured.
@@ -345,6 +361,27 @@ class Dirs(BaseModel):
             for key in type(self).model_fields})
 
 
+def _looping(path: Path) -> Optional[Path]:
+    """The shortest leading part of a name whose links never end, or None.
+
+    The operating system is asked about each part (``ELOOP``). ``Path.resolve()`` is not:
+    for such a name it raises on Python 3.12 and returns quietly on 3.13 and later.
+    """
+    for part in (*reversed(path.parents), path):
+        try:
+            os.stat(part)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                return part
+    return None
+
+
+def _named(configured: str, home: Path) -> Path:
+    """A path as the configuration writes it: ``~`` is HOME, no link is followed. It is only a name."""
+    text = str(configured)
+    return home / text[1:].lstrip("/") if text.startswith("~") else Path(text)
+
+
 def _as_configured(configured: str, home: Path, resolved: Path) -> Path:
     """A harness directory as the configuration writes it: ``~`` is HOME, no link is followed.
 
@@ -353,8 +390,7 @@ def _as_configured(configured: str, home: Path, resolved: Path) -> Path:
     """
     from .config import active_root
 
-    text = str(configured)
-    name = home / text[1:].lstrip("/") if text.startswith("~") else Path(text)
+    name = _named(configured, home)
     if active_root() is not None or not name.is_absolute() or ".." in name.parts:
         return resolved
     return name if os.path.realpath(name) == str(resolved) else resolved
@@ -582,6 +618,10 @@ def judge(spec: PartSpec, dirs: Dirs, markers: tuple[str, ...]) -> Part:
         return part("present", spec.why_present)
     if spec.plugin and _plugin_enabled(loaded[-1]):
         return part("present", "plugin")
+    loops = dict.fromkeys(str(loop) for loop in map(dirs.loop, spec.paths) if loop)
+    if loops:
+        # Nothing below a looping directory can be read, so it is named, not the files.
+        return Part(state="unreadable", why="link-loop", paths=list(loops), missing=[])
     if any(item.status == "unreadable" for item in loaded):
         return part("unreadable", "not-parsed")
     if spec.record_file:
@@ -725,7 +765,9 @@ def check(cfg, home: Path, registry_dir: Path, now: float, days: int, markers: t
     ``markers`` are the instruction-block markers, owned by ``cli._KINDEX_BLOCK_MARKERS``.
     """
     dirs = Dirs.from_config(cfg, home)
-    registry_path = Path(registry_dir).resolve() / REGISTRY_FILE
+    registry_dir = Path(registry_dir)
+    # Below a looping directory the file stays where it is given, and is unreadable there.
+    registry_path = (registry_dir if _looping(registry_dir) else registry_dir.resolve()) / REGISTRY_FILE
     presence = _regular_file(registry_path)
     events = None
     if presence == "ok":
@@ -856,7 +898,8 @@ def plan(cfg, home: Path, now: float, markers: tuple[str, ...],
                                   writes=_followed(writes, resolved), also_writes=_followed(also_writes, resolved),
                                   through_links=links or None))
             elif part.state in ("unreadable", "unsupported") or part.why in ("legacy-key", "installer-skips"):
-                not_planned.append(NotPlanned(harness=spec.name, part=name, why=part.why))
+                not_planned.append(NotPlanned(harness=spec.name, part=name, why=part.why,
+                                              path=part.paths[0] if part.why == "link-loop" else None))
     return PlanReport(at=_iso(now), steps=steps, not_planned=not_planned, limits=list(LIMITS))
 
 
