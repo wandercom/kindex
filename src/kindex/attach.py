@@ -169,7 +169,11 @@ class PartSpec(BaseModel):
     root: str = ""                  # hooks: root key
     events: tuple[tuple[str, str] | tuple[str, str, str], ...] = ()  # event, required subcommands
     strict_hooks: bool = False      # version 1 and event arrays
+    inspect_events: Literal["all", "required", "none"] = "none"
+    command_handlers_only: bool = False  # skip non-array hooks and handlers without type "command"
     record_file: str = ""           # installer record plus backup of an existing target
+    refuse_links: bool = False
+    record_commands: bool = False   # require a JSON object with optional string commands
     command: tuple[str, ...] = ()   # the existing installer; empty: no step
 
 
@@ -195,6 +199,8 @@ HARNESSES: tuple[HarnessSpec, ...] = (
                      "kindex", "--", "kin-mcp")),
         hooks=PartSpec(
             kind="hooks", plugin=True, paths=(("claude", "settings" + _JSON),), root="hooks",
+            inspect_events="all", command_handlers_only=True,
+            refuse_links=True, record_commands=True,
             events=(("SessionStart", "prime"), ("PreCompact", "compact-hook"),
                     ("UserPromptSubmit", "prompt-check"), ("PreToolUse", "attention-hook"),
                     ("Stop", "compact-hook")),
@@ -209,6 +215,7 @@ HARNESSES: tuple[HarnessSpec, ...] = (
             command=("kin", "setup-codex-mcp")),
         hooks=PartSpec(
             kind="hooks", paths=(("codex", "hooks" + _JSON),), root="hooks",
+            inspect_events="required",
             events=(("SessionStart", "prime"), ("UserPromptSubmit", "attention-hook"),
                     ("PostToolUse", "attention-hook")),
             record_file="kindex-hooks" + _JSON, command=("kin", "setup-codex-hooks")),
@@ -450,17 +457,65 @@ def _plugin_enabled(loaded: _Loaded) -> bool:
     return isinstance(plugins, dict) and any(plugins.get(name) is True for name in _PLUGINS)
 
 
+def _wrong_event(spec: PartSpec, entries: object) -> bool:
+    # Iterating strings or objects yields strings, which the installers skip.
+    if not isinstance(entries, list):
+        return not isinstance(entries, (str, dict))
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        handlers = entry.get("hooks")
+        if not isinstance(handlers, list):
+            if not spec.command_handlers_only and isinstance(handlers, (int, float)) and handlers:
+                return True
+            continue
+        for handler in handlers:
+            if not isinstance(handler, dict):
+                continue
+            if spec.command_handlers_only and handler.get("type") != "command":
+                continue
+            if isinstance(handler.get("command"), (list, dict)):
+                return True
+    return False
+
+
 def _wrong_shape(spec: PartSpec, data: dict) -> bool:
     if spec.kind == "json-entry":
         return spec.command[0] == "kin" and not isinstance(data.get("mcpServers", {}), dict)
     if spec.root == "hooks" and not isinstance(data.get("hooks", {}), dict):
         return True
+    if spec.inspect_events != "none":
+        hooks = data.get(spec.root, {})
+        events = hooks if spec.inspect_events == "all" else (event for event, *_ in spec.events)
+        if any(_wrong_event(spec, hooks[event]) for event in events if event in hooks):
+            return True
     if spec.strict_hooks:
         version = data.get("version", 1)
         hooks = data.get("hooks", {})
         return (isinstance(version, bool) or version != 1
                 or any(not isinstance(hooks.get(event, []), list) for event, *_ in spec.events))
     return False
+
+
+def _hook_file_problem(spec: PartSpec, target: Path) -> str:
+    record = target.with_name(spec.record_file)
+    if spec.refuse_links and (os.path.islink(target) or os.path.islink(record)):
+        return "linked"
+    if spec.record_commands:
+        item = _read_json_object(record)
+        if item.status == "unreadable":
+            return "record-unreadable"
+        if item.status == "ok":
+            commands = item.value.get("commands", [])
+            if not isinstance(commands, list) or not all(isinstance(cmd, str) for cmd in commands):
+                return "record-unreadable"
+    else:
+        status = _regular_file(record)
+        # The installer ignores read failures and can replace a write-only record.
+        if status == "unreadable" or (status == "ok" and not os.access(record, os.R_OK)
+                                      and not os.access(record, os.W_OK)):
+            return "record-unreadable"
+    return ""
 
 
 def judge(spec: PartSpec, dirs: Dirs, markers: tuple[str, ...]) -> Part:
@@ -495,6 +550,10 @@ def judge(spec: PartSpec, dirs: Dirs, markers: tuple[str, ...]) -> Part:
         return part("present", "plugin")
     if any(item.status == "unreadable" for item in loaded):
         return part("unreadable", "not-parsed")
+    if spec.record_file:
+        problem = _hook_file_problem(spec, paths[0])
+        if problem:
+            return part("unreadable", problem)
     if spec.kind in ("hooks", "json-entry") and any(
             item.status == "ok" and _wrong_shape(spec, item.value) for item in loaded[:ruled]):
         return part("unreadable", "wrong-shape")

@@ -448,7 +448,7 @@ A part is worked out in this order, stopping at the first that holds.
 | `state` | Meaning | `why` |
 | --- | --- | --- |
 | `present` | The rule holds. | `""`; `plugin` (Claude only: `enabledPlugins` holds `kindex@kindex` or `kindex-modern@skills-dir` as `true`); `shared-rules` (Muse `instructions`, borrowed from the Codex or Claude file) |
-| `unreadable` | A parent blocks the path, the file cannot be read as required, or the installer cannot use the JSON structure. | `not-parsed` takes precedence over `wrong-shape` |
+| `unreadable` | A path is blocked, a file cannot be read as required, or the installer refuses a link, record or JSON structure. | First match wins in this order — `not-parsed`, `linked`, `record-unreadable`, `wrong-shape` |
 | `partial` | Some hook events are covered and some not, or only one of the two Antigravity MCP files has the entry. `missing` lists the uncovered events, or the files without the entry. | `""` |
 | `absent` | None of the above. | `no-file` (no file of the part exists), `no-entry`, `installer-skips` (Codex), or `legacy-key` (Muse settings has a top-level `mcp_servers`, which Muse treats as voiding all MCP servers) |
 | `unsupported` | Muse `hooks`: Kindex installs none. | `no-native-hooks` |
@@ -468,6 +468,22 @@ after `exec` or a pipe. Arguments like `echo kin prime` and longer names like
 and also `prime` on `sessionStart`.
 
 `not-parsed` includes invalid UTF-8 and JSON that fails to parse as an object.
+It applies only to files in the part's `paths`. A Claude settings link to a
+directory or a file that cannot be read as a JSON object gives `not-parsed`.
+
+`linked` applies only to Claude hooks. A settings link gives `linked` if it
+points to a readable JSON object or is dangling. A link at the ownership
+record gives `linked` without reading its target. A link at the parent
+directory is allowed.
+
+`record-unreadable` concerns the hook installer's ownership record beside
+the hooks file. A missing record is fine. An existing record must be a regular
+file. Claude needs a readable UTF-8 JSON object with an array of strings for
+`commands` if that key exists. An empty Claude record gives `record-unreadable`.
+Codex ignores the contents and can replace a write-only record.
+A Codex record with neither read nor write access blocks
+the step. Records appear in planned steps under `also_writes`, never in `paths`.
+
 `wrong-shape` applies when an existing `mcpServers` in Cursor, either Antigravity
 file or Muse, or `hooks` in a Claude, Codex or Cursor hooks file is not an
 object. A non-object `mcpServers` in the Claude HOME file still gives
@@ -475,8 +491,17 @@ object. A non-object `mcpServers` in the Claude HOME file still gives
 When Cursor needs a hooks repair, each existing event among the six must be
 an array and any `version` must be the number 1. Full coverage wins even if
 these shape checks would fail. Claude's plugin and Muse's legacy key take precedence.
-Claude and Codex can repair individual event values, and Antigravity can
-replace its `kindex` hooks key.
+Antigravity can replace its `kindex` hooks key.
+
+Claude checks every event under `hooks` for `wrong-shape`. Codex checks only
+`SessionStart`, `UserPromptSubmit` and `PostToolUse`. Both reject null, numeric
+and boolean event values. Strings and objects are allowed. For event arrays,
+only object entries matter.
+
+- Codex rejects an entry whose `hooks` is `true` or a nonzero number.
+- When an entry's `hooks` is an array, Codex rejects any handler object whose
+  `command` is an array or object. Claude does so only for handlers with
+  `"type": "command"`.
 
 `attached` is true when `mcp` is `present` and `hooks` is `present` or
 `unsupported`.
@@ -511,9 +536,10 @@ between them. A nonregular monitoring config gives
 
 One step for each part that is `partial`, or `absent` with `no-file` or
 `no-entry`, in harness order then `mcp`, `hooks`, `instructions`. `writes` is the
-part's files that lack the entry. `not_planned` holds every `unreadable`,
-`unsupported`, `installer-skips` and `legacy-key` part, in the same order, with its `why`. A
-`present` part is in neither list.
+part's files that lack the entry. In the same order, `not_planned` lists each
+`unreadable` part (`not-parsed`, `linked`, `record-unreadable` or `wrong-shape`),
+each `unsupported` part and each part marked `installer-skips` or `legacy-key`,
+with its `why`. A `present` part is in neither list.
 
 Each step lists other files it creates or replaces under `also_writes`.
 Claude hooks write `kindex-adapter.json` and Codex hooks write `kindex-hooks.json`.
@@ -536,7 +562,12 @@ An explicit `--config` and its expanded absolute path are appended to each
 - Only user-level files are read, not a repository's own.
 - The registry is opt-in, and a tool call with no named client is unattributed.
   Muse use cannot be attributed at all.
-- A directory or other non-regular file where a regular file is
-  expected is `unreadable`. A zero-length file is not specified.
+- Outside Claude hook settings and their record, installers can follow links,
+  including links at instruction files and the Codex record. The plan names
+  the link, and running the step can change its target.
+- The plan does not guarantee write access. An unwritable directory or file
+  can still cause a planned step to fail.
+- In a part's `paths`, a directory or other non-regular file where a regular
+  file is expected is `unreadable`. A zero-length file is not specified.
 - The output never contains a file's contents, a command string or an error
   message; only paths, states, event names, counts and times.
