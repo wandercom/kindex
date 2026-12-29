@@ -5,6 +5,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from xml.sax.saxutils import escape
@@ -395,10 +396,8 @@ def grok_runs_own_hook(config: "Config", event: str) -> bool:
 
     Only the entry the installer writes counts, whichever `kin` it names and
     whatever its timeout is: a command that mentions the hook, one behind a
-    matcher, one switched off or one whose program is gone does not run it.
+    matcher, one switched off or one whose Kindex does not start does not run it.
     """
-    import shutil
-
     path = grok_hooks_path(config)
     switched_off = config.grok_path / "disabled-hooks"
     if switched_off.exists():
@@ -416,9 +415,28 @@ def grok_runs_own_hook(config: "Config", event: str) -> bool:
             named = program[0] if len(program) == 1 else shlex.join(program)
             [expected] = grok_hook_manifest(config, named)[event]
             expected["hooks"][0]["timeout"] = hook.get("timeout")
-            if {**entry, "hooks": [hook]} == expected and shutil.which(program[0]):
+            if {**entry, "hooks": [hook]} == expected and _kindex_starts(program):
                 return True
     return False
+
+
+def _kindex_starts(program: list[str]) -> bool:
+    """Whether a `kin`, or an interpreter told to run Kindex, still has it.
+
+    The one that runs now does. Another can outlive its package, which only
+    starting it shows.
+    """
+    found = shutil.which(program[0])
+    if not found:
+        return False
+    running = sys.argv[0] if len(program) == 1 else sys.executable
+    if os.path.abspath(found) == os.path.abspath(running or ""):
+        return True
+    try:
+        return subprocess.run([found, *program[1:], "--version"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def install_grok_hooks(config: "Config", dry_run: bool = False) -> list[str]:

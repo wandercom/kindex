@@ -8,6 +8,7 @@ import json
 import shlex
 import subprocess
 import sys
+import venv
 
 import pytest
 
@@ -185,6 +186,26 @@ def test_a_grok_hook_file_that_does_not_prime_silences_no_prime(tmp_path, hooks)
 @pytest.mark.parametrize("hooks", [_own(), _own(timeout=20)])
 def test_a_grok_hook_file_that_primes_silences_the_copied_prime(tmp_path, hooks):
     _expect_prime(tmp_path, hooks, printed=False)
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_an_interpreter_silences_the_copied_prime_only_while_it_has_kindex(tmp_path, installed):
+    """Kindex runs as `python -m kindex.cli` where no `kin` is found."""
+    venv.create(tmp_path / "venv", with_pip=False)
+    python = str(tmp_path / "venv/bin/python")
+    if installed:
+        [packages] = (tmp_path / "venv").glob("lib/python*/site-packages")
+        (packages / "all.pth").write_text("\n".join(p for p in sys.path if p), encoding="utf-8")
+    manifest = setup.grok_hook_manifest(Config(), f"{python} -m kindex.cli")
+    _expect_prime(tmp_path, json.dumps({"hooks": manifest}), printed=not installed)
+
+
+def test_a_kin_that_does_not_start_silences_no_prime(tmp_path):
+    other = tmp_path / "kin"
+    other.write_text("#!/bin/sh\nexit 1\n")
+    other.chmod(0o755)
+    manifest = setup.grok_hook_manifest(Config(), str(other))
+    _expect_prime(tmp_path, json.dumps({"hooks": manifest}), printed=True)
 
 
 @pytest.mark.parametrize("switched_off, printed", [("global/kindex:pre_tool_use[0].hooks[0]", True),
