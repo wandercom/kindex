@@ -7083,6 +7083,42 @@ def cmd_setup_cursor_rules(args):
         print(block)
 
 
+def cmd_setup_grok_mcp(args):
+    """Install/uninstall Kindex as a Grok Build MCP server."""
+    from .setup import install_grok_mcp, uninstall_grok_mcp
+    operation = uninstall_grok_mcp if getattr(args, "uninstall", False) else install_grok_mcp
+    for action in operation(_config(args), dry_run=getattr(args, "dry_run", False)):
+        print(f"  {action}")
+
+
+def cmd_setup_grok_hooks(args):
+    """Install/uninstall Kindex's native Grok Build hooks."""
+    from .setup import install_grok_hooks, uninstall_grok_hooks
+    operation = uninstall_grok_hooks if getattr(args, "uninstall", False) else install_grok_hooks
+    for action in operation(_config(args), dry_run=getattr(args, "dry_run", False)):
+        print(f"  {action}")
+
+
+def cmd_setup_grok_rules(args):
+    """Output the recommended Grok Build rule for kindex integration.
+
+    kin setup-grok-rules           — print to stdout
+    kin setup-grok-rules --install — write ~/.grok/rules/kindex.md if not present
+    """
+    block = _kindex_grok_rule_block()
+
+    if getattr(args, "install", False):
+        rule_path = _config(args).grok_path / "rules" / "kindex.md"
+        if rule_path.exists():
+            print(f"Kindex Grok Build rule already present at {rule_path}")
+            return
+        rule_path.parent.mkdir(parents=True, exist_ok=True)
+        rule_path.write_text(block, encoding="utf-8", newline="\n")
+        print(f"Created {rule_path} with kindex directives")
+    else:
+        print(block)
+
+
 def cmd_setup_merge(args):
     """Install/uninstall the .kin structured merge driver in the current git repo."""
     from .setup import git_repo_root, install_merge_driver, uninstall_merge_driver
@@ -7250,6 +7286,15 @@ def _kindex_cursor_rule_block() -> str:
         "---\n\n"
         + body
     )
+
+
+def _kindex_grok_rule_block() -> str:
+    """The AGENTS.md block plus how Grok Build reaches MCP tools and memory."""
+    return _kindex_agents_md_block() + """
+### In Grok Build
+- The tools are named `kindex__<tool>` (`kindex__tag_start`, `kindex__search`). Find them with `search_tool` and call them with `use_tool`.
+- Kindex adds its memory context after the session's first tool call, because Grok Build does not pass on what a session-start hook prints. Make `kindex__tag_start` that first call.
+"""
 
 
 # ── config ────────────────────────────────────────────────────────────
@@ -8044,6 +8089,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--text", help="Text to extract from")
     s.add_argument("--emit-context", action="store_true",
                    help="Always emit executive context summary")
+    s.add_argument("--adapter", choices=["claude", "grok"],
+                   help="Client whose hook runs this")
     _common(s)
     s.set_defaults(func=cmd_compact_hook)
 
@@ -8393,6 +8440,26 @@ def build_parser() -> argparse.ArgumentParser:
     _common(s)
     s.set_defaults(func=cmd_setup_cursor_rules)
 
+    # setup-grok-*
+    s = sub.add_parser("setup-grok-mcp", help="Install Kindex MCP server into Grok Build")
+    s.add_argument("--dry-run", action="store_true", help="Show what would be done")
+    s.add_argument("--uninstall", action="store_true", help="Remove installed MCP server")
+    _common(s)
+    s.set_defaults(func=cmd_setup_grok_mcp)
+
+    s = sub.add_parser("setup-grok-hooks", help="Install Kindex hooks into Grok Build")
+    s.add_argument("--dry-run", action="store_true", help="Show what would be done")
+    s.add_argument("--uninstall", action="store_true", help="Remove Kindex hooks")
+    _common(s)
+    s.set_defaults(func=cmd_setup_grok_hooks)
+
+    s = sub.add_parser("setup-grok-rules",
+                       help="Output recommended Grok Build rule (.md) for kindex")
+    s.add_argument("--install", action="store_true",
+                   help="Write ~/.grok/rules/kindex.md (if not already present)")
+    _common(s)
+    s.set_defaults(func=cmd_setup_grok_rules)
+
     # config
     s = sub.add_parser("config", help="View or edit configuration")
     s.add_argument("config_action", nargs="?", default="show",
@@ -8737,9 +8804,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--instructions", dest="action_instructions",
                    help="NL instructions for Claude (triggers claude -p mode)")
     s.add_argument("--action-mode", dest="action_mode",
-                   choices=["shell", "claude", "codex", "opencode", "cursor", "antigravity", "muse", "auto"], default="auto",
+                   choices=["shell", "claude", "codex", "opencode", "cursor", "antigravity", "muse", "grok", "auto"], default="auto",
                    help="Execution mode (default: auto)")
-    s.add_argument("--wake", dest="wake_client", choices=["codex", "claude", "antigravity", "cursor", "opencode", "muse"],
+    s.add_argument("--wake", dest="wake_client", choices=["codex", "claude", "antigravity", "cursor", "opencode", "muse", "grok"],
                    help="Wake a headless agent when due")
     s.add_argument("--wake-session", "--session", dest="wake_session_id",
                    help="Host session id to resume for --wake; 'last' is resolved to "
@@ -8777,7 +8844,7 @@ def build_parser() -> argparse.ArgumentParser:
     # agent-prime-hook (portable one-shot prime hook)
     s = sub.add_parser("agent-prime-hook", help="Portable one-shot agent prime hook")
     s.add_argument("--adapter", default="plain",
-                   choices=["plain", "claude", "codex", "antigravity", "opencode"])
+                   choices=["plain", "claude", "codex", "antigravity", "opencode", "grok"])
     s.add_argument("--client", help="Client family for config overrides")
     s.add_argument("--event", default="PreInvocation", help="Hook event name")
     s.add_argument("--tokens", type=int, default=750)
@@ -8790,7 +8857,7 @@ def build_parser() -> argparse.ArgumentParser:
     # agent-stop-hook (portable session-end hook)
     s = sub.add_parser("agent-stop-hook", help="Portable session-end hook")
     s.add_argument("--adapter", default="plain",
-                   choices=["plain", "claude", "codex", "antigravity", "opencode"])
+                   choices=["plain", "claude", "codex", "antigravity", "opencode", "grok"])
     s.add_argument("--conversation-id")
     _common(s)
     s.set_defaults(func=cmd_agent_stop_hook)
@@ -8807,7 +8874,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--force-attention", action="store_true",
                    help="Run attention regardless of tick interval")
     s.add_argument("--adapter", default="plain",
-                   choices=["plain", "claude", "codex", "antigravity", "opencode"],
+                   choices=["plain", "claude", "codex", "antigravity", "opencode", "grok"],
                    help="Render hook output for a client protocol")
     s.add_argument("--agent-instance", help="Agent instance/conversation override key")
     s.add_argument("--deadline-ms", type=int, default=1000,
@@ -8820,7 +8887,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Register a native session a launcher started for automation, "
              "so supervisor health does not count it as host activity")
     s.add_argument("--agent", required=True,
-                   choices=["claude", "codex", "opencode", "antigravity", "cursor"])
+                   choices=["claude", "codex", "opencode", "antigravity", "cursor", "grok"])
     s.add_argument("--session", required=True,
                    help="Session id the host reported to the launcher")
     s.add_argument("--project",
@@ -8829,14 +8896,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_supervisor_register)
 
     s = sub.add_parser("supervisor-hook", help="Shared scoped advisory direction and diligence lookback")
-    s.add_argument("--adapter", required=True, choices=["claude", "codex", "opencode", "antigravity", "cursor"])
+    s.add_argument("--adapter", required=True, choices=["claude", "codex", "opencode", "antigravity", "cursor", "grok"])
     _common(s)
     s.set_defaults(func=cmd_supervisor_hook)
 
     # attention-hook (advisory tool/action hook)
     s = sub.add_parser("attention-hook", help="Advisory attention hook for tool/action events")
     s.add_argument("--adapter", default="claude",
-                   choices=["plain", "claude", "codex", "antigravity", "opencode"],
+                   choices=["plain", "claude", "codex", "antigravity", "opencode", "grok"],
                    help="Render hook output for a client protocol")
     s.add_argument("--event", help="Hook event name (default from stdin, then PreToolUse)")
     s.add_argument("--text", help="Conversation/action snippet (normally read from hook stdin)")
@@ -8864,6 +8931,42 @@ _HOOK_SURFACE_COMMANDS = {
     # payload degrades like any hook, never a traceback with exit 1.
     "supervisor-hook",
 }
+
+
+# The event in Grok Build's own hook file whose entry does a copied command's work.
+_GROK_OWN_HOOK = {
+    "prime": "PreToolUse",
+    "agent-prime-hook": "PreToolUse",
+    "prompt-check": "UserPromptSubmit",
+    "supervisor-hook": "UserPromptSubmit",
+    "attention-hook": "PostToolUse",
+    "compact-hook": "PreCompact",
+    "agent-stop-hook": "Stop",
+    "stop-guard": "Stop",
+    "attention": "Stop",
+    "dream": "Stop",
+}
+
+
+def _superseded_in_grok(args) -> bool:
+    """True for a hook installed for another client that Grok Build is running.
+
+    Grok Build also runs the hooks in ~/.claude/settings.json and
+    ~/.cursor/hooks.json. Where its own hook file has the entry that does the
+    same work, the copy would do it twice, under the wrong client's name. A
+    file without that entry, or one that can't be read, silences nothing.
+    """
+    from .agent_adapters import normalize_adapter
+    from .setup import grok_runs_own_hook
+
+    if not os.environ.get("GROK_HOOK_EVENT") or not _is_hook_surface(args):
+        return False
+    if normalize_adapter(getattr(args, "adapter", None)) == "grok":
+        return False
+    try:
+        return grok_runs_own_hook(_config(args), _GROK_OWN_HOOK[args.command])
+    except Exception:
+        return False
 
 
 def _is_hook_surface(args) -> bool:
@@ -8933,6 +9036,9 @@ def _degraded_hook_output(args, exc: BaseException) -> str:
     if _antigravity_repeat_invocation(adapter, getattr(args, "hook_payload", None)):
         return ""
     if command == "agent-prime-hook":
+        if adapter == "grok":
+            # It runs before every tool call, so the same line would repeat all session.
+            return ""
         rendered = render_hook_context(
             line, adapter=adapter, event=getattr(args, "event", None) or "PreInvocation")
         return rendered if rendered.endswith("\n") else rendered + "\n"
@@ -8989,6 +9095,8 @@ def main():
         return
 
     if hasattr(args, "func"):
+        if _superseded_in_grok(args):
+            return
         if _is_hook_surface(args):
             try:
                 args.func(args)

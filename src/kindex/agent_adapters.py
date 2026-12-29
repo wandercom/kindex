@@ -17,6 +17,8 @@ ADAPTER_ALIASES = {
     "opencode": "opencode",
     "open-code": "opencode",
     "cursor": "cursor",
+    "grok": "grok",
+    "grok-build": "grok",
     "antigravity": "antigravity",
     "ag": "antigravity",
     "plain": "plain",
@@ -62,12 +64,12 @@ def normalize_adapter(adapter: str | None) -> str:
 
 # Canonical client names Kindex can scope a node to.
 ADAPTER_SCOPE_NAMES = frozenset(
-    {"claude", "codex", "gemini", "opencode", "cursor", "antigravity"}
+    {"claude", "codex", "gemini", "opencode", "cursor", "antigravity", "grok"}
 )
 
 # A BARE tag (no `client:`/`agent:` prefix) is treated as a client-scoping signal
 # only for coined client names that have no everyday or vendor meaning. Names that
-# double as topical subjects — `claude`, `codex`, `gemini`, `cursor`, and the
+# double as topical subjects — `claude`, `codex`, `gemini`, `cursor`, `grok`, and the
 # 2-char `ag` alias — are NOT inferred from a bare tag, because nodes are routinely
 # tagged with them for SUBJECT reasons (e.g. a task tagged `gemini` about the Gemini
 # API, which a Claude session may well need). Scope a node to one of those clients
@@ -146,6 +148,15 @@ def scope_adapter(adapter: str | None) -> str:
     return canonical if canonical in ADAPTER_SCOPE_NAMES else "claude"
 
 
+# Grok Build reads a hook's additionalContext only on these events. It drops the
+# output of SessionStart and UserPromptSubmit, and any context from a Stop hook
+# makes the agent start another round, so nothing is written there.
+GROK_CONTEXT_EVENTS = frozenset({"PreToolUse", "PostToolUse", "PostToolUseFailure"})
+
+# Shell tools: Claude and Codex, Antigravity, Grok Build.
+SHELL_TOOLS = frozenset({"Bash", "run_command", "run_terminal_command"})
+
+
 def _json(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
@@ -191,6 +202,9 @@ def render_hook_context(
             payload["terminationBehavior"] = ""
         return _json(payload)
 
+    if canonical == "grok" and hook_event not in GROK_CONTEXT_EVENTS:
+        return ""
+
     hook_output = {
         "hookEventName": hook_event,
         "additionalContext": context,
@@ -234,9 +248,9 @@ def extract_tool_call(payload: dict[str, Any] | None) -> tuple[str, Any]:
 
 
 def extract_shell_command(payload: dict[str, Any] | None) -> str:
-    """Return the shell command from Claude/Codex/Antigravity tool payloads."""
+    """Return the shell command from Claude/Codex/Antigravity/Grok tool payloads."""
     tool_name, tool_input = extract_tool_call(payload)
-    if tool_name not in {"Bash", "run_command"}:
+    if tool_name not in SHELL_TOOLS:
         return ""
     if isinstance(tool_input, dict):
         for key in ("command", "CommandLine", "cmd", "script"):

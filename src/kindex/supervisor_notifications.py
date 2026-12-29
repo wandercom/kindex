@@ -28,7 +28,7 @@ REASONS = {
     "dismissed_advice": "Repeated explicit dismissals warrant review of relevance; delivery alone does not demonstrate value.",
     "observation_unavailable": "Native session observation failed or recent activity could not be scoped; Kindex use and hook health are unverified for this evidence.",
 }
-AGENTS = {"claude", "codex", "opencode", "antigravity", "cursor", "unknown"}
+AGENTS = {"claude", "codex", "opencode", "antigravity", "cursor", "grok", "unknown"}
 SCRIPT = '''on run argv
     display notification (item 1 of argv) with title "Kindex needs attention" subtitle (item 2 of argv)
 end run'''
@@ -45,7 +45,7 @@ class _PersistentModel(BaseModel):
 class AlertScope(_PersistentModel):
     project_path: str | None
     session_id: str | None
-    agent: Literal["claude", "codex", "opencode", "antigravity", "cursor", "unknown"]
+    agent: Literal["claude", "codex", "opencode", "antigravity", "cursor", "grok", "unknown"]
 
 
 class NativeSources(_PersistentModel):

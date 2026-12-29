@@ -35,6 +35,10 @@ def cases(box):
                                          ["setup-antigravity-md", "--install"]),
         ("muse", "mcp"): (p["muse"], ["setup-muse-mcp"]),
         ("muse", "instructions"): (agents, global_args),
+        ("grok", "mcp"): (p["grok_toml"], ["setup-grok-mcp"]),
+        ("grok", "hooks"): (p["grok_hooks"], ["setup-grok-hooks"]),
+        ("grok", "instructions"): (home / ".grok" / "rules" / "kindex.md",
+                                   ["setup-grok-rules", "--install"]),
     }
 
 
@@ -131,7 +135,7 @@ def test_partial_antigravity_ignores_complete_file(tmp_path):
 
 
 @pytest.mark.parametrize("harness,name", [
-    (h, p) for h in ("claude", "codex", "cursor", "antigravity", "muse")
+    (h, p) for h in ("claude", "codex", "cursor", "antigravity", "muse", "grok")
     for p in ("mcp", "hooks", "instructions")
     if (h, p) not in (("claude", "mcp"), ("muse", "hooks"))
 ])

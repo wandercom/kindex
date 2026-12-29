@@ -11,7 +11,7 @@ from test_attach_review142_backups_independent import ORIGINAL, backup_for
 
 PLAIN = [
     (h, p, "empty")
-    for h in ("claude", "codex", "cursor", "antigravity", "muse")
+    for h in ("claude", "codex", "cursor", "antigravity", "muse", "grok")
     for p in ("mcp", "hooks", "instructions")
     if (h, p) not in {("claude", "mcp"), ("muse", "hooks")}
 ]
