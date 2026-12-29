@@ -50,9 +50,12 @@ DEFAULT_COMMANDS = {
     ("antigravity", "instructions"): ["kin", "setup-antigravity-md", "--install"],
     ("muse", "mcp"): ["kin", "setup-muse-mcp"],
     ("muse", "instructions"): ["kin", "setup-agents-md", "--install", "--global"],
+    ("grok", "mcp"): ["kin", "setup-grok-mcp"],
+    ("grok", "hooks"): ["kin", "setup-grok-hooks"],
+    ("grok", "instructions"): ["kin", "setup-grok-rules", "--install"],
 }
 DIRS = ("claude_dir", "codex_dir", "gemini_dir", "antigravity_dir",
-        "antigravity_cli_dir", "cursor_dir", "muse_dir")
+        "antigravity_cli_dir", "cursor_dir", "muse_dir", "grok_dir")
 
 
 def _redirect(box):
@@ -185,6 +188,8 @@ def _existing_files(box):
         "agy_mcp": {"mcpServers": {"other": {"command": "x"}}},
         "agy_hooks": {"other": 1},
         "muse": {"mcpServers": {"other": {"command": "x"}}},
+        "grok_toml": 'model = "x"\n',
+        "grok_hooks": {"hooks": {}},
     }.items():
         put(p[key], value)
     for note in (box.home / ".codex" / "AGENTS.md", box.home / ".claude" / "CLAUDE.md",
@@ -236,5 +241,5 @@ def test_each_planned_kin_step_writes_only_what_it_names_and_leaves_its_part_pre
         ran += 1
     assert ran == len(DEFAULT_COMMANDS) - 1
     if scenario == "redirected":
-        for default in (".codex", ".cursor", ".gemini", ".config"):
+        for default in (".codex", ".cursor", ".gemini", ".config", ".grok"):
             assert not (box.home / default).exists(), default

@@ -4552,7 +4552,7 @@ def remind_create(text: str, when: str, priority: str = "normal",
         conversation_id: Optional chat/session id for scoped hook injection.
         scope: Reminder visibility for hook injection: chat or global.
         destination: Notification output: /dev/null, absolute file/device path, fd:N, or HTTP(S) URL.
-        wake: Headless agent: codex, claude, antigravity, cursor, opencode, or muse.
+        wake: Headless agent: codex, claude, antigravity, cursor, opencode, muse, or grok.
             Resume is not active-session injection; only Codex has an active-writer queue fallback.
         wake_session: Optional host session id to resume; 'last' is resolved to the
             current (or newest Codex) session now, not when the reminder fires.

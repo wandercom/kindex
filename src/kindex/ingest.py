@@ -550,6 +550,8 @@ def _extract_session_text_since(
                 if not role and isinstance(entry.get("message"), dict):
                     role = entry["message"].get("role", "")
                     content = entry["message"].get("content", "")
+                if not role and isinstance(content, str):
+                    role = entry.get("type", "")  # Grok Build: {"type": "assistant", "content": "..."}
                 if role != "assistant":
                     continue
                 if isinstance(content, str):

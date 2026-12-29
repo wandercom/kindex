@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 NOW = "2026-12-28T10:00:00Z"
-NAMES = ("claude", "codex", "cursor", "antigravity", "muse")
+NAMES = ("claude", "codex", "cursor", "antigravity", "muse", "grok")
 PARTS = ("mcp", "hooks", "instructions")
 
 # Loaded into the child through PYTHONPATH: records every attempt by the Python
@@ -77,6 +77,8 @@ def paths(home: Path):
         "agy_cli_mcp": home / ".gemini" / "antigravity-cli" / mcp_cfg,
         "agy_hooks": home / ".gemini" / "config" / hooks,
         "muse": home / ".config" / "muse" / ("settings" + ".json"),
+        "grok_toml": home / ".grok" / ("config" + ".toml"),
+        "grok_hooks": home / ".grok" / "hooks" / ("kindex" + ".json"),
     }
 
 

@@ -283,49 +283,35 @@ def uninstall_codex_hooks(config: "Config", dry_run: bool = False) -> list[str]:
     return [f"Removed Codex Kindex hooks from {hooks_path}"]
 
 
-def install_codex_mcp(config: "Config", dry_run: bool = False) -> list[str]:
-    """Install Kindex as a Codex MCP server in ~/.codex/config.toml.
+_TOML_MCP_BLOCK = '[mcp_servers.kindex]\ncommand = "kin-mcp"\n'
 
-    This mirrors the config produced by:
-        codex mcp add kindex -- kin-mcp
 
-    Preserves existing Codex settings. Returns list of actions taken.
-    """
-    config_path = config.codex_path / "config.toml"
+def _install_toml_mcp(config_path: Path, host: str, equivalent: str, dry_run: bool) -> list[str]:
+    """Append Kindex's server table to a host's config.toml, preserving the rest."""
     actions = []
-
     existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
 
     if "[mcp_servers.kindex]" in existing:
-        actions.append("Codex MCP server already installed")
-        return actions
-
-    block = '[mcp_servers.kindex]\ncommand = "kin-mcp"\n'
-
+        return [f"{host} MCP server already installed"]
     if dry_run:
-        actions.append(f"Would add Codex MCP server to {config_path}")
-        actions.append("Would configure: codex mcp add kindex -- kin-mcp")
-        return actions
+        return [f"Would add {host} MCP server to {config_path}",
+                f"Would configure: {equivalent}"]
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
     prefix = existing.rstrip()
-    content = f"{prefix}\n\n{block}" if prefix else block
+    content = f"{prefix}\n\n{_TOML_MCP_BLOCK}" if prefix else _TOML_MCP_BLOCK
     config_path.write_text(content, encoding="utf-8")
-    actions.append(f"Added Codex MCP server: kindex -> kin-mcp")
+    actions.append(f"Added {host} MCP server: kindex -> kin-mcp")
     actions.append(f"Wrote {config_path}")
     return actions
 
 
-def uninstall_codex_mcp(config: "Config", dry_run: bool = False) -> list[str]:
-    """Remove Kindex's Codex MCP server block from ~/.codex/config.toml."""
-    config_path = config.codex_path / "config.toml"
-    actions = []
-
+def _uninstall_toml_mcp(config_path: Path, host: str, dry_run: bool) -> list[str]:
+    """Remove only Kindex's server table from a host's config.toml."""
     if not config_path.exists():
-        return ["No Codex config.toml found"]
+        return [f"No {host} config.toml found"]
 
-    text = config_path.read_text(encoding="utf-8")
-    lines = text.splitlines()
+    lines = config_path.read_text(encoding="utf-8").splitlines()
     out: list[str] = []
     removed = False
     i = 0
@@ -341,15 +327,92 @@ def uninstall_codex_mcp(config: "Config", dry_run: bool = False) -> list[str]:
         i += 1
 
     if not removed:
-        return ["No Kindex Codex MCP server found"]
-
+        return [f"No Kindex {host} MCP server found"]
     if dry_run:
-        actions.append(f"Would remove Codex MCP server from {config_path}")
-    else:
-        config_path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
-        actions.append(f"Removed Codex MCP server from {config_path}")
+        return [f"Would remove {host} MCP server from {config_path}"]
+    config_path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+    return [f"Removed {host} MCP server from {config_path}"]
 
-    return actions
+
+def install_codex_mcp(config: "Config", dry_run: bool = False) -> list[str]:
+    """Install Kindex as a Codex MCP server in ~/.codex/config.toml.
+
+    This mirrors the config produced by:
+        codex mcp add kindex -- kin-mcp
+
+    Preserves existing Codex settings. Returns list of actions taken.
+    """
+    return _install_toml_mcp(config.codex_path / "config.toml", "Codex",
+                             "codex mcp add kindex -- kin-mcp", dry_run)
+
+
+def uninstall_codex_mcp(config: "Config", dry_run: bool = False) -> list[str]:
+    """Remove Kindex's Codex MCP server block from ~/.codex/config.toml."""
+    return _uninstall_toml_mcp(config.codex_path / "config.toml", "Codex", dry_run)
+
+
+def install_grok_mcp(config: "Config", dry_run: bool = False) -> list[str]:
+    """Install Kindex as a Grok Build MCP server in ~/.grok/config.toml."""
+    return _install_toml_mcp(config.grok_path / "config.toml", "Grok Build",
+                             "grok mcp add kindex -- kin-mcp", dry_run)
+
+
+def uninstall_grok_mcp(config: "Config", dry_run: bool = False) -> list[str]:
+    """Remove Kindex's Grok Build MCP server block from ~/.grok/config.toml."""
+    return _uninstall_toml_mcp(config.grok_path / "config.toml", "Grok Build", dry_run)
+
+
+def grok_hooks_path(config: "Config") -> Path:
+    """Kindex's own hook file; Grok Build merges every file in this directory."""
+    return config.grok_path / "hooks" / "kindex.json"
+
+
+def grok_hook_manifest(config: "Config", kin_path: str) -> dict[str, list]:
+    """Grok Build's native hooks. Timeouts are seconds.
+
+    Grok Build drops what SessionStart and UserPromptSubmit hooks print, so the
+    session's memory context goes in with its first tool call, and the prompt
+    hook only records the goal for the supervisor.
+    """
+    import math
+
+    def entry(args: list[str], seconds: int) -> list:
+        return [{"hooks": [{"type": "command", "command": _kin_hook_command(kin_path, args),
+                            "timeout": seconds}]}]
+
+    return {
+        "UserPromptSubmit": entry(["supervisor-hook", "--adapter", "grok"], 5),
+        "PreToolUse": entry(["agent-prime-hook", "--adapter", "grok", "--event", "PreToolUse"], 10),
+        "PostToolUse": entry(["attention-hook", "--adapter", "grok", "--event", "PostToolUse",
+                              "--deadline-ms", "3500"], 5),
+        "PreCompact": entry(["compact-hook", "--adapter", "grok"], max(10, math.ceil(config.llm.timeout + 4))),
+        "Stop": entry(["agent-stop-hook", "--adapter", "grok"], 5),
+    }
+
+
+def install_grok_hooks(config: "Config", dry_run: bool = False) -> list[str]:
+    """Write Kindex's Grok Build hook file. Other files in the directory are untouched."""
+    path = grok_hooks_path(config)
+    content = json.dumps({"hooks": grok_hook_manifest(config, _find_kin_path())}, indent=2) + "\n"
+    exists = path.exists()
+    if exists and path.read_text(encoding="utf-8") == content:
+        return ["Grok Build Kindex hooks already installed"]
+    if dry_run:
+        return [f"Would write Grok Build Kindex hooks to {path}"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return [f"{'Updated' if exists else 'Installed'} Grok Build Kindex hooks in {path}"]
+
+
+def uninstall_grok_hooks(config: "Config", dry_run: bool = False) -> list[str]:
+    """Remove Kindex's Grok Build hook file."""
+    path = grok_hooks_path(config)
+    if not path.exists():
+        return ["No Kindex Grok Build hooks found"]
+    if dry_run:
+        return [f"Would remove {path}"]
+    path.unlink()
+    return [f"Removed {path}"]
 
 
 def install_gemini_mcp(config: "Config", dry_run: bool = False) -> list[str]:

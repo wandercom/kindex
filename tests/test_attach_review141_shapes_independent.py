@@ -192,6 +192,7 @@ OBSTRUCTED = [
     ((".cursor", "rules"), {"cursor": ("instructions",)}),
     ((".gemini",), {"antigravity": ("mcp", "hooks", "instructions")}),
     ((".config", "muse"), {"muse": ("mcp",)}),
+    ((".grok",), {"grok": ("mcp", "hooks", "instructions")}),
 ]
 
 

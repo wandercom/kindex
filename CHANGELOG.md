@@ -5,6 +5,13 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 ## [Unreleased]
 
 ### Added
+- Grok Build (xAI's `grok` CLI) is a supported client: `kin setup-grok-mcp`,
+  `kin setup-grok-hooks` and `kin setup-grok-rules --install`. The graph context
+  arrives with the session's first tool call, because Grok Build discards hook
+  output at session start. Grok Build also runs the hooks it finds in the Claude
+  and Cursor settings; once its own are installed, Kindex's hooks for those
+  clients stay silent there. Reminders can wake it (`--wake grok`), supervision
+  health reads its receipts, and `kin attach` reports it as a sixth harness.
 - `kin task copy` keeps what the tool that plans a task last said about it, read
   as `planned-task/1` messages from standard input (`task_copy` over MCP). The copy shows whose task it
   is, who has it and when that was read. Claiming, changing, releasing or

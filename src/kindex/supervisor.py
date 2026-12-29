@@ -158,7 +158,8 @@ def write_state(store, conversation_id: str, state: str | None, **fields):
 
 
 def _transcript(path: str, limit: int) -> tuple[str, str]:
-    """Bounded head goal plus recent transcript, supporting Claude/Codex JSONL."""
+    """Bounded head goal plus recent transcript, supporting Claude/Codex/Grok JSONL."""
+    import re
     target = Path(path).expanduser()
     if not target.is_file():
         raise ValueError("Supervisor transcript is unavailable")
@@ -170,7 +171,6 @@ def _transcript(path: str, limit: int) -> tuple[str, str]:
     fallback = ""
     native_agy = '"USER_INPUT"' in head or '"PLANNER_RESPONSE"' in head
     if native_agy:
-        import re
         recent = []
         for line in tail.splitlines():
             try:
@@ -194,7 +194,6 @@ def _transcript(path: str, limit: int) -> tuple[str, str]:
         if not isinstance(msg, dict):
             continue
         if row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT":
-            import re
             content = row.get("content", "")
             if isinstance(content, str):
                 match = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", content, re.S)
@@ -205,11 +204,15 @@ def _transcript(path: str, limit: int) -> tuple[str, str]:
             if isinstance(content, list):
                 content = "\n".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
             if isinstance(content, str) and content.strip():
+                query = re.search(r"<user_query>(.*?)</user_query>", content, re.S)
+                if query:  # Grok Build wraps what the person typed
+                    goal = query.group(1).strip()[:2000]
+                    break
                 if row.get("type") == "event_msg" and msg.get("type") == "user_message":
                     goal = content[:2000]
                     break
                 if not fallback and not any(marker in content for marker in
-                        ("# AGENTS.md instructions", "<environment_context>", "<INSTRUCTIONS>")):
+                        ("# AGENTS.md instructions", "<environment_context>", "<INSTRUCTIONS>", "<user_info>")):
                     fallback = content[:2000]
     return redact_text(tail), redact_text(goal or fallback)
 
@@ -397,7 +400,7 @@ def supervisor_tick(store, config, scope: dict, *, text: str, goal=None, initial
     public.setdefault("state", "skipped")
     context = "\n".join(lines)
     failing = public["state"] in {"failed", "unavailable", "budget_exhausted"}
-    if not injection and failing:
+    if deliver and not injection and failing:
         notice = public["state"] + ":" + public.get("reason", "unknown")
         if latest.get("notice") != notice:
             context = (context + "\n" if context else "") + f"Kindex supervisor: {public['state']} ({public.get('reason', 'unknown')}); no fresh lookback completed."
@@ -430,6 +433,11 @@ def hook_request(payload: dict, adapter: str, *, config=None, project_path=None)
                                         workspaces[0] if isinstance(workspaces, list) and workspaces else None)
                     if isinstance(value, str) and value and os.path.isabs(value)]
     deliver = True
+    grok_event = str(payload.get("hook_event_name") or "") if adapter == "grok" else ""
+    if adapter == "grok":
+        # Advice given on any other event is thrown away by the host.
+        from .agent_adapters import GROK_CONTEXT_EVENTS
+        deliver = grok_event in GROK_CONTEXT_EVENTS
     if adapter == "cursor":
         # A tool's cwd may differ from the native workspace. User hook processes
         # themselves run in ~/.cursor, which is never a project fallback.
@@ -507,7 +515,8 @@ def hook_request(payload: dict, adapter: str, *, config=None, project_path=None)
                                goal=payload.get("goal") or payload.get("focus"), initial_goal=payload.get("initial_goal"),
                                event_id=event_id, deliver=deliver,
                                event="tool_error" if payload.get("isError") is True or payload.get("tool_error") is True else str(payload.get("event") or "activity"),
-                               text_is_goal=adapter != "cursor" or cursor_event == "beforeSubmitPrompt",
+                               text_is_goal=(grok_event == "UserPromptSubmit" if adapter == "grok" else
+                                             adapter != "cursor" or cursor_event == "beforeSubmitPrompt"),
                                transcript_path=payload.get("transcript_path") or payload.get("transcriptPath"),
                                launch_paths=launch_paths)
     finally:

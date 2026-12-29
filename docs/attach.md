@@ -6,8 +6,8 @@ could say which bot is covered. `kin attach` does that, read-only:
 
     kin attach (--check | --plan) [--days N] [--now TIME] [--config FILE]
 
-- `--check` reports, for Claude Code, Codex, Cursor, Antigravity and Muse (always
-  in that order), three parts each (`mcp`, `hooks`, `instructions`) and how much
+- `--check` reports, for Claude Code, Codex, Cursor, Antigravity, Muse and
+  Grok Build (always in that order), three parts each (`mcp`, `hooks`, `instructions`) and how much
   Kindex was used in the last `--days` days (1 to 30, default 7).
 - `--plan` lists the existing installer commands that would fill the gaps, and
   the files each would write. It runs none of them.
@@ -246,6 +246,45 @@ nothing else was edited.
         "captures": 0,
         "last_use_at": null
       }
+    },
+    {
+      "harness": "grok",
+      "attached": false,
+      "mcp": {
+        "state": "absent",
+        "why": "no-file",
+        "paths": [
+          "/home/demo/.grok/config.toml"
+        ],
+        "missing": []
+      },
+      "hooks": {
+        "state": "absent",
+        "why": "no-file",
+        "paths": [
+          "/home/demo/.grok/hooks/kindex.json"
+        ],
+        "missing": []
+      },
+      "instructions": {
+        "state": "absent",
+        "why": "no-file",
+        "paths": [
+          "/home/demo/.grok/rules/kindex.md"
+        ],
+        "missing": []
+      },
+      "use": {
+        "state": "no-evidence",
+        "why": "registry-absent",
+        "sessions": 0,
+        "hook_events": 0,
+        "tool_calls": 0,
+        "session_tags": 0,
+        "searches": 0,
+        "captures": 0,
+        "last_use_at": null
+      }
     }
   ],
   "unattributed": {
@@ -253,7 +292,7 @@ nothing else was edited.
     "tool_calls": 0
   },
   "summary": {
-    "harnesses": 5,
+    "harnesses": 6,
     "attached": 1,
     "used": 0
   },
@@ -423,6 +462,43 @@ nothing else was edited.
         "/home/demo/.codex/AGENTS.md"
       ],
       "also_writes": []
+    },
+    {
+      "harness": "grok",
+      "part": "mcp",
+      "command": [
+        "kin",
+        "setup-grok-mcp"
+      ],
+      "writes": [
+        "/home/demo/.grok/config.toml"
+      ],
+      "also_writes": []
+    },
+    {
+      "harness": "grok",
+      "part": "hooks",
+      "command": [
+        "kin",
+        "setup-grok-hooks"
+      ],
+      "writes": [
+        "/home/demo/.grok/hooks/kindex.json"
+      ],
+      "also_writes": []
+    },
+    {
+      "harness": "grok",
+      "part": "instructions",
+      "command": [
+        "kin",
+        "setup-grok-rules",
+        "--install"
+      ],
+      "writes": [
+        "/home/demo/.grok/rules/kindex.md"
+      ],
+      "also_writes": []
     }
   ],
   "not_planned": [
@@ -450,14 +526,14 @@ A part is worked out in this order, stopping at the first that holds.
 | `present` | The rule holds. | `""`; `plugin` (Claude only: `enabledPlugins` holds `kindex@kindex` or `kindex-modern@skills-dir` as `true`); `shared-rules` (Muse `instructions`, borrowed from the Codex or Claude file) |
 | `unreadable` | A path is blocked, a file cannot be read as required, or the installer refuses a link, record or JSON structure. | First match wins in this order — `not-parsed`, `linked`, `record-unreadable`, `wrong-shape` |
 | `partial` | Some hook events are covered and some not, or only one of the two Antigravity MCP files has the entry. `missing` lists the uncovered events, or the files without the entry. | `""` |
-| `absent` | None of the above. | `no-file` (no file of the part exists), `no-entry`, `installer-skips` (Codex), or `legacy-key` (Muse settings has a top-level `mcp_servers`, which Muse treats as voiding all MCP servers) |
+| `absent` | None of the above. | `no-file` (no file of the part exists), `no-entry`, `installer-skips` (Codex, Grok Build), or `legacy-key` (Muse settings has a top-level `mcp_servers`, which Muse treats as voiding all MCP servers) |
 | `unsupported` | Muse `hooks`: Kindex installs none. | `no-native-hooks` |
 
-An MCP file needs `mcpServers.kindex`. Codex needs a line equal to
+An MCP file needs `mcpServers.kindex`. Codex and Grok Build need a line equal to
 `[mcp_servers.kindex]` after trimming whitespace. If the text occurs only inside
 other lines, even in a comment, the installer skips it (`installer-skips`).
-Instructions need a Kindex block marker. Cursor's `rules/kindex.mdc` only needs
-to be a regular file.
+Instructions need a Kindex block marker. Cursor's `rules/kindex.mdc` and Grok
+Build's `rules/kindex.md` only need to be regular files.
 
 A hook event needs a `command` string beneath it that runs `kin S` for the
 required subcommand S. The program must be `kin` or a path ending in `/kin`
