@@ -617,6 +617,36 @@ def test_read_only_tools_never_invoke_project(store, repo, monkeypatch, tmp_path
     assert all(line.split()[-1] == "--json" for line in invocations)
 
 
+@pytest.mark.parametrize("older", [False, True])
+def test_kinbase_is_asked_what_stands_as_of_its_newest_snapshot(store, repo, tmp_path, monkeypatch, older):
+    """Left to its default, Kinbase answers as of the clock it recorded when the
+    machine was set up, and sync would archive every fact signed since. A
+    Kinbase too old to know the word is asked again without it."""
+    from kindex import kinbase as kb
+
+    docs = [fact("first", statement="Signed after setup"), fact("second", statement="So was this")]
+    for doc in docs:
+        write_doc(repo, sign(doc))
+    log = tmp_path / "argv.log"
+    binary = executable(tmp_path, {doc["logical_key"]: dict(current=current(doc), unknowns=[], trusted=True)
+                                   for doc in docs})
+    path = Path(binary)
+    guard = f"open({str(log)!r},'a').write(json.dumps(sys.argv[1:])+'\\n')\n"
+    if older:
+        guard += ("if '--as-of' in sys.argv:\n    print(json.dumps({'error': {'code': 'CONFIG_INVARIANT'}}))\n"
+                  "    sys.exit(2)\n")
+    else:
+        guard += "assert sys.argv[sys.argv.index('--as-of') + 1] == 'snapshot'\n"
+    path.write_text(path.read_text().replace("import sys,json\n", "import sys,json\n" + guard))
+    assert sync(store, repo, mode="reduced", binary=binary)["imported"] == 2
+    for doc in docs:
+        assert by_content(store, doc["statement"])[0]["status"] == "active"
+    monkeypatch.setattr(kb.shutil, "which", lambda name: binary)
+    assert kb.read_explain(repo, "first", "which")["current"]
+    asked = ["--as-of" in json.loads(line) for line in log.read_text().splitlines()]
+    assert asked == ([True, False, False, True, False] if older else [True, True, True])
+
+
 def test_read_only_tools_return_a_refusal_document_rather_than_raising(
         store, repo, monkeypatch, tmp_path):
     """Kinbase writes refusals as typed documents on stdout. Raising would drop

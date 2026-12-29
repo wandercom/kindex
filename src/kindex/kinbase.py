@@ -165,9 +165,29 @@ def _identity(repo, identity):
 
 #: The most one `kinbase explain` may take.
 EXPLAIN_TIMEOUT_S = 60
+_SNAPSHOT_CLOCK = ("--as-of", "snapshot")
+
+
+def _ask_now(argv, clock, timeout_s):
+    """Run one Kinbase read as of the newest signed instant it has verified.
+
+    A Kinbase left to its default reads as of the clock it recorded when the
+    machine was set up, so a fact signed since then reads as not yet known. One
+    too old to know the word `snapshot` refuses it at once; `clock` is then
+    emptied and the question is asked plainly, as it was before.
+    """
+    started = time.monotonic()
+    options = {"capture_output": True, "text": True, "stdin": subprocess.DEVNULL, "check": False}
+    result = subprocess.run([*argv, *clock, "--json"], timeout=timeout_s, **options)
+    if not (clock and result.returncode and '"CONFIG_INVARIANT"' in result.stdout):
+        return result
+    clock.clear()
+    left = max(0.001, timeout_s - (time.monotonic() - started))
+    return subprocess.run([*argv, "--json"], timeout=left, **options)
 
 
 def _reduced(root, binary, documents, budget_s=None):
+    clock = list(_SNAPSHOT_CLOCK)
     deadline = None if budget_s is None else time.monotonic() + budget_s
     by_event = {}
     by_unknown = {}
@@ -191,11 +211,9 @@ def _reduced(root, binary, documents, budget_s=None):
                 raise RuntimeError(exhausted)
             timeout = min(timeout, remaining)
         try:
-            result = subprocess.run(
+            result = _ask_now(
                 [binary, "explain", key, "--repo", str(root), "--decision",
-                 "Kindex read-only synchronization", "--json"],
-                capture_output=True, text=True, timeout=timeout, check=False,
-            )
+                 "Kindex read-only synchronization"], clock, timeout)
         except subprocess.TimeoutExpired as exc:
             if timeout < EXPLAIN_TIMEOUT_S:
                 raise RuntimeError(exhausted) from exc
@@ -301,7 +319,7 @@ MAX_SUBMISSION_BYTES = 16 * 1024
 MAX_SUBMISSION_RECEIPT_BYTES = 64 * 1024
 
 
-def _query(argv, binary, timeout_s):
+def _query(argv, binary, timeout_s, clock=()):
     """Run one bounded native Kinbase command and parse its JSON.
 
     Neither command records the asking. `explain` reduces one key and writes
@@ -324,10 +342,7 @@ def _query(argv, binary, timeout_s):
     if not executable:
         raise RuntimeError("Kinbase binary unavailable; install Kinbase")
     try:
-        result = subprocess.run([executable, *argv, "--json"],
-                                capture_output=True, text=True,
-                                stdin=subprocess.DEVNULL,
-                                timeout=timeout_s, check=False)
+        result = _ask_now([executable, *argv], list(clock), timeout_s)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"Kinbase {argv[0]} timed out") from exc
     except OSError as exc:
@@ -360,7 +375,7 @@ def read_status(repo: str | Path, *, binary="kinbase") -> dict:
     possible beats an unrecoverable one that is not.
     """
     root = Path(repo).expanduser().resolve(strict=True)
-    return _query(["status", "--repo", str(root)], binary, STATUS_TIMEOUT_S)
+    return _query(["status", "--repo", str(root)], binary, STATUS_TIMEOUT_S, _SNAPSHOT_CLOCK)
 
 
 def read_explain(repo: str | Path, logical_key: str, decision: str, *,
@@ -369,7 +384,7 @@ def read_explain(repo: str | Path, logical_key: str, decision: str, *,
     root = Path(repo).expanduser().resolve(strict=True)
     return _query(
         ["explain", logical_key, "--repo", str(root), "--decision", decision],
-        binary, EXPLAIN_TIMEOUT_S)
+        binary, EXPLAIN_TIMEOUT_S, _SNAPSHOT_CLOCK)
 
 
 def _submission_paths(root: Path, artifact: Path | None = None) -> Path:
