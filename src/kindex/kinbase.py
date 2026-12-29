@@ -173,20 +173,44 @@ def _ask_now(argv, clock, timeout_s):
 
     A Kinbase left to its default reads as of the clock it recorded when the
     machine was set up, so a fact signed since then reads as not yet known. One
-    too old to know the word `snapshot` refuses it at once; `clock` is then
-    emptied and the question is asked plainly, as it was before.
+    too old to know the word `snapshot` refuses the clock at once; `clock` is
+    then emptied and the question is asked plainly. No other refusal is retried.
     """
     started = time.monotonic()
     options = {"capture_output": True, "text": True, "stdin": subprocess.DEVNULL, "check": False}
     result = subprocess.run([*argv, *clock, "--json"], timeout=timeout_s, **options)
-    if not (clock and result.returncode and '"CONFIG_INVARIANT"' in result.stdout):
+    if not (clock and result.returncode and _refused_the_clock(result.stdout)):
         return result
     clock.clear()
     left = max(0.001, timeout_s - (time.monotonic() - started))
     return subprocess.run([*argv, "--json"], timeout=left, **options)
 
 
+def _refused_the_clock(stdout):
+    """Whether this is how a Kinbase that only takes a timestamp refuses a word."""
+    try:
+        error = _loads(stdout)["error"]
+        return (error["code"] == "CONFIG_INVARIANT"
+                and error["remediation"].startswith("Pass --as-of as RFC 3339"))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _answered_too_early(as_of, documents, now):
+    """Whether a fact in effect by now was not yet in effect at `as_of`.
+
+    Such an answer cannot say whether the fact, or one it replaced, stands.
+    """
+    as_of = _timestamp(as_of)
+    return any(doc.get("effective_from") and as_of < _timestamp(doc["effective_from"]) <= now
+               for doc in documents)
+
+
 def _reduced(root, binary, documents, budget_s=None):
+    """Return the rows Kinbase says stand, and the keys it answered too early.
+
+    Each such key maps to the instant it was answered as of.
+    """
     clock = list(_SNAPSHOT_CLOCK)
     deadline = None if budget_s is None else time.monotonic() + budget_s
     by_event = {}
@@ -198,7 +222,8 @@ def _reduced(root, binary, documents, budget_s=None):
         fact_id = doc.get("fact_id")
         if doc.get("schema") == "kinbase-unknown/1" and isinstance(fact_id, str) and fact_id:
             by_unknown.setdefault((fact_id, doc["logical_key"]), []).append((digest, doc))
-    rows = []
+    rows, too_early = [], {}
+    now = datetime.now(timezone.utc)
     exhausted = ("Kinbase explain budget exhausted; sync not applied. "
                  "Run `kin kinbase sync` from a shell for a full reduced sync.")
     for key in sorted({doc["logical_key"] for _, doc in documents}):
@@ -232,6 +257,10 @@ def _reduced(root, binary, documents, budget_s=None):
             _timestamp(envelope["as_of"])
             if not isinstance(envelope.get("reducer_version"), str):
                 raise ValueError("explain response requires reducer_version")
+            if _answered_too_early(envelope["as_of"], [doc for _, doc in documents
+                                                       if doc["logical_key"] == key], now):
+                too_early[key] = envelope["as_of"]
+                continue
             receipt = {k: v for k, v in envelope.items() if k not in ("current", "unknowns")}
             current = envelope["current"]
             if current is not None:
@@ -260,7 +289,7 @@ def _reduced(root, binary, documents, budget_s=None):
                 rows.append((source[0] if source else "reduced-unknown:" + identity, doc, receipt))
         except (ValueError, TypeError, KeyError) as exc:
             raise ValueError(f"Invalid Kinbase explain response: {exc}; sync not applied") from exc
-    return rows
+    return rows, too_early
 
 
 def _node(repo, identity, doc, mode, receipt):
@@ -537,8 +566,8 @@ def sync_kinbase(store, repo: str | Path, *, mode="auto", binary="kinbase",
     if mode == "reduced" and not executable:
         raise RuntimeError("Kinbase binary unavailable; use --mode raw or install Kinbase")
     documents, quarantine = _read_events(root)
-    inputs = (_reduced(root, executable, documents, explain_budget_s) if mode == "reduced"
-              else [(digest, doc, None) for digest, doc in documents])
+    inputs, too_early = (_reduced(root, executable, documents, explain_budget_s) if mode == "reduced"
+                         else ([(digest, doc, None) for digest, doc in documents], {}))
     rows = [_node(str(root), identity, doc, mode, receipt) for identity, doc, receipt in inputs]
     desired = {row["id"]: row for row in rows}
     if len(desired) != len(rows):
@@ -553,8 +582,11 @@ def sync_kinbase(store, repo: str | Path, *, mode="auto", binary="kinbase",
         previous = {row["id"]: store._row_to_dict(row) for row in conn.execute(
             "SELECT * FROM nodes WHERE json_valid(extra) "
             "AND json_extract(extra, '$.kinbase.repo') = ?", (str(root),))}
+        # A key answered too early keeps what it had: absence proves nothing.
+        kept = {node_id: old["extra"]["kinbase"] for node_id, old in previous.items()
+                if old["extra"]["kinbase"].get("logical_key") in too_early}
         for node_id, old in previous.items():
-            if node_id not in desired and old["status"] != "archived":
+            if node_id not in desired and node_id not in kept and old["status"] != "archived":
                 metadata = old["extra"]["kinbase"]
                 metadata["inactive_reason"] = "absent-or-quarantined" if mode == "raw" else "not-in-reduced-view"
                 conn.execute("UPDATE nodes SET status='archived', verified_at=NULL, verified_by=NULL, "
@@ -578,8 +610,13 @@ def sync_kinbase(store, repo: str | Path, *, mode="auto", binary="kinbase",
             imported += 1
         # Rebuild only source-owned edges; Kindex assertions remain untouched.
         edge_source = "kinbase:" + str(root)
-        conn.execute("DELETE FROM edges WHERE provenance = ?", (edge_source,))
+        conn.executemany("DELETE FROM edges WHERE provenance = ? AND from_id = ?",
+                         [(edge_source, node_id) for (node_id,) in conn.execute(
+                             "SELECT DISTINCT from_id FROM edges WHERE provenance = ?", (edge_source,)).fetchall()
+                          if node_id not in kept])
         facts, unknowns, evidence = {}, [], {}
+        for node_id, metadata in kept.items():
+            evidence.setdefault(metadata.get("event_id", ""), []).append(node_id)
         for node in rows:
             metadata = node["extra"]["kinbase"]
             evidence.setdefault(metadata.get("event_id", ""), []).append(node["id"])
@@ -605,7 +642,8 @@ def sync_kinbase(store, repo: str | Path, *, mode="auto", binary="kinbase",
         raise
     return {"mode": mode, "repo": str(root), "coverage": "local-event-keys",
             "imported": imported, "quarantined": len(quarantine), "unchanged": unchanged,
-            "deactivated": deactivated, "quarantine": redact(quarantine)}
+            "deactivated": deactivated, "quarantine": redact(quarantine),
+            "answered_too_early": redact(too_early)}
 
 
 def attach_unknowns(store, node, *, node_filter=None):

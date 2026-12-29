@@ -617,6 +617,12 @@ def test_read_only_tools_never_invoke_project(store, repo, monkeypatch, tmp_path
     assert all(line.split()[-1] == "--json" for line in invocations)
 
 
+#: How a Kinbase that knows no `snapshot` refuses the word.
+TIMESTAMPS_ONLY = {"error": {
+    "code": "CONFIG_INVARIANT", "message": "premature end of input", "retryable": False,
+    "remediation": "Pass --as-of as RFC 3339 UTC with millisecond precision, e.g. 2026-09-07T12:00:00.000Z."}}
+
+
 @pytest.mark.parametrize("older", [False, True])
 def test_kinbase_is_asked_what_stands_as_of_its_newest_snapshot(store, repo, tmp_path, monkeypatch, older):
     """Left to its default, Kinbase answers as of the clock it recorded when the
@@ -633,10 +639,10 @@ def test_kinbase_is_asked_what_stands_as_of_its_newest_snapshot(store, repo, tmp
     path = Path(binary)
     guard = f"open({str(log)!r},'a').write(json.dumps(sys.argv[1:])+'\\n')\n"
     if older:
-        guard += ("if '--as-of' in sys.argv:\n    print(json.dumps({'error': {'code': 'CONFIG_INVARIANT'}}))\n"
-                  "    sys.exit(2)\n")
+        guard += f"if '--as-of' in sys.argv:\n    print(json.dumps({TIMESTAMPS_ONLY!r}))\n    sys.exit(2)\n"
     else:
         guard += "assert sys.argv[sys.argv.index('--as-of') + 1] == 'snapshot'\n"
+    guard += "if sys.argv[1] == 'status':\n    print(json.dumps({'status': 'certified'}))\n    sys.exit(0)\n"
     path.write_text(path.read_text().replace("import sys,json\n", "import sys,json\n" + guard))
     assert sync(store, repo, mode="reduced", binary=binary)["imported"] == 2
     for doc in docs:
@@ -645,6 +651,54 @@ def test_kinbase_is_asked_what_stands_as_of_its_newest_snapshot(store, repo, tmp
     assert kb.read_explain(repo, "first", "which")["current"]
     asked = ["--as-of" in json.loads(line) for line in log.read_text().splitlines()]
     assert asked == ([True, False, False, True, False] if older else [True, True, True])
+    assert kb.read_status(repo)["status"] == "certified"
+    asked = [json.loads(line) for line in log.read_text().splitlines()][len(asked):]
+    assert [line[0] for line in asked] == ["status"] * len(asked)
+    assert ["--as-of" in line for line in asked] == ([True, False] if older else [True])
+
+
+def test_an_answer_from_before_a_fact_took_effect_changes_nothing_about_it(store, repo, tmp_path):
+    """An older Kinbase answers as of its recorded clock, where a newer fact is
+    absent. That is no reason to archive the fact, or its open question."""
+    recent, question = fact(statement="Signed after setup"), unknown()
+    steady = fact("steady", statement="Known all along", effective_from="2025-01-01T00:00:00Z")
+    for doc in (recent, question, steady):
+        write_doc(repo, sign(doc))
+    known = {"policy": dict(current=current(recent), unknowns=[dict(question, unknown_id="derived")], trusted=True),
+             "steady": dict(current=current(steady), unknowns=[], trusted=True)}
+    now = executable(tmp_path, known)
+    assert sync(store, repo, mode="reduced", binary=now)["answered_too_early"] == {}
+    kept = ("Signed after setup", question["question"])
+    before = [by_content(store, text) for text in kept], list(map(tuple, store.conn.execute("SELECT * FROM edges")))
+    assert all(found[0]["status"] == "active" for found in before[0]) and before[1]
+
+    absent = dict(current=None, unknowns=[], trusted=True)
+    early = executable(tmp_path, {key: dict(absent, as_of="2025-06-01T00:00:00Z") for key in known})
+    result = sync(store, repo, mode="reduced", binary=early)
+    assert result["answered_too_early"] == {"policy": "2025-06-01T00:00:00Z"}
+    assert [by_content(store, text) for text in kept] == before[0]
+    assert list(map(tuple, store.conn.execute("SELECT * FROM edges"))) == before[1]
+    assert by_content(store, "Known all along")[0]["status"] == "archived"
+
+    # The same absence as of a later instant is a withdrawal.
+    late = executable(tmp_path, {key: absent for key in known})
+    assert sync(store, repo, mode="reduced", binary=late)["answered_too_early"] == {}
+    assert all(by_content(store, text)[0]["status"] == "archived" for text in kept)
+
+
+def test_only_a_refused_clock_is_asked_again(store, repo, tmp_path):
+    doc = fact()
+    write_doc(repo, sign(doc))
+    sync(store, repo, mode="reduced", binary=executable(
+        tmp_path, {"policy": dict(current=current(doc), unknowns=[], trusted=True)}))
+    refusal = {"error": {"code": "CONFIG_INVARIANT", "message": "no recorded proof clock is available",
+                         "remediation": "Run `kinbase repo init` once, or pass --as-of."}}
+    binary = Path(executable(tmp_path, {"policy": dict(current=None, unknowns=[], trusted=True)}))
+    binary.write_text(binary.read_text().replace(
+        "import sys,json\n", f"import sys,json\nif '--as-of' in sys.argv:\n    print(json.dumps({refusal!r}))\n    sys.exit(2)\n"))
+    with pytest.raises(RuntimeError, match="sync not applied"):
+        sync(store, repo, mode="reduced", binary=str(binary))
+    assert by_content(store, doc["statement"])[0]["status"] == "active"
 
 
 def test_read_only_tools_return_a_refusal_document_rather_than_raising(
