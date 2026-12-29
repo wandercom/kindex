@@ -24,6 +24,11 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   planner would never hear of it. The highest version wins, whichever arrives last.
   Tasks that start in Kindex work as before.
 
+### Changed
+- The [function-hooks guide](docs/claude-function-hooks.md) no longer installs
+  signet-eval. It installs only Kindex's hooks, says how the two work together
+  where signet-eval is already there, and covers taking it off a machine.
+
 ### Fixed
 - `kin kinbase sync`, `kinbase_explain` and `kinbase_status` ask Kinbase what
   stands as of the newest signed snapshot it has verified. Left to its default,
