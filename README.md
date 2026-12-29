@@ -163,7 +163,7 @@ require the launcher's `--allow-kinbase-submit`; `--no-kinbase` omits Kinbase en
 See [repository-bound MCP](docs/mcp-lite.md)
 for configuration and the isolation boundary.
 
-The full MCP server exposes 87 tools, including `search`, `add`, `context`, `show`, `ask`, `learn`, `link`, `edit`, `supersede`, `list_nodes`, `status`, `suggest`, `candidate_*`, `verify`, `invalidate`, `stale_check`, `graph_stats`, `graph_merge`, `dream`, `changelog`, `ingest`, `tag_start`, `tag_update`, `tag_resume`, `query_context`, `context_evidence_manifest`, `task_claim`, `coord_*`, `lock_acquire`, `lock_release`, `remind_*` and `mode_*`.
+The full MCP server exposes 88 tools, including `search`, `add`, `context`, `show`, `ask`, `learn`, `link`, `edit`, `supersede`, `list_nodes`, `status`, `suggest`, `candidate_*`, `verify`, `invalidate`, `stale_check`, `graph_stats`, `graph_merge`, `dream`, `changelog`, `ingest`, `tag_start`, `tag_update`, `tag_resume`, `query_context`, `context_evidence_manifest`, `task_claim`, `coord_*`, `lock_acquire`, `lock_release`, `remind_*` and `mode_*`.
 
 For explicitly scoped read-only query preparation and optional additive retained
 evidence, see [query context](docs/query-context.md). The supported pilot paths

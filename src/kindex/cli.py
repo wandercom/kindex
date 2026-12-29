@@ -4728,6 +4728,19 @@ def _cmd_task(args, store):
         except ValueError:
             raise
 
+    elif action == "copy":
+        from .tasks import keep_copy
+        given = json.load(sys.stdin)
+        # One message, or the whole answer of the tool that plans the work.
+        messages = given.get("copies", [given]) if isinstance(given, dict) else given
+        if not isinstance(messages, list):
+            raise ValueError("Usage: kin task copy < messages.json")
+        for message in messages:
+            node = keep_copy(store, message,
+                             project_path=getattr(args, "project_path", None) or os.getcwd())
+            print(f"Copy of {node['extra']['copy_of']['source']} "
+                  f"{node['extra']['copy_of']['id']}: {node['id']}")
+
     elif action == "cleanup":
         from .tasks import cleanup_expired_claims
         count = cleanup_expired_claims(store)
@@ -8642,7 +8655,7 @@ def build_parser() -> argparse.ArgumentParser:
     # task
     s = sub.add_parser("task", help="Graph-connected task management")
     s.add_argument("task_action", nargs="?", default="list",
-                   choices=["add", "list", "show", "claim", "release", "cleanup",
+                   choices=["add", "list", "show", "claim", "release", "copy", "cleanup",
                             "done", "cancel", "update", "nearby"])
     s.add_argument("title_words", nargs="*", help="Task title (for add)")
     s.add_argument("--priority", type=int, choices=[1, 2, 3, 4, 5], default=None,
