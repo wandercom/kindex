@@ -348,7 +348,9 @@ def build_sim_grounding(store: "Store", window: str, config: Config) -> str:
     try:
         from .tasks import list_tasks
         for task in list_tasks(store, status="all", project_path=str(config._project_path) if config._project_path else None, limit=None):
-            if (task.get("extra") or {}).get("task_status", "open") in ("open", "in_progress"):
+            extra = task.get("extra") or {}
+            # A copy is another tool's work, not something outstanding here.
+            if not extra.get("copy_of") and extra.get("task_status", "open") in ("open", "in_progress"):
                 _add(f"- [outstanding task] {task.get('title', '')[:160]}", key=task.get("id", ""))
                 if len(parts) >= 3:
                     break

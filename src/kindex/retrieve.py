@@ -358,6 +358,8 @@ def hybrid_search(
     grounding: dict | None = None,
     recency_time: datetime | None = None,
     node_filter: Callable[[dict], bool] | None = None,
+    private_query_diagnostics: bool = False,
+    retrieval_diagnostics: dict | None = None,
 ) -> list[dict]:
     """Hybrid search combining FTS5 + graph expansion + vector search.
 
@@ -442,7 +444,11 @@ def hybrid_search(
     # the legacy window and replaces a whole-table probe on every search.
     fts_results = store.fts_search(query, limit=top_k * 3,
                                    include_archived=include_archived,
-                                   candidate_filter=candidate_eligible)
+                                   candidate_filter=candidate_eligible,
+                                   **({"private_query_diagnostics": True}
+                                      if private_query_diagnostics else {}),
+                                   **({"query_diagnostics": retrieval_diagnostics}
+                                      if retrieval_diagnostics is not None else {}))
     fts_ranked: list[tuple[str, float]] = []
     for r in fts_results:
         try:
@@ -778,7 +784,11 @@ def hybrid_search(
                 # doesn't match the query is still withheld by default and
                 # revealed by the flag, so it must be counted.
                 unfenced = store.fts_search(query, limit=10000,
-                                            include_archived=True)
+                                            include_archived=True,
+                                            **({"private_query_diagnostics": True}
+                                               if private_query_diagnostics else {}),
+                                            **({"query_diagnostics": retrieval_diagnostics}
+                                               if retrieval_diagnostics is not None else {}))
                 for r in unfenced:
                     if node_filter is not None and not node_filter(r):
                         continue
@@ -1150,6 +1160,20 @@ def _trusted_context_nodes(
     return trusted
 
 
+def recent_decision_nodes(
+    store: Store,
+    *,
+    limit: int,
+    trusted_only: bool = False,
+    evaluation_time: str | datetime | None = None,
+) -> list[dict]:
+    """Exact legacy auxiliary selection: cap first, then existing trust filter."""
+    decisions = store.all_nodes(node_type="decision", status="active", limit=limit)
+    return _trusted_context_nodes(
+        store, decisions, trusted_only=trusted_only, evaluation_time=evaluation_time,
+    )
+
+
 def _append_operational(
     store: Store,
     lines: list[str],
@@ -1302,12 +1326,8 @@ def _format_full(
                 lines.append(f"  Context: {_strip_frontmatter(q['content'])[:200]}")
 
     # Recent decisions (active only — retired decisions stay retired)
-    decisions = store.all_nodes(node_type="decision", status="active", limit=5)
-    decisions = _trusted_context_nodes(
-        store,
-        decisions,
-        trusted_only=trusted_only,
-        evaluation_time=evaluation_time,
+    decisions = recent_decision_nodes(
+        store, limit=5, trusted_only=trusted_only, evaluation_time=evaluation_time,
     )
     if decisions:
         lines.append("\n### Recent decisions")
@@ -1387,12 +1407,8 @@ def _format_abridged(
             lines.append(f"- {q['title']}")
 
     # Recent decisions (brief; active only)
-    decisions = store.all_nodes(node_type="decision", status="active", limit=3)
-    decisions = _trusted_context_nodes(
-        store,
-        decisions,
-        trusted_only=trusted_only,
-        evaluation_time=evaluation_time,
+    decisions = recent_decision_nodes(
+        store, limit=3, trusted_only=trusted_only, evaluation_time=evaluation_time,
     )
     if decisions:
         lines.append("\n### Recent decisions")

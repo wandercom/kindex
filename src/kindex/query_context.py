@@ -277,12 +277,14 @@ def open_query_store(config) -> Store:
 
 
 @contextmanager
-def _read_snapshot(store):
+def query_read_snapshot(store, project=None):
+    """Reject unsafe lazy opens, then bind the graph inside one read snapshot."""
+    _validate_store(store, project)
     owned = not store.conn.in_transaction
     if owned:
         store.conn.execute("BEGIN")
     try:
-        yield
+        yield _validate_store(store, project)
     finally:
         if owned:
             store.conn.rollback()
@@ -590,9 +592,7 @@ def prepare_query_context(store, *, query, project_path, client_scope,
         handoff_max_bytes=handoff_max_bytes, action=action)
     evaluation = normalize_rfc3339(request.evaluation_time if request.evaluation_time is not None else
         datetime.datetime.now(datetime.timezone.utc), field="evaluation_time")
-    _validate_store(store, request.project_path)
-    with _read_snapshot(store):
-        graph = _validate_store(store, request.project_path)
+    with query_read_snapshot(store, request.project_path) as graph:
         # Baseline framing intentionally excludes the optional handoff session,
         # making it identical with handoff off/on for a fixed source snapshot.
         baseline_scope = {"graph_id": graph, "project_path": request.project_path,

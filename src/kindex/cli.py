@@ -23,6 +23,8 @@ class _ArgumentParser(argparse.ArgumentParser):
         from .privacy import redact_text
         words = self.prog.split()
         command = words[1] if len(words) > 1 else (sys.argv[1] if len(sys.argv) > 1 else "")
+        if command == "context-evidence":
+            _manifest_refusal()
         if command in _HOOK_SURFACE_COMMANDS:
             # argparse exits 2, which a host reads as "block this action";
             # a malformed hook command is an error to show, not a veto.
@@ -470,10 +472,34 @@ def _print_candidate_human(candidate: dict) -> None:
 
 
 def cmd_candidate(args):
-    """Stage or review quarantined automatic-capture candidates."""
-    store = _store(args)
+    """Stage, replay or review quarantined automatic-capture candidates."""
     action = args.candidate_action
     candidate_id = getattr(args, "candidate_id", None)
+    if action == "replay" and getattr(args, "_candidate_repeated_option", False):
+        _replay_refusal()
+    replay_options = ("target_node_id", "evidence_node_id", "evidence_session_id", "evidence_id",
+                      "at", "replay_id", "expected_receipt_sha256")
+    review_options = ("review_token", "by", "method", "code", "valid_at", "invalid_at")
+    incompatible = review_options if action == "replay" else replay_options
+    if any(getattr(args, name, None) is not None for name in incompatible):
+        print("Shadow replay and candidate review options cannot be combined.", file=sys.stderr)
+        raise SystemExit(2)
+    if action == "replay":
+        from .evidence_manifest import _HOST_ERRORS
+        from .proposal_replay import replay_selected, replay_wire
+
+        try:
+            result = replay_wire(replay_selected(
+                _config(args), candidate_id=candidate_id, target_node_id=args.target_node_id,
+                evidence_node_ids=args.evidence_node_id, evaluation_time=args.at,
+                replay_id=args.replay_id, expected_receipt_sha256=args.expected_receipt_sha256,
+                evidence_session_id=args.evidence_session_id, evidence_ids=args.evidence_id,
+            ))
+        except _HOST_ERRORS:
+            _replay_refusal()
+        print(result)
+        return
+    store = _store(args)
     operation_instant = (
         operation_now() if action in ("accept", "reject", "prune") else None
     )
@@ -4417,6 +4443,9 @@ def cmd_dream(args):
             print(f"  Merged:              {results.get('merged', 0)}")
             print(f"  Suggested:           {results.get('suggested', 0)}")
             print(f"  Suggestions applied: {results.get('suggestions_applied', 0)}")
+            if results.get("suggestions_retired"):
+                print(f"  Suggestions retired: {results['suggestions_retired']} "
+                      "(an endpoint left the graph)")
             proposals = results.get("domain_link_proposals", [])
             if "domain_link_proposals" in results:
                 capped = " (capped)" if results.get(
@@ -4698,6 +4727,19 @@ def _cmd_task(args, store):
                 raise ValueError(f"Task not found: {task_id}")
         except ValueError:
             raise
+
+    elif action == "copy":
+        from .tasks import keep_copy
+        given = json.load(sys.stdin)
+        # One message, or the whole answer of the tool that plans the work.
+        messages = given.get("copies", [given]) if isinstance(given, dict) else given
+        if not isinstance(messages, list):
+            raise ValueError("Usage: kin task copy < messages.json")
+        for message in messages:
+            node = keep_copy(store, message,
+                             project_path=getattr(args, "project_path", None) or os.getcwd())
+            print(f"Copy of {node['extra']['copy_of']['source']} "
+                  f"{node['extra']['copy_of']['id']}: {node['id']}")
 
     elif action == "cleanup":
         from .tasks import cleanup_expired_claims
@@ -6305,6 +6347,58 @@ def cmd_context_query(args):
             store.close()
 
 
+def _replay_refusal():
+    print(_dumps({"error": "Replay unavailable"}), file=sys.stderr)
+    raise SystemExit(2) from None
+
+
+class _CandidateOption(argparse.Action):
+    """Track singleton duplicates until the candidate action has been parsed."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            namespace._candidate_repeated_option = True
+        setattr(namespace, self.dest, values)
+
+
+def _manifest_refusal():
+    print(_dumps({"error": "Evidence manifest is unavailable"}), file=sys.stderr)
+    raise SystemExit(2)
+
+
+class _ManifestOption(argparse.Action):
+    """Reject ambiguous repeated selectors instead of using the last value."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            _manifest_refusal()
+        setattr(namespace, self.dest, values)
+
+
+def _manifest_bytes(value: str) -> int:
+    if not value.isascii() or not value.isdecimal():
+        _manifest_refusal()
+    return int(value)
+
+
+def cmd_context_evidence(args):
+    """Emit one exact selected-evidence manifest or a generic refusal."""
+    from .evidence_manifest import _HOST_ERRORS, _configured_manifest
+    from .query_context import resolve_client_scope
+
+    try:
+        descriptor = resolve_client_scope(explicit=args.client, configured=(
+            os.environ.get("KIN_CLIENT"), os.environ.get("KINDEX_CLIENT")))
+        config = _config(args)
+        result = _configured_manifest(
+            config, project_path=str(config._project_path or os.getcwd()), client_scope=descriptor,
+            evidence_session_id=args.evidence_session_id, evidence_ids=args.evidence_id,
+            manifest_max_bytes=args.manifest_bytes if args.manifest_bytes is not None else 4096)
+    except _HOST_ERRORS:
+        _manifest_refusal()
+    print(result)
+
+
 def cmd_evidence(args):
     """Use only the graph selected by the existing CLI config adapter."""
     from .evidence import (source_snapshot, retain_evidence, inspect_evidence,
@@ -6611,6 +6705,35 @@ def cmd_integration_doctor(args):
     except Exception as error:
         result = {"ok": False, "error": safe_error(error)}
     print(json.dumps(result, indent=2))
+
+
+def _attach_value(name):
+    """An argparse type for `kin attach`, importing the module only when a value is parsed."""
+    def convert(text):
+        from . import attach
+        try:
+            return getattr(attach, name)(text)
+        except ValueError as error:
+            raise argparse.ArgumentTypeError(str(error)) from None
+    return convert
+
+
+def cmd_attach(args):
+    """Report (or plan) which harnesses have Kindex attached, read-only."""
+    import time
+    from . import attach
+    from .supervisor_health import health_dir
+    try:
+        cfg = attach.read_config(args.config, args.profile)
+    except ValueError as error:
+        raise ConfigResolutionError(str(error)) from error
+    now = args.now if args.now is not None else time.time()
+    days = args.days if args.days is not None else attach.DEFAULT_DAYS
+    if args.plan:
+        report = attach.plan(cfg, Path.home(), now, _KINDEX_BLOCK_MARKERS, args.config)
+    else:
+        report = attach.check(cfg, Path.home(), health_dir(), now, days, _KINDEX_BLOCK_MARKERS)
+    print(json.dumps(report.to_json(), indent=2))
 
 
 def cmd_integration_reconcile(args):
@@ -7509,11 +7632,11 @@ def cmd_project(args):
     print(_dumps({"project_path": str(root), **decision}))
 
 
-def _common(p):
-    p.add_argument("--config", help="Explicit config file (bypasses layering)")
-    p.add_argument("--data-dir", help="Override data directory")
-    p.add_argument("--profile", help="Use a named kindex profile (overrides auto-resolution)")
-    p.add_argument("--project-path", help="Project root/path for .kin config lookup")
+def _common(p, *, action="store"):
+    p.add_argument("--config", action=action, help="Explicit config file (bypasses layering)")
+    p.add_argument("--data-dir", action=action, help="Override data directory")
+    p.add_argument("--profile", action=action, help="Use a named kindex profile (overrides auto-resolution)")
+    p.add_argument("--project-path", action=action, help="Project root/path for .kin config lookup")
     p.add_argument("--json", action="store_true", help="JSON output")
 
 
@@ -7622,16 +7745,16 @@ def build_parser() -> argparse.ArgumentParser:
     # quarantined automatic-capture review
     s = sub.add_parser(
         "candidate",
-        help="Stage, list, inspect, review, prune, or erase quarantined captures",
+        help="Stage, list, inspect, replay, review, prune, or erase quarantined captures",
         description=(
-            "Stage, list, inspect, review, prune, or erase quarantined captures. "
+            "Stage, list, inspect, replay, review, prune, or erase quarantined captures. "
             "`candidate create` reads exactly one bounded JSON object from stdin; "
             "capture content is never accepted as command-line arguments."
         ),
     )
     s.add_argument(
         "candidate_action",
-        choices=["create", "list", "show", "accept", "reject", "prune", "erase"],
+        choices=["create", "list", "show", "replay", "accept", "reject", "prune", "erase"],
     )
     s.add_argument("candidate_id", nargs="?")
     s.add_argument(
@@ -7641,12 +7764,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument("--limit", type=int, default=20)
     s.add_argument("--review-token", help="Freshness token returned by candidate show")
+    replay = s.add_argument_group("Read-only shadow replay")
+    replay.add_argument("--target-node-id", action=_CandidateOption, help="Exact baseline node ID")
+    replay.add_argument("--evidence-node-id", action="append", help="Exact evidence node ID (repeatable)")
+    replay.add_argument("--evidence-session-id", action=_CandidateOption, help="Owner of selected retained evidence")
+    replay.add_argument("--evidence-id", action="append", help="Retained evidence UUID (repeatable)")
+    replay.add_argument("--at", action=_CandidateOption, help="Required RFC 3339 evaluation instant")
+    replay.add_argument("--replay-id", action=_CandidateOption, help="Caller-supplied replay identity")
+    replay.add_argument("--expected-receipt-sha256", action=_CandidateOption, help="Recheck a previous shadow receipt")
     s.add_argument("--by", help="Asserted reviewer identifier")
     s.add_argument("--method", help="Asserted verification method")
     s.add_argument("--code", help="Bounded machine disposition code")
     s.add_argument("--valid-at", help="Validity start (timezone-aware RFC 3339)")
     s.add_argument("--invalid-at", help="Exclusive validity end (timezone-aware RFC 3339)")
-    _common(s)
+    _common(s, action=_CandidateOption)
     s.set_defaults(func=cmd_candidate)
 
     s = sub.add_parser("verify", help="Assert verification and optional valid time for a node")
@@ -8114,6 +8245,17 @@ def build_parser() -> argparse.ArgumentParser:
     _common(s)
     s.set_defaults(func=cmd_integration_doctor)
 
+    s = sub.add_parser("attach", help="Report (or plan) where Kindex is attached and used; read-only")
+    mode = s.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true", help="Report each harness's parts and recorded use")
+    mode.add_argument("--plan", action="store_true", help="List the existing commands that would fill the gaps")
+    s.add_argument("--days", type=_attach_value("parse_days"), default=None,
+                   help="Days of use to count, 1 to 30 (default 7; unused with --plan)")
+    s.add_argument("--now", type=_attach_value("parse_now"), default=None,
+                   help="RFC 3339 clock, e.g. 2026-12-28T10:00:00Z (no offset: UTC)")
+    _common(s)
+    s.set_defaults(func=cmd_attach)
+
     reconcile_parser = sub.add_parser("integration-reconcile", help="Retry pending audit outcomes across this worktree's sessions; never repeat task effects")
     reconcile_parser.add_argument("--project-path", help="Explicit Git worktree (defaults to cwd)")
     reconcile_parser.add_argument("--max-attempts", type=int, default=16, help="At most 1-16 deliveries within a 20 second budget")
@@ -8443,6 +8585,18 @@ def build_parser() -> argparse.ArgumentParser:
     _common(s)
     s.set_defaults(func=cmd_context_query)
 
+    s = sub.add_parser("context-evidence", allow_abbrev=False,
+                       help="Check exact retained evidence IDs and emit one all-or-none manifest")
+    s.add_argument("--evidence-session-id", required=True, action=_ManifestOption, metavar="ID",
+                   help="Original stable session ID")
+    s.add_argument("--evidence-id", required=True, action="append", metavar="UUID",
+                   help="Canonical lowercase evidence UUID, repeat for up to 12 unique IDs")
+    s.add_argument("--manifest-bytes", action=_ManifestOption, type=_manifest_bytes, metavar="N",
+                   help="Canonical JSON byte ceiling (512..8192, default 4096)")
+    s.add_argument("--client", action=_ManifestOption, help="Local client matching the process binding")
+    _common(s, action=_ManifestOption)
+    s.set_defaults(func=cmd_context_evidence)
+
     # Explicit source-bound evidence, with no alternate database locator input.
     evidence = sub.add_parser("evidence", help="Retain and inspect session evidence")
     evidence_sub = evidence.add_subparsers(dest="evidence_command", required=True)
@@ -8501,7 +8655,7 @@ def build_parser() -> argparse.ArgumentParser:
     # task
     s = sub.add_parser("task", help="Graph-connected task management")
     s.add_argument("task_action", nargs="?", default="list",
-                   choices=["add", "list", "show", "claim", "release", "cleanup",
+                   choices=["add", "list", "show", "claim", "release", "copy", "cleanup",
                             "done", "cancel", "update", "nearby"])
     s.add_argument("title_words", nargs="*", help="Task title (for add)")
     s.add_argument("--priority", type=int, choices=[1, 2, 3, 4, 5], default=None,

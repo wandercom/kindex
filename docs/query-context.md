@@ -167,3 +167,103 @@ received a correction or undo its beliefs.
 Existing search/context/resume APIs, old evidence projection format and all
 hooks retain their defaults. This feature supports explicit CLI and full MCP
 preparation only; MCP-lite and automatic hook delivery are outside this pilot.
+
+## Selected evidence manifest
+
+Use this when you already have the original session ID and the evidence UUIDs
+for a review packet. It checks that each retained span still matches the
+current version in one selected local graph. It never searches for relevant
+facts, ranks results, retrieves text for the caller or trains the graph.
+Fetch any authorized content separately.
+
+```sh
+kin context-evidence --evidence-session-id "$SESSION_ID" \
+  --evidence-id "$FIRST_UUID" --evidence-id "$SECOND_UUID" \
+  --manifest-bytes 4096 --client codex
+```
+
+The full MCP tool is
+`context_evidence_manifest(evidence_session_id, evidence_ids, manifest_max_bytes=4096)`.
+Supply a JSON array of 1–12 unique, canonical lowercase UUID strings. The
+original stable session ID must be nonblank and at most 256 UTF-8 bytes.
+The ceiling is an integer from 512 to 8192 bytes. Omit it for 4096.
+
+The CLI uses the same `--config`, `--profile`, `--data-dir`, `--project-path`
+and process client binding as `context-query`. A supplied `--client` must agree
+with `KIN_CLIENT` and `KINDEX_CLIENT` after alias normalization. Without a client,
+both the session and the source must be free of client restrictions. The
+project binding still applies. MCP takes project and client from the trusted
+host. It rejects all other arguments, including a time, project, client or
+database override. There is no MCP-lite, remote or automatic hook operation.
+
+```python
+from contextlib import closing
+
+from kindex.evidence_manifest import prepare_evidence_manifest
+from kindex.query_context import open_query_store, resolve_client_scope
+
+
+def review_packet(config, project_path, session_id, evidence_ids):
+    with closing(open_query_store(config)) as store:
+        return prepare_evidence_manifest(
+            store,
+            project_path=project_path,
+            client_scope=resolve_client_scope(explicit="codex"),
+            evidence_session_id=session_id,
+            evidence_ids=evidence_ids,
+        )
+```
+
+The library takes a trusted client descriptor and a native read-only Store.
+It preserves a borrowed read transaction. The same persisted graph, locator,
+profile, original session, canonical project and current client scope must
+match. The service checks the register and receipts, then verifies only the
+requested sources at one UTC instant. Each must have an explicit `public` or
+`team` audience and project binding, be active, verified and unexpired, and
+pass native trust checks. Quarantined or unaccepted captures, Kinbase imports
+and `prerequisite_context` records cannot qualify. The privacy filter withholds
+the selection if it would rewrite exact source or capture data or the result.
+
+| Outcome | Meaning |
+|---|---|
+| `complete` | One entry per requested UUID in lexical order. The entire frame fits. |
+| `incomplete` | No entries. Missing, changed, corrupt, restricted and over-budget selections have the same result at the same instant for the same count. |
+| Refused | Invalid request or unavailable graph. No manifest. The CLI exits 2 and MCP reports a generic tool error. |
+
+Both manifest statuses have CLI exit code 0. Check the status **and** compare
+the returned IDs to your exact selection. A complete selection says nothing
+about other evidence or repository coverage.
+
+The JSON fields are `schema` (`kindex.selected_evidence_manifest/1`), `status`,
+`evaluated_at`, `requested_count`, `entries` and `manifest_sha256`. Each entry
+contains only `evidence_id`, `node_id`, `source_sha256`, `metadata_sha256`,
+`span_sha256`, `start_byte` and `end_byte`. The source hash covers the full
+current UTF-8 body. The metadata hash uses the native evidence snapshot.
+The span hash covers exactly the retained half-open byte range
+`[start_byte, end_byte)`.
+
+To verify `manifest_sha256` on a parsed manifest, omit that field and hash the
+canonical UTF-8 bytes of the remaining object.
+
+```python
+import hashlib
+import json
+
+payload = dict(manifest)
+expected = payload.pop("manifest_sha256")
+wire = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+if hashlib.sha256(wire.encode("utf-8")).hexdigest() != expected:
+    raise ValueError("Evidence manifest digest mismatch")
+```
+
+The complete wire object uses that same serialization, including the digest.
+The CLI appends one LF outside the byte budget and hash. MCP returns the
+same JSON payload. The minimum budget fits the empty diagnostic. Compare
+the ordered entries across complete observations for version equality,
+since `evaluated_at` and the outer hash may change.
+
+The digest detects local payload changes only. Client scope is a local
+selection convention. Keep team evidence with the configured trusted consumer.
+The manifest establishes no identity, disclosure permission, signature,
+authorship, source authority, Git or code proof, production freshness,
+prerequisite satisfaction, delivery, use or review decision.

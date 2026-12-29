@@ -158,8 +158,9 @@ def test_the_stale_reindex_reaches_past_its_first_page(store, monkeypatch):
     for n in range(30):
         store.add_node(f"note {n}", f"body {n}", node_id=f"n{n:02d}", weight=1 - n / 100)
     fresh = {f"n{n:02d}" for n in range(10)}
-    monkeypatch.setattr(vectors, "_node_embedding_fresh",
-                        lambda store, node, fingerprint: node["id"] in fresh)
+    monkeypatch.setattr(vectors, "_fresh_node_ids",
+                        lambda store, nodes, fingerprint, stored:
+                        {node["id"] for node in nodes} & fresh)
     monkeypatch.setattr(vectors, "embedding_fingerprint", lambda config: "F2")
     selected = vectors.select_reindex_nodes(store, stale=True, status="active", limit=10)
     assert [node["id"] for node in selected] == [f"n{n:02d}" for n in range(10, 20)]

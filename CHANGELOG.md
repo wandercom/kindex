@@ -4,6 +4,54 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+- `kin task copy` keeps what the tool that plans a task last said about it, read
+  as `planned-task/1` messages from standard input (`task_copy` over MCP). The copy shows whose task it
+  is, who has it and when that was read. Claiming, changing, releasing or
+  finishing it here is refused (`task_copy`), with or without force, because the
+  planner would never hear of it. The highest version wins, whichever arrives last.
+  Tasks that start in Kindex work as before.
+
+### Fixed
+- Dream marks a pending suggestion `stale` once an endpoint has left the graph
+  (deleted, archived, moved to another graph or retitled), when that endpoint
+  must once have existed: a `node_id` endpoint, or a title the cross-component
+  producer took from a node. These could never apply, stayed in `kin suggest`,
+  and drew a "suggestions were not auto-applied" warning on every run. Other
+  titles may name a concept still to be added and stay pending. The dream
+  result reports `suggestions_retired`. A retired pair can be raised again
+  once both nodes are back.
+- A readable SQLite file without archive tables in the archive directory (a
+  graph backup left there, say) no longer makes every node fail to archive
+  with "Archive collision check failed". An unreadable file still refuses,
+  and the failure now names it.
+- A suggestion that names a superseded node by title resolves to the node
+  that superseded it. The successor keeps the same title, so both matched,
+  and the suggestion was refused as ambiguous in `kin suggest --accept` and
+  warned about on every dream run. Only a superseded node whose successor
+  answers the same name gives way; two current nodes of one title, or a node
+  that reuses a retitled node's old title, are still ambiguous.
+
+## [0.55.0] - 2026-12-26
+
+### Added
+- Read-only selected evidence manifests and shadow proposal replay. Their
+  commitments do not authorize promotion or establish delivery or use.
+- Chronological shadow evaluation for decision utility and read-only capture of
+  prospective evidence.
+- Opt-in task admission bound to current Signet receipts, with local proof and
+  read-only observation records; no new grant of authority.
+- Synthetic channel, topic, and decider fixtures and an owner-local versioned
+  draft metadata plan editor. These are not live authorization or channel changes.
+
+### Fixed
+- `kin cron` no longer repeats its two most expensive passes when they have
+  nothing to do. Graph hygiene skips an orphan whose title search found no
+  connected node until its title changes or 24 hours pass, so auto-linking an
+  orphan to a newly connected node can now lag by up to a day. The stale
+  embedding scan judges freshness in bulk instead of joining to the vector
+  table once per node.
+
 ## [0.54.3] - 2026-12-14
 
 ### Fixed
