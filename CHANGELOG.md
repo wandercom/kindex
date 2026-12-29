@@ -20,6 +20,12 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   Tasks that start in Kindex work as before.
 
 ### Fixed
+- `kin kinbase sync`, `kinbase_explain` and `kinbase_status` ask Kinbase what
+  stands as of the newest signed snapshot it has verified. Left to its default,
+  current Kinbase answers as of the clock it recorded when the machine was set
+  up, so sync archived facts signed since. A Kinbase too old for that word is
+  asked without it, and sync leaves alone any key it answered as of an instant
+  before one of that key's facts took effect, listing it as `answered_too_early`.
 - Dream marks a pending suggestion `stale` once an endpoint has left the graph
   (deleted, archived, moved to another graph or retitled), when that endpoint
   must once have existed: a `node_id` endpoint, or a title the cross-component
