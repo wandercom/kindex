@@ -151,3 +151,35 @@ def test_hooks_copied_from_another_client_yield_to_groks_own(tmp_path, command):
     stdin = stdin.replace(SESSION, "another-session")
     assert kin(tmp_path, *command, stdin=stdin, env=grok).stdout == ""
     assert kin(tmp_path, *command, stdin=stdin).stdout != ""             # the same hook in its own client
+
+
+@pytest.mark.parametrize("hooks", ['{"hooks": {}}', "not json", '{"hooks": []}',
+                                   '{"hooks": {"Stop": [{"hooks": [{"command": "kin agent-stop-hook --adapter grok"}]}]}}',
+                                   '{"hooks": {"PreToolUse": [{"hooks": [{"command": "true"}]}]}}'])
+def test_a_grok_hook_file_that_does_not_prime_silences_no_prime(tmp_path, hooks):
+    path = tmp_path / ".grok/hooks/kindex.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(hooks, encoding="utf-8")
+    stdin = json.dumps(payload("SessionStart", tmp_path, workspace_roots=[str(tmp_path)]))
+    for adapter in ([], ["--adapter", "cursor"]):
+        done = kin(tmp_path, "prime", "--for", "hook", *adapter, stdin=stdin, env={"GROK_HOOK_EVENT": "session_start"})
+        assert (done.returncode, done.stdout != "") == (0, True), done.stderr
+
+
+def test_every_hook_that_yields_names_an_entry_grok_gets(tmp_path):
+    from kindex.cli import _GROK_OWN_HOOK
+    manifest = setup.grok_hook_manifest(Config(grok_dir=str(tmp_path)), "kin")
+    for event, own in _GROK_OWN_HOOK.values():
+        assert f"{own} --adapter grok" in manifest[event][0]["hooks"][0]["command"]
+
+
+@pytest.mark.parametrize("name", ["rollout.jsonl", "chat_history.jsonl"])
+@pytest.mark.parametrize("wrap", [
+    lambda text: {"type": "event_msg", "payload": {"type": "user_message", "message": text}},
+    lambda text: {"type": "user", "message": {"role": "user", "content": text}},
+])
+def test_markup_that_a_person_types_in_another_client_stays_in_their_request(tmp_path, name, wrap):
+    text = "Explain what <user_query>sample</user_query> and <user_info> mean here"
+    path = tmp_path / name
+    path.write_text(json.dumps(wrap(text)) + "\n", encoding="utf-8")
+    assert _transcript(str(path), 24000)[1] == text

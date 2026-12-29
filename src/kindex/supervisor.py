@@ -190,6 +190,9 @@ def _transcript(path: str, limit: int) -> tuple[str, str]:
             row = json.loads(line)
         except ValueError:
             continue
+        # Claude and Cursor put the words in "message", and Codex in "payload".
+        native_grok = (target.name == "chat_history.jsonl" and row.get("type") == "user"
+                       and not {"message", "payload"} & row.keys())
         msg = row.get("message") or row.get("payload") or row
         if not isinstance(msg, dict):
             continue
@@ -204,15 +207,18 @@ def _transcript(path: str, limit: int) -> tuple[str, str]:
             if isinstance(content, list):
                 content = "\n".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
             if isinstance(content, str) and content.strip():
-                query = re.search(r"<user_query>(.*?)</user_query>", content, re.S)
-                if query:  # Grok Build wraps what the person typed
-                    goal = query.group(1).strip()[:2000]
-                    break
+                if native_grok:
+                    query = re.search(r"<user_query>(.*)</user_query>", content, re.S)
+                    if query:  # Grok Build wraps what the person typed
+                        goal = query.group(1).strip()[:2000]
+                        break
+                    if "<user_info>" in content:
+                        continue
                 if row.get("type") == "event_msg" and msg.get("type") == "user_message":
                     goal = content[:2000]
                     break
                 if not fallback and not any(marker in content for marker in
-                        ("# AGENTS.md instructions", "<environment_context>", "<INSTRUCTIONS>", "<user_info>")):
+                        ("# AGENTS.md instructions", "<environment_context>", "<INSTRUCTIONS>")):
                     fallback = content[:2000]
     return redact_text(tail), redact_text(goal or fallback)
 

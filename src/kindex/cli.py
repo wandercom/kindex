@@ -8933,12 +8933,28 @@ _HOOK_SURFACE_COMMANDS = {
 }
 
 
+# The entry of Grok Build's own hook file that does a copied command's work.
+_GROK_OWN_HOOK = {
+    "prime": ("PreToolUse", "agent-prime-hook"),
+    "agent-prime-hook": ("PreToolUse", "agent-prime-hook"),
+    "prompt-check": ("UserPromptSubmit", "supervisor-hook"),
+    "supervisor-hook": ("UserPromptSubmit", "supervisor-hook"),
+    "attention-hook": ("PostToolUse", "attention-hook"),
+    "compact-hook": ("PreCompact", "compact-hook"),
+    "agent-stop-hook": ("Stop", "agent-stop-hook"),
+    "stop-guard": ("Stop", "agent-stop-hook"),
+    "attention": ("Stop", "agent-stop-hook"),
+    "dream": ("Stop", "agent-stop-hook"),
+}
+
+
 def _superseded_in_grok(args) -> bool:
     """True for a hook installed for another client that Grok Build is running.
 
     Grok Build also runs the hooks in ~/.claude/settings.json and
-    ~/.cursor/hooks.json. Once its own Kindex hooks are installed those copies
-    would do the work twice, under the wrong client's name.
+    ~/.cursor/hooks.json. Where its own hook file has the entry that does the
+    same work, the copy would do it twice, under the wrong client's name. A
+    file without that entry, or one that can't be read, silences nothing.
     """
     from .agent_adapters import normalize_adapter
     from .setup import grok_hooks_path
@@ -8947,8 +8963,11 @@ def _superseded_in_grok(args) -> bool:
         return False
     if normalize_adapter(getattr(args, "adapter", None)) == "grok":
         return False
+    event, own = _GROK_OWN_HOOK.get(args.command, ("", ""))
     try:
-        return grok_hooks_path(_config(args)).is_file()
+        entries = json.loads(grok_hooks_path(_config(args)).read_text(encoding="utf-8"))["hooks"][event]
+        return any(f"{own} --adapter grok" in hook["command"]
+                   for entry in entries for hook in entry["hooks"])
     except Exception:
         return False
 
