@@ -18,8 +18,6 @@ stable Homebrew cask may lag the `claude-code@latest` channel.
 ## Install or roll back
 
 ```sh
-# With the development signet-eval binary that includes the integration protocol:
-signet-eval integration install-modern
 kin setup-hooks --mode modern --dry-run
 kin setup-hooks --mode modern
 claude
@@ -39,9 +37,12 @@ changing them. Unknown wrappers need explicit operator review. Modern execution
 does not import or invoke the old shell hooks. Legacy remains the default during
 the transition and can be uninstalled independently.
 
-The signet-eval binary embeds its plugin; no Signet checkout or third package is
-needed. Its installer keeps backups under `~/.claude/signet-adapter-backups/` and
-does not change the enforcement disabled marker. Kindex keeps its own adapter and
+This installs no tool-call guard, and Kindex needs none: without signet-eval it works
+on its own. Where signet-eval is already installed and active, the two work together
+as described below. If you remove signet-eval later, run `kin setup-hooks --mode modern`
+again, because the plugin remembers where it was. The signet-eval installer keeps
+backups under `~/.claude/signet-adapter-backups/` and does not change the enforcement
+disabled marker. Kindex keeps its own adapter and
 settings backups. Restore the matching settings and plugin backups to undo a
 Signet adapter migration; `kin setup-hooks --mode legacy` handles the Kindex lane.
 An old signet-eval binary without `integration` must be upgraded first, not treated
