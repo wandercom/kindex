@@ -39,9 +39,16 @@ the transition and can be uninstalled independently.
 
 This installs no tool-call guard, and Kindex needs none: without signet-eval it works
 on its own. Where signet-eval is already installed and active, the two work together
-as described below. If you remove signet-eval later, run `kin setup-hooks --mode modern`
-again, because the plugin remembers where it was. The signet-eval installer keeps
-backups under `~/.claude/signet-adapter-backups/` and does not change the enforcement
+as described below. To take signet-eval out later, keep this order:
+
+1. Turn off its own Claude plugin: set `signet-eval-functions@skills-dir` to `false`
+   under `enabledPlugins` in Claude's settings, and take out any legacy signet-eval
+   hook there. With its program gone, that plugin blocks every tool call.
+2. Remove the program.
+3. Run `kin setup-hooks --mode modern` again, because Kindex's plugin remembers
+   where the program was. Then restart Claude.
+
+The signet-eval installer keeps backups under `~/.claude/signet-adapter-backups/` and does not change the enforcement
 disabled marker. Kindex keeps its own adapter and
 settings backups. Restore the matching settings and plugin backups to undo a
 Signet adapter migration; `kin setup-hooks --mode legacy` handles the Kindex lane.
