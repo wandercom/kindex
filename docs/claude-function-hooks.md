@@ -37,24 +37,33 @@ changing them. Unknown wrappers need explicit operator review. Modern execution
 does not import or invoke the old shell hooks. Legacy remains the default during
 the transition and can be uninstalled independently.
 
-This installs no tool-call guard, and Kindex needs none: without signet-eval it works
-on its own. Where signet-eval is already installed and active, the two work together
-as described below. To take signet-eval out later, keep this order:
+This installs no tool-call guard, and Kindex is none: it runs without signet-eval, but
+then nothing here checks or stops a tool call. Where signet-eval is already installed
+and active, the two work together as described below.
 
-1. Turn off its own Claude plugin: set `signet-eval-functions@skills-dir` to `false`
-   under `enabledPlugins` in Claude's settings, and take out any legacy signet-eval
-   hook there. With its program gone, that plugin blocks every tool call.
-2. Remove the program.
-3. Run `kin setup-hooks --mode modern` again, because Kindex's plugin remembers
-   where the program was. Then restart Claude.
-
-The signet-eval installer keeps backups under `~/.claude/signet-adapter-backups/` and does not change the enforcement
-disabled marker. Kindex keeps its own adapter and
-settings backups. Restore the matching settings and plugin backups to undo a
+The signet-eval installer keeps backups under `~/.claude/signet-adapter-backups/` and
+does not change the enforcement disabled marker. Kindex keeps its own adapter and settings
+backups. Restore the matching settings and plugin backups to undo a
 Signet adapter migration; `kin setup-hooks --mode legacy` handles the Kindex lane.
 An old signet-eval binary without `integration` must be upgraded first, not treated
 as absent. A reviewed custom Kindex wrapper can be retired with the exact
 `--retire-command COMMAND` option; unrelated handlers are preserved.
+
+## Taking signet-eval off a machine that it guards
+
+This removes the machine's guard. Kindex doesn't take its place, so do it only once
+another guard has:
+
+1. Keep signet-eval running. Register the new guard in each agent program that
+   signet-eval guards, and restart it.
+2. In each of them, check that a call the new guard must refuse leaves no trace, and
+   that a call is still refused while the new guard's service is stopped.
+3. Then turn off signet-eval's own Claude plugin: set
+   `signet-eval-functions@skills-dir` to `false` under `enabledPlugins` in Claude's
+   settings. Take out its hooks in the other programs too. With its program gone,
+   that plugin blocks every tool call.
+4. Remove the program, run `kin setup-hooks --mode modern` again, because Kindex's
+   plugin remembers where the program was, and restart Claude.
 
 ## Ownership and persistence
 
