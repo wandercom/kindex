@@ -138,6 +138,8 @@ def cmd_kinbase_sync(args):
                   f"{result['deactivated']} deactivated (local event keys).")
             for item in result['quarantine']:
                 print(f"  Quarantined {item['path']}: {item['reason']}")
+            for key, as_of in result['answered_too_early'].items():
+                print(f"  Left {key} as it was: Kinbase answered as of {as_of}, before its newest fact.")
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
