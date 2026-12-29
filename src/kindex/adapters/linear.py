@@ -43,7 +43,8 @@ def _linear_query(query: str, variables: dict | None = None) -> dict | None:
 
 
 def ingest_issues(store: "Store", team: str | None = None,
-                  limit: int = 50, verbose: bool = False) -> int:
+                  limit: int = 50, verbose: bool = False,
+                  *, errors: list[str] | None = None) -> int:
     """Ingest Linear issues as knowledge nodes."""
     # Linear's GraphQL API caps page size at 250 and errors on larger
     # `first` values (an "unlimited" limit would otherwise break the call).
@@ -74,10 +75,14 @@ def ingest_issues(store: "Store", team: str | None = None,
         variables["filter"] = {"team": {"key": {"eq": team}}}
 
     data = _linear_query(query, variables)
-    if not data or "data" not in data:
+    payload = data.get("data") if isinstance(data, dict) else None
+    connection = payload.get("issues") if isinstance(payload, dict) else None
+    issues = connection.get("nodes") if isinstance(connection, dict) else None
+    if not isinstance(issues, list) or data.get("errors"):
+        if errors is not None:
+            errors.append("linear: fetching issues failed")
         return 0
 
-    issues = data["data"].get("issues", {}).get("nodes", [])
     count = 0
 
     for issue in issues:
@@ -140,8 +145,11 @@ class LinearAdapter:
 
     def ingest(self, store, *, limit=50, since=None, verbose=False, **kwargs):
         team = kwargs.get("team")
-        created = ingest_issues(store, team=team, limit=limit, verbose=verbose)
-        return IngestResult(created=created)
+        result = IngestResult()
+        result.created = ingest_issues(
+            store, team=team, limit=limit, verbose=verbose, errors=result.errors
+        )
+        return result
 
 
 adapter = LinearAdapter()

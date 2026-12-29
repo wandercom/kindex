@@ -23,7 +23,8 @@ def is_gh_available() -> bool:
 
 
 def ingest_issues(store: "Store", repo: str, since: str | None = None,
-                  limit: int = 50, verbose: bool = False) -> int:
+                  limit: int = 50, verbose: bool = False,
+                  *, errors: list[str] | None = None) -> int:
     """Ingest GitHub issues as knowledge nodes.
 
     Args:
@@ -46,6 +47,8 @@ def ingest_issues(store: "Store", repo: str, since: str | None = None,
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
+        if errors is not None:
+            errors.append(f"github: fetching issues failed (gh exit {result.returncode})")
         return 0
 
     issues = json.loads(result.stdout)
@@ -94,7 +97,8 @@ def ingest_issues(store: "Store", repo: str, since: str | None = None,
 
 
 def ingest_prs(store: "Store", repo: str, since: str | None = None,
-               limit: int = 30, verbose: bool = False) -> int:
+               limit: int = 30, verbose: bool = False,
+                  *, errors: list[str] | None = None) -> int:
     """Ingest GitHub PRs as knowledge nodes."""
     cmd = ["gh", "pr", "list", "--repo", repo, "--json",
            "number,title,body,state,labels,author,createdAt,url,mergedAt",
@@ -102,6 +106,8 @@ def ingest_prs(store: "Store", repo: str, since: str | None = None,
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
+        if errors is not None:
+            errors.append(f"github: fetching pull requests failed (gh exit {result.returncode})")
         return 0
 
     prs = json.loads(result.stdout)
@@ -150,7 +156,8 @@ def ingest_prs(store: "Store", repo: str, since: str | None = None,
 
 
 def ingest_commits(store: "Store", repo: str, since: str | None = None,
-                   limit: int = 50, verbose: bool = False) -> int:
+                   limit: int = 50, verbose: bool = False,
+                  *, errors: list[str] | None = None) -> int:
     """Ingest recent commits as session-like nodes."""
     cmd = ["gh", "api", f"repos/{repo}/commits",
            "--jq", ".[].sha, .[].commit.message, .[].commit.author.name, .[].commit.author.date",
@@ -164,6 +171,8 @@ def ingest_commits(store: "Store", repo: str, since: str | None = None,
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
+        if errors is not None:
+            errors.append(f"github: fetching commits failed (gh exit {result.returncode})")
         return 0
 
     commits = json.loads(result.stdout)
@@ -257,11 +266,12 @@ class GitHubAdapter:
         repo = kwargs.get("repo")
         if not repo:
             return IngestResult(errors=["--repo required for github adapter"])
-        created = 0
-        created += ingest_issues(store, repo, since=since, limit=limit, verbose=verbose)
-        created += ingest_prs(store, repo, since=since, limit=limit, verbose=verbose)
-        created += ingest_commits(store, repo, since=since, limit=limit, verbose=verbose)
-        return IngestResult(created=created)
+        result = IngestResult()
+        for ingest in (ingest_issues, ingest_prs, ingest_commits):
+            result.created += ingest(
+                store, repo, since=since, limit=limit, verbose=verbose, errors=result.errors
+            )
+        return result
 
 
 adapter = GitHubAdapter()

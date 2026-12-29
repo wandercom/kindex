@@ -751,3 +751,90 @@ def test_linear_key_travels_in_a_header_not_argv(monkeypatch):
     monkeypatch.setattr(subprocess, "run", no_subprocess)
     assert klinear._linear_query("query { viewer { id } }") == {"data": {}}
     assert seen == {"authorization": "lin_api_example", "timeout": 30}
+
+
+def test_github_fetch_failures(store):
+    from kindex.adapters.github import adapter
+
+    empty = subprocess.CompletedProcess([], 0, "[]")
+    failed = subprocess.CompletedProcess([], 1, "")
+    for index, step in enumerate(("issues", "pull requests", "commits")):
+        responses = [empty, empty, empty]
+        responses[index] = failed
+        with patch("subprocess.run", side_effect=responses):
+            result = adapter.ingest(store, repo="test/repo")
+        assert len(result.errors) == 1
+        assert step in result.errors[0]
+        assert "exit 1" in result.errors[0]
+
+
+def test_github_partial_fetch(store):
+    from kindex.adapters.github import adapter
+
+    responses = [
+        subprocess.CompletedProcess([], 0, '[{"number":7,"title":"Sample"}]'),
+        subprocess.CompletedProcess([], 1, ""),
+        subprocess.CompletedProcess([], 0, "[]"),
+    ]
+    with patch("subprocess.run", side_effect=responses):
+        result = adapter.ingest(store, repo="test/repo")
+    assert store.get_node("gh-issue-test-repo-7")
+    assert result.created == 1
+    assert result.errors and "pull requests" in result.errors[0]
+
+
+def test_linear_fetch_failures(store):
+    from urllib.error import HTTPError, URLError
+    from kindex.adapters.linear import adapter
+
+    for error in (URLError("offline"), HTTPError("https://example.invalid", 503, "", {}, None)):
+        with patch.dict("os.environ", LINEAR_API_KEY="dummy"), patch(
+            "urllib.request.urlopen", side_effect=error
+        ) as fetch:
+            result = adapter.ingest(store)
+        fetch.assert_called_once()
+        assert result.errors and "issues" in result.errors[0]
+
+
+def test_empty_fetches(store):
+    from kindex.adapters import github, linear
+
+    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "[]")):
+        gh_result = github.adapter.ingest(store, repo="test/repo")
+    with patch.object(linear, "_linear_query", return_value={"data": {"issues": {"nodes": []}}}):
+        linear_result = linear.adapter.ingest(store)
+    for result in (gh_result, linear_result):
+        assert result.created == 0
+        assert not result.errors
+
+
+def test_fetch_exit_codes(store):
+    from argparse import Namespace
+    from urllib.error import URLError
+    from kindex.adapters import github, linear
+    from kindex.cli import cmd_ingest
+
+    for adapter in (github.adapter, linear.adapter):
+        args = Namespace(source=adapter.meta.name, repo="test/repo")
+        with (
+            patch("kindex.cli._store", return_value=store),
+            patch("kindex.cli._config", return_value=store.config),
+            patch("kindex.adapters.registry.get", return_value=adapter),
+            patch.object(adapter, "is_available", return_value=True),
+            patch.dict("os.environ", LINEAR_API_KEY="dummy"),
+            patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "")) as gh,
+            patch("urllib.request.urlopen", side_effect=URLError("offline")) as request,
+            patch.object(store, "close"),
+        ):
+            try:
+                cmd_ingest(args)
+            except SystemExit as exc:
+                assert exc.code == 1
+            else:
+                raise AssertionError("failed fetch reported success")
+
+            gh.return_value = subprocess.CompletedProcess([], 0, "[]")
+            request.side_effect = None
+            response = request.return_value.__enter__.return_value
+            response.read.return_value = b'{"data":{"issues":{"nodes":[]}}}'
+            assert cmd_ingest(args) is None
