@@ -56,8 +56,11 @@ another guard has:
 
 1. Keep signet-eval running. Register the new guard in each agent program that
    signet-eval guards, and restart it.
-2. In each of them, check that a call the new guard must refuse leaves no trace, and
-   that a call is still refused while the new guard's service is stopped.
+2. In each of them, check that the new guard itself refuses: its own message or record
+   names the call, once for a call it must refuse and once with its service stopped.
+   That nothing happened proves nothing while signet-eval still runs, since it may
+   have been the one that refused. A separate, empty configuration of the program
+   with only the new guard in it shows which one did.
 3. Then turn off signet-eval's own Claude plugin: set
    `signet-eval-functions@skills-dir` to `false` under `enabledPlugins` in Claude's
    settings. Take out its hooks in the other programs too. With its program gone,
