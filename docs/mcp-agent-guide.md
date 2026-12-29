@@ -232,6 +232,9 @@ Use `task_claim` before taking shared work from a task list, and `task_release`
 when handing it back. Claims expire, so abandoned agent work does not become a
 permanent lock.
 
+Use `task_copy` to keep a labelled copy of a task that another tool plans. Kindex
+shows whose task it is and refuses to claim, change or finish it; ask that tool.
+
 Use `coord_start`, `coord_post`, `coord_read`, and `coord_end` for short-lived
 agent coordination. Coordination messages are operational state; promote only
 durable discoveries, decisions, or tasks into the graph with normal capture

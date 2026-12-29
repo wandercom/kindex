@@ -6,10 +6,10 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ### Added
 - `kin task copy` keeps what the tool that plans a task last said about it, read
-  as `planned-task/1` messages from standard input. The copy shows whose task it
+  as `planned-task/1` messages from standard input (`task_copy` over MCP). The copy shows whose task it
   is, who has it and when that was read. Claiming, changing, releasing or
   finishing it here is refused (`task_copy`), with or without force, because the
-  planner would never hear of it. The latest word wins, whichever arrives last.
+  planner would never hear of it. The highest version wins, whichever arrives last.
   Tasks that start in Kindex work as before.
 
 ### Fixed

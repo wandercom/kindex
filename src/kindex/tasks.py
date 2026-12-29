@@ -13,7 +13,9 @@ import uuid
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 if TYPE_CHECKING:
     from .store import Store
@@ -23,7 +25,6 @@ LABEL_TO_PRIORITY = {v: k for k, v in PRIORITY_LABELS.items()}
 PRIORITY_WEIGHTS = {1: 0.9, 2: 0.7, 3: 0.5, 4: 0.3, 5: 0.1}
 
 VALID_STATUSES = ("open", "in_progress", "done", "cancelled")
-COPY_SCHEMA = "planned-task/1"
 VALID_SCOPES = ("global", "contextual")
 VALID_EFFORTS = ("small", "medium", "large")
 
@@ -417,56 +418,89 @@ def release_task_claim(store: Store, task_id: str, *, agent: str = "", force: bo
         return _write_task(store, node)
 
 
-def _read_copy(message: dict) -> dict:
-    """The whole message or a ValueError; nothing in it is taken as an instruction."""
-    wanted = {"schema", "source", "id", "version", "as_of", "repo", "title", "state", "held_by"}
-    if not isinstance(message, dict) or message.get("schema") != COPY_SCHEMA:
-        raise ValueError(f"Unsupported task copy; expected schema {COPY_SCHEMA}")
-    if set(message) != wanted:
-        raise ValueError("Task copy fields must be exactly " + ", ".join(sorted(wanted)))
-    for field in wanted - {"held_by"}:
-        if not isinstance(message[field], str) or not message[field].strip():
-            raise ValueError(f"Task copy {field} must be text")
-    if message["held_by"] is not None and not isinstance(message["held_by"], str):
-        raise ValueError("Task copy held_by must be text or null")
-    if message["state"] not in ("open", "in_progress", "done"):
-        raise ValueError("Task copy state must be open, in_progress or done")
-    try:
-        when = datetime.datetime.fromisoformat(message["as_of"])
-    except ValueError:
-        when = None
-    if when is None or when.tzinfo is None:
-        raise ValueError("Task copy as_of must be a time with an offset")
-    return message
+Words = Annotated[str, Field(pattern=r"\S")]
+
+
+class TaskCopy(BaseModel):
+    """Whose task a copy is, and what its planner last said about it."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    source: Words
+    id: Words
+    version: int = Field(ge=0)
+    as_of: str
+    repo: Words
+    held_by: str | None
+
+    @field_validator("as_of")
+    @classmethod
+    def _moment(cls, value: str) -> str:
+        # Python 3.10 can't read the "Z" that other tools write for UTC.
+        value = value[:-1] + "+00:00" if value.endswith("Z") else value
+        try:
+            when = datetime.datetime.fromisoformat(value)
+        except ValueError:
+            when = None
+        if when is None or when.tzinfo is None:
+            raise ValueError("must be a time with an offset")
+        return value
+
+    @field_validator("source", "id")
+    @classmethod
+    def _keepable(cls, value: str) -> str:
+        from .privacy import redact_text
+        if redact_text(value) != value:
+            raise ValueError("would be redacted, so a repeat could not be recognised")
+        return value
+
+    def age(self) -> tuple[int, datetime.datetime]:
+        """The planner counts its changes; its clock only orders two reads of one version."""
+        return self.version, datetime.datetime.fromisoformat(self.as_of)
+
+
+class PlannedTask(TaskCopy):
+    """One ``planned-task/1`` message from the tool that plans the task."""
+
+    message_schema: Literal["planned-task/1"] = Field(alias="schema")
+    title: Words
+    state: Literal["open", "in_progress", "done"]
 
 
 def keep_copy(store: Store, message: dict, *, project_path: str | None = None) -> dict:
     """Keep what the tool that plans a task last said about it, for reading.
 
-    The latest ``as_of`` wins whichever message arrives last, so a message that
-    arrives twice, or late, changes nothing."""
-    message = _read_copy(message)
-    copy = {key: message[key] for key in
-            ("source", "id", "version", "as_of", "repo", "held_by")}
+    The highest version wins whichever message arrives last, so a message that
+    arrives twice, or late, changes nothing. Each project keeps its own copy."""
+    try:
+        said = PlannedTask.model_validate(message)
+    except ValidationError as error:
+        # Names the field and the rule, and never repeats what was sent.
+        raise ValueError("Unsupported task copy: " + "; ".join(
+            f"{'.'.join(map(str, e['loc'])) or 'message'}: {e['msg']}"
+            for e in error.errors())) from None
+    copy = said.model_dump(include=set(TaskCopy.model_fields))
+    project = str(Path(project_path).resolve()) if project_path else None
     with transaction(store):
-        known = [node for node in list_tasks(store, status="all", limit=None)
-                 if ((node.get("extra") or {}).get("copy_of") or {}).get("id") == copy["id"]
-                 and node["extra"]["copy_of"]["source"] == copy["source"]]
-        if known:
-            node = known[0]
-            before = datetime.datetime.fromisoformat(node["extra"]["copy_of"]["as_of"])
-            if datetime.datetime.fromisoformat(copy["as_of"]) <= before:
-                return node
+        for node in list_tasks(store, status="all", limit=None):
+            extra = node.get("extra") or {}
+            if not extra.get("copy_of") or extra.get("project_path") != project:
+                continue
+            known = TaskCopy.model_validate(extra["copy_of"])
+            if (known.source, known.id) == (said.source, said.id):
+                if said.age() <= known.age():
+                    return node
+                break
         else:
             # A priority here would be a rank beside the owner's, so it stays at normal.
-            node = get_task(store, create_task(store, message["title"], project_path=project_path))
+            node = get_task(store, create_task(store, said.title, project_path=project))
         extra = node["extra"]
-        extra.update(copy_of=copy, task_status=message["state"])
-        if message["state"] == "done":
+        extra.update(copy_of=copy, task_status=said.state)
+        if said.state == "done":
             extra.setdefault("completed_at", _now())
         else:
             extra.pop("completed_at", None)
-        node["title"], node["extra"] = message["title"], extra
+        node["title"], node["extra"] = said.title, extra
         return _write_task(store, node)
 
 

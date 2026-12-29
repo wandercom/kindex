@@ -101,6 +101,7 @@
       "task_list",
       "task_claim",
       "task_release",
+      "task_copy",
       "coord_start",
       "coord_join",
       "coord_post",
