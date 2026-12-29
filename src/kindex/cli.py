@@ -8933,18 +8933,18 @@ _HOOK_SURFACE_COMMANDS = {
 }
 
 
-# The entry of Grok Build's own hook file that does a copied command's work.
+# The event in Grok Build's own hook file whose entry does a copied command's work.
 _GROK_OWN_HOOK = {
-    "prime": ("PreToolUse", "agent-prime-hook"),
-    "agent-prime-hook": ("PreToolUse", "agent-prime-hook"),
-    "prompt-check": ("UserPromptSubmit", "supervisor-hook"),
-    "supervisor-hook": ("UserPromptSubmit", "supervisor-hook"),
-    "attention-hook": ("PostToolUse", "attention-hook"),
-    "compact-hook": ("PreCompact", "compact-hook"),
-    "agent-stop-hook": ("Stop", "agent-stop-hook"),
-    "stop-guard": ("Stop", "agent-stop-hook"),
-    "attention": ("Stop", "agent-stop-hook"),
-    "dream": ("Stop", "agent-stop-hook"),
+    "prime": "PreToolUse",
+    "agent-prime-hook": "PreToolUse",
+    "prompt-check": "UserPromptSubmit",
+    "supervisor-hook": "UserPromptSubmit",
+    "attention-hook": "PostToolUse",
+    "compact-hook": "PreCompact",
+    "agent-stop-hook": "Stop",
+    "stop-guard": "Stop",
+    "attention": "Stop",
+    "dream": "Stop",
 }
 
 
@@ -8957,17 +8957,14 @@ def _superseded_in_grok(args) -> bool:
     file without that entry, or one that can't be read, silences nothing.
     """
     from .agent_adapters import normalize_adapter
-    from .setup import grok_hooks_path
+    from .setup import grok_runs_own_hook
 
     if not os.environ.get("GROK_HOOK_EVENT") or not _is_hook_surface(args):
         return False
     if normalize_adapter(getattr(args, "adapter", None)) == "grok":
         return False
-    event, own = _GROK_OWN_HOOK.get(args.command, ("", ""))
     try:
-        entries = json.loads(grok_hooks_path(_config(args)).read_text(encoding="utf-8"))["hooks"][event]
-        return any(f"{own} --adapter grok" in hook["command"]
-                   for entry in entries for hook in entry["hooks"])
+        return grok_runs_own_hook(_config(args), _GROK_OWN_HOOK[args.command])
     except Exception:
         return False
 

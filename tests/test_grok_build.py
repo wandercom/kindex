@@ -5,6 +5,7 @@ headless run. The same run showed which hook output it passes to the model:
 additionalContext on tool events, nothing from SessionStart or UserPromptSubmit.
 """
 import json
+import shlex
 import subprocess
 import sys
 
@@ -18,6 +19,7 @@ from kindex.ingest import _extract_session_text_since
 from kindex.supervisor import _transcript
 
 SESSION = "01a2c3b3-8fa2-7651-b6d4-e605348ad870"
+KIN = f"{sys.executable} -m kindex.cli"
 HISTORY = [
     {"type": "system", "content": "You are Grok"},
     {"type": "user", "content": [{"type": "text", "text": "<user_info>\nOS Version: linux\n</user_info>"}]},
@@ -153,24 +155,70 @@ def test_hooks_copied_from_another_client_yield_to_groks_own(tmp_path, command):
     assert kin(tmp_path, *command, stdin=stdin).stdout != ""             # the same hook in its own client
 
 
-@pytest.mark.parametrize("hooks", ['{"hooks": {}}', "not json", '{"hooks": []}',
-                                   '{"hooks": {"Stop": [{"hooks": [{"command": "kin agent-stop-hook --adapter grok"}]}]}}',
-                                   '{"hooks": {"PreToolUse": [{"hooks": [{"command": "true"}]}]}}'])
+def _own(**changes):
+    """What the installer writes for the first tool call, with changes."""
+    [entry] = setup.grok_hook_manifest(Config(), KIN)["PreToolUse"]
+    for name, change in changes.items():
+        place = entry if name == "matcher" else entry["hooks"][0]
+        place[name] = change(place[name]) if callable(change) else change
+    return json.dumps({"hooks": {"PreToolUse": [entry]}})
+
+
+@pytest.mark.parametrize("hooks", [
+    '{"hooks": {}}', "not json", '{"hooks": []}',
+    json.dumps({"hooks": {"Stop": setup.grok_hook_manifest(Config(), "kin")["Stop"]}}),
+    _own(command="true"),
+    _own(command="echo agent-prime-hook --adapter grok --event PreToolUse"),
+    _own(command="/bin/bash -lc '; exec echo agent-prime-hook --adapter grok --event PreToolUse'"),
+    _own(command=lambda own: own.replace("exec ", "exec echo ")),
+    _own(command=lambda own: f"echo {shlex.quote(own)}"),
+    _own(command=lambda own: own.replace(KIN, "/no/such/kin")),
+    _own(command=lambda own: own.replace("--event PreToolUse", "--event Stop")),
+    _own(type="http"),
+    _own(matcher="no_such_tool"),
+    _own(enabled=False),
+])
 def test_a_grok_hook_file_that_does_not_prime_silences_no_prime(tmp_path, hooks):
+    _expect_prime(tmp_path, hooks, printed=True)
+
+
+@pytest.mark.parametrize("hooks", [_own(), _own(timeout=20)])
+def test_a_grok_hook_file_that_primes_silences_the_copied_prime(tmp_path, hooks):
+    _expect_prime(tmp_path, hooks, printed=False)
+
+
+@pytest.mark.parametrize("switched_off, printed", [("global/kindex:pre_tool_use[0].hooks[0]", True),
+                                                   ("global/kindex:stop[0].hooks[0]", False),
+                                                   ("global/other:pre_tool_use[0].hooks[0]", False)])
+def test_a_grok_hook_that_is_switched_off_silences_no_prime(tmp_path, switched_off, printed):
+    (tmp_path / ".grok").mkdir()
+    (tmp_path / ".grok/disabled-hooks").write_text(f"# off\n{switched_off}\n", encoding="utf-8")
+    _expect_prime(tmp_path, _own(), printed)
+
+
+def _expect_prime(tmp_path, hooks, printed):
     path = tmp_path / ".grok/hooks/kindex.json"
     path.parent.mkdir(parents=True)
     path.write_text(hooks, encoding="utf-8")
     stdin = json.dumps(payload("SessionStart", tmp_path, workspace_roots=[str(tmp_path)]))
     for adapter in ([], ["--adapter", "cursor"]):
         done = kin(tmp_path, "prime", "--for", "hook", *adapter, stdin=stdin, env={"GROK_HOOK_EVENT": "session_start"})
-        assert (done.returncode, done.stdout != "") == (0, True), done.stderr
+        assert (done.returncode, done.stdout != "") == (0, printed), done.stderr
 
 
-def test_every_hook_that_yields_names_an_entry_grok_gets(tmp_path):
+@pytest.mark.parametrize("found", [KIN, "bin of mine/kin"])
+def test_every_hook_that_yields_has_an_entry_the_installer_writes(tmp_path, monkeypatch, found):
     from kindex.cli import _GROK_OWN_HOOK
-    manifest = setup.grok_hook_manifest(Config(grok_dir=str(tmp_path)), "kin")
-    for event, own in _GROK_OWN_HOOK.values():
-        assert f"{own} --adapter grok" in manifest[event][0]["hooks"][0]["command"]
+    if found != KIN:
+        found = tmp_path / found
+        found.parent.mkdir()
+        found.write_text("#!/bin/sh\n")
+        found.chmod(0o755)
+        found = str(found)
+    config = Config(grok_dir=str(tmp_path))
+    monkeypatch.setattr(setup, "_find_kin_path", lambda: found)
+    setup.install_grok_hooks(config)
+    assert all(setup.grok_runs_own_hook(config, event) for event in _GROK_OWN_HOOK.values())
 
 
 @pytest.mark.parametrize("name", ["rollout.jsonl", "chat_history.jsonl"])

@@ -390,6 +390,37 @@ def grok_hook_manifest(config: "Config", kin_path: str) -> dict[str, list]:
     }
 
 
+def grok_runs_own_hook(config: "Config", event: str) -> bool:
+    """Whether Grok Build runs Kindex's own hook for an event.
+
+    Only the entry the installer writes counts, whichever `kin` it names and
+    whatever its timeout is: a command that mentions the hook, one behind a
+    matcher, one switched off or one whose program is gone does not run it.
+    """
+    import shutil
+
+    path = grok_hooks_path(config)
+    switched_off = config.grok_path / "disabled-hooks"
+    if switched_off.exists():
+        for line in switched_off.read_text(encoding="utf-8").splitlines():
+            name = line.strip().replace("_", "").lower()
+            if name.startswith(f"global/{path.stem}:{event.lower()}["):
+                return False
+    for entry in json.loads(path.read_text(encoding="utf-8"))["hooks"][event]:
+        for hook in entry["hooks"]:
+            command = hook["command"]
+            words = shlex.split(shlex.split(command)[-1].rpartition("; exec ")[2])
+            program = words[:1] if words[1:2] != ["-m"] else words[:3]
+            if not program or (Path(program[0]).name != "kin" and program[1:] != ["-m", "kindex.cli"]):
+                continue
+            named = program[0] if len(program) == 1 else shlex.join(program)
+            [expected] = grok_hook_manifest(config, named)[event]
+            expected["hooks"][0]["timeout"] = hook.get("timeout")
+            if {**entry, "hooks": [hook]} == expected and shutil.which(program[0]):
+                return True
+    return False
+
+
 def install_grok_hooks(config: "Config", dry_run: bool = False) -> list[str]:
     """Write Kindex's Grok Build hook file. Other files in the directory are untouched."""
     path = grok_hooks_path(config)
