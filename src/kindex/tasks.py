@@ -23,6 +23,7 @@ LABEL_TO_PRIORITY = {v: k for k, v in PRIORITY_LABELS.items()}
 PRIORITY_WEIGHTS = {1: 0.9, 2: 0.7, 3: 0.5, 4: 0.3, 5: 0.1}
 
 VALID_STATUSES = ("open", "in_progress", "done", "cancelled")
+COPY_SCHEMA = "planned-task/1"
 VALID_SCOPES = ("global", "contextual")
 VALID_EFFORTS = ("small", "medium", "large")
 
@@ -272,6 +273,21 @@ class TaskClaimedError(ValueError):
     code = "task_claimed"
 
 
+class TaskCopyError(TaskClaimedError):
+    """The task is planned elsewhere, and this graph only holds a copy to read."""
+
+    code = "task_copy"
+
+
+def _refuse_copy(extra: dict) -> None:
+    """Not even ``force`` decides here: the owner would never hear of it."""
+    copy = extra.get("copy_of")
+    if copy:
+        raise TaskCopyError(
+            f"This is a copy of {copy['source']} task {copy['id']}, read at {copy['as_of']}; "
+            f"ask {copy['source']} to claim, change or finish it")
+
+
 def _refuse_foreign_claim(extra: dict, actor: str | None, force: bool) -> None:
     claim = extra.get("claim")
     if not claim or force or _claim_expired(claim):
@@ -297,6 +313,7 @@ def update_task(store: Store, task_id: str, *, actor: str | None = None,
             return None
         before = json.dumps(node, sort_keys=True)
         extra = node.get("extra") or {}
+        _refuse_copy(extra)
         expected = fields.get("expected_version")
         if expected is not None and expected != int(extra.get("task_version", 0)):
             raise ValueError("Task version conflict")
@@ -357,6 +374,7 @@ def claim_task(
         if not node:
             return None
         extra = node.get("extra") or {}
+        _refuse_copy(extra)
         if extra.get("task_status") in ("done", "cancelled"):
             raise ValueError("Cannot claim a completed or cancelled task; reopen it first")
         existing = extra.get("claim")
@@ -384,6 +402,7 @@ def release_task_claim(store: Store, task_id: str, *, agent: str = "", force: bo
         if not node:
             return None
         extra = node.get("extra") or {}
+        _refuse_copy(extra)
         claim = extra.get("claim")
         if not claim:
             return node
@@ -395,6 +414,59 @@ def release_task_claim(store: Store, task_id: str, *, agent: str = "", force: bo
             extra["task_status"] = "open"
 
         node["extra"] = extra
+        return _write_task(store, node)
+
+
+def _read_copy(message: dict) -> dict:
+    """The whole message or a ValueError; nothing in it is taken as an instruction."""
+    wanted = {"schema", "source", "id", "version", "as_of", "repo", "title", "state", "held_by"}
+    if not isinstance(message, dict) or message.get("schema") != COPY_SCHEMA:
+        raise ValueError(f"Unsupported task copy; expected schema {COPY_SCHEMA}")
+    if set(message) != wanted:
+        raise ValueError("Task copy fields must be exactly " + ", ".join(sorted(wanted)))
+    for field in wanted - {"held_by"}:
+        if not isinstance(message[field], str) or not message[field].strip():
+            raise ValueError(f"Task copy {field} must be text")
+    if message["held_by"] is not None and not isinstance(message["held_by"], str):
+        raise ValueError("Task copy held_by must be text or null")
+    if message["state"] not in ("open", "in_progress", "done"):
+        raise ValueError("Task copy state must be open, in_progress or done")
+    try:
+        when = datetime.datetime.fromisoformat(message["as_of"])
+    except ValueError:
+        when = None
+    if when is None or when.tzinfo is None:
+        raise ValueError("Task copy as_of must be a time with an offset")
+    return message
+
+
+def keep_copy(store: Store, message: dict, *, project_path: str | None = None) -> dict:
+    """Keep what the tool that plans a task last said about it, for reading.
+
+    The latest ``as_of`` wins whichever message arrives last, so a message that
+    arrives twice, or late, changes nothing."""
+    message = _read_copy(message)
+    copy = {key: message[key] for key in
+            ("source", "id", "version", "as_of", "repo", "held_by")}
+    with transaction(store):
+        known = [node for node in list_tasks(store, status="all", limit=None)
+                 if ((node.get("extra") or {}).get("copy_of") or {}).get("id") == copy["id"]
+                 and node["extra"]["copy_of"]["source"] == copy["source"]]
+        if known:
+            node = known[0]
+            before = datetime.datetime.fromisoformat(node["extra"]["copy_of"]["as_of"])
+            if datetime.datetime.fromisoformat(copy["as_of"]) <= before:
+                return node
+        else:
+            # A priority here would be a rank beside the owner's, so it stays at normal.
+            node = get_task(store, create_task(store, message["title"], project_path=project_path))
+        extra = node["extra"]
+        extra.update(copy_of=copy, task_status=message["state"])
+        if message["state"] == "done":
+            extra.setdefault("completed_at", _now())
+        else:
+            extra.pop("completed_at", None)
+        node["title"], node["extra"] = message["title"], extra
         return _write_task(store, node)
 
 
@@ -608,6 +680,10 @@ def format_task(task: dict) -> str:
         lines.append(
             f"    Claimed by: {claim.get('agent', '?')} until {claim.get('expires_at', '?')}"
         )
+    copy = extra.get("copy_of")
+    if copy:
+        lines.append(f"    Copy of {copy['source']} task {copy['id']}, version {copy['version']}, "
+                     f"as of {copy['as_of']}  |  Held by: {copy['held_by'] or 'nobody'}")
     if task.get("content"):
         lines.append(f"    Notes: {task['content'][:120]}")
     return "\n".join(lines)
@@ -629,6 +705,11 @@ def format_task_list(tasks: list[dict]) -> str:
         scope_tag = " [global]" if scope == "global" else ""
         claim = extra.get("claim") or {}
         claim_str = f" claimed:{claim.get('agent')}" if claim else ""
+        copy = extra.get("copy_of")
+        if copy:
+            claim_str = f" copy of {copy['source']} as of {copy['as_of']}"
+            if copy["held_by"]:
+                claim_str += f" held:{copy['held_by']}"
         proximity = t.get("proximity")
         prox_str = f" prox={proximity:.2f}" if proximity is not None else ""
 

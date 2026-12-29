@@ -280,6 +280,7 @@ def task_record(node: dict) -> dict:
         "version": int(extra.get("task_version", 0)), "priority": extra.get("priority", 3),
         "due": extra.get("due"), "owner": extra.get("owner", ""),
         "dependencies": extra.get("dependencies", []), "claim": extra.get("claim"),
+        "copy_of": extra.get("copy_of"),
         "project_path": extra.get("project_path"),
         "session_id": extra.get("conversation_id"), "scope": extra.get("scope", "contextual"),
         "external_id": extra.get("external_id", ""),
