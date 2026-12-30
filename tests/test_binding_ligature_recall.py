@@ -151,6 +151,8 @@ def test_mixed_query_deduplicates_equivalent_terms(store):
 @pytest.mark.parametrize("phrase", [
     "ﬁnishing work",
     " ".join(["ﬁnishing", *(f"a{i}" for i in range(31)), "a0"]),
+    " ".join(["ﬁnishing", *(f"a{i}" for i in range(32))]),
+    " ".join([*(f"a{i}" for i in range(32)), "ﬂatten"]),
 ])
 def test_exact_phrase_survives_short_plain_competitor(store, phrase):
     store.add_node("Binding " * 29, content=phrase, node_id="leaf")
@@ -161,6 +163,11 @@ def test_exact_phrase_survives_short_plain_competitor(store, phrase):
     assert ids(store, phrase) == ["competitor"]
     build_cues(store, node_ids=["leaf"])
     assert ids(store, phrase) == ["leaf", "competitor"]
+    with store.conn:
+        store.conn.execute("DELETE FROM recall_cues_fts")
+        store.conn.execute("DELETE FROM recall_cue_sets")
+    build_cues(store)
+    assert ids(store, phrase, limit=1) == ["leaf"]
 
 
 @pytest.mark.parametrize("query", ["pump\u0338valve", "ﬁnishing\u0338valve"])

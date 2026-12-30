@@ -237,21 +237,16 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     for match in _QUERY_WORD.finditer(primary):
         word = match[0]
         key = _term_key(word) if has_ligature else word
-        if key in distinct:
-            continue
+        distinct.setdefault(key, word)
         if len(distinct) == 32:
-            whole_phrase = False
-            break
-        distinct[key] = word
-        if len(distinct) == 32 and not whole_phrase:
             break
     tokens = list(distinct.values())
     if not tokens:
         return []
 
     # A short document matching only a shared word can outrank the complete
-    # span under BM25. Try the quoted span first when it fits the cue and
-    # token bounds, then retain OR recall and the folded fallback.
+    # span under BM25. The cue length bounds the single quoted phrase.
+    # Only the OR searches need the 32-term cap.
     searches = []
     if whole_phrase and tokens != [query]:
         searches.append([query])
