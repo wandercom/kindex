@@ -31,9 +31,13 @@ def emit(store, conversation):
             "generated_at": 10}
     if conversation == "fen":
         item["expires_at"] = 910
+    record(store, item, "emitted", 12)
+
+
+def record(store, item, status, clock):
     state = advice.read_control(store)
     settings = store.config.sim.adaptive
-    advice.record_advice(state, settings, item, status="emitted", clock=12)
+    advice.record_advice(state, settings, item, status=status, clock=clock)
     advice.put_control(store, state, settings)
     store.conn.commit()
 
@@ -64,6 +68,20 @@ def test_reused_review_without_explicit_expiry(store):
     assert other["acknowledged_at"] is None
     assert other["expires_at"] == 910
     assert receipt(store, "fen")["state"] == "acknowledged"
+
+
+def test_replay_after_ttl_tightens_before_delivery(store):
+    item = {"conversation_id": "marsh", "review_id": "plot",
+            "generated_at": 10, "expires_at": 910}
+    record(store, item, "generated", 10)
+    store.config.sim.adaptive.advice_ttl_seconds = 60
+    record(store, item, "emitted", 12)
+    assert advice.acknowledge_advice(store, conversation_id="marsh", review_id="plot")["ok"]
+    original = receipt(store, "marsh")
+    store.reopen()
+    record(store, item, "emitted", 12)
+    assert receipt(store, "marsh") == original
+    assert original["expires_at"] == 70
 
 
 @pytest.mark.parametrize("seed", range(10))

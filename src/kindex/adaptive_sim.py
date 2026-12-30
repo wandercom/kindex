@@ -334,6 +334,8 @@ def record_advice(state, settings, item, *, status="generated", reason="", clock
         receipt.state, receipt.reason = status, reason
     if status == "emitted":
         receipt.emitted_at = clock
+        # The configured TTL may have changed since generation.
+        receipt.expires_at = expires
     state.receipts = state.receipts[-settings.max_receipts:]
     return receipt
 
