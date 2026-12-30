@@ -239,3 +239,26 @@ def test_legacy_marker_fence_note(graph):
     assert results == []
     note = build_fence_note(results, stats["fenced_nodes"], 10, False)
     assert "1 superseded results fenced" in note
+
+
+@pytest.mark.parametrize("stamp", [None, "2025-01-02T00:00:00Z"])
+def test_title_only_marker_replay(graph, stamp):
+    declaration = {"id": "x", "type": "decision", "title": "Binding", "status": "active"}
+    if stamp:
+        declaration["updated_at"] = stamp
+    records = [declaration, {"title": "Binding", "extra": {"superseded_by": "y"}}]
+    assert import_records(graph, records) == dict(created=1, updated=1, edges=0, skipped=0)
+    before = graph.conn.total_changes
+    assert import_records(graph, records) == dict(created=0, updated=0, edges=0, skipped=2)
+    assert graph.conn.total_changes == before
+    assert graph.fts_search("Binding") == []
+    history = graph.fts_search("Binding", include_archived=True)
+    assert [n["id"] for n in history] == ["x"]
+    assert history[0]["extra"]["superseded_by"] == "y"
+    if stamp:
+        assert history[0]["updated_at"] == stamp
+
+    # A marker for another title cannot authorize reactivation.
+    with pytest.raises(ValueError, match="cannot reactivate"):
+        import_records(graph, [declaration, {"title": "Other", "extra": {"superseded_by": "z"}}])
+    assert graph.fts_search("Other", include_archived=True) == []

@@ -385,6 +385,8 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
         # supplied clock in either order so replay sees the original evidence.
         declared_updates = {item["id"]: fields["updated_at"] for item, fields in prepared
                             if item.get("id") in retired_ids and "updated_at" in fields}
+        pending_reactivations = set()
+        supplied_clocks = set()
         for item, fields in prepared:
             node_id = item.get("id")
             successor = fields.get("extra", {}).get("superseded_by")
@@ -405,11 +407,23 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
                 fields.setdefault("updated_at", declared_updates[node_id])
             validate_storage_node_type(fields.get("type", (existing or {}).get("type", "concept")))
             node_id = existing["id"] if existing else node_id or _uuid()
+            # Legacy titles can bind to nodes created earlier in this file.
+            # Only the actual resolved ID can discharge a replay check.
+            if successor:
+                retired_ids.add(node_id)
+            if "updated_at" in fields:
+                supplied_clocks.add(node_id)
             bindings.append((node_id, item.get("edges", [])))
             if existing:
+                old_extra = existing.get("extra") or {}
+                if (old_extra.get("superseded_by") and existing["status"] != "active"
+                        and fields.get("status") == "active"):
+                    # Never apply the active status. Require a matching marker
+                    # in this snapshot before committing the transaction.
+                    fields.pop("status")
+                    pending_reactivations.add(node_id)
                 _protect(existing, fields)
                 incoming_extra = fields.pop("extra", {})
-                old_extra = existing.get("extra") or {}
                 if not replace and any(k in old_extra and old_extra[k] != v for k, v in incoming_extra.items()):
                     raise ValueError(f"Import conflict for {node_id}: lifecycle metadata")
                 if incoming_extra:
@@ -440,7 +454,7 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
                 store._check_lock(existing, actor=None, force=False, remedy="release the lock before importing")
                 # Even replacement cannot inherit the old claim's local verification.
                 fields.update({k: None for k in VERIFICATION_FIELDS})
-                if node_id not in declared_updates:
+                if node_id not in declared_updates and not (successor and node_id in supplied_clocks):
                     fields.setdefault("updated_at", _now())
                 counts["updated"] += 1
             else:
@@ -462,6 +476,8 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
             store._log_in_transaction(store.conn, "import_node", node_id, fields.get("title", ""))
             changed.append(node_id)
 
+        if pending_reactivations - retired_ids:
+            raise ValueError("Import cannot reactivate inactive knowledge")
         counts["edges"] = _import_edges(store, bindings, replace=replace)
         if counts["edges"]:
             store._log_in_transaction(store.conn, "import_edges", details={"count": counts["edges"]})
