@@ -12,6 +12,8 @@ import re
 import sqlite3
 from typing import TYPE_CHECKING
 
+from .privacy import redact
+
 if TYPE_CHECKING:
     from .store import Store
 
@@ -713,6 +715,7 @@ def _archive_conversation(store: Store, node: dict, *, summary: str,
                           actor: str | None = None, expired_only: bool) -> bool:
     """Return whether this writer ended the conversation."""
     ended = False
+    content = summary or node.get("content") or "Ended coordination conversation."
 
     def _mutate(extra: dict) -> None:
         nonlocal ended
@@ -724,6 +727,16 @@ def _archive_conversation(store: Store, node: dict, *, summary: str,
             return
         if actor is not None and _is_live({"extra": extra}):
             _require_participant(extra, actor, "end")
+        if expired_only:
+            # Share atomic_extra_update's transaction. update_node would
+            # commit before the message cleanup, exposing a partial archive.
+            result = store.conn.execute(
+                "UPDATE nodes SET status = 'archived', content = ? "
+                "WHERE id = ? AND status = 'active' AND type = 'coordination'",
+                (redact(content), node["id"]),
+            )
+            if result.rowcount != 1:
+                return
         extra["coord_status"] = "ended"
         extra["ended_at"] = _now()
         if actor:
@@ -739,8 +752,9 @@ def _archive_conversation(store: Store, node: dict, *, summary: str,
         if expired_only and store.peek_node(node["id"]) is None:
             return False
         raise
-    if ended:
-        content = summary or node.get("content") or "Ended coordination conversation."
+    if ended and expired_only:
+        store._log("update_node", node["id"], "", details={"fields": ["status", "content"]})
+    elif ended:
         store.update_node(node["id"], status="archived", content=content)
     return ended
 

@@ -1,4 +1,4 @@
-"""Deterministic interleavings at the boundary before BEGIN IMMEDIATE."""
+"""Deterministic interleavings around the expiry transaction."""
 
 import unittest
 from datetime import datetime, timedelta
@@ -101,6 +101,64 @@ class ConversationExpiry(unittest.TestCase):
         remaining = self.sweeper.peek_node(selected[1])
         self.assertEqual(remaining["status"], "archived")
         self.assertEqual(remaining["extra"]["coord_status"], "ended")
+
+    def test_interruption_before_commit_rolls_back_and_allows_retry(self):
+        message = coord.post_message(self.writer, self.room, "alice", "hello")
+        self.now = self.deadline
+        update = self.sweeper.atomic_extra_update
+
+        def interrupt(node_id, mutate):
+            def fail_after_mutation(extra):
+                mutate(extra)
+                raise OSError("interrupted")
+
+            return update(node_id, fail_after_mutation)
+
+        with patch.object(self.sweeper, "atomic_extra_update", interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                coord.cleanup_expired_conversations(self.sweeper)
+        room = self.writer.peek_node(self.room)
+        self.assertEqual(room["status"], "active")
+        self.assertEqual(room["extra"]["coord_status"], "active")
+        self.assertEqual(room["extra"]["messages"], [message])
+        self.assertEqual(coord.cleanup_expired_conversations(self.writer), 1)
+        self.assertEqual(self.writer.peek_node(self.room)["status"], "archived")
+
+    def test_interruption_after_commit_leaves_complete_archive(self):
+        coord.post_message(self.writer, self.room, "alice", "hello")
+        self.now = self.deadline
+        update = self.sweeper.atomic_extra_update
+
+        def interrupt(node_id, mutate):
+            update(node_id, mutate)
+            raise OSError("interrupted")
+
+        with patch.object(self.sweeper, "atomic_extra_update", interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                coord.cleanup_expired_conversations(self.sweeper)
+        self.assertEqual(coord.cleanup_expired_conversations(self.writer), 0)
+        room = self.writer.peek_node(self.room)
+        self.assertEqual(room["status"], "archived")
+        self.assertEqual(room["content"], "Expired coordination conversation.")
+        self.assertEqual(room["extra"]["coord_status"], "ended")
+        self.assertEqual(room["extra"]["messages"], [])
+        self.assertEqual(room["extra"]["message_count"], 1)
+
+    def test_deletion_after_commit_observes_counted_archive(self):
+        self.now = self.deadline
+        update = self.sweeper.atomic_extra_update
+        observed = []
+
+        def delete_after_commit(node_id, mutate):
+            result = update(node_id, mutate)
+            observed.append(self.writer.peek_node(node_id)["status"])
+            self.writer.delete_node(node_id)
+            return result
+
+        with patch.object(self.sweeper, "atomic_extra_update", delete_after_commit):
+            self.assertEqual(coord.cleanup_expired_conversations(self.sweeper), 1)
+        self.assertEqual(observed, ["archived"])
+        self.assertIsNone(self.sweeper.peek_node(self.room))
 
     def test_creator_can_end_live_room(self):
         coord.post_message(self.writer, self.room, "alice", "hello")
