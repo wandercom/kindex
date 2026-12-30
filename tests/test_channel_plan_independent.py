@@ -73,6 +73,7 @@ def digest(obj):
 
 class Oracle(unittest.TestCase):
     def setUp(self):
+        self.umask = -1
         self.tmp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.tmp.name).resolve()
         os.chmod(self.root, 0o700)
@@ -101,6 +102,7 @@ class Oracle(unittest.TestCase):
             capture_output=True,
             env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
             cwd=self.root,
+            umask=self.umask,
             timeout=10,
             check=False,
         )
@@ -285,6 +287,25 @@ class Oracle(unittest.TestCase):
             [("repo-a", "topic-a", "restricted"), ("repo-b", "topic-a", "public")],
         )
         self.assertEqual(rows[0]["sourceRef"], "source-a")
+
+    def test_restrictive_umask_allows_next_writer(self):
+        self.umask = 0o277
+        self.init()
+        lock = self.root / "channel-plan.lock"
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+        self.umask = 0o077
+        self.ok(self.create(1), "create", 2)
+
+    def test_unsafe_existing_lock_refused_unchanged(self):
+        lock = self.root / "channel-plan.lock"
+        lock.write_bytes(b"fixture lock")
+        lock.chmod(0o644)
+        result = self.call("init", "--workspace", "fixture-workspace")
+        self.deny(result)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(self.file.exists())
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o644)
+        self.assertEqual(lock.read_bytes(), b"fixture lock")
 
     def test_concurrent_generation_conflict(self):
         self.init()

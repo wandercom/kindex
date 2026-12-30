@@ -131,8 +131,17 @@ def read(path: Path) -> dict[str, Any]:
 @contextmanager
 def locked(path: Path) -> Iterator[None]:
     lock = path.parent / LOCK_NAME
-    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    flags = os.O_RDWR | os.O_NOFOLLOW
     try:
+        fd = os.open(lock, flags | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        fd = os.open(lock, flags)
+        created = False
+    else:
+        created = True
+    try:
+        if created:
+            os.fchmod(fd, 0o600)
         require(private_file(os.fstat(fd)))
         fcntl.flock(fd, fcntl.LOCK_EX)
         opened = os.fstat(fd)
