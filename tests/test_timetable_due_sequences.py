@@ -2,6 +2,7 @@
 
 import json
 import random
+import time
 from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from typing import NamedTuple
@@ -30,6 +31,30 @@ def test_first_departure_after_reopen(tmp_path, dates):
     with closing(Store(config)) as store:
         first = tasks.list_tasks(store, domain="loop", limit=1)
         assert [(row["id"], row["extra"]["due"]) for row in first] == [(ids[EARLIER], EARLIER)]
+
+
+def test_local_due_dates_among_utc_instants(tmp_path, monkeypatch):
+    # In May, local midnight and 09:00 fall at 07:00 and 16:00 UTC.
+    expected = [
+        "2090-05-01T06:00:00+00:00",
+        "2090-05-01",
+        "2090-05-01T10:00:00+00:00",
+        "2090-05-01T09:00:00",
+        "2090-05-01T17:00:00+00:00",
+    ]
+    try:
+        with monkeypatch.context() as env:
+            env.setenv("TZ", "America/Los_Angeles")
+            time.tzset()
+            config = Config(data_dir=str(tmp_path))
+            with closing(Store(config)) as store:
+                for due in reversed(expected):
+                    tasks.create_task(store, "Check departure", priority=3, due=due)
+            with closing(Store(config)) as store:
+                rows = tasks.list_tasks(store, limit=None)
+                assert [row["extra"]["due"] for row in rows] == expected
+    finally:
+        time.tzset()
 
 
 class Departure(NamedTuple):

@@ -72,6 +72,12 @@ def _parse_priority(val: int | str) -> int:
     return max(1, min(5, int(val)))
 
 
+def _due_instant(due: str) -> datetime.datetime:
+    """Interpret offset-free dates and times in the local zone on the due date."""
+    when = datetime.datetime.fromisoformat(due)
+    return when.astimezone() if when.tzinfo is None else when
+
+
 def compute_task_weight(priority: int, due: str | None = None) -> float:
     """Compute node weight from priority and due-date urgency.
 
@@ -81,8 +87,7 @@ def compute_task_weight(priority: int, due: str | None = None) -> float:
 
     if due:
         try:
-            due_dt = datetime.datetime.fromisoformat(due)
-            hours_until = (due_dt - datetime.datetime.now(due_dt.tzinfo)).total_seconds() / 3600
+            hours_until = (_due_instant(due) - _now_dt()).total_seconds() / 3600
             if hours_until <= 0:
                 base += 0.2  # overdue
             elif hours_until <= 24:
@@ -601,12 +606,9 @@ def list_tasks(
         extra = t.get("extra") or {}
         due = extra.get("due")
         try:
-            instant = datetime.datetime.fromisoformat(due) if due else None
+            instant = _due_instant(due) if due else None
         except (TypeError, ValueError):
             instant = None  # Treat unreadable legacy dates as undated.
-        if instant is not None and instant.tzinfo is None:
-            # Use a consistent reference for date-only and offset-free values.
-            instant = instant.replace(tzinfo=datetime.timezone.utc)
         return (-t.get("weight", 0), instant is None, instant)
 
     result.sort(key=sort_key)
