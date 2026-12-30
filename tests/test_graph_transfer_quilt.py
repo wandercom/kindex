@@ -64,6 +64,21 @@ def test_retired_binding_neighbor(graph, explicit):
     assert {n["id"] for n in ordinary} == {"y"}
 
 
+@pytest.mark.parametrize("status", ["active", "archived", "deprecated", "pending"])
+@pytest.mark.parametrize("replace", [False, True], ids=["merge", "replace"])
+def test_retired_binding_replay(graph, status, replace):
+    record = {"id": "x", "type": "decision", "title": "Binding",
+              "status": status, "extra": {"superseded_by": "y"}}
+    for outcome in ("created", "skipped"):
+        counts = import_records(graph, [record], replace=replace)
+        assert graph.fts_search("Binding") == []
+        history = graph.fts_search("Binding", include_archived=True)
+        assert [node["id"] for node in history] == ["x"]
+        assert history[0]["status"] == "superseded"
+        assert history[0]["extra"]["superseded_by"] == "y"
+        assert counts[outcome] == 1
+
+
 @pytest.mark.parametrize("seed", range(10))
 @pytest.mark.parametrize("staged", [True, False], ids=["staged", "batch"])
 def test_binding_revisions(graph, seed, staged):

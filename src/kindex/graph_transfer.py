@@ -377,6 +377,10 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
         for item in items:
             fields = _fields(item)
             successor = fields.get("extra", {}).get("superseded_by")
+            if successor:
+                # The marker determines status. A stale snapshot status must
+                # neither trigger reactivation checks nor overwrite retirement.
+                fields.pop("status", None)
             node_id = item.get("id")
             title = fields.get("title", "")
             if not node_id and not title.strip():
@@ -405,8 +409,8 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
                 if not replace and any(existing.get(k) not in (None, "", [], {}) for k in fields if k != "extra"):
                     raise ValueError(f"Import conflict for {node_id}; inspect evidence before using --mode replace")
 
-            # A marker can arrive as an additive update. Derive the search
-            # status after checking explicit conflicts, before skipping replays.
+            # Apply the derived status after merge checks so adding a marker
+            # to an active node is an additive update.
             if successor and (not existing or existing["status"] != "superseded"):
                 fields["status"] = "superseded"
 
