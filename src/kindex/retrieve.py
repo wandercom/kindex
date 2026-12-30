@@ -1118,7 +1118,24 @@ def format_context_block(
     from .kinbase import evidence_note
 
     display_store = _GraphTextStore(store, reference_formatter)
-    display_results = [_graph_node(node, reference_formatter) for node in results]
+    display_results = []
+    # Full renders only try prefixes of the ranked rows. The estimator floors
+    # len / 4, so even a perfect fit can have three extra characters.
+    remaining = budget * 4 + 3
+    for node in results:
+        if formatter_fn is _format_full:
+            content = node.get("content") or ""
+            # Leading whitespace is discarded by _strip_frontmatter. Graph
+            # escaping preserves length, so bound the work before escaping.
+            content = content.lstrip()
+            if len(content) > remaining:
+                if display_results:
+                    break
+                node = {**node, "content": content[:remaining + 1]}
+            remaining -= len(content)
+        display_results.append(_graph_node(node, reference_formatter))
+        if formatter_fn is _format_full and remaining <= 0:
+            break
 
     def annotated(count):
         selected = display_results[:count]
@@ -1140,7 +1157,7 @@ def format_context_block(
         return annotations + "\n\n" + body if annotations else body
 
     # Try with all results, then progressively trim until within budget
-    for n in range(len(results), 0, -1):
+    for n in range(len(display_results), 0, -1):
         output = annotated(n)
         if _estimate_tokens(prefix + output) <= budget:
             return prefix + output
@@ -1149,19 +1166,34 @@ def format_context_block(
     # intact; if it consumes the allotment, omit the graph payload entirely.
     if _estimate_tokens(prefix) >= budget:
         return prefix
-    output = annotated(1)
     marker = "\n\n*[truncated to fit token budget]*"
     max_chars = max(0, budget * 4 - len(prefix) - len(marker))
+    suffix = ""
+    if formatter_fn is _format_full:
+        # The last attempt contains one concept. Its heading is generated
+        # markup (graph text cannot inject one). Keep the following metadata
+        # and operational sections intact when clipping the description.
+        content = _strip_frontmatter(display_results[0].get("content") or "")
+        heading = output.find("\n#### [")
+        start = output.find("\n", heading + 1) + 1
+        if content and heading >= 0 and output.startswith(content, start):
+            end = start + len(content)
+            tail = output[end:]
+            if _estimate_tokens(prefix + output[:start] + tail + marker) <= budget:
+                output = output[:end]
+                suffix = tail
+                max_chars -= len(suffix)
+
     # Dense text can exceed the word estimate even inside the character cap.
     # Find the longest prefix that fits with the truncation marker included.
     low, high = 0, min(len(output), max_chars)
     while low < high:
         mid = (low + high + 1) // 2
-        if _estimate_tokens(prefix + output[:mid] + marker) <= budget:
+        if _estimate_tokens(prefix + output[:mid] + suffix + marker) <= budget:
             low = mid
         else:
             high = mid - 1
-    return prefix + output[:low] + marker if low else prefix
+    return prefix + output[:low] + suffix + marker if low else prefix
 
 
 def _gather_domains(results: list[dict]) -> set[str]:
