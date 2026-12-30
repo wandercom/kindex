@@ -59,6 +59,17 @@ def test_javascript_cue_order(store, stamp, order):
     check_cues(store, cues, order)
 
 
+@pytest.mark.parametrize(("stamp", "order"), [
+    ("2024-05-01 09:00:00 GMT+02:00", ["blue", "gold"]),
+    ("2024-05-01 09:00:00 GMT-01:30", ["gold", "blue"]),
+])
+def test_colon_gmt_cue_order(store, stamp, order):
+    cues = {"gold": ("2024-05-01T10:00:00Z", "curtain gold"), "blue": (stamp, "curtain blue")}
+    for key, (when, content) in cues.items():
+        store.add_node(content, node_id=key, content=content, prov_when=when)
+    check_cues(store, cues, order)
+
+
 def test_conversation_dates_use_local_day(store):
     stamp = "2024-05-02T00:30:00+02:00"  # May 1 in UTC
     store.add_node("curtain", node_id="cue", content="user: I raised the curtain yesterday.",
