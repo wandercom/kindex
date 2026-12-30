@@ -30,6 +30,13 @@ def _archived_titles(store: Store) -> dict[str, str]:
     titles = {}
     for path in (store.config.data_path / "archive").glob("*.db"):
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            # Graph backups can share the directory. Only skip databases
+            # with no archive tables, so incomplete archives still fail loudly.
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name IN ('archived_nodes', 'archived_edges')"
+            ).fetchone():
+                continue
             titles.update(db.execute(
                 "SELECT id, title FROM archived_nodes WHERE id GLOB 'csv-*'"
             ))

@@ -3,13 +3,15 @@
 import random
 import runpy
 import shutil
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from threading import Barrier
 
 import pytest
 
-from kindex.archive import archive_nodes, restore_node
+from kindex.archive import archive_dir, archive_nodes, restore_node
 from kindex.config import Config
 from kindex.store import Store
 
@@ -84,6 +86,21 @@ def test_csv_bibliography(tmp_path):
 def load_adapter():
     template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
     return runpy.run_path(str(template / "kindex_adapter_csv.py"))["adapter"]
+
+
+def test_graph_backup_in_archive_directory(tmp_path):
+    adapter = load_adapter()
+    config = Config(data_dir=str(tmp_path))
+    path = tmp_path / "books.csv"
+    path.write_text("title,content\nInk Map,leaf\nInk Maps,leaf\n", encoding="utf-8")
+    with closing(Store(config)) as store:
+        with closing(sqlite3.connect(archive_dir(config) / "graph-backup.db")) as backup:
+            store.conn.backup(backup)
+        for counts in [(2, 0, 0), (0, 0, 2)]:
+            result = adapter.ingest(store, path=str(path))
+            assert not result.errors
+            assert (result.created, result.updated, result.skipped) == counts
+            check_rows(store, {"Ink Map": "leaf", "Ink Maps": "leaf"})
 
 
 def test_retry_after_archive(tmp_path):
