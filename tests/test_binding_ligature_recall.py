@@ -178,3 +178,10 @@ def test_combining_separator_preserves_or_recall(store, query):
     store.add_node("Binding", content=right, node_id="right")
     build_cues(store)
     assert set(ids(store, query)) == {"left", "right"}
+
+
+@pytest.mark.parametrize("query", ["\uf0b7pump", "pump\ue000valve", "pump\u0301valve"])
+def test_plain_query_keeps_word_boundaries(store, query):
+    store.add_node("Binding", content="pump", node_id="source")
+    build_cues(store)
+    assert ids(store, query) == ["source"]

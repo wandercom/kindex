@@ -37,7 +37,8 @@ _WORD_CHAR = r"\w\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd"
 # Others (e.g. U+0338) separate independent OR terms.
 _DIACRITICS = (r"\u0300-\u0304\u0306-\u030c\u030f\u0311\u031b"
                r"\u0323-\u0328\u032d\u032e\u0330\u0331")
-_QUERY_WORD = re.compile(rf"[{_WORD_CHAR}][{_WORD_CHAR}{_DIACRITICS}]*")
+_LIGATURE_WORD = re.compile(rf"[{_WORD_CHAR}][{_WORD_CHAR}{_DIACRITICS}]*")
+_PLAIN_WORD = re.compile(r"\w+")
 
 
 class RecallCue(BaseModel):
@@ -231,9 +232,11 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     # can give a normalized competitor an equal match in the OR search.
     has_ligature = re.search(r"[\u0587\ufb00-\ufb06\ufb13-\ufb17]", query)
     primary = query if has_ligature else query.casefold()
+    # Keep ordinary OR terms separate across pasted bullets and combining marks.
+    pattern = _LIGATURE_WORD if has_ligature else _PLAIN_WORD
     # Send the first spelling to FTS5 unchanged.
     distinct: dict[str, str] = {}
-    for match in _QUERY_WORD.finditer(primary):
+    for match in pattern.finditer(primary):
         word = match[0]
         key = _term_key(word) if has_ligature else word
         distinct.setdefault(key, word)
@@ -252,7 +255,7 @@ def cue_candidates(store, query: str, *, limit: int = 20,
         searches.append([query.replace("\x00", " ")])
     searches.append(tokens)
     if has_ligature:
-        normalized = _QUERY_WORD.findall(" ".join(tokens).casefold())
+        normalized = _LIGATURE_WORD.findall(" ".join(tokens).casefold())
         fallback = [term for term in dict.fromkeys(normalized) if _term_key(term) not in distinct][:32]
         if fallback:
             searches.append(fallback)
