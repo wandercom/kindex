@@ -28,6 +28,23 @@ class TestModeImport(TestCase):
             for name in ("雪", "mode:雪"):
                 self.assertIn(primer, activate_mode(store, name).splitlines())
 
+    def test_import_with_open_transaction(self):
+        with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:
+            store.conn.execute("BEGIN")
+            mode_id = import_mode(store, {
+                "name": "雪", "primer": "hello", "boundary": "keep", "description": "first",
+            })
+            activate_mode(store, "mode:雪")
+
+            store.conn.execute("BEGIN")
+            updated = import_mode(store, {"name": "mode:雪", "primer": "updated"})
+            self.assertEqual(updated, mode_id)
+            node, = store.all_nodes()
+            self.assertEqual(node["content"], "first")
+            self.assertEqual(node["extra"]["session_count"], 1)
+            self.assertEqual(node["extra"]["boundary"], "keep")
+            self.assertIn("updated", activate_mode(store, "雪").splitlines())
+
     def test_concurrent_prefixed_imports_reuse_one_mode(self):
         ready = Barrier(2)
         inserting = Barrier(2)

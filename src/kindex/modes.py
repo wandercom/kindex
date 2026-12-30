@@ -301,10 +301,11 @@ def import_mode(store: Store, artifact: dict) -> str:
         raise ValueError("Artifact missing 'name' field")
 
     # Reserve the writer before lookup so concurrent imports cannot both
-    # observe a missing mode. Store commits the insert or update itself.
+    # observe a missing mode. Reuse an open transaction as Store writes do.
     conn = store.conn
-    conn.execute("BEGIN IMMEDIATE")
     with conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         existing = get_mode(store, name)
         if not existing:
             return create_mode(
@@ -315,13 +316,16 @@ def import_mode(store: Store, artifact: dict) -> str:
                 description=artifact.get("description", ""),
             )
 
-        extra = existing.get("extra") or {}
-        extra["primer"] = artifact.get("primer", extra.get("primer", ""))
-        extra["boundary"] = artifact.get("boundary", extra.get("boundary", ""))
-        extra["permissions"] = artifact.get("permissions", extra.get("permissions", ""))
-        store.update_node(existing["id"], extra=extra,
-                         content=artifact.get("description", existing.get("content", "")))
-        return existing["id"]
+    # atomic_extra_update starts its own transaction and reads fresh metadata.
+    def apply_fields(extra: dict) -> None:
+        for field in ("primer", "boundary", "permissions"):
+            extra[field] = artifact.get(field, extra.get(field, ""))
+
+    mode_id = existing["id"]
+    store.atomic_extra_update(mode_id, apply_fields)
+    if "description" in artifact:
+        store.update_node(mode_id, content=artifact["description"])
+    return mode_id
 
 
 def format_mode_list(modes: list[dict], defaults: dict | None = None) -> str:
