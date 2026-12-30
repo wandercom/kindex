@@ -5,9 +5,20 @@
 if command -v kin >/dev/null 2>&1; then
     exec kin "$@"
 fi
-# Keep the reader on the hook PID so cancellation closes both pipes.
-if command -v cat >/dev/null 2>&1; then
-    exec cat >/dev/null
-fi
-echo "$0: cat: command not found" >&2
+# A trapped TERM interrupts wait. Reap the reader before restoring the
+# caller-visible signal status, even if TERM arrived just after launch.
+cancel() {
+    trap '' TERM
+    if [ -n "$!" ]; then
+        kill -TERM "$!" 2>/dev/null
+        wait "$!"
+    fi
+    trap - TERM
+    kill -TERM "$$"
+}
+
+trap cancel TERM
+# Explicit stdin keeps the background reader on the hook pipe.
+cat <&0 >/dev/null &
+wait "$!"
 exit 0

@@ -1,5 +1,6 @@
 """Process and pipe behavior of the plugin hook launcher."""
 
+import os
 from pathlib import Path
 import select
 import signal
@@ -13,6 +14,32 @@ WRAPPER = Path(__file__).resolve().parents[1] / "scripts/claude-plugin/kin"
 
 
 class HookCancelTests(unittest.TestCase):
+    def test_closed_stdin_warns_but_exits_zero(self):
+        result = subprocess.run(
+            ["/bin/sh", "-c", 'exec "$1" prompt-check <&-', "sh", WRAPPER],
+            env={"PATH": "/bin"},
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertIn(b"cat", result.stderr)
+        self.assertEqual(result.returncode, 0)
+
+    def test_nonblocking_read_error_is_nonfatal(self):
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb") as sink:
+            os.set_blocking(reader, False)
+            sink.write(b'{"prompt":"complete"}')
+            sink.flush()
+            result = subprocess.run(
+                [WRAPPER, "prompt-check"],
+                env={"PATH": "/bin"},
+                stdin=source,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertIsNone(source.read(1))
+            self.assertEqual(result.returncode, 0)
+
     def test_missing_cat_warns_but_exits_zero(self):
         result = subprocess.run(
             [WRAPPER, "prompt-check"],
