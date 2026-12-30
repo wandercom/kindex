@@ -122,7 +122,7 @@ class Adapter(Protocol):
 
         Returns:
             IngestResult with created/updated/skipped counts. CSV plugins
-            that propagate csv.Error can attach an IngestResult as the
+            that propagate an exception can attach an IngestResult as the
             exception's result attribute to report completed rows.
         """
         ...

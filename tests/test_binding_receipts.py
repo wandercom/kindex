@@ -86,3 +86,18 @@ def test_csv_plugin_updates_with_original_store(tmp_path, explicit):
             assert (result.created, result.updated, result.skipped) == (0, 1, 0)
             assert original.get_node("paste")["content"] == "leaf"
             assert result.errors == (["csv: Error: malformed row"] if malformed else [])
+
+
+def test_csv_short_row_preserves_counts_on_retry(tmp_path):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    adapter = runpy.run_path(str(template / "kindex_adapter_csv.py"))["adapter"]
+    path = tmp_path / "short.csv"
+    path.write_text("content,title\nleaf,Paste\nleaf,Paste\ngrain\n", encoding="utf-8")
+
+    with closing(Store(Config(data_dir=str(tmp_path)))) as store:
+        for created, skipped in [(1, 1), (0, 2)]:
+            result = run_adapter(adapter, store, path=str(path))
+            assert {node["title"] for node in store.all_nodes()} == {"Paste"}
+            assert (result.created, result.updated, result.skipped) == (created, 0, skipped)
+            assert len(result.errors) == 1
+            assert result.errors[0].startswith("csv: AttributeError:")

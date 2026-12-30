@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from ..privacy import redacting_print as print
 
-import csv
 import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -35,7 +34,7 @@ class IngestConfig:
     domain_overrides: list[str] | None = None
 
 
-def _csv_partial_result(error: csv.Error) -> IngestResult:
+def _csv_partial_result(error: Exception) -> IngestResult:
     """Prefer an explicit receipt from the adapter that raised the error."""
     partial = getattr(error, "result", None)
     if isinstance(partial, IngestResult):
@@ -123,7 +122,8 @@ def run_adapter(
         msg = f"{name}: {type(e).__name__}: {e}"
         if config.verbose:
             print(f"  Error: {msg}", file=sys.stderr)
-        if name == "csv" and isinstance(e, csv.Error):
+        # A short row can parse successfully and fail during field handling.
+        if name == "csv":
             partial = _csv_partial_result(e)
             partial.errors.append(msg)
             return partial
