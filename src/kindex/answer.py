@@ -30,7 +30,7 @@ import functools
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 from .config import Config
 from .llm import calculate_cost, get_client, response_text
@@ -319,21 +319,25 @@ def answer_clock(store: Store, as_of=None) -> datetime | None:
 
 
 @functools.lru_cache(maxsize=4096)
-def _parse_date(raw: str) -> datetime | None:
+def _parse_date(raw: str, *, utc: bool = False) -> datetime | None:
     from dateutil import parser
 
     try:
-        return parser.parse(raw, fuzzy=True).replace(tzinfo=None)
+        parsed = parser.parse(raw, fuzzy=True)
+        # Compare instants in UTC but keep local calendar dates for annotations.
+        if utc and parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc)
+        return parsed.replace(tzinfo=None)
     except (ValueError, OverflowError):
         return None
 
 
-def node_date(node: dict) -> datetime | None:
+def node_date(node: dict, *, utc: bool = False) -> datetime | None:
     """When a node's content was recorded: its provenance time, else its creation."""
     for key in ("prov_when", "created_at"):
         raw = node.get(key)
         if raw:
-            parsed = _parse_date(str(raw))
+            parsed = _parse_date(str(raw), utc=utc)
             if parsed is not None:
                 return parsed
     return None
@@ -944,11 +948,12 @@ def assemble(results: list[dict], directives: list[dict], budget_tokens: int,
         return Assembly(text, estimate_tokens(text), chosen, omitted, truncated, lines)
 
     def source_key(node):
+        recorded = node_date(node, utc=True) or datetime.max
         if not history_coverage and not source_order:
-            return (node_date(node) or datetime.max, node.get("created_at") or "", order[node["id"]])
+            return (recorded, node.get("created_at") or "", order[node["id"]])
         extra = node.get("extra") or {}
         position = extra.get("position")
-        return (node_date(node) or datetime.max,
+        return (recorded,
                 str(extra.get("conversation_id") or node.get("prov_source") or node["id"]),
                 position if isinstance(position, int) else -1, order[node["id"]])
     chosen.sort(key=source_key)
@@ -1069,7 +1074,7 @@ def surface_latest(results: list[dict], terms: set[str], window: int = 30, earli
     best, best_when = None, None
     for i, node in enumerate(results[:window]):
         words = {_stem(w) for w in _WORD.findall((node_text(node) or "").lower())}
-        when = node_date(node)
+        when = node_date(node, utc=True)
         if len(terms & words) >= need and when and (best_when is None or (when < best_when if earliest else when > best_when)):
             best, best_when = i, when
     if best is None or best == 0:

@@ -1,0 +1,72 @@
+"""Offline regression checks for the recording order of curtain cues."""
+
+import random
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from kindex.answer import assemble, surface_latest
+from kindex.config import Config
+from kindex.store import Store
+
+
+@pytest.fixture
+def store(tmp_path):
+    db = Store(Config(data_dir=str(tmp_path)))
+    yield db
+    db.close()
+
+
+def check_cues(store, expected):
+    rows = [store.get_node(key) for key in expected]
+    ordered = sorted(expected, key=lambda key: datetime.fromisoformat(expected[key][0]))
+    terms = {"curtain"}
+    evidence = assemble(rows, [], 10000, terms=terms)
+    assert [row["id"] for row in evidence.chosen] == ordered
+    assert surface_latest(rows, terms, window=len(rows))[0]["id"] == ordered[-1]
+    assert surface_latest(rows, terms, window=len(rows), earliest=True)[0]["id"] == ordered[0]
+    for key, (stamp, content) in expected.items():
+        saved = store.get_node(key)
+        assert (saved["prov_when"], saved["content"]) == (stamp, content)
+        assert stamp in evidence.witnesses[key]
+
+
+GOLD = ("2024-05-01T10:00:00+00:00", "curtain gold")
+BLUE = ("2024-05-01T11:59:00+02:00", "curtain blue")
+
+
+@pytest.mark.parametrize("cues", [
+    {"gold": GOLD, "blue": BLUE},
+    {"gold": GOLD, "blue": ("2024-05-01T09:59:00+00:00", "curtain blue")},
+    {"gold": GOLD},
+    {"blue": BLUE},
+], ids=["offset", "utc", "gold", "blue"])
+def test_curtain_order(store, cues):
+    for key, (stamp, content) in cues.items():
+        store.add_node(content, node_id=key, content=content, prov_when=stamp)
+    check_cues(store, cues)
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_curtain_edits(store, seed):
+    rng = random.Random(seed)
+    groups = {"matinee": {}, "evening": {}}
+    minutes = rng.sample(range(720), 50)
+    for step, minute in enumerate(minutes):
+        group = ("matinee", "evening")[step % 2]
+        cues = groups[group]
+        content = f"curtain {group} cue {step}"
+        if cues and rng.random() < 0.5:
+            key = rng.choice(list(cues))
+            stamp = cues[key][0]
+            store.update_node(key, content=content)
+        else:
+            key = f"{group}-{step}"
+            instant = datetime(2024, 5, 1, tzinfo=timezone.utc) + timedelta(minutes=minute)
+            zone = timezone(timedelta(minutes=rng.choice([-420, -210, 0, 120, 330])))
+            stamp = instant.astimezone(zone).isoformat()
+            store.add_node(key, node_id=key, content=content, prov_when=stamp)
+        cues[key] = (stamp, content)
+        for records in groups.values():
+            if records:
+                check_cues(store, records)
