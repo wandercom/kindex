@@ -445,6 +445,20 @@ def inspect_evidence(store: Store, *, session_id: str, project_path: str,
     project = _project(project_path)
     evaluation = normalize_rfc3339(evaluation_time if evaluation_time is not None else
                                   datetime.datetime.now(datetime.timezone.utc), field="evaluation_time")
+    # Keep the register and every source read on one SQLite revision.
+    conn = store.conn
+    owned = not conn.in_transaction
+    try:
+        if owned:
+            conn.execute("BEGIN")
+        return _inspect_snapshot(store, session_id, project, evaluation)
+    finally:
+        if owned and conn.in_transaction:
+            # Match explicit BEGIN even when autocommit=True makes rollback() a no-op.
+            conn.execute("ROLLBACK")
+
+
+def _inspect_snapshot(store: Store, session_id: str, project: str, evaluation: str) -> dict:
     owner, extra = _owner(store, session_id, project)
     register = _register(extra, owner)
     entries = []
@@ -542,20 +556,8 @@ def project_evidence(store: Store, *, session_id: str, project_path: str, action
     _action(action)
     evaluation = normalize_rfc3339(evaluation_time if evaluation_time is not None else
                                   datetime.datetime.now(datetime.timezone.utc), field="evaluation_time")
-    # Reject invalid paths before opening or creating the database.
-    _project(project_path)
-    # Keep the register and every source read on one SQLite revision.
-    conn = store.conn
-    owned = not conn.in_transaction
-    try:
-        if owned:
-            conn.execute("BEGIN")
-        inspection = inspect_evidence(store, session_id=session_id, project_path=project_path,
-                                      evaluation_time=evaluation)
-    finally:
-        if owned and conn.in_transaction:
-            # Match explicit BEGIN even when autocommit=True makes rollback() a no-op.
-            conn.execute("ROLLBACK")
+    inspection = inspect_evidence(store, session_id=session_id, project_path=project_path,
+                                  evaluation_time=evaluation)
     eligible, omissions = [], []
     for entry in inspection["entries"]:
         record = entry["record"]
