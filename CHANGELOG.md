@@ -10,6 +10,11 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   named both and the suggestion could never apply). A pending title-keyed row
   that can never resolve is retired in its favour. A pair already answered
   under its titles is not raised again. Cron excludes superseded nodes.
+  Title comparisons follow the resolver's case-insensitive matching.
+  Schema v17 records possible node pairs for legacy cron suggestions when
+  a title changes, so a later cron pass honors an earlier decision or retires
+  the pending row with its replacement. Edits predating the upgrade cannot
+  be reconstructed from titles alone. Suggestion acceptance refuses self-links.
   Cron rechecks both nodes and prior decisions under the insertion lock.
   Cron retires the title suggestion and inserts its replacement in one
   transaction. Rejecting the pending title suggestion first blocks replacement.

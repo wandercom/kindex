@@ -466,17 +466,22 @@ def test_cli_rejection_during_legacy_replacement(store, tmp_path, monkeypatch, r
 
 
 @pytest.mark.parametrize("endpoint", ["concept_a", "concept_b"])
-def test_cli_rejection_after_replacement_and_rename(store, tmp_path, endpoint):
+@pytest.mark.parametrize("rename_before", [None, TITLE.upper(), TITLE + " v2"])
+def test_cli_rejection_after_replacement_and_rename(store, tmp_path, endpoint, rename_before):
     import os
     import sys
 
     from kindex import daemon, dream
 
-    twins(store)
+    first, second = twins(store)
     legacy = store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
+    if rename_before:
+        store.update_node(first if endpoint == "concept_a" else second, title=rename_before)
     assert daemon._suggest_links(store) == 1
     (replacement,) = store.pending_suggestions()
-    store.update_node(replacement[endpoint], title=TITLE + " v2")
+    assert replacement["identity_kind"] == "node_id"
+    if not rename_before:
+        store.update_node(replacement[endpoint], title=TITLE + " v2")
 
     def reject(sid):
         return subprocess.run(
@@ -495,6 +500,88 @@ def test_cli_rejection_after_replacement_and_rename(store, tmp_path, endpoint):
     assert store.pending_suggestions() == []
     assert dream.auto_apply_suggestions(store) == 0
     assert not store.conn.execute("SELECT 1 FROM edges WHERE type = 'relates_to'").fetchone()
+
+
+@pytest.mark.parametrize("new_title", [TITLE.upper(), TITLE + " v2"])
+def test_rejection_before_rename_survives_reopen(store, new_title):
+    from kindex import daemon, dream
+
+    first, _ = twins(store)
+    legacy = store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
+    store.update_suggestion(legacy, "rejected")
+    store.update_node(first, title=new_title)
+    store.close()
+    reopened = Store(store.config)
+    try:
+        assert daemon._suggest_links(reopened) == 0
+        assert dream.auto_apply_suggestions(reopened) == 0
+        assert not reopened.conn.execute("SELECT 1 FROM edges WHERE type = 'relates_to'").fetchone()
+    finally:
+        reopened.close()
+
+
+def test_renamed_twins_never_auto_link_to_self(store):
+    from kindex import daemon, dream
+
+    first, second = twins(store)
+    store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
+    store.update_node(first, title=TITLE + " v2")
+    assert daemon._suggest_links(store) == 1
+    assert dream.auto_apply_suggestions(store) == 1
+    assert [e["to_id"] for e in store.edges_from(first)] == [second]
+    assert [e["to_id"] for e in store.edges_from(second)] == [first]
+
+
+def test_dream_refuses_legacy_self_link_before_cron(store):
+    from kindex import dream
+
+    first, _ = twins(store)
+    store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
+    store.update_node(first, title=TITLE + " v2")
+    with pytest.raises(ValueError, match="self-link"):
+        dream.auto_apply_suggestions(store)
+    assert not store.conn.execute("SELECT 1 FROM edges WHERE type = 'relates_to'").fetchone()
+
+
+def test_v16_legacy_rejection_after_both_titles_change(store):
+    from kindex import daemon
+
+    first, second = twins(store)
+    legacy = store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
+    store.conn.executescript("""
+        DROP TRIGGER preserve_suggestion_pairs;
+        DROP TABLE suggestion_pairs;
+        DROP INDEX idx_suggestions_title_pair;
+        UPDATE meta SET value = '16' WHERE key = 'schema_version';
+    """)
+    store.close()
+    upgraded = Store(store.config)
+    try:
+        assert upgraded.get_meta("schema_version") == "17"
+        upgraded.update_node(first, title=TITLE + " v2")
+        upgraded.update_node(second, title=TITLE + " v3")
+        upgraded.update_suggestion(legacy, "rejected")
+        assert daemon._suggest_links(upgraded) == 0
+        assert upgraded.pending_suggestions() == []
+    finally:
+        upgraded.close()
+
+
+def test_reused_title_cannot_redirect_legacy_suggestion(store):
+    from kindex import daemon
+
+    first = store.add_node("Ledger schedule", node_id="left")
+    second = store.add_node("Ledger schedule notes", node_id="right")
+    legacy = store.add_suggestion("Ledger schedule notes", "Ledger schedule",
+                                  source="cron-auto-suggest")
+    store.edit_node(second, title="Ledger schedule review")
+    other = store.add_node("Ledger schedule notes", node_id="other")
+    with pytest.raises(ValueError, match="endpoints changed"):
+        store.accept_suggestion(legacy, other, first)
+    store.update_suggestion(legacy, "rejected")
+    daemon._suggest_links(store)
+    assert not store.suggestion_exists(first, second, identity_kind="node_id")
+    assert not store.edges_from(first)
 
 
 def test_failed_replacement_keeps_legacy_suggestion_pending(store):

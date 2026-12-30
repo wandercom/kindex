@@ -44,6 +44,7 @@ from .schema import (
     ALL_NODE_TYPES,
     CREATE_TABLES,
     RECALL_CUES_SCHEMA,
+    SUGGESTION_PAIRS_SCHEMA,
     LEGACY_DREAM_DOMAIN_EDGE_PROVENANCE,
     NODE_ID_SUGGESTION_SOURCES,
     EDGE_TYPES,
@@ -1019,6 +1020,9 @@ class Store:
         if current_version < 16:
             self._migrate_v16()
 
+        if current_version < 17:
+            self._migrate_v17()
+
     def _migrate_v8(self) -> None:
         """Atomically upgrade a version-7 store to the state-resilience schema.
 
@@ -1563,6 +1567,15 @@ class Store:
             c.rollback()
             raise
 
+    def _migrate_v17(self) -> None:
+        """Preserve legacy cron decisions across subsequent title edits."""
+        with self._conn as conn:
+            conn.executescript("BEGIN IMMEDIATE;\n" + SUGGESTION_PAIRS_SCHEMA)
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(suggestion_pairs)")}
+            if not self.REQUIRED_COLUMNS["suggestion_pairs"] <= columns:
+                raise RuntimeError("v17 migration verification failed: suggestion pair columns")
+            conn.execute("UPDATE meta SET value = '17' WHERE key = 'schema_version'")
+
     # Columns each table must carry for the code that queries it to work.
     # Checked by `kin doctor`, which is the only place that catches the failure
     # class v10 repairs: a table that exists with the right name and the wrong
@@ -1579,6 +1592,7 @@ class Store:
         },
         "edges": {"from_id", "to_id", "type", "weight"},
         "capture_candidates": {"payload_digest", "status"},
+        "suggestion_pairs": {"suggestion_id", "node_a", "node_b"},
         "suggestions": {"concept_a", "concept_b", "identity_kind"},
         "node_coactivation": {
             "node_a", "node_b", "context", "strength",
@@ -1885,6 +1899,20 @@ class Store:
                 # blocks insertion in the title check below.
                 if scanned_titles is not None:
                     self._retire_unresolvable_title_suggestions(*titles, source=source)
+                # The title may no longer resolve, or may now resolve both
+                # endpoints to the same node. Use the pre-edit pair instead.
+                previous = self.conn.execute(
+                    "SELECT s.id, s.status FROM suggestion_pairs p "
+                    "JOIN suggestions s ON s.id = p.suggestion_id "
+                    "WHERE p.node_a = ? AND p.node_b = ? AND s.status != 'stale'",
+                    sorted((concept_a, concept_b)),
+                ).fetchall()
+                for row in previous:
+                    if row["status"] != "pending" or scanned_titles is None:
+                        raise ValueError("Suggestion pair already exists.")
+                    self.conn.execute(
+                        "UPDATE suggestions SET status = 'stale' WHERE id = ?", (row["id"],)
+                    )
                 if (
                     self.suggestion_exists(*titles, status=None, identity_kind="title")
                     or self.suggestion_exists(concept_a, concept_b, status=None, identity_kind="node_id")
@@ -2079,15 +2107,17 @@ class Store:
         params: tuple[Any, ...] = (
             lead + (concept_a, concept_b) + lead + (concept_b, concept_a)
         )
+        # Match SQLite lower() in the title resolver. IDs remain case-sensitive.
+        comparison = "COLLATE NOCASE" if identity_kind == "title" else ""
         row = self.conn.execute(
             f"""
             SELECT 1 FROM suggestions
              WHERE {status_clause}kind = 'bridge'
-               AND concept_a = ? AND concept_b = ?
+               AND concept_a = ? {comparison} AND concept_b = ? {comparison}
             UNION ALL
             SELECT 1 FROM suggestions
              WHERE {status_clause}kind = 'bridge'
-               AND concept_a = ? AND concept_b = ?
+               AND concept_a = ? {comparison} AND concept_b = ? {comparison}
             LIMIT 1
             """,
             params,
@@ -2112,8 +2142,8 @@ class Store:
         rows = self.conn.execute(
             "SELECT id, concept_a, concept_b FROM suggestions "
             "WHERE status = 'pending' AND kind = 'bridge' AND identity_kind = 'title' "
-            "AND source = ? AND ((concept_a = ? AND concept_b = ?) "
-            "OR (concept_a = ? AND concept_b = ?))",
+            "AND source = ? AND ((lower(concept_a) = lower(?) AND lower(concept_b) = lower(?)) "
+            "OR (lower(concept_a) = lower(?) AND lower(concept_b) = lower(?)))",
             (source, title_a, title_b, title_b, title_a),
         ).fetchall()
         retired = []
@@ -2153,7 +2183,18 @@ class Store:
     ) -> None:
         """Bind the proposed edge to the pending row under the write lock."""
         self._require_active_endpoints(from_id, to_id)
+        if from_id == to_id:
+            raise ValueError(f"suggestion {suggestion['id']} resolves to a self-link.")
         kind = suggestion["identity_kind"]
+        if kind == "title":
+            # A different node may have claimed a former title before cron ran.
+            pairs = self.conn.execute(
+                "SELECT node_a, node_b FROM suggestion_pairs WHERE suggestion_id = ?",
+                (suggestion["id"],),
+            ).fetchall()
+            expected_pair = sorted((from_id, to_id))
+            if pairs and not any(list(pair) == expected_pair for pair in pairs):
+                raise ValueError(f"suggestion {suggestion['id']} endpoints changed.")
         for key, expected in (("concept_a", from_id), ("concept_b", to_id)):
             value = suggestion[key]
             if kind == "node_id":

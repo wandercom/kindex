@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 STANDINGS = ("unruled", "present", "prevalent", "exemplary", "enforced", "ratified", "authoritative")
 
@@ -387,3 +387,32 @@ CREATE VIRTUAL TABLE IF NOT EXISTS recall_cues_fts USING fts5(
 );
 """
 CREATE_TABLES += RECALL_CUES_SCHEMA
+
+# Capture possible pairs while the old title still identifies the renamed
+# endpoint. Keep the original suggestion as the sole record of its status.
+SUGGESTION_PAIRS_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS suggestion_pairs (
+    suggestion_id INTEGER NOT NULL REFERENCES suggestions(id) ON DELETE CASCADE,
+    node_a TEXT NOT NULL,
+    node_b TEXT NOT NULL,
+    PRIMARY KEY (node_a, node_b, suggestion_id)
+);
+CREATE INDEX IF NOT EXISTS idx_suggestion_pairs_id ON suggestion_pairs(suggestion_id);
+CREATE INDEX IF NOT EXISTS idx_suggestions_title_pair
+    ON suggestions(concept_a COLLATE NOCASE, concept_b COLLATE NOCASE)
+    WHERE identity_kind = 'title' AND kind = 'bridge';
+CREATE TRIGGER IF NOT EXISTS preserve_suggestion_pairs BEFORE UPDATE OF title ON nodes
+WHEN lower(OLD.title) != lower(NEW.title)
+BEGIN
+    INSERT OR IGNORE INTO suggestion_pairs (suggestion_id, node_a, node_b)
+    SELECT s.id, min(OLD.id, n.id), max(OLD.id, n.id)
+    FROM suggestions s CROSS JOIN nodes n
+    WHERE s.kind = 'bridge' AND s.identity_kind = 'title'
+      AND s.source = '{CROSS_COMPONENT_SUGGESTION_SOURCE}' AND s.status != 'stale'
+      AND (lower(s.concept_a) = lower(OLD.title) OR lower(s.concept_b) = lower(OLD.title))
+      AND n.id != OLD.id
+      AND ((lower(s.concept_a) = lower(OLD.title) AND lower(s.concept_b) = lower(n.title))
+        OR (lower(s.concept_b) = lower(OLD.title) AND lower(s.concept_a) = lower(n.title)));
+END;
+"""
+CREATE_TABLES += SUGGESTION_PAIRS_SCHEMA
