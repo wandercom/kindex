@@ -103,6 +103,44 @@ def test_buffered_line_before_rejected_callback_write():
         assert buffer.read() == single_batch("a\nqr")
 
 
+@pytest.mark.parametrize("flush_first", [False, True])
+@pytest.mark.parametrize("prior", ["a\n", "雪🙂\n"])
+@pytest.mark.parametrize("reject", [True, False])
+def test_buffered_line_before_overlapping_write(prior, flush_first, reject):
+    pending = Event()
+    release = Event()
+
+    class DelayedBuffer(TextIOWrapper):
+        def write(self, text):
+            if text.endswith("p"):
+                pending.set()
+                assert release.wait(timeout=5)
+                if reject:
+                    raise OSError("write rejected")
+            return super().write(text)
+
+    with DelayedBuffer(BytesIO(), encoding="utf-8") as buffer:
+        stream = TimestampedStream(buffer, fixed_clock)
+        stream.write(prior)
+        if flush_first:
+            stream.flush()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(stream.write, "p")
+            try:
+                assert pending.wait(timeout=5)
+                assert bool(buffer.buffer.getvalue()) == flush_first
+                assert stream.write("q") == 1
+            finally:
+                release.set()
+            if reject:
+                with pytest.raises(OSError, match="write rejected"):
+                    first.result()
+            else:
+                assert first.result() == 1
+        buffer.seek(0)
+        assert buffer.read() == single_batch(prior + ("q" if reject else "qp"))
+
+
 def test_failed_diagnostic_preserves_original_rejection():
     original = OSError("write rejected")
     attempts = []

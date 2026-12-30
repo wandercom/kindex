@@ -49,6 +49,7 @@ class TimestampedStream:
         self._sequence = count()
         self._pending: dict[int, tuple[int | None, bool]] = {}
         self._accepted_chars = 0
+        self._text_origin: int | None = None
         self._callbacks = local()
 
     def _position(self, *, observe_overlap: bool = False) -> int | None:
@@ -60,8 +61,20 @@ class TimestampedStream:
                 if isinstance(stream, TextIOWrapper):
                     if not isinstance(stream.buffer, BytesIO):
                         return None
-                    if not observe_overlap:
-                        return stream.buffer.tell()
+                    if not stream.write_through:
+                        # A raw byte cursor omits buffered text. Compare
+                        # character counts from the same origin on both
+                        # sides of an overlap, even for multibyte text.
+                        if self._text_origin is None:
+                            self._text_origin = stream.tell()
+                        if not observe_overlap:
+                            return self._accepted_chars
+                        end = stream.tell()
+                        try:
+                            stream.seek(self._text_origin)
+                            return len(stream.read())
+                        finally:
+                            stream.seek(end)
                 return stream.tell()
             except OSError:
                 # Iteration can disable tell() while writes still work.
@@ -98,8 +111,13 @@ class TimestampedStream:
             return
         if not stream.seekable():
             return
-        end = self._position(observe_overlap=True)
-        if end is None or end <= start:
+        end = stream.tell()
+        if self._text_origin is not None:
+            stream.seek(self._text_origin)
+            stream.read(start)
+            start = stream.tell()
+        if end <= start:
+            stream.seek(end)
             return
         stream.seek(start)
         try:
@@ -114,6 +132,7 @@ class TimestampedStream:
         stream.seek(start)
         stream.write(corrected)
         stream.truncate()
+        self._accepted_chars += len(corrected) - len(rendered)
 
     def write(self, text: str) -> int:
         if not text:
