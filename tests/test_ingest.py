@@ -91,6 +91,35 @@ def test_project_adapter_counts_distinct_projects(tmp_path, with_claude_md):
         store.close()
 
 
+def test_project_adapter_preserves_caller_trigger(store_with_projects):
+    from kindex.adapters.projects import adapter
+
+    store, cfg, _ = store_with_projects
+    adapter.ingest(store, _config=cfg)
+    store.conn.execute(
+        "CREATE TEMP TRIGGER project_update AFTER UPDATE ON nodes BEGIN SELECT 1; END"
+    )
+    query = "SELECT sql FROM sqlite_temp_master WHERE type='trigger' AND name='project_update'"
+    original = store.conn.execute(query).fetchone()[0]
+    assert adapter.ingest(store, _config=cfg).created == 0
+    assert store.conn.execute(query).fetchone()[0] == original
+
+
+def test_project_adapter_refuses_before_opening_store(tmp_path):
+    from kindex.adapters.projects import adapter
+
+    (tmp_path / ".kindex-no-index").touch()
+    data = tmp_path / "data"
+    cfg = Config(data_dir=str(data), project_dirs=[])
+    store = Store(cfg)
+    try:
+        with pytest.raises(ValueError, match="transient workspaces"):
+            adapter.ingest(store, _config=cfg)
+        assert not data.exists()
+    finally:
+        store.close()
+
+
 def test_concurrent_project_ingestion_counts_one_insert(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
