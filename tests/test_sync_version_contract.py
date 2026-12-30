@@ -13,9 +13,17 @@ LAUNCHER = "scripts/claude-plugin/kin-mcp"
 OLD = "1.2.3"
 VERSION = "4.5.6"
 MIXED = """@_tool()
+def create_item(): pass
+
 @_readonly_query_tool()
+def list_items(): pass
+
 @_readonly_query_tool
+def get_item(): pass
+
 @mcp.tool()
+def remove_item(): pass
+
 @_tool_extra()
 @mcpxtool()
 # @_tool()
@@ -42,7 +50,12 @@ class TestSyncVersion(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.repo = Path(tmp.name).resolve()
-        self.env = {"HOME": str(self.repo), "PATH": os.environ["PATH"]}
+        self.env = {
+            "HOME": str(self.repo),
+            "PATH": os.environ["PATH"],
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "TMPDIR": str(self.repo),
+        }
         self.git("init", "-q")
 
     def git(self, *args):
@@ -75,7 +88,7 @@ class TestSyncVersion(unittest.TestCase):
     def check_release(self, baseline, count):
         done = self.sync()
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn(f"sync-version: v{VERSION} | {count} MCP tools\n", done.stdout)
+        self.assertIn(f"sync-version: v{VERSION} | {count} MCP tools", done.stdout.splitlines())
         expected = release_files(VERSION, count)
         staged = self.git("diff", "--cached", "--name-only", baseline)
         self.assertCountEqual(staged.splitlines(), expected.keys())
@@ -88,7 +101,7 @@ class TestSyncVersion(unittest.TestCase):
     def test_mixed_tools_and_matching_changelog(self):
         baseline = self.prepare(MIXED, VERSION)
         done = self.check_release(baseline, 4)
-        self.assertNotIn("CHANGELOG.md", done.stderr)
+        self.assertNotIn("changelog", (done.stdout + done.stderr).lower())
 
     def test_zero_tools_and_missing_changelog_entry(self):
         baseline = self.prepare("# No tools registered\n", OLD)
@@ -98,15 +111,21 @@ class TestSyncVersion(unittest.TestCase):
     def test_final_rewrite_failure_discards_partial_output(self):
         self.prepare(MIXED, VERSION)
         launcher = self.repo / LAUNCHER
+        # Distinguish preserving the worktree from restoring the index over it.
+        staged = self.git("show", f":{LAUNCHER}")
+        launcher.write_text("# Local edit\n" + staged)
         original = launcher.read_bytes()
         # Delegate every earlier substitution to the system sed.
         shim = self.repo / "sed"
         shim.write_text(
             '#!/bin/sh\n'
-            'if [ "$3" = "$FAIL_FILE" ]; then\n'
-            '    echo "partial output"\n'
-            '    exit 42\n'
-            'fi\n'
+            'for arg do\n'
+            '    if [ "$arg" = "$FAIL_FILE" ]; then\n'
+            '        echo "partial output"\n'
+            '        echo "injected sed failure" >&2\n'
+            '        exit 42\n'
+            '    fi\n'
+            'done\n'
             'exec "$REAL_SED" "$@"\n'
         )
         shim.chmod(0o755)
@@ -114,9 +133,14 @@ class TestSyncVersion(unittest.TestCase):
             FAIL_FILE=str(launcher), REAL_SED=shutil.which("sed"),
             PATH=f"{self.repo}{os.pathsep}{self.env['PATH']}",
         )
+        def fixture_paths():
+            return {p for p in self.repo.rglob("*") if ".git" not in p.relative_to(self.repo).parts}
+
+        before = fixture_paths()
         done = self.sync()
         self.assertNotEqual(done.returncode, 0)
+        self.assertIn("injected sed failure", done.stderr)
         self.assertIn(f"sync-version: could not update {launcher}", done.stderr)
         self.assertEqual(launcher.read_bytes(), original)
-        self.assertEqual(self.git("show", f":{LAUNCHER}").encode(), original)
-        self.assertEqual(list(launcher.parent.iterdir()), [launcher])
+        self.assertEqual(self.git("show", f":{LAUNCHER}"), staged)
+        self.assertEqual(fixture_paths(), before)
