@@ -179,3 +179,16 @@ def test_interrupted_inspection_preserves_borrowed_transaction(stores, monkeypat
         project_evidence(reader, **scope)
     assert conn.in_transaction
     conn.execute("RELEASE caller")
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_blank_project_rejected_before_opening_store(tmp_path, read_only):
+    cfg = Config(data_dir=str(tmp_path / "store"))
+    with bound_root(tmp_path), closing(Store(cfg, read_only=read_only)) as store:
+        assert not store.db_path.exists()
+        with pytest.raises(ValueError, match="^An explicit project path is required$"):
+            project_evidence(
+                store, session_id="missing", project_path="   ",
+                evaluation_time="2026-10-19T07:00:00-05:00", max_aux_bytes=0,
+            )
+        assert not store.db_path.exists()
