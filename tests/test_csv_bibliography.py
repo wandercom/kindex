@@ -316,3 +316,45 @@ def test_retry_renamed_legacy_suffix(tmp_path):
         assert not result.errors
         assert (result.created, result.updated, result.skipped) == (0, 0, 1)
         check_rows(store, {"Revised": "second"})
+
+
+@pytest.mark.parametrize("node_id", ["csv-ink-map", "csv-ink-map-2"])
+def test_retry_archived_renamed_legacy_import(tmp_path, node_id):
+    config = Config(data_dir=str(tmp_path))
+    path = tmp_path / "books.csv"
+    path.write_text("title,content\nInk Map,leaf\n", encoding="utf-8")
+    with closing(Store(config)) as store:
+        store.add_node("Ink Map", "leaf", node_id=node_id, prov_activity="csv-ingest")
+        store.edit_node(node_id, title="Revised")
+        assert archive_nodes(config, store, [node_id]) == 1
+
+    with closing(Store(config)) as store:
+        result = load_adapter().ingest(store, path=str(path))
+        assert not result.errors
+        assert (result.created, result.updated, result.skipped) == (0, 0, 1)
+        check_rows(store, {})
+        assert restore_node(config, store, node_id)
+        check_rows(store, {"Revised": "leaf"})
+
+
+def test_retry_preserves_pending_transaction(tmp_path):
+    adapter = load_adapter()
+    path = tmp_path / "books.csv"
+    path.write_text("title,content\nInk Map,leaf\n", encoding="utf-8")
+    with closing(Store(Config(data_dir=str(tmp_path)))) as store:
+        assert adapter.ingest(store, path=str(path)).created == 1
+        store.conn.execute("UPDATE nodes SET content = 'pending' WHERE id = 'csv-ink-map'")
+        result = adapter.ingest(store, path=str(path))
+        assert not result.errors
+        assert (result.created, result.updated, result.skipped) == (0, 0, 1)
+        assert store.conn.in_transaction
+        check_rows(store, {"Ink Map": "pending"})
+
+        path.write_text("title,content\nInk-Map,second\n", encoding="utf-8")
+        result = adapter.ingest(store, path=str(path))
+        assert result.errors
+        assert (result.created, result.updated, result.skipped) == (0, 0, 0)
+        assert store.conn.in_transaction
+        check_rows(store, {"Ink Map": "pending"})
+        store.conn.rollback()
+        check_rows(store, {"Ink Map": "leaf"})

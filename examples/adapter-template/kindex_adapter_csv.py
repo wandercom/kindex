@@ -15,7 +15,7 @@ from __future__ import annotations
 import csv
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
@@ -26,7 +26,9 @@ if TYPE_CHECKING:
     from kindex.store import Store
 
 
-def _archived_titles(store: Store) -> dict[str, tuple[str, str]]:
+def _archived_titles(
+    store: Store, previous: set[tuple[str, str]]
+) -> dict[str, tuple[str, str]]:
     """Keep IDs available for restoration from current and rotated archives."""
     titles = {}
     for path in (store.config.data_path / "archive").glob("*.db"):
@@ -38,10 +40,23 @@ def _archived_titles(store: Store) -> dict[str, tuple[str, str]]:
                 "AND name IN ('archived_nodes', 'archived_edges')"
             ).fetchone():
                 continue
-            for node_id, title, why in db.execute(
-                "SELECT id, title, prov_why FROM archived_nodes WHERE id GLOB 'csv-*'"
+            # Older archives only contain summary columns.
+            columns = {row[1] for row in db.execute("PRAGMA table_info(archived_nodes)")}
+            payload = "node_row" if "node_row" in columns else "NULL"
+            for node_id, title, why, activity, raw in db.execute(
+                f"SELECT id, title, prov_why, prov_activity, {payload} "
+                "FROM archived_nodes WHERE id GLOB 'csv-*'"
             ):
                 titles[node_id] = (title, why)
+                if not why and activity == "csv-ingest":
+                    # The full archive row stores aka as SQLite JSON text.
+                    aliases = json.loads(raw or "{}").get("aka")
+                    base, _, suffix = node_id.rpartition("-")
+                    for spelling in (title, *json.loads(aliases or "[]")):
+                        if isinstance(spelling, str):
+                            previous.add((node_id, spelling))
+                            if suffix.isdigit():
+                                previous.add((base, spelling))
     return titles
 
 
@@ -56,7 +71,7 @@ def _import_id(
     store: Store, title: str, fallback: str,
     archived: dict[str, tuple[str, str]], previous: set[tuple[str, str]]
 ) -> str | None:
-    """Resolve an exact title while holding the SQLite writer lock."""
+    """Resolve an exact title in the current transaction."""
     base = f"csv-{title.lower().replace(' ', '-')[:40]}"
     display = redact_text(title)
     if (base, display) in previous:
@@ -125,7 +140,6 @@ class CSVAdapter:
 
         created = 0
         skipped = 0
-        archived = _archived_titles(store)
         # Recognize imports from the numeric-suffix adapter, even across gaps.
         # Index them once rather than walking the same suffix chain per row.
         previous = {
@@ -138,6 +152,8 @@ class CSVAdapter:
             for spelling in (title, *json.loads(aliases or "[]"))
             if isinstance(spelling, str)
         }
+
+        archived = _archived_titles(store, previous)
 
         with open(path, newline="", encoding="utf-8") as f:
             # Check the range first so DictReader never parses a row past the limit.
@@ -156,12 +172,21 @@ class CSVAdapter:
 
                 # add_node upserts and commits. Serialize the decision through
                 # that commit, including against other adapter connections.
-                with store.conn:
+                # A caller-owned transaction permits duplicate checks only.
+                # Even exiting a connection context would commit or roll it back.
+                pending = store.conn.in_transaction
+                if not pending:
                     store.conn.execute("BEGIN IMMEDIATE")
+                with nullcontext() if pending else store.conn:
                     node_id = _import_id(store, title, fallback, archived, previous)
                     if node_id is None:
                         skipped += 1
                         continue
+                    if pending:
+                        return IngestResult(
+                            created=created, skipped=skipped,
+                            errors=["Finish the pending transaction before importing new CSV rows."],
+                        )
                     store.add_node(
                         node_id=node_id,
                         title=title,
