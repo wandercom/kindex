@@ -16,12 +16,18 @@ class WheelVerificationTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory(prefix="verified-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
+        # Use an explicit template so an inherited TMPDIR cannot redirect the install.
+        mktemp = self.root / "mktemp"
+        mktemp.write_text('#!/bin/sh\nexec /usr/bin/mktemp "$@" "$PWD/tmp.XXXXXXXXXX"\n')
+        mktemp.chmod(0o700)
         (self.root / "dummy.whl").touch()
         (self.root / "pip.py").write_text("""import sys
 from pathlib import Path
 
 Path("installer-called").touch()
 package = Path(sys.argv[sys.argv.index("--target") + 1]) / "kindex"
+if package.parent.resolve().parent != Path.cwd().resolve():
+    raise RuntimeError(f"installer target escaped scratch directory: {package.parent}")
 package.mkdir()
 (package / "__init__.py").write_text("__version__ = 'fixture'")
 (package / "mcp_server.py").touch()
