@@ -63,9 +63,16 @@ class CSVAdapter:
                 content = row.get("content", "")
                 node_type = row.get("type", "concept")
 
-                # Check for duplicates
-                node_id = f"csv-{title.lower().replace(' ', '-')[:40]}"
-                if store.get_node(node_id):
+                # Keep legacy IDs, but a shortened slug alone cannot identify a title.
+                base_id = f"csv-{title.lower().replace(' ', '-')[:40]}"
+                node_id = base_id
+                suffix = 2
+                existing = store.get_node(node_id)
+                while existing is not None and existing["title"] != title:
+                    node_id = f"{base_id}-{suffix}"
+                    suffix += 1
+                    existing = store.get_node(node_id)
+                if existing is not None:
                     skipped += 1
                     continue
 
