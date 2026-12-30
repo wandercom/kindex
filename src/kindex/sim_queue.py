@@ -197,7 +197,7 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
         store.conn.execute("BEGIN IMMEDIATE")
         try:
             adaptive.put_control(store, control, settings)
-            if claim.pending is not None:
+            if claim.pending is not None or evicted:
                 _put(store, PENDING_META, pending)
             if conv:
                 state_key = "supervisor.state." + conv

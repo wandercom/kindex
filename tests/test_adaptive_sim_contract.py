@@ -533,6 +533,36 @@ def test_superseded_and_stale_advice_is_discarded_not_emitted(box):
     assert all(r["state"] == "discarded" for r in box.status()["receipts"])
 
 
+def test_quiet_review_persists_legacy_pending_eviction(box):
+    """C6/C7: a discarded review must not remain available for pickup."""
+    # Pending advice from 8d9fda7 used an ISO timestamp and had no adaptive receipt.
+    pending = [
+        {"conversation_id": conv, "review_id": f"legacy-{conv}", "scope": None,
+         "note": NOTE, "basis": "synthetic evidence", "rating": .95,
+         "dimension": "alignment", "stakes": "low", "escalate": False,
+         "escalate_reason": "", "intent": GOAL, "fingerprint": [], "tick": 1,
+         "at": "2026-01-01T00:00:00+00:00"}
+        for conv in ("alpha", "beta")
+    ]
+    box.store.set_meta(sim.SIM_PENDING_META, json.dumps(pending))
+    box.cfg.sim.max_queue = 1
+    box.reopen()
+    assert box.outcome(conv="gamma")["quiet_streak"] == 1
+    box.reopen()
+    assert box.meta(sim.SIM_PENDING_META) == pending[1:]
+    discarded, = box.status("alpha")["receipts"]
+    assert discarded["review_id"] == "legacy-alpha"
+    assert discarded["state"] == "discarded"
+    assert discarded["reason"] == "saturation"
+
+    box.clock += 300
+    assert box.outcome(conv="gamma")["quiet_streak"] == 2
+    assert box.status("alpha")["receipts"] == [discarded]
+    assert pickup(box, "alpha") is None
+    assert box.status("alpha")["receipts"] == [discarded]
+    assert box.meta(sim.SIM_PENDING_META) == pending[1:]
+
+
 def test_legacy_pending_without_generation_time_expires_conservatively(box):
     """C7: legacy missing time treated fresh forever fails."""
     generate_advice(box)
