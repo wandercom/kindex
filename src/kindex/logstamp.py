@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import sys
 from datetime import datetime
-from io import StringIO
+from io import StringIO, TextIOWrapper
 from threading import RLock
 from typing import Callable, TextIO
 
@@ -45,23 +45,22 @@ class TimestampedStream:
         self._clock = clock
         self._state_lock = RLock()
         self._at_line_start = True
-        self._pending: dict[object, bool] = {}
+        self._pending: dict[object, tuple[int | None, bool]] = {}
 
     def write(self, text: str) -> int:
         if not text:
             return 0
         with self._state_lock:
             at_line_start = self._at_line_start
-            if self._pending:
-                # A write may already be visible before it returns. StringIO
-                # exposes the accepted text, even if a pending write will fail.
-                # Otherwise follow write order without seeking or flushing.
-                if isinstance(self._stream, StringIO):
-                    pos = self._stream.tell()
-                    if pos:
-                        at_line_start = self._stream.getvalue()[pos - 1:pos] == "\n"
-                else:
-                    at_line_start = next(reversed(self._pending.values()))
+            # A writer can pause either before accepting text or after
+            # buffering it. Only the latter advances a seekable stream.
+            position = None
+            if isinstance(self._stream, (StringIO, TextIOWrapper)) and self._stream.seekable():
+                position = self._stream.tell()
+            for start, line_end in reversed(self._pending.values()):
+                if position is None or position != start:
+                    at_line_start = line_end
+                    break
             out = []
             for line in text.splitlines(keepends=True):
                 if at_line_start:
@@ -69,7 +68,7 @@ class TimestampedStream:
                 out.append(line)
                 at_line_start = line.endswith("\n")
             token = object()
-            self._pending[token] = at_line_start
+            self._pending[token] = (position, at_line_start)
         succeeded = False
         try:
             self._stream.write("".join(out))
