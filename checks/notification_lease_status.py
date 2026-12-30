@@ -45,3 +45,30 @@ class NotificationLeaseStatus(unittest.TestCase):
         )
         self.conn.commit()
         self.assertEqual(self.state_at(1101), "attempting")
+
+    def test_replacement_after_timeout(self):
+        self.conn.execute(
+            """UPDATE health_alert_transports SET error='timeout',
+               attempted_at=1100, claim_until=1120, claim_token='replacement'"""
+        )
+        self.conn.commit()
+        self.assertEqual(self.state_at(1101), "attempting")
+        self.assertEqual(self.state_at(1120), "expired")
+
+    def test_retry_after_previous_submission(self):
+        self.conn.execute("UPDATE health_alert_transports SET accepted_at=500")
+        self.assertEqual(self.state_at(1019), "attempting")
+        self.assertEqual(self.state_at(1020), "expired")
+
+    def test_completed_attempts(self):
+        self.conn.execute(
+            """UPDATE health_alert_transports
+               SET claim_until=NULL, claim_token=NULL, error='timeout'"""
+        )
+        self.assertEqual(self.state_at(1100), "failed")
+        self.conn.execute("UPDATE health_alert_transports SET error=NULL, accepted_at=1001")
+        self.assertEqual(self.state_at(1100), "submitted")
+
+    def test_missing_lease(self):
+        self.conn.execute("UPDATE health_alert_transports SET claim_until=NULL, claim_token=NULL")
+        self.assertEqual(self.state_at(1019), "expired")

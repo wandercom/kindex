@@ -299,14 +299,24 @@ def transport_snapshot(conn, cfg):
         row = conn.execute("SELECT * FROM health_alert_transports WHERE name=? AND attempted_at IS NOT NULL ORDER BY attempted_at DESC LIMIT 1", (name,)).fetchone()
         record = _record(TransportRecord, row) if row else None
         enabled = cfg["enabled"] and cfg[name + "_enabled"]
+        if not enabled:
+            state = "disabled"
+        elif record is None:
+            state = "not_attempted"
+        elif record.claim_until is not None:
+            # A retry retains the previous outcome until the worker finishes.
+            state = "attempting" if record.claim_until > lease_now else "expired"
+        elif record.error:
+            state = "failed"
+        elif record.accepted_at is not None:
+            state = "submitted"
+        else:
+            state = "expired"
         result[name] = {"enabled": enabled,
                         "attempted_at": _iso(record.attempted_at) if record else None,
                         "accepted_at": _iso(record.accepted_at) if record else None,
                         "error": record.error if record else None,
-                        "state": "disabled" if not enabled else "not_attempted" if not record else
-                                 "failed" if record.error else "submitted" if record.accepted_at is not None else
-                                 "attempting" if record.claim_until is not None and record.claim_until > lease_now
-                                 else "expired"}
+                        "state": state}
     return result
 
 
