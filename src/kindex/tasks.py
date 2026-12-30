@@ -34,12 +34,22 @@ def _now() -> str:
 
 
 def _now_dt() -> datetime.datetime:
-    return datetime.datetime.now()
+    # Claim TTLs measure elapsed minutes even when local clocks change.
+    return datetime.datetime.now(datetime.timezone.utc)
 
 
 def _claim_expires_at(ttl_minutes: int | None) -> str:
     ttl = 120 if ttl_minutes is None else ttl_minutes
-    return (_now_dt() + datetime.timedelta(minutes=ttl)).isoformat(timespec="seconds")
+    now = _now_dt()
+    duration = datetime.timedelta(minutes=ttl)
+    try:
+        expiry = now + duration
+    except OverflowError:
+        # Local years 1 and 9999 can extend past the UTC datetime range.
+        # Shift toward the representable range without changing the instant.
+        offset = datetime.timezone.max if ttl < 0 else datetime.timezone.min
+        expiry = now.astimezone(offset) + duration
+    return expiry.isoformat()
 
 
 def _claim_expired(claim: dict | None) -> bool:
