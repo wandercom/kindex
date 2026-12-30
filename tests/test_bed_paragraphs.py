@@ -72,8 +72,13 @@ def test_cr_break_keeps_query_token_across_window_cutoff(env, split):
     _check_budgets(env, prefix + match, match, len(prefix.encode()))
 
 
-def test_split_match_does_not_shift_later_plain_text_windows(env):
+@pytest.mark.parametrize("ending", ["", "\r", "\n", "\r\n"], ids=["plain", "cr", "lf", "crlf"])
+def test_split_match_does_not_shift_later_plain_text_windows(env, ending):
     body = "oak " * 191 + "in " + "ash " + "elm " * 191 + " ash"
+    if ending:
+        prefix = "oak " * 191 + "in"[:4 - 2 * len(ending)] + ending * 2
+        assert len(prefix.encode()) == 768
+        body = prefix + body
     env.source(body, verified=True)
     store = env.ro()
 
@@ -84,16 +89,17 @@ def test_split_match_does_not_shift_later_plain_text_windows(env):
             evaluation_time=AT, retrieval_max_bytes=limit,
         )["retrieval"]
 
-    full = retrieve(4096)
+    full = retrieve(8192 if ending else 4096)
     entry, = json.loads(full["text"])["entries"]
     assert entry["text"] == body
-    # ASCII text shrinks by 1536 bytes, start_byte grows from 0 to 1536.
-    budget = len(full["text"].encode()) - 1536 + 3
+    # Each escaped line-ending byte takes one extra byte on the wire.
+    start = 2304 if ending else 1536
+    budget = len(full["text"].encode()) - start - 2 * len(ending) + 3
     result = retrieve(budget)
     assert result["utf8_bytes"] == len(result["text"].encode()) == budget
     entry, = json.loads(result["text"])["entries"]
     assert entry["text"] == "ash"
     assert entry["span"] == {
-        "start_byte": 1536, "end_byte": 1539, "sha256": sha256(b"ash").hexdigest(),
+        "start_byte": start, "end_byte": start + 3, "sha256": sha256(b"ash").hexdigest(),
     }
     assert retrieve(budget - 1)["text"] == ""

@@ -349,6 +349,14 @@ def _source_state(store, node, project, descriptor, evaluation):
     return {"node": node, "snapshot": snapshot, "body": body, "binding": binding}, None, True
 
 
+def _window_end(body, start):
+    end = min(start + _WINDOW_BYTES, len(body))
+    # Back up over UTF-8 continuation bytes to the start of the next character.
+    while end < len(body) and body[end] & 0xC0 == 0x80:
+        end -= 1
+    return end
+
+
 def _windows(text, query_tokens):
     cursor = 0
     byte_cursor = 0
@@ -364,16 +372,14 @@ def _windows(text, query_tokens):
         char_start = 0
         offset = byte_cursor
         start = 0
+        fixed_end = 0
         while start < len(body):
-            end = min(start + _WINDOW_BYTES, len(body))
-            while end > start:
-                try:
-                    literal = body[start:end].decode("utf-8")
-                    break
-                except UnicodeDecodeError:
-                    end -= 1
-            if end == start:
-                raise ValueError("Invalid UTF-8 source window")
+            # Keep the original cutoffs independent of query matches. After
+            # moving a cut, consume any short remainder before advancing again.
+            if start == fixed_end:
+                fixed_end = _window_end(body, start)
+            end = fixed_end if fixed_end - start <= _WINDOW_BYTES else _window_end(body, start)
+            literal = body[start:end].decode("utf-8")
             if word and end < len(body):
                 # Only move a cutoff that would split a query match. Keep
                 # original character positions even when casefold expands text.
@@ -387,6 +393,8 @@ def _windows(text, query_tokens):
                     and word.group().casefold() in query_tokens
                     and len(word.group().encode("utf-8")) <= _WINDOW_BYTES
                 ):
+                    if end == fixed_end:
+                        fixed_end = _window_end(body, end)
                     literal = literal[:word.start() - char_start]
                     end = start + len(literal.encode("utf-8"))
             char_start += len(literal)
