@@ -72,23 +72,23 @@ class MeadowLinksTest(TestCase):
                 visits = {visit.slug: visit for visit in weighted_bfs(vault, "survey")}
                 assert visits["east"].edge_weight == revised.weight
                 assert visits["east"].reason == revised.reason
-                assert vault.edges_from("survey") == [original, revised, other]
+                assert vault.edges_from("survey") == [revised, original, other]
                 assert vault.get("survey").edge_to("east") == revised
 
-    def test_legacy_skill_relink_lower_weight_updates_last_match(self):
+    def test_legacy_skill_relink_lower_weight_updates_first_match(self):
         vault = self.make_vault()
-        first = Edge(target="east", weight=0.2, reason="First")
+        first = Edge(target="east", weight=0.9, reason="First")
         other = Edge(target="west", weight=0.6, reason="Independent")
         second = Edge(target="east", weight=0.8, reason="Second")
         vault.save_skill(SkillNode(slug="survey", connects_to=[first, other, second]))
         vault.load()
-        assert vault.get("survey").edge_to("east") == second
+        assert vault.get("survey").edge_to("east") == first
 
         vault.add_edge("survey", "east", 0.3, "Revised")
         revised = Edge(target="east", weight=0.3, reason="Revised")
         for _ in range(2):
             vault.load()
-            assert vault.edges_from("survey") == [first, other, revised]
+            assert vault.edges_from("survey") == [revised, other, second]
             assert vault.get("survey").edge_to("east") == revised
             assert build_nx(vault)["survey"]["east"] == {"weight": 0.3, "reason": "Revised"}
             visits = {visit.slug: visit for visit in weighted_bfs(vault, "survey")}
@@ -127,4 +127,4 @@ class MeadowLinksTest(TestCase):
             vault.load()
             assert vault.edges_from("control") == [revised, second, other]
             assert vault.get("control").edge_to("east") == revised
-            assert build_nx(vault)["control"]["east"] == {"weight": 0.4, "reason": "Second"}
+            assert build_nx(vault)["control"]["east"] == {"weight": 0.9, "reason": "Revised"}
