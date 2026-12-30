@@ -8,6 +8,7 @@ import pytest
 
 from kindex.adapters import git_hooks
 from kindex.config import Config
+from kindex.store import Store
 
 
 @pytest.fixture
@@ -20,7 +21,7 @@ def repo(tmp_path, monkeypatch):
     git.write_text("""#!/bin/sh
 printf '%s\\000' "$#" "$@" >> git-calls
 case "$*" in
-    "rev-parse --show-toplevel") pwd ;;
+    "rev-parse --show-toplevel") echo "$PWD/reported root" ;;
     "log -1 --pretty=%B") printf 'Sample subject\\n\\nSample body\\n' ;;
     "log -1 --pretty=%H") echo abcdef12 ;;
     "log -1 --pretty=%an") echo 'Sample Author' ;;
@@ -90,7 +91,7 @@ def test_policy_hooks(repo, existing):
         code, args = run_hook(repo, "pre-commit", policy_exit, expected_git=project_query)
         assert code == policy_exit
         assert args == [
-            ["policy", "check", "--event", "pre-commit", "--project-path", str(repo)]
+            ["policy", "check", "--event", "pre-commit", "--project-path", str(repo / "reported root")]
         ]
         if existing:
             assert (repo / "events").read_text() == "pre-commit\n" * attempt
@@ -100,7 +101,7 @@ def test_policy_hooks(repo, existing):
         assert (repo / "events").read_text() == "pre-commit\npre-commit\npre-push\n"
     assert code == 0
     assert args == [
-        ["policy", "check", "--event", "pre-push", "--project-path", str(repo)],
+        ["policy", "check", "--event", "pre-push", "--project-path", str(repo / "reported root")],
         ["status", "--trigger", "pre-push"],
     ]
 
@@ -108,7 +109,7 @@ def test_policy_hooks(repo, existing):
 @pytest.mark.parametrize("existing", [False, True])
 def test_post_commit_records_best_effort_and_preserves_user_commands(repo, existing):
     hook = repo / ".git" / "hooks" / "post-commit"
-    original = "#!/bin/sh\necho before >> events\n"
+    original = "#!/bin/sh\necho first >> events\necho second >> events\n"
     if existing:
         hook.write_text(original)
     git_hooks.install_hooks(repo, Config(data_dir=str(repo.parent)))
@@ -123,22 +124,22 @@ def test_post_commit_records_best_effort_and_preserves_user_commands(repo, exist
 
     if existing:
         assert hook.read_text().startswith(original)
-        assert (repo / "events").read_text() == "before\n"
+        assert (repo / "events").read_text() == "first\nsecond\n"
         # A blank line ends the appended section.
         with hook.open("a") as stream:
             stream.write("\necho after >> events\n")
         git_hooks.uninstall_hooks(repo)
         assert [line for line in hook.read_text().splitlines() if line.strip()] == [
-            "#!/bin/sh", "echo before >> events", "echo after >> events",
+            "#!/bin/sh", "echo first >> events", "echo second >> events", "echo after >> events",
         ]
         assert run_hook(repo, "post-commit") == (0, [])
-        assert (repo / "events").read_text() == "before\nbefore\nafter\n"
+        assert (repo / "events").read_text() == "first\nsecond\nfirst\nsecond\nafter\n"
 
 
 def test_refusal_precedes_git_and_store_access(tmp_path):
     store = Mock(config=Config(data_dir=str(tmp_path)))
     with patch("kindex.project_store.content_indexing_refusal", return_value="blocked") as check:
-        with patch.object(git_hooks.subprocess, "run") as run:
+        with patch("subprocess.run") as run:
             with pytest.raises(ValueError, match="^blocked$"):
                 git_hooks.ingest_recent_commits(store, tmp_path)
     check.assert_called_once_with(store.config, source_paths=(tmp_path,))
@@ -159,23 +160,25 @@ def test_git_log_uses_requested_limit(tmp_path, limit):
     store = Mock(config=Config(data_dir=str(tmp_path)))
     result = subprocess.CompletedProcess(["git"], 0, stdout="")
     with patch("kindex.project_store.content_indexing_refusal", return_value=None):
-        with patch.object(git_hooks.subprocess, "run", return_value=result) as run:
+        with patch("subprocess.run", return_value=result) as run:
             git_hooks.ingest_recent_commits(store, tmp_path, limit=limit)
     assert_git_log(run, tmp_path, limit)
 
 
 def test_commit_limit_and_title_boundary(tmp_path):
-    store = Mock(config=Config(data_dir=str(tmp_path)))
-    store.get_node.return_value = None
-    subjects = ["a" * 79, "b" * 80, "c" * 80 + "d"]
+    subjects = ["a" * 78 + "x", "b" * 79 + "y", "c" * 79 + "zd"]
     output = "\n".join(
         f"{i:08x}|{subject}|Sample Author|2025-01-01T00:00:00Z"
         for i, subject in enumerate(subjects, 1)
     )
     result = subprocess.CompletedProcess(["git"], 0, stdout=output)
-    with patch("kindex.project_store.content_indexing_refusal", return_value=None):
-        with patch.object(git_hooks.subprocess, "run", return_value=result) as run:
-            assert git_hooks.ingest_recent_commits(store, tmp_path, limit=3) == 3
-    assert_git_log(run, tmp_path, 3)
-    titles = [call.kwargs["title"] for call in store.add_node.call_args_list]
-    assert titles == [subjects[0], subjects[1], "c" * 80]
+    store = Store(Config(data_dir=str(tmp_path)))
+    try:
+        with patch("kindex.project_store.content_indexing_refusal", return_value=None):
+            with patch("subprocess.run", return_value=result) as run:
+                assert git_hooks.ingest_recent_commits(store, tmp_path, limit=3) == 3
+        assert_git_log(run, tmp_path, 3)
+        titles = [store.get_node(f"commit-{i:08x}")["title"] for i in range(1, 4)]
+        assert titles == [subjects[0], subjects[1], "c" * 79 + "z"]
+    finally:
+        store.close()
