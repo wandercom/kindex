@@ -551,8 +551,9 @@ def project_evidence(store: Store, *, session_id: str, project_path: str, action
         inspection = inspect_evidence(store, session_id=session_id, project_path=project_path,
                                       evaluation_time=evaluation)
     finally:
-        if owned:
-            conn.rollback()
+        if owned and conn.in_transaction:
+            # Match explicit BEGIN even when autocommit=True makes rollback() a no-op.
+            conn.execute("ROLLBACK")
     eligible, omissions = [], []
     for entry in inspection["entries"]:
         record = entry["record"]

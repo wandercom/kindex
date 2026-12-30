@@ -131,3 +131,12 @@ def test_seeded_projection_sequence(stores, monkeypatch, seed):
     rng = random.Random(seed)
     before, after = rng.sample([COMPOSED, DECOMPOSED], 2)
     exercise(stores, monkeypatch, before, after, seed % 2 == 1, rng.sample([1, 2, 3], 2))
+
+
+def test_autocommit_reader_refreshes_after_projection(stores, monkeypatch):
+    _, reader, _, _ = stores
+    if hasattr(reader.conn, "autocommit"):
+        reader.conn.autocommit = True
+    else:  # Python 3.10 and 3.11
+        reader.conn.isolation_level = None
+    exercise(stores, monkeypatch, COMPOSED, DECOMPOSED, False, (1, 3))
