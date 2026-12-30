@@ -122,7 +122,14 @@ def cleanup_expired_locks(store: Store) -> int:
                 e.pop("lock", None)
                 _flag["done"] = True
 
-        store.atomic_extra_update(row["id"], _mutate)
+        node_id = row["id"]
+        try:
+            store.atomic_extra_update(node_id, _mutate)
+        except KeyError as exc:
+            # Only ignore the store's missing-node error for this candidate.
+            if exc.args != (f"No node with id '{node_id}'",):
+                raise
+            continue
         if cleared["done"]:
             count += 1
     return count
