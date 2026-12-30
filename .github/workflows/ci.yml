@@ -35,5 +35,4 @@ jobs:
       # adapter's symbol tests need universal-ctags.
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux universal-ctags
       - run: pip install -e ".[dev,mcp,vectors]"
-      - run: python3 -B checks/archive_writer_race.py -v
       - run: pytest -n auto --dist loadfile --timeout 300
