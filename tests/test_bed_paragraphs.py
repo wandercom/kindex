@@ -62,3 +62,11 @@ def test_repeated_headings_preserve_offsets(env, seed):
     match = heading + "ash " + "leaf" * (seed + 1)
     suffix = ending * 2 + heading + "oak " * rng.randint(1, 40)
     _check_budgets(env, prefix + match + suffix, match, len(prefix.encode()))
+
+
+@pytest.mark.parametrize("split", [1, 2])
+def test_cr_break_keeps_query_token_across_window_cutoff(env, split):
+    prefix = "oak\r\r" + "é ".ljust(767 - split)
+    match = "ASH grove"
+    assert len(prefix.encode()) == 5 + 768 - split
+    _check_budgets(env, prefix + match, match, len(prefix.encode()))

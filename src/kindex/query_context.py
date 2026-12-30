@@ -28,6 +28,7 @@ _WARNING = (
     "satisfaction or proof of delivery or use. Current stored documents may be derived; "
     "no original external source chain or authenticated authorship is implied."
 )
+_WINDOW_BYTES = 768
 _TOKENS = re.compile(r"[^\W_]+", re.UNICODE)
 # A CRLF must stay one ending even if the regex backtracks.
 _LINE_END = r"(?:\r\n|\r(?!\n)|\n)"
@@ -348,16 +349,20 @@ def _source_state(store, node, project, descriptor, evaluation):
     return {"node": node, "snapshot": snapshot, "body": body, "binding": binding}, None, True
 
 
-def _windows(text):
+def _windows(text, query_tokens):
     cursor = 0
     byte_cursor = 0
     for boundary in [*list(_PARAGRAPH_BREAK.finditer(text)), None]:
         stop = boundary.start() if boundary else len(text)
-        body = text[cursor:stop].encode("utf-8")
+        paragraph = text[cursor:stop]
+        body = paragraph.encode("utf-8")
+        words = _TOKENS.finditer(paragraph)
+        word = next(words, None)
+        char_start = 0
         offset = byte_cursor
         start = 0
         while start < len(body):
-            end = min(start + 768, len(body))
+            end = min(start + _WINDOW_BYTES, len(body))
             while end > start:
                 try:
                     literal = body[start:end].decode("utf-8")
@@ -366,6 +371,22 @@ def _windows(text):
                     end -= 1
             if end == start:
                 raise ValueError("Invalid UTF-8 source window")
+            if end < len(body):
+                # Only move a cutoff that would split a query match. Keep
+                # original character positions even when casefold expands text.
+                cut = char_start + len(literal)
+                while word and word.end() <= cut:
+                    word = next(words, None)
+                if (
+                    word
+                    and char_start < word.start() < cut
+                    and word.end() - word.start() <= _WINDOW_BYTES
+                    and word.group().casefold() in query_tokens
+                    and len(word.group().encode("utf-8")) <= _WINDOW_BYTES
+                ):
+                    literal = literal[:word.start() - char_start]
+                    end = start + len(literal.encode("utf-8"))
+            char_start += len(literal)
             if literal.strip():
                 yield offset + start, offset + end, literal
             start = end
@@ -447,7 +468,7 @@ def _baseline(store, request, graph, evaluation, scope):
             text = candidate
             continue
         ranked = []
-        for start, end, literal in _windows(node["content"]):
+        for start, end, literal in _windows(node["content"], tokens):
             score = len(tokens & set(_TOKENS.findall(literal.casefold())))
             if score > 0:
                 ranked.append((-score, start, end, literal))
