@@ -54,17 +54,25 @@ class MeadowLinksTest(TestCase):
                 assert graph["survey"][target] == {"weight": weight, "reason": reason}
                 assert graph["survey"][other] == {"weight": 0.25, "reason": control.reason}
 
-    def test_relink_legacy_skill_updates_last_matching_edge(self):
+    def test_relink_legacy_duplicates_updates_first_matching_edge(self):
         vault = self.make_vault()
         first = Edge(target="east", weight=0.2, reason="First")
-        stale = Edge(target="east", weight=0.4, reason="Second")
+        second = Edge(target="east", weight=0.4, reason="Second")
         other = Edge(target="west", weight=0.6, reason="Independent")
-        vault.save_skill(SkillNode(slug="survey", connects_to=[first, stale, other]))
+        edges = [first, second, other]
+        vault.save_skill(SkillNode(slug="survey", connects_to=edges))
+        vault.save_topic(TopicNode(slug="control", connects_to=edges))
         vault.load()
-        vault.add_edge("survey", "east", 0.9, "Revised")
+        for source in ("survey", "control"):
+            assert vault.get(source).edge_to("east") == first
+            vault.add_edge(source, "east", 0.9, "Revised")
 
         revised = Edge(target="east", weight=0.9, reason="Revised")
         for _ in range(2):
             vault.load()
-            assert vault.edges_from("survey") == [first, revised, other]
-            assert build_nx(vault)["survey"]["east"] == {"weight": 0.9, "reason": "Revised"}
+            graph = build_nx(vault)
+            for source in ("survey", "control"):
+                assert vault.edges_from(source) == [revised, second, other]
+                assert vault.get(source).edge_to("east") == revised
+                # The directed graph still takes attributes from the last duplicate.
+                assert graph[source]["east"] == {"weight": 0.4, "reason": "Second"}
