@@ -127,22 +127,24 @@ def test_departure_sequences(tmp_path, seed):
         config = Config(data_dir=str(tmp_path / mode))
         model = {}
         for step, changes in enumerate(sequences(seed)):
-            where = (seed, mode, step, changes)
             rollback = step % 10 == 7
-            pending = model.copy()
-            with closing(Store(config)) as store:
-                # Interrupted writes always need an outer transaction to roll back.
-                batch = mode == "batch" or rollback
-                with pytest.raises(Interrupted) if rollback else nullcontext():
-                    with tasks.transaction(store) if batch else nullcontext():
-                        for change in changes:
-                            apply(store, pending, change)
-                        if rollback:
-                            raise Interrupted
-                if not rollback:
-                    model = pending
-                check(store, model, (*where, "live"), errors)
-            with closing(Store(config)) as reopened:
-                check(reopened, model, (*where, "reopened"), errors)
+            # Check every commit separately. Interrupted groups roll back as a unit.
+            batch = mode == "batch" or rollback
+            groups = [changes] if batch else [[change] for change in changes]
+            for index, group in enumerate(groups):
+                where = (seed, mode, step, index, group)
+                pending = model.copy()
+                with closing(Store(config)) as store:
+                    with pytest.raises(Interrupted) if rollback else nullcontext():
+                        with tasks.transaction(store) if batch else nullcontext():
+                            for change in group:
+                                apply(store, pending, change)
+                            if rollback:
+                                raise Interrupted
+                    if not rollback:
+                        model = pending
+                    check(store, model, (*where, "live"), errors)
+                with closing(Store(config)) as reopened:
+                    check(reopened, model, (*where, "reopened"), errors)
 
     assert not errors, f"{len(errors)} ordering mismatches, first: {errors[0]}"
