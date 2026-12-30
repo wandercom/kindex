@@ -47,14 +47,21 @@ class TimestampedStream:
         if not text:
             return 0
         out = []
-        at_line_start = self._at_line_start
+        previous = self._at_line_start
+        at_line_start = previous
         for line in text.splitlines(keepends=True):
             if at_line_start:
                 out.append(self._clock().isoformat(timespec="seconds") + " ")
             out.append(line)
             at_line_start = line.endswith("\n")
-        self._stream.write("".join(out))
+        # Another writer can continue this line once the buffer accepts it,
+        # even before write() returns. Don't overwrite its state on success.
         self._at_line_start = at_line_start
+        try:
+            self._stream.write("".join(out))
+        except Exception:
+            self._at_line_start = previous
+            raise
         return len(text)
 
     def writelines(self, lines) -> None:

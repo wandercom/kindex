@@ -1,8 +1,10 @@
 """A rejected write must leave timestamp placement unchanged."""
 
 import random
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from io import StringIO
+from threading import Event
 
 import pytest
 
@@ -42,6 +44,32 @@ def test_retry_after_rejection():
 
 def test_successful_first_write():
     assert single_batch("p") == "2040-03-04T05:06:07+00:00 p"
+
+
+def test_writer_can_continue_line_before_first_write_returns():
+    accepted = Event()
+    release = Event()
+
+    class PausingBuffer(StringIO):
+        def write(self, text):
+            count = super().write(text)
+            if text.endswith("p"):
+                accepted.set()
+                assert release.wait(timeout=5)
+            return count
+
+    buffer = PausingBuffer()
+    stream = TimestampedStream(buffer, fixed_clock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(stream.write, "p")
+        try:
+            assert accepted.wait(timeout=5)
+            assert stream.write("q\n") == 2
+        finally:
+            release.set()
+        assert first.result() == 1
+    assert stream.write("r") == 1
+    assert buffer.getvalue() == single_batch("pq\nr")
 
 
 @pytest.mark.parametrize("seed", range(10))
