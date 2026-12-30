@@ -96,7 +96,8 @@ class SkillNode(BaseModel):
     slug: str = Field(default="", exclude=True)
 
     def edge_to(self, target: str) -> Edge | None:
-        for edge in self.connects_to:
+        # Legacy skills can contain duplicates. build_nx keeps the last match.
+        for edge in reversed(self.connects_to):
             if edge.target == target:
                 return edge
         return None
