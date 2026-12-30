@@ -45,10 +45,11 @@ def _claim_expires_at(ttl_minutes: int | None) -> str:
     try:
         expiry = now + duration
     except OverflowError:
-        # The last hours of year 9999 west of UTC can fall in UTC year 10000.
-        # A fixed offset keeps the same instant representable without DST shifts.
-        west = datetime.timezone(datetime.timedelta(hours=-12))
-        expiry = now.astimezone(west) + duration
+        # Local years 1 and 9999 can extend past the UTC datetime range.
+        # Shift toward the representable range without changing the instant.
+        hours = 14 if ttl < 0 else -12
+        offset = datetime.timezone(datetime.timedelta(hours=hours))
+        expiry = now.astimezone(offset) + duration
     return expiry.isoformat()
 
 

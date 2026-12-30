@@ -1,4 +1,4 @@
-"""Task claims across the repeated hour in Chicago."""
+"""Task claims across clock changes and datetime limits."""
 
 import datetime as dt
 import tempfile
@@ -27,7 +27,7 @@ class ClaimExpiryClock(unittest.TestCase):
             def now(cls, tz=None):
                 instant = self.start.astimezone(dt.timezone.utc) + dt.timedelta(minutes=self.elapsed)
                 if tz is None:
-                    return instant.astimezone(chicago).replace(tzinfo=None)
+                    return instant.astimezone(self.start.tzinfo).replace(tzinfo=None)
                 return instant.astimezone(tz)
 
         clock = patch.object(tasks, "datetime", wraps=dt, datetime=Clock, timezone=dt.timezone)
@@ -55,6 +55,15 @@ class ClaimExpiryClock(unittest.TestCase):
         expiry = dt.datetime.fromisoformat(task["extra"]["claim"]["expires_at"])
         self.assertEqual(expiry - self.start, dt.timedelta(minutes=ttl))
         self.assertEqual(tasks.cleanup_expired_claims(self.store), 0)
+
+    def test_renewal_before_utc_year_one(self):
+        self.start = dt.datetime(2026, 11, 1, 9, tzinfo=ZoneInfo("Asia/Tokyo"))
+        ttl = -1065484860
+        for _ in range(2):
+            task = tasks.claim_task(self.store, self.task, "A", ttl_minutes=ttl)
+            expiry = dt.datetime.fromisoformat(task["extra"]["claim"]["expires_at"])
+            self.assertEqual(expiry - self.start, dt.timedelta(minutes=ttl))
+        self.assertEqual(tasks.cleanup_expired_claims(self.store), 1)
 
     def test_reclaim_at_expiry(self):
         self.elapsed = 20
