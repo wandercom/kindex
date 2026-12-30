@@ -181,3 +181,18 @@ def test_full_budget_preserves_blocking_constraint_and_source_at_231_tokens(stor
     assert block.endswith("*[truncated to fit token budget]*")
     assert len(block) == 927
     assert _estimate_tokens(block) == 231
+
+
+@pytest.mark.parametrize("budget", [200, 223, 230, 231])
+@pytest.mark.parametrize("content", ["keel" * 500, "model boat\n" * 200], ids=["solid", "multiline"])
+def test_full_clips_description_before_blocking_constraint(store, budget, content):
+    store.add_node("Check ballast", node_type="constraint", extra={"action": "block"})
+    row = {"id": "port", "title": "Port hull", "content": content, "prov_source": "boat log"}
+    block = format_context_block(store, [row], level="full", max_tokens_approx=budget)
+    excerpt = block.split("Port hull (w=0.00)\n", 1)[1].split("\n*Provenance:", 1)[0]
+    assert excerpt == content[:600 - 4 * (231 - budget)]
+    assert "*Provenance: source: boat log*" in block
+    assert "### Active constraints\n- [block] Check ballast" in block
+    assert block.endswith("*[truncated to fit token budget]*")
+    assert _estimate_tokens(block) == budget
+    assert row["content"] == content

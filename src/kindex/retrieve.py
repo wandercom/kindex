@@ -1180,10 +1180,12 @@ def format_context_block(
         if content and heading >= 0 and output.startswith(content, start):
             end = start + len(content)
             tail = output[end:]
-            # Reserve the tail only if it leaves room for at least the
-            # former full-tier excerpt. Otherwise trim in display order
-            # so later sections cannot crowd out the selected concept.
-            excerpt_end = start + min(len(content), 600)
+            # Keep the heading and some description before reserving metadata.
+            # Optional sections alone shouldn't displace the former excerpt,
+            # but an active constraint takes priority over a longer excerpt.
+            optional = "\n### Open questions\n" in tail or "\n### Recent decisions\n" in tail
+            minimum = 600 if optional and "\n### Active constraints\n" not in tail else 1
+            excerpt_end = start + min(len(content), minimum)
             if (
                 excerpt_end + len(tail) <= max_chars
                 and _estimate_tokens(prefix + output[:excerpt_end] + tail + marker) <= budget
