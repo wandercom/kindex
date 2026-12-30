@@ -41,6 +41,9 @@ def check_books(books):
 @pytest.mark.parametrize("label,note", [
     ("disk", "Cookie:\n\ndisk pleated outward"),
     ("disk", 'Cookie:\n\n"disk" pleated outward'),
+    ("disk", "Cookie:\n\n'Disk' (paper) pleated outward"),
+    ("disk", 'Cookie:\n\n"Disk pleated outward."'),
+    ("rosette", "Cookie:\n\n'Rosette twisted clockwise'"),
     ("disk", 'Cookie:\n\n"disk": pleated outward'),
     ("disk", 'Cookie:\n\n"disk" — pleated outward'),
     ("disk", "Cookie:\n\n  disk pleated outward"),
@@ -78,7 +81,9 @@ def test_header_value_is_still_redacted(header):
     assert redact_text(text) == f"{header}: {REDACTED}\n\ndisk pleated outward"
 
 
-@pytest.mark.parametrize("value", ['"paperfold"', '"sid=paperfold" extra text', "'sid' =paperfold"])
+@pytest.mark.parametrize("value", [
+    '"paperfold"', '"sid=paperfold" extra text', "'sid' =paperfold", "'session id' =paperfold",
+])
 def test_quoted_cookie_value_is_redacted(value):
     assert redact_text("Cookie:\n\n" + value) == "Cookie:\n\n" + REDACTED
 
