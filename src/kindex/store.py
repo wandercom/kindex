@@ -1866,13 +1866,17 @@ class Store:
             (identity_kind, concept_a, concept_b, concept_b, concept_a)).fetchone()
         if existing is not None:
             return existing["id"]
-        cur = self.conn.execute(
-            """INSERT INTO suggestions
-               (concept_a, concept_b, reason, source, identity_kind, kind)
-               VALUES (?, ?, ?, ?, ?, 'bridge')""",
-            (concept_a, concept_b, reason, source, identity_kind),
-        )
-        self.conn.commit()
+        with self.conn:
+            if identity_kind == "node_id" and source == CROSS_COMPONENT_SUGGESTION_SOURCE:
+                # The graph scan and existence checks predate this write.
+                self.conn.execute("BEGIN IMMEDIATE")
+                self._require_active_endpoints(concept_a, concept_b)
+            cur = self.conn.execute(
+                """INSERT INTO suggestions
+                   (concept_a, concept_b, reason, source, identity_kind, kind)
+                   VALUES (?, ?, ?, ?, ?, 'bridge')""",
+                (concept_a, concept_b, reason, source, identity_kind),
+            )
         self._log("add_suggestion", f"{concept_a}->{concept_b}", "",
                   details={"reason": reason, "source": source})
         return cur.lastrowid
@@ -2095,6 +2099,17 @@ class Store:
             self.conn.commit()
         return count
 
+    def _require_active_endpoints(self, from_id: str, to_id: str) -> None:
+        """Check both nodes while the caller holds the SQLite write lock."""
+        for node_id in (from_id, to_id):
+            row = self.conn.execute(
+                "SELECT status FROM nodes WHERE id = ?", (node_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"node {node_id} not found.")
+            if row["status"] != "active":
+                raise ValueError(f"node {node_id} is {row['status']}.")
+
     def accept_suggestion(self, suggestion_id: int, from_id: str, to_id: str) -> None:
         """Recheck resolved endpoints under the same write lock as the edge."""
         conn = self.conn
@@ -2106,14 +2121,7 @@ class Store:
             ).fetchone()
             if suggestion is None:
                 raise ValueError(f"suggestion {suggestion_id} is no longer pending.")
-            for node_id in (from_id, to_id):
-                row = conn.execute(
-                    "SELECT status FROM nodes WHERE id = ?", (node_id,)
-                ).fetchone()
-                if row is None:
-                    raise ValueError(f"node {node_id} not found.")
-                if row["status"] != "active":
-                    raise ValueError(f"node {node_id} is {row['status']}.")
+            self._require_active_endpoints(from_id, to_id)
             self._insert_edge(
                 from_id, to_id, "relates_to", 0.5, f"suggestion: {suggestion['reason']}", True
             )
@@ -2127,11 +2135,21 @@ class Store:
 
     def update_suggestion(self, suggestion_id: int, status: str) -> None:
         """Update suggestion status (accepted/rejected)."""
-        self.conn.execute(
-            "UPDATE suggestions SET status = ? WHERE id = ?",
-            (status, suggestion_id),
-        )
-        self.conn.commit()
+        with self.conn:
+            if status == "accepted":
+                # Dream also accepts pairs with an existing edge, bypassing add_edge.
+                self.conn.execute("BEGIN IMMEDIATE")
+                pair = self.conn.execute(
+                    "SELECT concept_a, concept_b FROM suggestions "
+                    "WHERE id = ? AND identity_kind = 'node_id'",
+                    (suggestion_id,),
+                ).fetchone()
+                if pair is not None:
+                    self._require_active_endpoints(pair["concept_a"], pair["concept_b"])
+            self.conn.execute(
+                "UPDATE suggestions SET status = ? WHERE id = ?",
+                (status, suggestion_id),
+            )
         self._log("update_suggestion", str(suggestion_id), "",
                   details={"status": status})
 
@@ -3869,8 +3887,13 @@ class Store:
                  weight: float = 0.5, provenance: str = "",
                  bidirectional: bool = True) -> None:
         """Add an edge. Bidirectional by default (enforces graph invariant)."""
-        self._insert_edge(from_id, to_id, edge_type, weight, provenance, bidirectional)
-        self.conn.commit()
+        with self.conn:
+            # Dream writes the edge before updating the suggestion. Refuse here
+            # too, before either direction can land on a retired endpoint.
+            if provenance == "dream-cycle auto-apply":
+                self.conn.execute("BEGIN IMMEDIATE")
+                self._require_active_endpoints(from_id, to_id)
+            self._insert_edge(from_id, to_id, edge_type, weight, provenance, bidirectional)
         self._log("add_edge", f"{from_id}->{to_id}", "",
                   details={"type": edge_type, "weight": weight})
 

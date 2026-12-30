@@ -10,7 +10,9 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   named both and the suggestion could never apply). A pending title-keyed row
   that can never resolve is retired in its favour. A pair already answered
   under its titles is not raised again. Cron excludes superseded nodes.
-  Acceptance refuses inactive endpoints even if they change during lookup.
+  Cron rechecks both nodes at insertion. CLI acceptance and Dream auto-apply
+  refuse inactive endpoints even if they change during lookup. A concurrent
+  supersession during auto-apply stops that Dream pass with an error.
   `kin suggest` and MCP `suggest` show such rows as `Title (id)`. As for any
   pair whose titles are at least 0.7 similar, the dream cycle may now apply a
   same-titled pair on its own. Raising, resolving and listing suggestions no

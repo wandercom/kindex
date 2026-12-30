@@ -205,6 +205,61 @@ def test_accept_rechecks_first_endpoint_after_concurrent_supersession(store):
     ).fetchone()
 
 
+def test_cron_rechecks_endpoint_at_insertion(store, monkeypatch):
+    from kindex import daemon
+
+    twins(store)
+    insert = store.add_suggestion
+    writer = Store(store.config)
+
+    def supersede_then_insert(**kwargs):
+        writer.supersede_node(kwargs["concept_b"], TITLE)
+        return insert(**kwargs)
+
+    monkeypatch.setattr(store, "add_suggestion", supersede_then_insert)
+    try:
+        assert daemon._suggest_links(store) == 0
+    finally:
+        writer.close()
+    assert store.conn.execute(
+        "SELECT count(*) FROM nodes WHERE status = 'superseded'"
+    ).fetchone()[0] == 1
+    assert not store.pending_suggestions()
+    assert not store.conn.in_transaction
+
+
+@pytest.mark.parametrize("existing_edge", [False, True])
+def test_dream_refuses_supersession_between_lookups(store, monkeypatch, existing_edge):
+    from kindex import daemon, dream
+
+    twins(store)
+    assert daemon._suggest_links(store) == 1
+    (proposal,) = store.pending_suggestions()
+    first, second = proposal["concept_a"], proposal["concept_b"]
+    if existing_edge:
+        store.add_edge(first, second, edge_type="depends_on")
+    resolve = store.resolve_suggestion_node
+    writer = Store(store.config)
+
+    def resolve_then_supersede(value, kind):
+        node = resolve(value, kind)
+        if value == first:
+            writer.supersede_node(first, TITLE)
+        return node
+
+    monkeypatch.setattr(store, "resolve_suggestion_node", resolve_then_supersede)
+    try:
+        with pytest.raises(ValueError, match=f"node {first} is superseded"):
+            dream.auto_apply_suggestions(store)
+    finally:
+        writer.close()
+    assert not store.conn.in_transaction
+    assert store.pending_suggestions() == [proposal]
+    assert not store.conn.execute(
+        "SELECT 1 FROM edges WHERE type = 'relates_to'"
+    ).fetchone()
+
+
 def test_accept_rolls_back_both_edges_if_status_write_fails(store):
     import sqlite3
 
