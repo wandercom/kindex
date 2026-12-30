@@ -114,3 +114,18 @@ def test_oversized_candidates_are_bounded_before_rendering(store, monkeypatch):
     assert "Hull 1" not in block
     assert sum(sizes) <= 4000 * 4 + 4
     assert _estimate_tokens(block) <= 4000
+
+
+def test_tight_budget_keeps_heading_before_provenance(store):
+    row = {
+        "id": "port",
+        "title": "Port hull",
+        "weight": 0.89,
+        "content": "keel " * 121,
+        "prov_source": "boat log",
+    }
+    block = format_context_block(store, [row], level="full", max_tokens_approx=69)
+    assert "#### [concept] Port hull (w=0.89)\nkeel " in block
+    assert block.endswith("*[truncated to fit token budget]*")
+    assert len(block) <= 69 * 4
+    assert _estimate_tokens(block) <= 69

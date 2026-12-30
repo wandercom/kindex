@@ -1179,7 +1179,12 @@ def format_context_block(
         if content and heading >= 0 and output.startswith(content, start):
             end = start + len(content)
             tail = output[end:]
-            if _estimate_tokens(prefix + output[:start] + tail + marker) <= budget:
+            # The token estimate rounds down. Reserve metadata only if the
+            # complete heading also fits the exact truncation limit.
+            if (
+                start + len(tail) <= max_chars
+                and _estimate_tokens(prefix + output[:start] + tail + marker) <= budget
+            ):
                 output = output[:end]
                 suffix = tail
                 max_chars -= len(suffix)
