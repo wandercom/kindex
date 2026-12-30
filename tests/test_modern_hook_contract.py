@@ -10,10 +10,11 @@ HOOK = Path(__file__).resolve().parents[1] / "src/kindex/claude_modern/hooks/kin
 DRIVER = r"""
 import assert from "node:assert/strict";
 import {register} from "./kindex.mts";
+import runtime from "./runtime.mts";
 
 const callbacks = new Map();
 register((name, callback) => callbacks.set(name, callback));
-const requests = [], statuses = [], invalidations = [];
+const commands = [], requests = [], statuses = [], invalidations = [];
 let downstream = 0;
 let owner = "kindex";
 let reply = {ok: true};
@@ -28,6 +29,7 @@ const host = {
   },
   process: {
     async run(argv, {stdin}) {
+      commands.push(argv);
       const request = JSON.parse(stdin);
       requests.push(request);
       if (request.action === "describe" || request.action === "context") {
@@ -59,15 +61,21 @@ const start = () => emit("session.start", {});
 
 def run_hook(tmp_path, scenario):
     # Node ESM needs an explicit extension for the host's relative runtime import.
-    source = HOOK.read_text().replace('from "./runtime"', 'from "./runtime.mts"')
-    (tmp_path / "kindex.mts").write_text(source)
-    (tmp_path / "runtime.mts").write_text(HOOK.with_name("runtime.ts").read_text())
+    source = HOOK.read_text(encoding="utf-8").replace('from "./runtime"', 'from "./runtime.mts"')
+    (tmp_path / "kindex.mts").write_text(source, encoding="utf-8")
+    runtime = HOOK.with_name("runtime.ts").read_text(encoding="utf-8")
+    (tmp_path / "runtime.mts").write_text(runtime, encoding="utf-8")
+    # Check outside the hook so its RPC error handling cannot swallow assertions.
+    checks = """
+assert.equal(downstream, 0);
+for (const argv of commands) assert.deepEqual(argv, [...runtime.argv, "hook-rpc"]);
+"""
     result = subprocess.run(
         ["node", "--input-type=module"],
-        input=DRIVER + scenario + "\nassert.equal(downstream, 0);",
+        input=DRIVER + scenario + checks,
         cwd=tmp_path,
         env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
-        text=True,
+        encoding="utf-8",
         capture_output=True,
         timeout=20,
     )
@@ -108,13 +116,20 @@ owner = "unknown";
 await start();
 await blocked();
 reply = {ok: true, native_result: {id: "sample"}};
+async function allowed() {
+  const count = requests.length;
+  assert.deepEqual(await call(native), {result: reply.native_result});
+  assert.deepEqual(JSON.parse((await call(task)).result), reply);
+  assert.deepEqual(requests.slice(count).map(r => [r.action, r.expected_owner]),
+                   [["native-task", owner], ["task", owner]]);
+}
 for (const recognized of ["kindex", "signet-eval"]) {
   owner = recognized;
   await start();
-  assert.deepEqual(await call(native), {result: reply.native_result});
-  assert.deepEqual(JSON.parse((await call(task)).result), reply);
-  assert.deepEqual(requests.slice(-2).map(r => [r.action, r.expected_owner]),
-                   [["native-task", owner], ["task", owner]]);
+  await allowed();
+  await emit("prompt.submit", {text: "Refresh samples"});
+  assert.equal(requests.at(-1).action, "context");
+  await allowed();
   owner = recognized === "kindex" ? "signet-eval" : "kindex";
   await emit("prompt.submit", {text: "Check samples"});
   await blocked();
