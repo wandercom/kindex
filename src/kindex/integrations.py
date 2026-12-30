@@ -321,7 +321,12 @@ def reconcile_outcomes(scope: dict, max_attempts: int = 16) -> dict:
                 item = json.loads(row["value"])
                 if not isinstance(item, dict) or not isinstance(item.get("scope"), dict) or type(item.get("acknowledged")) is not bool:
                     raise ValueError("Invalid outcome")
-                if item["acknowledged"] or item["scope"].get("project_path") != scoped["project_path"]:
+                if item["acknowledged"]:
+                    continue
+                project_path = item["scope"].get("project_path")
+                if not isinstance(project_path, str) or not project_path:
+                    raise ValueError("Invalid outcome")
+                if project_path != scoped["project_path"]:
                     continue
                 if (not isinstance(item.get("operation_id"), str) or not isinstance(item.get("authorization_receipt"), dict)
                         or not isinstance(item.get("result"), dict)):
