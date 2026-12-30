@@ -108,13 +108,18 @@ def test_one_paragraph_produces_no_bridge(separator):
     assert result["bridge_opportunities"] == []
 
 
-def test_keyword_fallback_links_only_mentioned_existing_titles(config, get_client):
+@pytest.mark.parametrize(
+    "existing_titles",
+    [["Cedar Grove", "Hidden Lake"], ["Hidden Lake", "Cedar Grove"]],
+    ids=["mentioned-first", "mentioned-last"],
+)
+def test_keyword_fallback_links_only_mentioned_existing_titles(config, get_client, existing_titles):
     ledger = Mock()
     ledger.can_spend.return_value = False
 
     result = extract.extract(
         "Amber Orchard borders cedar grove.",
-        ["Cedar Grove", "Hidden Lake"],
+        existing_titles,
         config,
         ledger,
     )
