@@ -49,11 +49,29 @@ except ImportError:
     )
     sys.exit(1)
 
+# Shared with mcp_lite. Some clients cut long server instructions off, so this goes first.
+LOOKUP_GUIDE = (
+    "## Looking things up\n"
+    "1. `search` with an exact identifier or specific terms (`top_k` 5-8 is usually enough)\n"
+    "2. `show` the 1-3 relevant results by ID before relying on them: `search` returns "
+    "only the first 150 characters of each node\n"
+    "- To list a tag, use `list_nodes(tags=..., status=\"active\")`; `search` applies `tags` "
+    "after ranking, so it can miss matches. Without `status`, `list_nodes` includes archived "
+    "and superseded nodes unmarked. It stops at `limit` (default 100, at most 200) without saying so\n"
+    "- Re-check a result marked `[verify: ...]` against its source\n"
+)
+
 mcp = FastMCP(
     "kindex",
     instructions=(
         "Kindex is a persistent knowledge graph that remembers across sessions. "
         "Use these tools proactively: the user depends on this graph as external memory.\n\n"
+
+        + LOOKUP_GUIDE +
+        "- Omit `graph` unless you need one store; `global` needs a configured outer graph "
+        "and no active profile\n"
+        "- `ask` returns longer evidence plus the standing directives: use it for broad "
+        "questions, not lookups\n\n"
 
         "## Session lifecycle\n"
         "1. START: `tag_start` or `tag_resume` to name this session\n"
@@ -117,8 +135,7 @@ mcp = FastMCP(
         "`instructions` for Claude, or `wake` for Codex/OpenCode headless wakeups\n"
         "- `suggest`: check for bridge opportunities between disconnected graph clusters\n"
         "- `graph_heal`: diagnose graph health — find orphans, bridges, fading nodes\n"
-        "- `graph_merge`: merge duplicate nodes (moves edges, archives source)\n"
-        "- `ask`: query the graph conversationally\n\n"
+        "- `graph_merge`: merge duplicate nodes (moves edges, archives source)\n\n"
 
         "## Linking strategy\n"
         "The graph's value is in connections: when you add a node, `link` it to the nodes it "
@@ -1206,6 +1223,9 @@ def search(query: str, top_k: int = 10, tags: str = "",
     USE THIS: before starting work on a topic, before adding nodes (to avoid
     duplicates), and whenever you need context about a concept.
 
+    Each result shows only the first 150 characters of the node: `show` the
+    relevant IDs before relying on them.
+
     Each graph supplies its native hybrid ranking. When both project and
     configured global graphs contribute, equal-weight RRF interleaves those
     lists by rank, without comparing their locally normalized scores. The
@@ -1215,7 +1235,9 @@ def search(query: str, top_k: int = 10, tags: str = "",
     Args:
         query: Search query text.
         top_k: Maximum results to return.
-        tags: Comma-separated tags to filter results (only nodes with these tags).
+        tags: Comma-separated tags to filter results (nodes with any of them).
+            Applied after ranking, so tagged nodes that rank too low are
+            missed; to list a tag, use `list_nodes(tags=..., status="active")`.
         include_archived: Include archived nodes (fenced from default search).
         trusted_only: Admit only current, explicitly verified, non-contradicted
             knowledge. False preserves ordinary legacy-compatible recall.
@@ -2235,10 +2257,12 @@ def list_nodes(
 
     Args:
         node_type: Filter by type (concept, decision, skill, person, project, etc.).
-        status: Filter by status (active, archived, deprecated).
+        status: Filter by status (active, archived, superseded, deprecated).
+            Empty returns every status, without marking which is which.
         audience: Filter by audience (private, team, org, public).
         tags: Filter by tags (comma-separated, AND logic — node must have all).
-        limit: Maximum number of nodes to return.
+        limit: Maximum number of nodes to return, up to 200. A full page may
+            mean there are more; narrow it with another filter.
         graph: auto (both allowed stores), project, or global.
     """
     from .retrieve import admission

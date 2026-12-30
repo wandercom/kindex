@@ -122,6 +122,15 @@ def test_discovery_exposes_local_workflow_but_no_execution_surface(isolated):
     _refused(_call(server, "remind_exec", id="anything"))
 
 
+def test_lookup_steps_name_only_tools_this_server_has(isolated):
+    guide = importlib.import_module("kindex.mcp_server").LOOKUP_GUIDE
+    server = _server(isolated["repo"])
+    assert server.instructions.startswith(guide)
+    named = {name for name in ("search", "show", "list_nodes", "ask") if f"`{name}" in guide}
+    assert named == {"search", "show", "list_nodes"}
+    assert named <= {tool.name for tool in asyncio.run(server.list_tools())}
+
+
 def test_positive_local_read_write_and_exclusion(isolated):
     server = _server(isolated["repo"])
     created = _call(server, "add", text="Local accepted capture boundaryneedle")

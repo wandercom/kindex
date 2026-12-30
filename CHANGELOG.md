@@ -25,6 +25,13 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   with it; the fresh session is then told, and `/resume` has the old conversation.
   `kin crib show` prints saved notes again.
 
+### Changed
+- The MCP server instructions, for both `kin-mcp` and `kindex-lite`, open with
+  how to look something up: `search`, then `show` the relevant results, because
+  search returns only the start of each node. They also point to `list_nodes`
+  for listing a tag, which `search` can miss. The blocks from
+  `kin setup-claude-md` and `kin setup-agents-md` now mention `show` too.
+
 ## [0.58.0] - 2027-01-01
 
 ### Added

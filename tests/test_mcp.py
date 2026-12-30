@@ -58,6 +58,32 @@ class TestMCPSearch:
         result = search("zzzznonexistent")
         assert "No results" in result or "0 results" in result or "Found" in result
 
+    def test_show_returns_what_a_search_result_cuts_off(self, patch_store):
+        from kindex.mcp_server import search, show
+        store, _ = patch_store
+        node_id = store.add_node(
+            "Zebrafish rollout", content="zebrafish rollout notes " * 10 + "ends with a rollback")
+        found = search("zebrafish rollout")
+        assert node_id in found
+        assert "ends with a rollback" not in found
+        assert "ends with a rollback" in show(node_id)
+
+    def test_listing_a_tag_returns_every_live_node_and_no_retired_one(self, patch_store):
+        from kindex.mcp_server import list_nodes, supersede
+        store, _ = patch_store
+        untagged = store.add_node("Untagged note", content="other text")
+        tagged = [store.add_node(f"Tagged note {i}", content="other text", domains=["rare-tag"])
+                  for i in range(5)]
+        archived = store.add_node("Archived note", content="other text", domains=["rare-tag"])
+        store.update_node(archived, status="archived")
+        replaced = store.add_node("Old rule", content="old rule", node_type="decision",
+                                  domains=["rare-tag"])
+        assert "Superseded" in supersede(replaced, "New rule", reason="changed")
+        listed = list_nodes(tags="rare-tag", status="active")
+        assert all(node_id in listed for node_id in tagged)
+        assert "New rule" in listed
+        assert all(node_id not in listed for node_id in (untagged, archived, replaced))
+
 
 class TestMCPAdd:
     def test_add_creates_node(self, patch_store):

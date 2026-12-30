@@ -114,6 +114,12 @@ Use `search` when starting a task, entering an unfamiliar project, revisiting a
 topic, or before adding new knowledge. This prevents duplicates and reveals
 constraints or previous decisions.
 
+`search` returns only the first 150 characters of each node, so `show` the 1-3
+relevant results before relying on them. To list a tag, use
+`list_nodes(tags=..., status="active")`: `search` applies `tags` after ranking and can
+miss matches. Without `status`, `list_nodes` includes archived and superseded nodes
+unmarked. It stops at `limit` (default 100, at most 200) without saying so.
+
 ### Capture Knowledge
 
 Use `add` for durable knowledge, not routine transcript logging.
