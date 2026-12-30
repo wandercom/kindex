@@ -1,7 +1,7 @@
 """Regression checks for joining conversations before expiry cleanup."""
 
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -42,6 +42,22 @@ class ConversationJoinExpiry(unittest.TestCase):
     def test_expired_by_id(self):
         self.expire()
         self.assert_join_rejected(self.room)
+
+    def test_offset_expiry_by_id(self):
+        self.store.atomic_extra_update(
+            self.room, lambda extra: extra.update(expires_at="2026-01-01T10:05:00+00:00")
+        )
+        # The production clock returns local wall time without a timezone.
+        start = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+        self.now.return_value = start.astimezone().replace(tzinfo=None)
+        before = self.members()
+        entry = coordination.join_conversation(self.store, self.room, "agent-b")
+        self.assertEqual(self.members(), before + [entry])
+
+        self.now.return_value = start.replace(minute=5).astimezone().replace(tzinfo=None)
+        with self.assertRaisesRegex(ValueError, "Conversation expired"):
+            coordination.join_conversation(self.store, self.room, "agent-c")
+        self.assertEqual(self.members(), before + [entry])
 
     def test_expires_after_lookup(self):
         update = self.store.atomic_extra_update

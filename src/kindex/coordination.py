@@ -77,13 +77,18 @@ def _slug(name: str) -> str:
     return name.strip("-")
 
 
-def _is_expired(value: str | None) -> bool:
+def _is_expired(value: str | None, *, allow_offset: bool = False) -> bool:
     if not value:
         return False
     try:
-        return datetime.datetime.fromisoformat(value) <= _now_dt()
+        expires = datetime.datetime.fromisoformat(value)
     except ValueError:
         return False
+    now = _now_dt()
+    if allow_offset and expires.tzinfo is not None:
+        # _now_dt returns local wall time. Compare instants for explicit offsets.
+        now = now.astimezone(expires.tzinfo)
+    return expires <= now
 
 
 def _member_entry(agent: str) -> dict:
@@ -291,7 +296,7 @@ def join_conversation(store: Store, conversation: str, agent: str) -> dict:
     def _mutate(extra: dict) -> None:
         if extra.get("coord_status") != "active":
             raise ValueError(f"Conversation is not active: {conversation}")
-        if _is_expired(extra.get("expires_at")):
+        if _is_expired(extra.get("expires_at"), allow_offset=True):
             raise ValueError(f"Conversation expired: {conversation}")
         members = _members_of(extra)
         for member in members:
