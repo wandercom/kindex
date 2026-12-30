@@ -10,6 +10,30 @@ if TYPE_CHECKING:
     from ..store import Store
 
 
+class _ProjectWrites:
+    """Track distinct node writes across both scans, which return different counts."""
+
+    def __init__(self, store: Store):
+        self._store = store
+        self.created: set[str] = set()
+        self.updated: set[str] = set()
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+    def add_node(self, node_id, **kwargs):
+        result = self._store.add_node(node_id=node_id, **kwargs)
+        self.created.add(node_id)
+        return result
+
+    def update_node(self, node_id, **kwargs):
+        result = self._store.update_node(node_id, **kwargs)
+        # Config may enrich a project just created by the first scan.
+        if node_id not in self.created:
+            self.updated.add(node_id)
+        return result
+
+
 class ProjectsAdapter:
     meta = AdapterMeta(
         name="projects",
@@ -24,9 +48,10 @@ class ProjectsAdapter:
         from ..ingest import scan_kin_files, scan_projects
 
         cfg = kwargs.get("_config") or load_config()
-        p_count = scan_projects(cfg, store, verbose=verbose)
-        k_count = scan_kin_files(cfg, store, verbose=verbose)
-        return IngestResult(created=p_count + k_count)
+        writes = _ProjectWrites(store)
+        scan_projects(cfg, writes, verbose=verbose)
+        scan_kin_files(cfg, writes, verbose=verbose)
+        return IngestResult(created=len(writes.created), updated=len(writes.updated))
 
 
 adapter = ProjectsAdapter()

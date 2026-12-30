@@ -57,6 +57,40 @@ def store_with_projects(tmp_path):
     s.close()
 
 
+@pytest.mark.parametrize("with_claude_md", [False, True])
+def test_project_adapter_counts_distinct_projects(tmp_path, with_claude_md):
+    from kindex.adapters.projects import adapter
+
+    root = tmp_path / "projects"
+    project = _canonical_checkout(root / "iris")
+    (project / "README.md").write_text("# Iris\n")
+    if with_claude_md:
+        (project / "CLAUDE.md").write_text("# Iris\nProject context.\n")
+    config = project / ".kin" / "config"
+    config.parent.mkdir()
+    config.write_text("name: iris\ndescription: Example iris\n")
+    cfg = Config(data_dir=str(tmp_path / "data"), project_dirs=[str(root)])
+    store = Store(cfg)
+    try:
+        first = adapter.ingest(store, _config=cfg)
+        assert (first.created, first.updated) == (1, 0)
+        original, = store.all_nodes(node_type="project")
+
+        repeat = adapter.ingest(store, _config=cfg)
+        assert (repeat.created, repeat.updated) == (0, 1)
+        repeated, = store.all_nodes(node_type="project")
+        assert repeated["id"] == original["id"]
+
+        config.write_text("name: iris\ndescription: Revised iris\n")
+        changed = adapter.ingest(store, _config=cfg)
+        assert (changed.created, changed.updated) == (0, 1)
+        revised, = store.all_nodes(node_type="project")
+        assert revised["id"] == original["id"]
+        assert revised["content"] == "Revised iris"
+    finally:
+        store.close()
+
+
 class TestScanProjects:
     def test_finds_claude_md_projects(self, store_with_projects):
         s, cfg, _ = store_with_projects
