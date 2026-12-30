@@ -175,7 +175,8 @@ class Vault:
             finally:
                 os.close(fd)
             os.replace(tmp_path, path)
-        except (Exception, KeyboardInterrupt):
+        except BaseException:
+            # Cancellation can also arrive as SystemExit or CancelledError.
             Path(tmp_path).unlink(missing_ok=True)
             raise
 
@@ -226,7 +227,7 @@ class Vault:
                 node.connects_to.append(edge)
                 self.forward[source].append(edge)
                 self.reverse[target].append((source, edge))
-        except (KeyboardInterrupt, OSError):
+        except BaseException:
             # A signal handler can raise after replacement, even while updating
             # the indexes. Keep the caller's node and recover only its links.
             if pending.path is not None and pending.path.exists():

@@ -244,7 +244,9 @@ def test_zero_weight_skill_link(tmp_vault):
 
 @pytest.mark.parametrize("committed", [False, True])
 @pytest.mark.parametrize("update", [False, True])
-@pytest.mark.parametrize("error", [KeyboardInterrupt, TimeoutError, InterruptedError, OSError])
+@pytest.mark.parametrize("error", [
+    KeyboardInterrupt, TimeoutError, InterruptedError, OSError, RuntimeError, SystemExit,
+])
 def test_interrupt_at_replace(tmp_vault, committed, update, error):
     notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
     for slug, note in notes.items():
