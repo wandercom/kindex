@@ -47,8 +47,7 @@ def _claim_expires_at(ttl_minutes: int | None) -> str:
     except OverflowError:
         # Local years 1 and 9999 can extend past the UTC datetime range.
         # Shift toward the representable range without changing the instant.
-        hours = 14 if ttl < 0 else -12
-        offset = datetime.timezone(datetime.timedelta(hours=hours))
+        offset = datetime.timezone.max if ttl < 0 else datetime.timezone.min
         expiry = now.astimezone(offset) + duration
     return expiry.isoformat()
 

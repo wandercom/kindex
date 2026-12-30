@@ -65,6 +65,21 @@ class ClaimExpiryClock(unittest.TestCase):
             self.assertEqual(expiry - self.start, dt.timedelta(minutes=ttl))
         self.assertEqual(tasks.cleanup_expired_claims(self.store), 1)
 
+    def test_renewal_at_local_year_limits(self):
+        for hours, limit in (
+            (-13, dt.datetime(9999, 12, 31, 23, 59)),
+            (15, dt.datetime.min),
+        ):
+            with self.subTest(hours=hours):
+                zone = dt.timezone(dt.timedelta(hours=hours))
+                self.start = dt.datetime(2026, 11, 1, 12, tzinfo=zone)
+                duration = limit.replace(tzinfo=zone) - self.start
+                ttl = duration // dt.timedelta(minutes=1)
+                task = tasks.claim_task(self.store, self.task, "A", ttl_minutes=ttl)
+                expiry = dt.datetime.fromisoformat(task["extra"]["claim"]["expires_at"])
+                self.assertEqual(expiry - self.start, duration)
+                self.assertEqual(tasks.cleanup_expired_claims(self.store), int(ttl < 0))
+
     def test_reclaim_at_expiry(self):
         self.elapsed = 20
         task = tasks.claim_task(self.store, self.task, "B")
