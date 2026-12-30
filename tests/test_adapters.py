@@ -1,6 +1,7 @@
 """Tests for adapters (GitHub, git hooks, file watcher) and adapter protocol."""
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -824,36 +825,15 @@ def test_empty_fetches(store):
         assert not result.errors
 
 
-def test_fetch_exit_codes(store):
-    from argparse import Namespace
-    from urllib.error import URLError
-    from kindex.adapters import github, linear
-    from kindex.cli import cmd_ingest
+@pytest.mark.parametrize("source", ["github", "linear"])
+def test_fetch_exit_codes(tmp_path, source):
+    failed = _run_ingest_cli(tmp_path, source, "issues")
+    assert failed.returncode == 1, failed.stderr
+    assert f"Error: {source}: fetching issues failed" in failed.stderr
 
-    for adapter in (github.adapter, linear.adapter):
-        args = Namespace(source=adapter.meta.name, repo="test/repo")
-        with (
-            patch("kindex.cli._store", return_value=store),
-            patch("kindex.cli._config", return_value=store.config),
-            patch("kindex.adapters.registry.get", return_value=adapter),
-            patch.object(adapter, "is_available", return_value=True),
-            patch.dict("os.environ", LINEAR_API_KEY="dummy"),
-            patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "")) as gh,
-            patch("urllib.request.urlopen", side_effect=URLError("offline")) as request,
-            patch.object(store, "close"),
-        ):
-            try:
-                cmd_ingest(args)
-            except SystemExit as exc:
-                assert exc.code == 1
-            else:
-                raise AssertionError("failed fetch reported success")
-
-            gh.return_value = subprocess.CompletedProcess([], 0, "[]")
-            request.side_effect = None
-            response = request.return_value.__enter__.return_value
-            response.read.return_value = b'{"data":{"issues":{"nodes":[]}}}'
-            assert cmd_ingest(args) is None
+    empty = _run_ingest_cli(tmp_path, source, "empty")
+    assert empty.returncode == 0, empty.stderr
+    assert "Error:" not in empty.stderr
 
 
 def test_linear_partial_response(store):
@@ -948,51 +928,57 @@ def test_github_empty_repository_with_http_trace(store):
     assert not result.errors
 
 
-def test_ingest_cli_fetch_results(tmp_path):
-    script = """
+def _run_ingest_cli(tmp_path, source, scenario):
+    # Install offline fetch doubles only in the isolated CLI interpreter.
+    (tmp_path / "sitecustomize.py").write_text("""
+import os
 import subprocess
-import sys
 from unittest.mock import patch
-from urllib.error import URLError
-from kindex.cli import main
+from urllib.error import HTTPError, URLError
 
-failed = sys.argv.pop(1) == "failure"
+scenario = os.environ["FETCH_SCENARIO"]
 
 def gh(cmd, **kwargs):
-    if cmd[1] == "pr" and failed:
+    if (cmd[1], scenario) in (("issue", "issues"), ("pr", "failure")):
         return subprocess.CompletedProcess(cmd, 1, "")
-    if cmd[1] == "api":
+    if cmd[1] == "api" and scenario == "empty_repo":
         return subprocess.CompletedProcess(cmd, 1, "", "gh: Git Repository is empty. (HTTP 409)")
     return subprocess.CompletedProcess(cmd, 0, "[]")
 
-with patch("subprocess.run", gh), patch("urllib.request.urlopen") as fetch:
-    if failed:
-        fetch.side_effect = URLError("offline")
-    else:
-        fetch.return_value.__enter__.return_value.read.return_value = b'{"data":{"issues":{"nodes":[]}}}'
-    sys.exit(main())
-"""
+patch("subprocess.run", gh).start()
+fetch = patch("urllib.request.urlopen").start()
+if scenario == "failure":
+    fetch.side_effect = HTTPError("https://example.invalid", 503, "Offline", {}, None)
+elif scenario == "issues":
+    fetch.side_effect = URLError("offline")
+else:
+    fetch.return_value.__enter__.return_value.read.return_value = b'{"data":{"issues":{"nodes":[]}}}'
+""")
     env = {
         "HOME": str(tmp_path),
-        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        "PYTHONPATH": os.pathsep.join([str(tmp_path), str(Path(__file__).resolve().parents[1] / "src")]),
         "LINEAR_API_KEY": "dummy",
+        "FETCH_SCENARIO": scenario,
     }
+    return subprocess.run(
+        [sys.executable, "-B", "-m", "kindex.cli", "ingest", source,
+         "--repo", "test/repo", "--data-dir", str(tmp_path / "data")],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+
+
+def test_ingest_cli_fetch_results(tmp_path):
     for source, diagnostic in (
         ("github", "Error: github: fetching pull requests failed (gh exit 1)"),
         ("linear", "Error: linear: fetching issues failed"),
     ):
-        for scenario in ("failure", "empty"):
-            result = subprocess.run(
-                [sys.executable, "-B", "-c", script, scenario, "ingest", source,
-                 "--repo", "test/repo"],
-                cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
-            )
-            if scenario == "failure":
-                assert result.returncode == 1, result.stderr
-                assert diagnostic in result.stderr, result.stderr
-            else:
-                assert result.returncode == 0, result.stderr
-                assert "Error:" not in result.stderr
+        failed = _run_ingest_cli(tmp_path, source, "failure")
+        assert failed.returncode == 1, failed.stderr
+        assert diagnostic in failed.stderr, failed.stderr
+
+        empty = _run_ingest_cli(tmp_path, source, "empty_repo")
+        assert empty.returncode == 0, empty.stderr
+        assert "Error:" not in empty.stderr
 
 
 def test_github_empty_repository_spaced_trace(store):
@@ -1042,3 +1028,20 @@ def test_linear_partial_null_labels(store):
     assert result.created == 1
     assert "linear: fetching issues failed" in result.errors
     assert any("T-2" in error and "labels" in error for error in result.errors)
+
+
+def test_github_empty_repository_with_status_metadata():
+    from kindex.adapters.github import _empty_repository
+
+    assert _empty_repository(
+        '{"message":"Git Repository is empty.","status":"409"}\n'
+        'gh: Git Repository is empty. (HTTP 409)\n'
+    )
+
+
+def test_github_empty_repository_rejects_conflicting_metadata():
+    from kindex.adapters.github import _empty_repository
+
+    for extra in ({"status": "401"}, {"error": "Unauthorized"}, {"errors": ["Unavailable"]}):
+        body = json.dumps({"message": "Git Repository is empty.", **extra})
+        assert not _empty_repository(f"{body}\ngh: Git Repository is empty. (HTTP 409)")

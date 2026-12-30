@@ -175,7 +175,13 @@ def _empty_repository(stderr: str) -> bool:
         body = json.loads("\n".join(lines))
     except json.JSONDecodeError:
         return False
-    return body == {"message": "Git Repository is empty."}
+    return (
+        isinstance(body, dict)
+        and body.get("message") == "Git Repository is empty."
+        and body.get("status", 409) in (409, "409")
+        and not body.get("error")
+        and not body.get("errors")
+    )
 
 
 def ingest_commits(store: "Store", repo: str, since: str | None = None,
