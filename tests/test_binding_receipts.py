@@ -1,0 +1,88 @@
+"""Offline CSV receipts must describe the rows retained before a parse error."""
+
+import csv
+import random
+import runpy
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from kindex.adapters.base import AdapterMeta, IngestResult
+from kindex.adapters.pipeline import run_adapter
+from kindex.config import Config
+from kindex.store import Store
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_csv_receipts(tmp_path, seed):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    adapter = runpy.run_path(str(template / "kindex_adapter_csv.py"))["adapter"]
+    valid = ["Paste", "Leaf", "Stem", "Root"]
+    random.Random(seed).shuffle(valid)
+    malformed = ("Grain", "x" * (csv.field_size_limit() + 1))
+    path = tmp_path / "rows.csv"
+
+    for order, titles in enumerate((valid, valid[::-1])):
+        rows = [(title, "leaf") for title in titles + titles[:2]]
+        for first in (False, True):
+            sequence = [malformed, *rows] if first else [*rows, malformed]
+            for staged in (False, True):
+                directory = tmp_path / f"{order}-{first}-{staged}"
+                expected = set()
+                with closing(Store(Config(data_dir=str(directory)))) as store:
+                    batches = [[row] for row in sequence] if staged else [sequence]
+                    for batch in batches:
+                        with path.open("w", newline="", encoding="utf-8") as stream:
+                            writer = csv.writer(stream)
+                            writer.writerow(["title", "content"])
+                            writer.writerows(batch)
+                        before = len(expected)
+                        completed = 0
+                        for title, content in batch:
+                            if len(content) > csv.field_size_limit():
+                                break
+                            expected.add(title)
+                            completed += 1
+
+                        result = run_adapter(adapter, store, path=str(path))
+                        created = len(expected) - before
+                        assert (result.created, result.updated, result.skipped) == (
+                            created, 0, completed - created
+                        )
+                        assert {node["title"] for node in store.all_nodes()} == expected
+                        if completed < len(batch):
+                            assert len(result.errors) == 1
+                            assert "field larger than field limit" in result.errors[0]
+                            break
+                        assert not result.errors
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_csv_plugin_updates_with_original_store(tmp_path, explicit):
+    class UpdatingCSV:
+        meta = AdapterMeta(name="csv", description="Update an existing row")
+
+        def is_available(self):
+            return True
+
+        def ingest(self, store, *, malformed=False, **kwargs):
+            assert store is original
+            result = IngestResult()
+            if store.get_node("paste"):
+                store.update_node("paste", content="leaf")
+                result.updated += 1
+            if malformed:
+                error = csv.Error("malformed row")
+                if explicit:
+                    error.result = result
+                raise error
+            return result
+
+    with closing(Store(Config(data_dir=str(tmp_path)))) as original:
+        original.add_node("Paste", "stem", node_id="paste")
+        for malformed in (True, False):
+            result = run_adapter(UpdatingCSV(), original, malformed=malformed)
+            assert (result.created, result.updated, result.skipped) == (0, 1, 0)
+            assert original.get_node("paste")["content"] == "leaf"
+            assert result.errors == (["csv: Error: malformed row"] if malformed else [])

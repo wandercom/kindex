@@ -10,8 +10,8 @@ from ..privacy import redacting_print as print
 
 import csv
 import sys
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from .base import IngestResult
 
@@ -35,30 +35,31 @@ class IngestConfig:
     domain_overrides: list[str] | None = None
 
 
-class _CSVProgress:
-    """Record completed CSV rows when parsing stops before ingest returns.
+def _csv_partial_result(error: csv.Error) -> IngestResult:
+    """Prefer an explicit receipt from the adapter that raised the error."""
+    partial = getattr(error, "result", None)
+    if isinstance(partial, IngestResult):
+        return partial
 
-    The CSV adapter skips each successful duplicate lookup and writes each
-    new row once. Other adapters may use lookups for unrelated purposes.
-    """
-
-    def __init__(self, store: Store):
-        self._store = store
-        self.result = IngestResult()
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._store, name)
-
-    def get_node(self, *args: Any, **kwargs: Any) -> Any:
-        node = self._store.get_node(*args, **kwargs)
-        if node:
-            self.result.skipped += 1
-        return node
-
-    def add_node(self, *args: Any, **kwargs: Any) -> Any:
-        value = self._store.add_node(*args, **kwargs)
-        self.result.created += 1
-        return value
+    # The example CSV adapter only builds its result on normal return.
+    # Read its completed counters from the direct ingest call, never from
+    # parser/helper frames or from Store activity (a lookup can precede an edit).
+    trace = error.__traceback__
+    if trace is None or trace.tb_next is None:
+        return IngestResult()
+    frame = trace.tb_next.tb_frame
+    if frame.f_code.co_name != "ingest":
+        return IngestResult()
+    values = frame.f_locals
+    result = values.get("result")
+    if isinstance(result, IngestResult):
+        return result
+    counts = IngestResult()
+    for key in ("created", "updated", "skipped"):
+        value = values.get(key)
+        if type(value) is int and value >= 0:
+            setattr(counts, key, value)
+    return counts
 
 
 def run_adapter(
@@ -108,7 +109,6 @@ def run_adapter(
     if config.verbose:
         print(f"Ingesting from {name}...")
 
-    progress = _CSVProgress(store) if name == "csv" else None
     try:
         ingest_kwargs: dict[str, Any] = dict(
             since=config.since,
@@ -118,15 +118,15 @@ def run_adapter(
         if config.limit is not None:
             # 0 (or negative) means unlimited; adapters always receive an int.
             ingest_kwargs["limit"] = config.limit if config.limit > 0 else sys.maxsize
-        target = cast("Store", progress) if progress is not None else store
-        result = adapter.ingest(target, **ingest_kwargs)
+        result = adapter.ingest(store, **ingest_kwargs)
     except Exception as e:
         msg = f"{name}: {type(e).__name__}: {e}"
         if config.verbose:
             print(f"  Error: {msg}", file=sys.stderr)
-        if progress is not None and isinstance(e, csv.Error):
-            progress.result.errors.append(msg)
-            return progress.result
+        if name == "csv" and isinstance(e, csv.Error):
+            partial = _csv_partial_result(e)
+            partial.errors.append(msg)
+            return partial
         return IngestResult(errors=[msg])
 
     if config.verbose:

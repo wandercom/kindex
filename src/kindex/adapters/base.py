@@ -121,6 +121,8 @@ class Adapter(Protocol):
             **kwargs: Adapter-specific options (repo, team, path, etc.).
 
         Returns:
-            IngestResult with created/updated/skipped counts.
+            IngestResult with created/updated/skipped counts. CSV plugins
+            that propagate csv.Error can attach an IngestResult as the
+            exception's result attribute to report completed rows.
         """
         ...
