@@ -32,6 +32,39 @@ class NotificationLeaseStatus(unittest.TestCase):
     def state_at(self, now):
         return self.desktop_at(now)["state"]
 
+    def test_same_run_success_then_worker_exit(self):
+        # Let reconcile create both transport rows with the same diagnostic time.
+        self.conn.execute("DELETE FROM health_alert_transports WHERE alert_id='sample'")
+        cfg = {"enabled": True, "desktop_enabled": True, "mail_enabled": False,
+               "consecutive_checks": 1, "cooldown_seconds": 300}
+        issues = [{"id": code, "code": code, "consecutive_checks": 1}
+                  for code in ("missing_hooks", "missing_use")]
+        with patch.object(notifications.time, "time", return_value=1000), \
+             patch.object(notifications, "submit_desktop",
+                          side_effect=[{"accepted": True}, SystemExit()]) as submit:
+            with self.assertRaises(SystemExit):
+                notifications.reconcile(self.conn, issues, 1000, cfg, True, None)
+        self.assertFalse(self.conn.in_transaction)
+        first, second = [call.args[0]["id"] for call in submit.call_args_list]
+        self.assertNotEqual(first, second)
+        self.assertEqual(notifications.inbox_snapshot(self.conn)["unread_count"], 2)
+
+        def attempts():
+            return {row["alert_id"]: tuple(row)[1:] for row in self.conn.execute(
+                """SELECT alert_id, attempted_at, accepted_at, claim_until, claim_token
+                   FROM health_alert_transports WHERE name='desktop'"""
+            )}
+
+        before = attempts()
+        self.assertEqual(before[first], (1000, 1000, None, None))
+        self.assertEqual(before[second][:3], (1000, None, 1020))
+        self.assertIsNotNone(before[second][3])
+        for now, expected in ((1019, "attempting"), (1020, "expired"), (1100, "expired")):
+            desktop = self.desktop_at(now)
+            self.assertEqual(desktop["state"], expected)
+            self.assertIsNone(desktop["accepted_at"])
+        self.assertEqual(attempts(), before)
+
     def test_newer_unread_failure_remains_visible_after_expiry(self):
         self.conn.execute(
             """INSERT INTO health_alerts VALUES
