@@ -69,7 +69,10 @@ _EMPTY_COOKIE = (
     # sensitive. Later prose may contain measurements such as "angle = 30".
     # A quoted name followed by "=" is still a cookie assignment.
     r"|(?=[^\s=]+[ \t][^\w=\r\n]*\w)"
-    r"""(?:'[^'\r\n]+'|"[^"\r\n]+")(?![ \t]*=)))"""
+    # Allow a matching quote on a later line of the same paragraph.
+    r"""(?P<quote>['"])"""
+    r"(?:(?!(?P=quote))[^\r\n]|\r?\n(?![^\S\r\n]*(?:\r?\n|\Z)))+"
+    r"(?P=quote)(?![ \t]*=)))"
 )
 _HEADER = re.compile(
     _EMPTY_COOKIE + r"|"

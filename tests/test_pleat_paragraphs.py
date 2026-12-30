@@ -43,6 +43,8 @@ def check_books(books):
     ("disk", 'Cookie:\n\n"disk" pleated outward'),
     ("disk", "Cookie:\n\n'Disk' (paper) pleated outward"),
     ("disk", 'Cookie:\n\n"Disk pleated outward."'),
+    ("disk", 'Cookie:\n\n"Disk pleated outward\nalong the rim."'),
+    ("rosette", "Cookie:\r\n\r\n'Rosette twisted clockwise\r\nat the center.'"),
     ("disk", 'Cookie:\n\n"Disk pleated outward at angle = 30 degrees."'),
     ("rosette", "Cookie:\n\n'Rosette twisted clockwise by angle=45 degrees.'"),
     ("rosette", "Cookie:\n\n'Rosette twisted clockwise'"),
@@ -96,6 +98,11 @@ def test_header_value_is_still_redacted(header):
 ])
 def test_quoted_cookie_value_is_redacted(value):
     assert redact_text("Cookie:\n\n" + value) == "Cookie:\n\n" + REDACTED
+
+
+def test_cookie_quote_cannot_close_in_another_paragraph():
+    paragraph = '\n  \ndisk pleated outward."'
+    assert redact_text('Cookie:\n\n"paper fold' + paragraph) == "Cookie:\n\n" + REDACTED + paragraph
 
 
 def test_indented_cookie_scalar_is_redacted():
