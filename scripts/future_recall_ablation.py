@@ -41,16 +41,25 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def read_manifest(path):
+    lines = path.read_text().splitlines()
+    if not any(line.strip() for line in lines):
+        raise ValueError(f'Empty freeze manifest: {path.name}')
+    return lines
+
+
 def check_manifest(path):
+    return _verify_entries(path, read_manifest(path))
+
+
+def _verify_entries(path, lines):
     result = {}
-    for line in path.read_text().splitlines():
+    for line in lines:
         expected, name = line.split()
         actual = digest(path.parent / name)
         if actual != expected:
             raise ValueError(f'Frozen fixture mismatch: {name}')
         result[name] = actual
-    if not result:
-        raise ValueError(f'Empty freeze manifest: {path.name}')
     return result
 
 
@@ -140,8 +149,13 @@ def run(args):
     if os.environ.get('PYTHONHASHSEED') != '0':
         raise ValueError('Launch with PYTHONHASHSEED=0; runtime assignment cannot fix set iteration')
     # Verify bytes before opening any Kindex store. Queries are parsed only after index freeze.
-    fixture_hashes = check_manifest(FIXTURE/'FREEZE.sha256')
-    stress_hashes = check_manifest(FIXTURE/'STRESS_FREEZE.sha256')
+    # Require both manifests before hashing any corpus bytes.
+    main = FIXTURE/'FREEZE.sha256'
+    stress = FIXTURE/'STRESS_FREEZE.sha256'
+    main_lines = read_manifest(main)
+    stress_lines = read_manifest(stress)
+    fixture_hashes = _verify_entries(main, main_lines)
+    stress_hashes = _verify_entries(stress, stress_lines)
     sources = json.loads((FIXTURE/'sources.json').read_text())['sources']
     args.work_dir.mkdir(parents=True, exist_ok=False)
     # Never inspect or resolve user config/profiles; force disposable paths before imports.
