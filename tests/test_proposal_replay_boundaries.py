@@ -65,3 +65,18 @@ def test_replay_accepts_64_incident_edges_and_blocks_the_65th(graph):
     result = replay(reader, request)
     assert (result["outcome"], result["reason"]) == ("unknown", "edge_limit")
     assert result["baseline"]["reason"] == "edge_limit"
+
+
+def test_replay_counts_incoming_and_outgoing_edges_together(graph):
+    writer, reader, request = graph
+    for i in range(32):
+        incoming = writer.add_node(f"incoming {i}", queue_embedding=False)
+        outgoing = writer.add_node(f"outgoing {i}", queue_embedding=False)
+        writer.add_edge(incoming, "target", "relates_to", bidirectional=False)
+        writer.add_edge("target", outgoing, "relates_to", bidirectional=False)
+
+    assert replay(reader, request)["outcome"] == "changed"
+    writer.add_edge("decoy", "target", "relates_to", bidirectional=False)
+    result = replay(reader, request)
+    assert (result["outcome"], result["reason"]) == ("unknown", "edge_limit")
+    assert result["baseline"]["reason"] == "edge_limit"
