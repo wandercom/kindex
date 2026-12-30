@@ -220,6 +220,12 @@ def _signet(command: str, payload: dict, *, timeout: float = 5) -> dict | None:
     value = json.loads(result.stdout)
     if not isinstance(value, dict):
         raise IntegrationError("invalid_protocol", "Invalid signet-eval integration reply")
+    if command == "record-result" and isinstance(value.get("status"), str):
+        # Check only top-level statuses, keeping the original decoded reply. The built-in
+        # tuple preserves pairs without adding Python frames at the nesting limit.
+        pairs = json.loads(result.stdout, object_pairs_hook=tuple)
+        if any(key == "status" and status != value["status"] for key, status in pairs):
+            raise IntegrationError("invalid_protocol", "Conflicting record-result statuses")
     return value
 
 
