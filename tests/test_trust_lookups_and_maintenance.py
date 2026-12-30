@@ -205,6 +205,33 @@ def test_accept_rechecks_first_endpoint_after_concurrent_supersession(store):
     ).fetchone()
 
 
+@pytest.mark.parametrize("identity", ["title", "node_id"])
+def test_accept_binds_ids_to_pending_pair(store, identity):
+    first = store.add_node("Alpha", node_id="a")
+    second = store.add_node("Beta", node_id="b")
+    pair = ("Alpha", "Beta") if identity == "title" else (first, second)
+    store.add_suggestion(*pair, source="cron-auto-suggest", identity_kind=identity)
+    (proposal,) = store.pending_suggestions()
+    left, right = [store.resolve_suggestion_node(value, identity)["id"] for value in pair]
+    writer = Store(store.config)
+    try:
+        if identity == "title":
+            writer.update_node(second, title="Former Beta")
+            replacement = writer.add_node("Beta", node_id="new-b")
+            assert writer.resolve_suggestion_node("Beta", "title")["id"] == replacement
+        else:
+            writer.supersede_node(second, "Updated Beta")
+            right = writer.add_node("Gamma", node_id="c")
+    finally:
+        writer.close()
+
+    with pytest.raises(ValueError, match="endpoints changed"):
+        store.accept_suggestion(proposal["id"], left, right)
+    assert not store.conn.in_transaction
+    assert store.pending_suggestions() == [proposal]
+    assert not store.conn.execute("SELECT 1 FROM edges WHERE type = 'relates_to'").fetchone()
+
+
 def test_cron_rechecks_endpoint_at_insertion(store, monkeypatch):
     from kindex import daemon
 
@@ -260,11 +287,29 @@ def test_dream_refuses_supersession_between_lookups(store, monkeypatch, existing
     ).fetchone()
 
 
-def test_manual_edge_with_dream_provenance_commits_immediately(store):
+@pytest.mark.parametrize("resolve_first", [False, True])
+def test_manual_edge_with_dream_provenance_commits_immediately(store, resolve_first):
     first, second = twins(store)
+    if resolve_first:
+        from kindex import daemon
+
+        assert daemon._suggest_links(store) == 1
+        (proposal,) = store.pending_suggestions()
+        first, second = [
+            store.resolve_suggestion_node(proposal[key], proposal["identity_kind"])["id"]
+            for key in ("concept_a", "concept_b")
+        ]
     store.add_edge(first, second, weight=0.4, provenance="dream-cycle auto-apply")
     assert not store.conn.in_transaction
     assert [edge["to_id"] for edge in store.edges_from(first)] == [second]
+    store.close()
+    reopened = Store(store.config)
+    try:
+        assert [edge["to_id"] for edge in reopened.edges_from(first)] == [second]
+        if resolve_first:
+            assert reopened.pending_suggestions() == [proposal]
+    finally:
+        reopened.close()
 
 
 @pytest.mark.parametrize("identity", ["node_id", "title"])

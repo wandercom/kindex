@@ -11,7 +11,8 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   that can never resolve is retired in its favour. A pair already answered
   under its titles is not raised again. Cron excludes superseded nodes.
   Cron rechecks both nodes at insertion. CLI acceptance and Dream auto-apply
-  refuse inactive endpoints even if they change during lookup. A concurrent
+  refuse inactive endpoints and verify that the proposed pair still matches
+  the pending row, even if a legacy title now names another active node. A concurrent
   supersession during auto-apply stops that Dream pass with an error.
   Dream commits both edge directions together with acceptance for id and
   legacy title suggestions, so a failed acceptance leaves no new link.

@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import sqlite3
+import sys
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -2126,18 +2127,35 @@ class Store:
             if row["status"] != "active":
                 raise ValueError(f"node {node_id} is {row['status']}.")
 
+    def _require_suggestion_endpoints(
+        self, suggestion: sqlite3.Row, from_id: str, to_id: str,
+    ) -> None:
+        """Bind the proposed edge to the pending row under the write lock."""
+        self._require_active_endpoints(from_id, to_id)
+        kind = suggestion["identity_kind"]
+        for key, expected in (("concept_a", from_id), ("concept_b", to_id)):
+            value = suggestion[key]
+            if kind == "node_id":
+                current = value
+            else:
+                node = self._resolve_suggestion_node(value, kind)
+                current = node["id"] if node else None
+            if current != expected:
+                raise ValueError(f"suggestion {suggestion['id']} endpoints changed.")
+
     def accept_suggestion(self, suggestion_id: int, from_id: str, to_id: str) -> None:
         """Recheck resolved endpoints under the same write lock as the edge."""
         conn = self.conn
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             suggestion = conn.execute(
-                "SELECT reason FROM suggestions WHERE id = ? AND status = 'pending'",
+                "SELECT id, reason, concept_a, concept_b, identity_kind FROM suggestions "
+                "WHERE id = ? AND status = 'pending'",
                 (suggestion_id,),
             ).fetchone()
             if suggestion is None:
                 raise ValueError(f"suggestion {suggestion_id} is no longer pending.")
-            self._require_active_endpoints(from_id, to_id)
+            self._require_suggestion_endpoints(suggestion, from_id, to_id)
             self._insert_edge(
                 from_id, to_id, "relates_to", 0.5, f"suggestion: {suggestion['reason']}", True
             )
@@ -2158,7 +2176,7 @@ class Store:
             if status == "accepted":
                 conn.execute("BEGIN IMMEDIATE")
                 pair = conn.execute(
-                    "SELECT concept_a, concept_b, identity_kind FROM suggestions "
+                    "SELECT id, concept_a, concept_b, identity_kind FROM suggestions "
                     "WHERE id = ? AND status = 'pending'",
                     (suggestion_id,),
                 ).fetchone()
@@ -2171,12 +2189,7 @@ class Store:
                     endpoints = (resolved[0][2], resolved[1][2])
                     if edge is not None and edge[:2] != endpoints:
                         raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
-                    self._require_active_endpoints(*endpoints)
-                    if kind == "title":
-                        for _, title, expected in resolved:
-                            node = self._resolve_suggestion_node(title, kind)
-                            if node is None or node["id"] != expected:
-                                raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
+                    self._require_suggestion_endpoints(pair, *endpoints)
                 elif edge is not None:
                     raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
                 elif kind == "node_id":
@@ -3927,12 +3940,14 @@ class Store:
                  weight: float = 0.5, provenance: str = "",
                  bidirectional: bool = True) -> None:
         """Add an edge. Bidirectional by default (enforces graph invariant)."""
-        if (provenance == "dream-cycle auto-apply"
-                and [ref[2] for ref in self._resolved_endpoints] == [from_id, to_id]):
-            # Dream calls update_suggestion next. Stage only in memory so no
-            # reader can see the edge while the suggestion is still pending.
-            self._dream_edge = (from_id, to_id, edge_type, weight, provenance, bidirectional)
-            return
+        if provenance == "dream-cycle auto-apply":
+            # Only Dream's direct call is paired with update_suggestion.
+            # Manual callers can use identical provenance and lookup sequences.
+            from .dream import auto_apply_suggestions
+
+            if sys._getframe(1).f_code is auto_apply_suggestions.__code__:
+                self._dream_edge = (from_id, to_id, edge_type, weight, provenance, bidirectional)
+                return
         with self.conn:
             self._insert_edge(from_id, to_id, edge_type, weight, provenance, bidirectional)
         self._log("add_edge", f"{from_id}->{to_id}", "",
