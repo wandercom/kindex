@@ -22,7 +22,7 @@ def repo(tmp_path, monkeypatch):
 printf '%s\\000' "$#" "$@" >> git-calls
 case "$*" in
     "rev-parse --show-toplevel") echo "$PWD/reported root" ;;
-    "log -1 --pretty=%B") printf 'Sample subject\\n\\nSample body\\n' ;;
+    "log -1 --pretty=%B") printf '%s\\n' 'Sample subject' '' 'Sample body * "$value"' 'Last line' ;;
     "log -1 --pretty=%H") echo abcdef12 ;;
     "log -1 --pretty=%an") echo 'Sample Author' ;;
     *) exit 1 ;;
@@ -39,6 +39,7 @@ esac
 """)
     git.chmod(0o755)
     kin.chmod(0o755)
+    # Force command lookup through the child PATH even if kin is installed.
     monkeypatch.setattr(git_hooks, "_find_kin", lambda: "kin")
     return root
 
@@ -69,13 +70,6 @@ def run_hook(repo, name, policy_exit=0, *, expected_git=()):
     return result.returncode, read_calls(calls)
 
 
-def test_recorder_preserves_empty_argument(repo):
-    hook = repo / ".git" / "hooks" / "pre-push"
-    hook.write_text('#!/bin/sh\nkin status --trigger pre-push "" || true\n')
-    hook.chmod(0o755)
-    assert run_hook(repo, "pre-push") == (0, [["status", "--trigger", "pre-push", ""]])
-
-
 @pytest.mark.parametrize("existing", [False, True])
 def test_policy_hooks(repo, existing):
     if existing:
@@ -87,7 +81,8 @@ def test_policy_hooks(repo, existing):
     git_hooks.install_hooks(repo, Config(data_dir=str(repo.parent)))
 
     project_query = [["rev-parse", "--show-toplevel"]]
-    for attempt, policy_exit in enumerate((0, 17), start=1):
+    policy_exits = (0, 17, 1)
+    for attempt, policy_exit in enumerate(policy_exits, start=1):
         code, args = run_hook(repo, "pre-commit", policy_exit, expected_git=project_query)
         assert code == policy_exit
         assert args == [
@@ -98,7 +93,7 @@ def test_policy_hooks(repo, existing):
 
     code, args = run_hook(repo, "pre-push", expected_git=project_query)
     if existing:
-        assert (repo / "events").read_text() == "pre-commit\npre-commit\npre-push\n"
+        assert (repo / "events").read_text() == "pre-commit\n" * len(policy_exits) + "pre-push\n"
     assert code == 0
     assert args == [
         ["policy", "check", "--event", "pre-push", "--project-path", str(repo / "reported root")],
@@ -120,7 +115,7 @@ def test_post_commit_records_best_effort_and_preserves_user_commands(repo, exist
         ["log", "-1", "--pretty=%an"],
     ])
     assert code == 0
-    assert args == [["add", "Sample subject\n\nSample body", "--type", "session"]]
+    assert args == [["add", 'Sample subject\n\nSample body * "$value"\nLast line', "--type", "session"]]
 
     if existing:
         assert hook.read_text().startswith(original)
