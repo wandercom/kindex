@@ -101,3 +101,29 @@ def test_csv_short_row_preserves_counts_on_retry(tmp_path):
             assert (result.created, result.updated, result.skipped) == (created, 0, skipped)
             assert len(result.errors) == 1
             assert result.errors[0].startswith("csv: AttributeError:")
+
+
+def test_csv_timestamp_fields_are_not_row_counts(tmp_path):
+    class TimestampCSV:
+        meta = AdapterMeta(name="csv", description="Import timestamped rows")
+
+        def is_available(self):
+            return True
+
+        def ingest(self, store, *, path, **kwargs):
+            with path.open(newline="", encoding="utf-8") as stream:
+                row = next(csv.DictReader(stream))
+                created = int(row["created"])
+                updated = int(row["updated"])
+                store.add_node(row["title"], row["content"],
+                               extra={"created": created, "updated": updated})
+            return IngestResult(created=1)
+
+    path = tmp_path / "timestamps.csv"
+    path.write_text("title,content,created,updated\nPaste,leaf,1700000000,\n", encoding="utf-8")
+    with closing(Store(Config(data_dir=str(tmp_path)))) as store:
+        result = run_adapter(TimestampCSV(), store, path=path)
+        assert not list(store.all_nodes())
+        assert len(result.errors) == 1
+        assert result.errors[0].startswith("csv: ValueError:")
+        assert (result.created, result.updated, result.skipped) == (0, 0, 0)

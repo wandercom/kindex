@@ -10,6 +10,7 @@ from ..privacy import redacting_print as print
 
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .base import IngestResult
@@ -40,9 +41,7 @@ def _csv_partial_result(error: Exception) -> IngestResult:
     if isinstance(partial, IngestResult):
         return partial
 
-    # The example CSV adapter only builds its result on normal return.
-    # Read its completed counters from the direct ingest call, never from
-    # parser/helper frames or from Store activity (a lookup can precede an edit).
+    # Only inspect the direct ingest call, never parser or helper frames.
     trace = error.__traceback__
     if trace is None or trace.tb_next is None:
         return IngestResult()
@@ -53,12 +52,17 @@ def _csv_partial_result(error: Exception) -> IngestResult:
     result = values.get("result")
     if isinstance(result, IngestResult):
         return result
-    counts = IngestResult()
-    for key in ("created", "updated", "skipped"):
-        value = values.get(key)
-        if type(value) is int and value >= 0:
-            setattr(counts, key, value)
-    return counts
+
+    # The example adapter builds its receipt only on normal return.
+    # Other CSV plugins may use these names for input fields (e.g. timestamps).
+    if (
+        Path(frame.f_code.co_filename).name == "kindex_adapter_csv.py"
+        and type(values.get("self")).__name__ == "CSVAdapter"
+        and type(values.get("created")) is int
+        and type(values.get("skipped")) is int
+    ):
+        return IngestResult(created=values["created"], skipped=values["skipped"])
+    return IngestResult()
 
 
 def run_adapter(
