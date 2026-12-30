@@ -51,19 +51,37 @@ class _DeepDreamStore:
 
 
 def _summary_title(store: Store, title: str, signature: str) -> str:
-    """Qualify even the first summary, since a matching note can arrive later.
-
-    Put the member key first so routine dream's prefix-based fuzzy scan
-    separates summaries with the same generated wording. Check aliases too,
-    since a new exact title takes precedence over an alias during writes.
-    """
+    """Reserve a distinct four-character bucket for routine dream.find_duplicates."""
+    occupied = {
+        row["title"].lower()[:4]
+        for row in store.conn.execute("SELECT title FROM nodes WHERE status = 'active'")
+    }
     base = f"{signature[:8]} · {title}"
-    candidate = base
-    number = 2
-    while store.get_node_by_title(candidate) or store.get_node(candidate):
-        candidate = f"{number} · {base}"
-        number += 1
-    return candidate
+    # Keep the usual short qualifier, then try distinct prefixes even when
+    # two signatures share leading digits. Check aliases and IDs as well.
+    for number in range(1, 0x10000):
+        prefix = str(number) if number < 10 else f"{number:04x}"
+        candidate = base if number == 1 else f"{prefix} · {base}"
+        if candidate[:4] in occupied:
+            continue
+        if not store.get_node_by_title(candidate) and not store.get_node(candidate):
+            return candidate
+    raise ValueError("No available cluster summary title prefix")
+
+
+def _link_members(store: Store, summary_id: str, members: set[str]) -> None:
+    """Resume an interrupted series of individually committed edge writes."""
+    linked = {
+        edge["to_id"] for edge in store.edges_from(summary_id)
+        if edge["type"] == "context_of"
+    }
+    for member_id in sorted(members - linked):
+        store.add_edge(
+            summary_id, member_id,
+            edge_type="context_of",
+            weight=0.5,
+            provenance="dream-cycle cluster summary",
+        )
 
 
 def dream_deep(
@@ -85,17 +103,17 @@ def dream_deep(
     # Find dense clusters for summarisation
     clusters = _find_clusters(store, min_size=4, max_hops=2)
     summaries_created = 0
-    existing_signatures: set[str] = set()
+    existing_signatures: dict[str, str] = {}
     existing_member_sets: list[set[str]] = []
     for row in store.conn.execute(
-        """SELECT extra FROM nodes
+        """SELECT id, extra FROM nodes
              WHERE status = 'active' AND prov_source = ? AND json_valid(extra)""",
         (CLUSTER_SUMMARY_SOURCE,),
     ).fetchall():
         extra = json.loads(row["extra"] or "{}")
         signature = extra.get("cluster_signature")
         if isinstance(signature, str) and signature:
-            existing_signatures.add(signature)
+            existing_signatures[signature] = row["id"]
         members = extra.get("cluster_members")
         if isinstance(members, list):
             member_ids = {member for member in members if isinstance(member, str)}
@@ -109,7 +127,11 @@ def dream_deep(
             break
         signature = _cluster_signature(cluster)
         member_ids = {node["id"] for node in cluster}
-        if signature in existing_signatures or any(
+        if signature in existing_signatures:
+            if not dry_run:
+                _link_members(store, existing_signatures[signature], member_ids)
+            continue
+        if any(
             _clusters_overlap(member_ids, existing)
             for existing in existing_member_sets
         ):
@@ -137,15 +159,9 @@ def dream_deep(
                 "cluster_members": sorted(node["id"] for node in cluster),
             },
         )
-        for member in cluster:
-            store.add_edge(
-                nid, member["id"],
-                edge_type="context_of",
-                weight=0.5,
-                provenance="dream-cycle cluster summary",
-            )
+        _link_members(store, nid, member_ids)
         summaries_created += 1
-        existing_signatures.add(signature)
+        existing_signatures[signature] = nid
         existing_member_sets.append(member_ids)
         if verbose:
             print(f"  Cluster summary: {title} ({len(cluster)} members)")

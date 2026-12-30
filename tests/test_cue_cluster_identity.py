@@ -143,3 +143,76 @@ def test_summary_does_not_shadow_alias(tmp_path, local_summary):
         assert store.resolve_node_for_write(f"2 · {qualified}")["prov_source"] == (
             dream_deep.CLUSTER_SUMMARY_SOURCE
         )
+
+
+def test_shared_signature_prefix(tmp_path, monkeypatch):
+    config = Config(data_dir=str(tmp_path))
+    monkeypatch.setattr(
+        dream_deep, "_llm_summarise_cluster",
+        lambda cluster, timeout: {
+            "title": "Final beat for the moon lift and the closing curtain on the stage",
+            "content": "Lift moon",
+        },
+    )
+    groups = [{f"g{i}-{j}" for j in range(4)} for i in (8, 469)]
+    with closing(Store(config)) as store:
+        for domain, group in zip(("stage", "weather"), groups):
+            for key, title in zip(sorted(group), ("Moon", "Cue", "Light", "Rope")):
+                store.add_node(f"{title} {domain}", node_id=key, domains=[domain])
+                if key != min(group):
+                    store.add_edge(key, min(group))
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 2
+    with closing(Store(config)) as store:
+        dream.dream_lightweight(config, store)
+        dream.dream_full(config, store)
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        memberships = [
+            {e["to_id"] for e in store.edges_from(n["id"]) if e["type"] == "context_of"}
+            for n in store.all_nodes(status="active")
+            if n["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE
+        ]
+        assert sorted(map(sorted, memberships)) == sorted(map(sorted, groups))
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_summary_retry_preserves_independent_notes(tmp_path, monkeypatch, interrupt):
+    config = Config(data_dir=str(tmp_path))
+    monkeypatch.setattr(
+        dream_deep, "_llm_summarise_cluster",
+        lambda cluster, timeout: {"title": "Final beat", "content": "Lift moon"},
+    )
+    with closing(Store(config)) as store:
+        store.add_node("Moon", node_id="moon", domains=["stage"])
+        for key in ("cue", "light", "rope"):
+            store.add_node(key, node_id=key, domains=["stage"])
+            store.add_edge(key, "moon")
+        store.add_node("Final beat", node_id="curtain")
+        if interrupt:
+            add_edge = store.add_edge
+            written = 0
+
+            def interrupted(*args, **kwargs):
+                nonlocal written
+                if written == 2:
+                    raise OSError("interrupted write")
+                add_edge(*args, **kwargs)
+                written += 1
+
+            monkeypatch.setattr(store, "add_edge", interrupted)
+            with pytest.raises(OSError, match="interrupted write"):
+                dream_deep.dream_deep(config, store)
+        else:
+            store.add_node("e182c5b0 · Final beat!", "Lift moon", node_id="copy")
+            assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 1
+
+    with closing(Store(config)) as store:
+        dream.dream_lightweight(config, store)
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        if not interrupt:
+            assert store.get_node("copy")["status"] == "active"
+            assert not store.edges_from("copy")
+        assert not store.edges_from("curtain")
+        summary, = [n for n in store.all_nodes(status="active")
+                    if n["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE]
+        assert sorted(e["to_id"] for e in store.edges_from(summary["id"])
+                      if e["type"] == "context_of") == ["cue", "light", "moon", "rope"]
