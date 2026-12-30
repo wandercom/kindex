@@ -15,7 +15,10 @@ class WheelVerificationTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="verified-")
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.prepare_fixture(scratch.name)
+
+    def prepare_fixture(self, directory):
+        self.root = Path(directory).resolve()
         # Use an explicit template so an inherited TMPDIR cannot redirect the install.
         mktemp = self.root / "mktemp"
         mktemp.write_text('#!/bin/sh\nexec /usr/bin/mktemp "$@" "$PWD/tmp.XXXXXXXXXX"\n')
@@ -62,6 +65,14 @@ if Path("disk-full").exists():
         self.assertNotEqual(result.returncode, 0, result.stdout)
 
     def test_successful_install(self):
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("verified fixture", result.stdout.splitlines())
+
+    def test_relative_scratch_path(self):
+        # Simulate the relative name returned for TMPDIR=. before Python 3.12.
+        self.prepare_fixture(os.path.relpath(self.root))
+        self.assertTrue(self.root.is_absolute())
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("verified fixture", result.stdout.splitlines())
