@@ -179,6 +179,10 @@ provenance; current reads recheck the current policy and actor rather than treat
 that digest as a perpetual grant or requiring an unavailable historical context.
 
 Resolve preserves original source applicability separately from per-claim paths.
+If B replaces A and C is scheduled to replace B for the same claim, resolving
+A reports `resolved_chain` and prioritizes B until C takes effect. At that
+boundary, priority and expansion switch to C. Unresolved paths and conflicting
+evidence still take precedence over a resolved chain.
 Expansion prioritizes current terminal corrections and keeps obsolete/intermediate
 sources as references. Qualification adds the corrected target basis. An unknown
 condition adds unresolved evidence over any simultaneously effective corrected

@@ -3820,7 +3820,7 @@ def task_list(status: str = "open", scope: str = "",
             This is independent of task scope.
     """
     store, config = _get_store()
-    from .tasks import list_tasks, format_task_list
+    from .tasks import format_task_list, list_tasks, task_sort_key
     max_pri = None
     if priority:
         try:
@@ -3861,8 +3861,7 @@ def task_list(status: str = "open", scope: str = "",
                         if (extra.get("scope") == "global" or task_root
                                 and (task_root == target or task_root in target.parents)):
                             tasks.append(_task_with_graph_ref(task, "global"))
-                    tasks.sort(key=lambda task: (-task.get("weight", 0),
-                                                 (task.get("extra") or {}).get("due") or "9999"))
+                    tasks.sort(key=task_sort_key)
                 else:
                     tasks = [_task_with_graph_ref(task, "global") for task in home_tasks]
     except ValueError as exc:

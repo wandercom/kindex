@@ -186,6 +186,21 @@ def test_home_search_is_read_only_and_does_not_create_missing_graph(graphs):
     home.conn.commit()
 
 
+@pytest.mark.parametrize("earlier_in_home", [False, True])
+def test_task_list_orders_by_instant_before_auto_limit(graphs, earlier_in_home):
+    server, local, home, project = graphs
+    create_task(local, "Later departure", priority=3, domains=["loop"],
+                project_path=str(project), due="2090-05-01T08:00:00+00:00")
+    create_task(home if earlier_in_home else local, "Earlier departure",
+                priority=3, domains=["loop"], project_path=str(project),
+                due="2090-05-01T09:00:00+02:00")
+
+    output = server.task_list(limit=1)
+
+    assert "Earlier departure" in output
+    assert "Later departure" not in output
+
+
 def test_task_list_discovers_relevant_home_tasks_without_routing_mutations(graphs):
     server, _, home, project = graphs
     task_id = create_task(home, "S2S backlog item", project_path=str(project))

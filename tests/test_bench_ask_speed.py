@@ -64,6 +64,51 @@ class TestAskSpeed(unittest.TestCase):
         self.assertEqual(len(questions), 2)
         self.assertEqual(digest, hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest())
 
+    def test_fractional_model_usage_per_question(self):
+        self.check_fractional_usage({"calls": 0, "tokens_in": 0, "tokens_out": 0})
+
+    def test_fractional_model_usage_after_digest(self):
+        self.check_fractional_usage({"calls": 2, "tokens_in": 11, "tokens_out": 5})
+
+    def check_fractional_usage(self, digest):
+        self.write_input("red")
+
+        def run_kin(src, args, env):
+            if args[0] == "ingest":
+                Path(args[args.index("--data-dir") + 1]).mkdir()
+            return 0.1, subprocess.CompletedProcess(args, 0, "")
+
+        def ask(src, args, env):
+            answer = "green" if args[-1] == "First color?" else "showing search results"
+            return 0.1, 0.2, answer, 0, ""
+
+        argv = ["bench", "--old-src", ".", "--new-src", ".", "--locomo", str(self.locomo)]
+        timings = json.dumps({"seconds": [0.1, 0.2], "chars": [10, 20]})
+        totals = {"calls": 1, "tokens_in": 7, "tokens_out": 3}
+        new_ledger = {k: totals[k] + digest[k] for k in totals}
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(sys, "stdout", new_callable=io.StringIO) as output,
+            patch.object(bench, "revision", return_value="test"),
+            patch.object(bench, "kin", side_effect=run_kin),
+            patch.object(bench, "kin_tty", side_effect=ask),
+            patch.object(bench, "ledger_tokens", side_effect=[digest, totals, new_ledger]),
+            patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, timings)),
+        ):
+            bench.main()
+
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["digest_new"]["model"], digest)
+        results = report["kin_ask"]
+        for tree in ("old", "new"):
+            with self.subTest(tree=tree):
+                result = results[tree]
+                self.assertEqual(result["answered"], 1)
+                self.assertEqual([f["question"] for f in result["failed"]], ["Last color?"])
+                self.assertEqual(result["model"], totals)
+                self.assertTrue(all(type(v) is int for v in result["model"].values()))
+                self.assertEqual(result["per_question"], {"calls": 0.5, "tokens_in": 3.5, "tokens_out": 1.5})
+
     def test_report_includes_session_after_gap(self):
         def ingest(src, args, env):
             self.assertIn("--limit", args)

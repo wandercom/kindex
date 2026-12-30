@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import datetime
 import hashlib
+from pathlib import Path
 import re
 from typing import Literal
 from uuid import UUID
@@ -27,8 +28,11 @@ _WARNING = (
     "satisfaction or proof of delivery or use. Current stored documents may be derived; "
     "no original external source chain or authenticated authorship is implied."
 )
+_WINDOW_BYTES = 768
 _TOKENS = re.compile(r"[^\W_]+", re.UNICODE)
-_PARAGRAPH_BREAK = re.compile(r"\r?\n[ \t]*\r?\n(?:[ \t]*\r?\n)*")
+# A CRLF must stay one ending even if the regex backtracks.
+_LINE_END = r"(?:\r\n|\r(?!\n)|\n)"
+_PARAGRAPH_BREAK = re.compile(rf"{_LINE_END}(?:[ \t]*{_LINE_END})+")
 
 
 class _Strict(BaseModel):
@@ -323,8 +327,9 @@ def _source_state(store, node, project, descriptor, evaluation):
     if node is None:
         return None, "missing_source", False
     extra = node.get("extra")
+    # A stored relative path has no stable base in the reader's process.
     if (not isinstance(extra, dict) or not isinstance(extra.get("project_path"), str)
-            or not extra["project_path"].strip()
+            or not Path(extra["project_path"]).is_absolute()
             or normalize_project_path(extra["project_path"]) != project):
         return None, "project_scope_denied", False
     try:
@@ -344,28 +349,68 @@ def _source_state(store, node, project, descriptor, evaluation):
     return {"node": node, "snapshot": snapshot, "body": body, "binding": binding}, None, True
 
 
-def _windows(text):
+def _window_end(body, start):
+    end = min(start + _WINDOW_BYTES, len(body))
+    # Back up over UTF-8 continuation bytes to the start of the next character.
+    while end < len(body) and body[end] & 0xC0 == 0x80:
+        end -= 1
+    return end
+
+
+def _window_score(literal, query_tokens):
+    return len(query_tokens & set(_TOKENS.findall(literal.casefold())))
+
+
+def _windows(text, query_tokens):
     cursor = 0
     byte_cursor = 0
+    after_bare_cr_break = False
     for boundary in [*list(_PARAGRAPH_BREAK.finditer(text)), None]:
         stop = boundary.start() if boundary else len(text)
-        body = text[cursor:stop].encode("utf-8")
+        paragraph = text[cursor:stop]
+        body = paragraph.encode("utf-8")
+        # Only newly recognized breaks can require protecting a match
+        # from a shifted cutoff. Keep established windows query-independent.
+        words = _TOKENS.finditer(paragraph) if after_bare_cr_break else iter(())
+        word = next(words, None)
+        char_start = 0
         offset = byte_cursor
         start = 0
+        fixed_end = 0
         while start < len(body):
-            end = min(start + 768, len(body))
-            while end > start:
-                try:
-                    literal = body[start:end].decode("utf-8")
-                    break
-                except UnicodeDecodeError:
-                    end -= 1
-            if end == start:
-                raise ValueError("Invalid UTF-8 source window")
+            # Keep the original cutoffs independent of query matches. After
+            # moving a cut, consume any short remainder before advancing again.
+            if start == fixed_end:
+                fixed_end = _window_end(body, start)
+            end = fixed_end if fixed_end - start <= _WINDOW_BYTES else _window_end(body, start)
+            literal = body[start:end].decode("utf-8")
+            if word and end < len(body):
+                # Only move a cutoff that would split a query match. Keep
+                # original character positions even when casefold expands text.
+                cut = char_start + len(literal)
+                while word and word.end() <= cut:
+                    word = next(words, None)
+                if (
+                    word
+                    and char_start < word.start() < cut
+                    and word.end() - word.start() <= _WINDOW_BYTES
+                    and word.group().casefold() in query_tokens
+                    and len(word.group().encode("utf-8")) <= _WINDOW_BYTES
+                ):
+                    next_end = _window_end(body, end) if end == fixed_end else fixed_end
+                    # Extending a matching window backward can push it over
+                    # budget. Keep the cutoff if the next window already matches.
+                    following = body[end:next_end].decode("utf-8")
+                    if not _window_score(following, query_tokens):
+                        fixed_end = next_end
+                        literal = literal[:word.start() - char_start]
+                        end = start + len(literal.encode("utf-8"))
+            char_start += len(literal)
             if literal.strip():
                 yield offset + start, offset + end, literal
             start = end
         next_cursor = boundary.end() if boundary else len(text)
+        after_bare_cr_break = bool(boundary and re.search(r"\r(?!\n)", boundary.group()))
         byte_cursor += len(body) + len(text[stop:next_cursor].encode("utf-8"))
         cursor = next_cursor
 
@@ -443,8 +488,8 @@ def _baseline(store, request, graph, evaluation, scope):
             text = candidate
             continue
         ranked = []
-        for start, end, literal in _windows(node["content"]):
-            score = len(tokens & set(_TOKENS.findall(literal.casefold())))
+        for start, end, literal in _windows(node["content"], tokens):
+            score = _window_score(literal, tokens)
             if score > 0:
                 ranked.append((-score, start, end, literal))
         ranked.sort(key=lambda value: (value[0], value[1]))

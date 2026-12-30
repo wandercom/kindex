@@ -318,9 +318,13 @@ def record_advice(state, settings, item, *, status="generated", reason="", clock
         return None
     timing = generation_time(item, clock, settings.advice_ttl_seconds)
     generated, expires = timing or (clock, clock)
+    receipt = next((r for r in state.receipts if r.review_id == review and r.conversation_id == conversation), None)
+    # Expiry depends on today's TTL, so identify a replay before applying it.
+    if (receipt is not None and receipt.state == "acknowledged" and status == "emitted"
+            and timing is not None and receipt.generated_at == generated and receipt.emitted_at == clock):
+        return receipt
     if status in {"generated", "emitted"} and (timing is None or clock >= expires):
         status, reason = "expired", "ttl"
-    receipt = next((r for r in state.receipts if r.review_id == review and r.conversation_id == conversation), None)
     if receipt is None:
         receipt = AdviceReceipt(review_id=review, conversation_id=conversation, state=status,
                                 generated_at=generated, expires_at=expires, reason=reason)
@@ -329,6 +333,8 @@ def record_advice(state, settings, item, *, status="generated", reason="", clock
         receipt.state, receipt.reason = status, reason
     if status == "emitted":
         receipt.emitted_at = clock
+        # The configured TTL may have changed since generation.
+        receipt.expires_at = expires
     state.receipts = state.receipts[-settings.max_receipts:]
     return receipt
 
