@@ -45,11 +45,26 @@ def check(vault, notes, links):
             ) == incoming
 
 
-@pytest.mark.parametrize("description", ["up--down", "up\nhold--down", "up---down", "up\nhold---down"])
+@pytest.mark.parametrize("description", [
+    "up--down", "up\nhold--down", "up---down", "up\nhold---down", "up\x85hold---down",
+])
 def test_description(tmp_vault, description):
     note = Note(description, "First\n---\nSecond", "Second")
     save(tmp_vault, "a", note)
     check(tmp_vault, {"a": note}, {})
+
+
+def test_imported_next_line_description(tmp_vault):
+    path = tmp_vault.config.topics_dir / "a.md"
+    path.write_text(
+        '---\ntopic: id-a\ntitle: Notebook\ndescription: "up\\Nhold---down"\n'
+        'excerpt: Second\n---\nFirst\n---\nSecond\n',
+        encoding="utf-8",
+    )
+    notes = {"a": Note("up\x85hold---down", "First\n---\nSecond", "Second")}
+    check(tmp_vault.load(), notes, {})
+    tmp_vault.save_topic(tmp_vault.topics["a"])
+    check(tmp_vault, notes, {})
 
 
 def interrupted_link(vault, source, target):

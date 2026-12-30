@@ -48,10 +48,19 @@ def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
     return meta, content[closing.end():].removesuffix("\n")
 
 
+class _FrontmatterDumper(yaml.Dumper):
+    def choose_scalar_style(self):
+        # YAML folds a literal NEXT LINE into a space. Double quotes let
+        # PyYAML emit the escape sequence instead, preserving the character.
+        if "\x85" in self.event.value:
+            return '"'
+        return super().choose_scalar_style()
+
+
 def serialize_frontmatter(meta: dict, body: str) -> str:
     """Serialize back to markdown with YAML frontmatter."""
-    yaml_str = yaml.dump(meta, default_flow_style=False, allow_unicode=True,
-                         sort_keys=False, width=120)
+    yaml_str = yaml.dump(meta, Dumper=_FrontmatterDumper, default_flow_style=False,
+                         allow_unicode=True, sort_keys=False, width=120)
     return f"---\n{yaml_str}---\n{body}\n"
 
 
