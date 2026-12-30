@@ -34,16 +34,17 @@ def test_capture_accepts_five_seconds_of_skew(env, capture_clock, skew):
     assert result["status"] == "prepared"
 
 
-def test_monotonic_limit_within_wall_clock_window(env, capture_clock, monkeypatch):
+@pytest.mark.parametrize("wall_elapsed", [0, 30])
+def test_monotonic_limit_within_wall_clock_window(env, capture_clock, monkeypatch, wall_elapsed):
     # Replace only the capture module's clock, leaving process-wide time intact.
     clock = Mock()
     monkeypatch.setattr(module, "time", clock)
     req = request(env)
-    capture_clock(0, 30)
+    capture_clock(0, wall_elapsed)
     clock.monotonic.side_effect = [100, 130]
     assert capture(env, req)["status"] == "empty"
 
-    capture_clock(0, 30)
+    capture_clock(0, wall_elapsed)
     clock.monotonic.side_effect = [200, 230.001]
     with pytest.raises(ValueError, match="Decision utility capture unavailable"):
         capture(env, req)
@@ -62,13 +63,14 @@ def search_only(env, capture_clock, monkeypatch):
     return run
 
 
-def test_duplicate_search_id_keeps_first_score(search_only):
-    result = search_only(0.25, 0.9)
+@pytest.mark.parametrize("first, second", [(0.25, 0.9), (0.9, 0.25)])
+def test_duplicate_search_id_keeps_first_score(search_only, first, second):
+    result = search_only(first, second)
     assert result["query_returned_count"] == 2
     assert result["query_scored_ids"] == ["search-only"]
     assert result["query_ineligible_count"] == 0
     assert result["candidate_count"] == 1
-    assert result["candidates"][0]["relevance"] == 0.25
+    assert result["candidates"][0]["relevance"] == first
 
 
 def test_excessive_confidence_excludes_otherwise_eligible_row(search_only):
