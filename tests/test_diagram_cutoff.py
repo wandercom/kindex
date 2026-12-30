@@ -1,0 +1,106 @@
+"""Regression coverage for the Understand-Anything snapshot date filter."""
+
+import json
+import os
+import random
+from contextlib import closing
+from datetime import datetime, timezone
+
+import pytest
+
+from kindex.adapters.understand_anything import adapter
+from kindex.config import Config
+from kindex.store import Store
+
+
+def write_graph(root, day, branches):
+    path = root / ".understand-anything" / "knowledge-graph.json"
+    path.parent.mkdir(parents=True)
+    stamp = datetime(2024, 2, day, tzinfo=timezone.utc)
+    graph = {
+        "project": {"analyzedAt": stamp.strftime("%Y-%m-%dT%H:%M:%SZ")},
+        "nodes": [
+            {
+                "id": f"file:{name}.py",
+                "type": "file",
+                "name": name,
+                "filePath": f"v{day}/{name}.py",
+                "summary": f"{name} version {day}",
+            }
+            for name in ("base", *branches)
+        ],
+        "edges": [
+            {"source": f"file:{name}.py", "target": "file:base.py", "type": "depends_on"}
+            for name in branches
+        ],
+    }
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    os.utime(path, (stamp.timestamp(), stamp.timestamp()))
+    return path
+
+
+def assert_snapshot(store, path, day):
+    nodes = store.all_nodes()
+    assert sorted(n["title"] for n in nodes) == ["base", "leg", "rail"]
+    for node in nodes:
+        name = node["title"]
+        assert node["content"] == f"{name} version {day}"
+        assert node["prov_source"] == str(path.resolve())
+        assert node["extra"]["relative_path"] == f"v{day}/{name}.py"
+        edges = store.edges_from(node["id"])
+        expected = [] if name == "base" else [("depends_on", "base")]
+        assert [(e["type"], e["to_title"]) for e in edges] == expected
+
+
+@pytest.mark.parametrize("seed", range(10))
+@pytest.mark.parametrize("direct", [False, True])
+def test_diagram_cutoff(tmp_path, seed, direct):
+    branches = ["rail", "leg"]
+    random.Random(seed).shuffle(branches)
+    paths = {
+        day: write_graph(tmp_path / str(day), day, branches if day == 3 else branches[::-1])
+        for day in (1, 2, 3)
+    }
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        def ingest(day, created=0):
+            path = paths[day]
+            result = adapter.ingest(
+                store, directory=path if direct else path.parent.parent, since="2024-02-02"
+            )
+            assert not result.errors
+            assert (result.created, result.updated) == (created, 0)
+
+        for day in (1, 2):
+            ingest(day)
+            assert store.all_nodes() == []
+
+        ingest(3, created=3)
+        assert_snapshot(store, paths[3], 3)
+        for day in (1, 2):
+            ingest(day)
+            assert_snapshot(store, paths[3], 3)
+
+        result = adapter.ingest(store, directory=paths[1])
+        assert not result.errors
+        assert (result.created, result.updated) == (0, 3)
+        assert_snapshot(store, paths[1], 1)
+
+
+def test_copied_graph_prefers_analysis_date_then_falls_back_to_mtime(tmp_path):
+    path = write_graph(tmp_path, 1, ["rail", "leg"])
+    copied = datetime(2024, 2, 3, tzinfo=timezone.utc).timestamp()
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        os.utime(path, (copied, copied))
+        result = adapter.ingest(store, directory=path, since="2024-02-02")
+        assert not result.errors
+        assert result.total == 0
+        assert store.all_nodes() == []
+
+        graph = json.loads(path.read_text(encoding="utf-8"))
+        del graph["project"]["analyzedAt"]
+        path.write_text(json.dumps(graph), encoding="utf-8")
+        os.utime(path, (copied, copied))
+        result = adapter.ingest(store, directory=path, since="2024-02-02")
+        assert not result.errors
+        assert (result.created, result.updated) == (3, 0)
+        assert_snapshot(store, path, 1)
