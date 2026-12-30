@@ -50,16 +50,17 @@ class ClaimIdentityTests(unittest.TestCase):
         self.assertTrue(repair_task_owners(self.store, owner["agent"]))
         if historical:
             # Reproduce the old record while retaining its original audit row.
-            with tasks.transaction(self.store):
-                self.store.conn.execute(
-                    "UPDATE nodes SET extra=json_remove(extra,'$.claim.repaired_from') WHERE id=?",
-                    (self.task_id,))
+            self.remove_marker("repaired_from")
+
+    def remove_marker(self, field):
+        def remove(extra):
+            extra["claim"].pop(field, None)
+
+        self.store.atomic_extra_update(self.task_id, remove)
 
     def before_upgrade(self):
+        self.remove_marker("session_id")
         with tasks.transaction(self.store):
-            self.store.conn.execute(
-                "UPDATE nodes SET extra=json_remove(extra,'$.claim.session_id') WHERE id=?",
-                (self.task_id,))
             self.store.conn.execute(
                 "UPDATE meta SET value=json_remove(value,'$.operation','$.result.task.claim.session_id') "
                 "WHERE key GLOB 'task.operation.*'")
@@ -69,6 +70,45 @@ class ClaimIdentityTests(unittest.TestCase):
         self.before_upgrade()
         self.assertFalse(self.operate("release", self.other)["ok"])
         self.assertTrue(self.operate("release", self.owner)["ok"])
+
+    def test_pre_upgrade_explicit_null_note(self):
+        self.assertTrue(self.operate("claim", self.owner, note=None, ttl_minutes=60)["ok"])
+        self.before_upgrade()
+        before = tasks.get_task(self.store, self.task_id)
+        self.assertIsNone(before["extra"]["claim"]["note"])
+        self.assertFalse(self.operate("release", self.other)["ok"])
+        self.assertEqual(tasks.get_task(self.store, self.task_id), before)
+        self.assertTrue(self.operate("release", self.owner)["ok"])
+
+    def test_unverified_historical_receipt_denies_both_identities(self):
+        self.refresh_before_upgrade()
+        with tasks.transaction(self.store):
+            self.store.conn.execute(
+                "UPDATE meta SET value=json_set(value,'$.request_digest',?) "
+                "WHERE key GLOB 'task.operation.*' "
+                "AND json_extract(value,'$.result.operation_id')='refresh-42'", ("0" * 64,))
+        before = tasks.get_task(self.store, self.task_id)
+        for scope in (self.other, self.owner):
+            result = self.operate("release", scope)
+            self.assertFalse(result["ok"], result)
+            self.assertIn("Cannot verify historical claim", result["error"]["message"])
+            self.assertEqual(tasks.get_task(self.store, self.task_id), before)
+
+    def test_claim_written_once_with_session(self):
+        before = tasks.get_task(self.store, self.task_id)
+        persist = tasks._write_task
+
+        def check_marker(store, node):
+            self.assertEqual(node["extra"]["claim"]["session_id"], "s1")
+            return persist(store, node)
+
+        with patch.object(tasks, "_write_task", side_effect=check_marker) as write:
+            result = self.operate("claim", self.owner)
+        self.assertTrue(result["ok"], result)
+        write.assert_called_once()
+        self.assertEqual(result["task"]["version"], before["extra"]["task_version"] + 1)
+        self.assertEqual(tasks.get_task(self.store, self.task_id)["extra"]["claim"],
+                         result["task"]["claim"])
 
     def test_direct_colon_holder(self):
         tasks.claim_task(self.store, self.task_id, self.other["agent"])

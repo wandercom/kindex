@@ -418,14 +418,21 @@ def _apply(store, operation: str, args: dict, scope: dict, *, source_tool: str =
             ttl = args.get("ttl_minutes", 120)
             if type(ttl) is not int or ttl <= 0:
                 raise TaskServiceError("invalid_argument", "ttl_minutes must be positive")
-            result = tasks.claim_task(store, task_id, actor, ttl_minutes=ttl,
-                                      note=args.get("note", ""), force=force)
-            # Stamp this claim inside the task transaction. Direct CLI/MCP
-            # replacements write a fresh claim and discard the session marker.
-            result["extra"]["claim"]["session_id"] = scope["session_id"]
-            store.conn.execute(
-                "UPDATE nodes SET extra=json_set(extra,'$.claim.session_id',?) WHERE id=?",
-                (scope["session_id"], task_id))
+            # Like repair_task_owners, persist the complete claim with one
+            # version increment and audit row in the service transaction.
+            extra = node["extra"]
+            tasks._refuse_copy(extra)
+            if extra.get("task_status") in ("done", "cancelled"):
+                raise ValueError("Cannot claim a completed or cancelled task; reopen it first")
+            if claim and not force and holder != actor.strip() and not tasks._claim_expired(claim):
+                raise ValueError(f"Task already claimed by {holder}")
+            extra["task_status"] = "in_progress"
+            extra["claim"] = {
+                "agent": actor.strip(), "session_id": scope["session_id"],
+                "claimed_at": tasks._now(), "expires_at": tasks._claim_expires_at(ttl),
+                "note": args.get("note", ""),
+            }
+            result = tasks._write_task(store, node)
         else:
             result = tasks.release_task_claim(store, task_id, agent=actor, force=force)
     else:
@@ -678,15 +685,18 @@ def _legacy_claim_request(receipt: dict, scope: dict) -> bool:
         return False
     ttl = round(duration.total_seconds() / 60)
     args = {"id": task["id"], "operation_id": result["operation_id"]}
+    absent = object()
+    if "note" not in claim:
+        return False
     options = {
-        "ttl_minutes": (ttl, None) if ttl == 120 else (ttl,),
-        "note": ("", None) if claim.get("note") == "" else (claim.get("note"),),
-        "force": (None, False, True),
-        "expected_version": (None, task["version"] - 1),
+        "ttl_minutes": (ttl, absent) if ttl == 120 else (ttl,),
+        "note": ("", absent) if claim["note"] == "" else (claim["note"],),
+        "force": (absent, None, False, True),
+        "expected_version": (absent, task["version"] - 1),
     }
     for values in product(*options.values()):
-        fields = {k: v for k, v in zip(options, values) if v is not None}
-        if _request_digest("claim", {**args, **fields}, scope) == receipt["request_digest"]:
+        fields = {k: v for k, v in zip(options, values) if v is not absent}
+        if _request_digest("claim", {**args, **fields}, scope) == receipt.get("request_digest"):
             return True
     return False
 
@@ -736,22 +746,28 @@ def _bare_claim(store, node: dict, claim: dict, scope: dict) -> bool:
         if "operation" in receipt:
             if receipt["operation"] == "claim":
                 return False
+            if receipt["operation"] != "update":
+                ambiguous = True
             continue
         # A direct CLI/MCP claim has no service receipt of its own, but
         # a subsequent edit can still contain a copy of that claim.
-        matched = False
+        verified_edit = False
         for project in {scope["project_path"], task.get("project_path")} - {None}:
             for include_global in (False, True):
                 writer.update(project_path=project, include_global=include_global)
-                if row["key"] == "task.operation." + _operation_key(writer, result["operation_id"]):
-                    matched = True
-                    if _legacy_claim_request(receipt, writer):
-                        return False
-                if scope["agent"] == holder:
-                    owner = dict(scope, project_path=project, include_global=include_global)
-                    if row["key"] == "task.operation." + _operation_key(owner, result["operation_id"]):
-                        matched = True
-        if not matched and (not repair or task["scope"] == "global"):
+                if row["key"] != "task.operation." + _operation_key(writer, result["operation_id"]):
+                    continue
+                if _legacy_claim_request(receipt, writer):
+                    return False
+                # A writer match alone cannot distinguish a refresh from
+                # an edit. Only accept edits we can positively reconstruct.
+                args = {"id": task["id"], "operation_id": result["operation_id"]}
+                for field in _FIELDS.intersection(task):
+                    digest = _request_digest("update", {**args, field: task[field]}, writer)
+                    if digest == receipt.get("request_digest"):
+                        verified_edit = True
+                        break
+        if not verified_edit:
             ambiguous = True
     if ambiguous:
         raise tasks.TaskClaimedError(f"Cannot verify historical claim by {holder}")
