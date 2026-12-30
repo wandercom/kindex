@@ -24,9 +24,11 @@ written.
 from __future__ import annotations
 
 import logging
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from .config import Config
@@ -222,8 +224,11 @@ def save_calibration(store: "Store", record: CalibrationRecord) -> None:
     # the current update so history selection and publication are atomic.
     # A caller may already have pending writes on this connection.
     conn = store.conn
-    conn.execute("SAVEPOINT save_calibration")
+    # If acquisition is interrupted, cleanup must never target a caller's
+    # savepoint, even when SQLite didn't execute our statement.
+    savepoint = f"save_calibration_{uuid4().hex}"
     try:
+        conn.execute(f"SAVEPOINT {savepoint}")
         conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                      (current, payload))
         key = base
@@ -253,8 +258,14 @@ def save_calibration(store: "Store", record: CalibrationRecord) -> None:
     except BaseException:
         # SQLite can end the transaction itself on a fatal error.
         if conn.in_transaction:
-            conn.execute("ROLLBACK TO save_calibration")
-            conn.execute("RELEASE save_calibration")
+            try:
+                conn.execute(f"ROLLBACK TO {savepoint}")
+            except sqlite3.OperationalError as error:
+                # Acquisition may have failed before creating the savepoint.
+                if str(error) != f"no such savepoint: {savepoint}":
+                    raise
+            else:
+                conn.execute(f"RELEASE {savepoint}")
         raise
 
 

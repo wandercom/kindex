@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from math import sqrt
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 
@@ -235,6 +236,62 @@ def test_concurrent_saves_share_history(collections):
     assert history in (expected, expected[::-1])
     current = grounding.load_calibration(target.store, "synthetic", "test")
     assert current.to_dict() == history[-1]
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_interrupt_after_savepoint(collections, pending):
+    source, _ = collections
+    source.measure(0.50)
+    conn = source.store.conn
+    if pending:
+        conn.execute("INSERT INTO meta (key, value) VALUES ('unrelated', 'keep')")
+    assert conn.in_transaction is pending
+
+    class InterruptingConnection:
+        def __getattr__(self, name):
+            return getattr(conn, name)
+
+        def execute(self, sql, *args):
+            cursor = conn.execute(sql, *args)
+            if sql.startswith("SAVEPOINT "):
+                self.acquired = sql.split()[1]
+                raise KeyboardInterrupt("after savepoint")
+            return cursor
+
+    wrapped = InterruptingConnection()
+    updated = replace(source.current, floor=0.75)
+    with pytest.raises(KeyboardInterrupt, match="after savepoint"):
+        grounding.save_calibration(SimpleNamespace(conn=wrapped), updated)
+    assert conn.in_transaction is pending
+    with pytest.raises(sqlite3.OperationalError, match="no such savepoint"):
+        conn.execute(f"RELEASE {wrapped.acquired}")
+    if pending:
+        assert source.store.get_meta("unrelated") == "keep"
+        conn.rollback()
+        assert source.store.get_meta("unrelated") is None
+    source.check()
+
+
+def test_failed_savepoint_acquisition_preserves_caller_savepoint(collections):
+    source, _ = collections
+    source.measure(0.50)
+    conn = source.store.conn
+    conn.execute("SAVEPOINT save_calibration")
+    conn.execute("INSERT INTO meta (key, value) VALUES ('unrelated', 'keep')")
+
+    def execute(sql, *args):
+        if sql.startswith("SAVEPOINT "):
+            raise KeyboardInterrupt("before savepoint")
+        return conn.execute(sql, *args)
+
+    wrapped = SimpleNamespace(execute=execute, in_transaction=True)
+    with pytest.raises(KeyboardInterrupt, match="before savepoint"):
+        grounding.save_calibration(SimpleNamespace(conn=wrapped), source.current)
+    assert source.store.get_meta("unrelated") == "keep"
+    conn.execute("ROLLBACK TO save_calibration")
+    conn.execute("RELEASE save_calibration")
+    assert source.store.get_meta("unrelated") is None
+    source.check()
 
 
 @pytest.mark.parametrize("pending", [False, True])
