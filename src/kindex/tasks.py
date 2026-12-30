@@ -34,7 +34,8 @@ def _now() -> str:
 
 
 def _now_dt() -> datetime.datetime:
-    return datetime.datetime.now()
+    # Claim TTLs measure elapsed minutes even when local clocks change.
+    return datetime.datetime.now(datetime.timezone.utc)
 
 
 def _claim_expires_at(ttl_minutes: int | None) -> str:
