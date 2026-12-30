@@ -1,0 +1,65 @@
+"""Process and pipe behavior of the plugin hook launcher."""
+
+from pathlib import Path
+import select
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+WRAPPER = Path(__file__).resolve().parents[1] / "scripts/claude-plugin/kin"
+
+
+class HookCancelTests(unittest.TestCase):
+    def test_cancel_releases_pipes_with_input_still_open(self):
+        with subprocess.Popen(
+            [WRAPPER, "prompt-check"],
+            env={"PATH": "/bin"},
+            start_new_session=True,
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        ) as hook:
+            try:
+                hook.stdin.write(b'{"prompt":"unfinished')
+                time.sleep(0.5)
+                self.assertIsNone(hook.poll())
+                hook.terminate()
+                ready, _, _ = select.select([hook.stderr], [], [], 1)
+                self.assertTrue(ready, "stderr stayed open after SIGTERM")
+                self.assertEqual(hook.stderr.read(1), b"")
+                self.assertEqual(hook.wait(timeout=1), -signal.SIGTERM)
+                with self.assertRaises(BrokenPipeError):
+                    hook.stdin.write(b'x')
+            finally:
+                hook.stdin.close()
+                if hook.poll() is None:
+                    hook.kill()
+
+    def test_fallback_drains_complete_prompt(self):
+        # Exceed pipe capacity so an early exit breaks the writer.
+        payload = b'{"prompt":"' + b"x" * (2 * 1024 * 1024) + b'"}'
+        with subprocess.Popen(
+            [WRAPPER, "prompt-check"], env={"PATH": "/bin"}, stdin=subprocess.PIPE
+        ) as hook:
+            hook.stdin.write(payload)
+            hook.stdin.close()
+            self.assertEqual(hook.wait(timeout=5), 0)
+
+    def test_installed_cli_gets_arguments_and_controls_exit_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stub = Path(directory) / "kin"
+            stub.write_text("""#!/bin/sh
+printf '%s\\n' "$@"
+exit 37
+""")
+            stub.chmod(0o755)
+            args = ["prompt-check", "--label", "two words", "", "*"]
+            result = subprocess.run(
+                [WRAPPER, *args], env={"PATH": directory + ":/bin"},
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(result.stdout.splitlines(), args)
+            self.assertEqual(result.returncode, 37)

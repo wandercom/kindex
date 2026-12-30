@@ -5,5 +5,5 @@
 if command -v kin >/dev/null 2>&1; then
     exec kin "$@"
 fi
-cat >/dev/null
-exit 0
+# Keep the reader on the hook PID so cancellation closes both pipes.
+exec cat >/dev/null
