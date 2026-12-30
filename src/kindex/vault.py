@@ -226,7 +226,7 @@ class Vault:
                 node.connects_to.append(edge)
                 self.forward[source].append(edge)
                 self.reverse[target].append((source, edge))
-        except (KeyboardInterrupt, TimeoutError):
+        except (KeyboardInterrupt, OSError):
             # A signal handler can raise after replacement, even while updating
             # the indexes. Keep the caller's node and recover only its links.
             if pending.path is not None and pending.path.exists():
