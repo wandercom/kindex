@@ -30,6 +30,11 @@ def test_noun_phrase_titles(text, expected):
     assert [item["title"] for item in keyword_extract(text)["concepts"]] == expected
 
 
+def test_quoted_regexes_preserve_significant_spaces():
+    result = keyword_extract('Compare regexes "^a b$" and "^a  b$".')
+    assert [item["title"] for item in result["concepts"]] == ["^a b$", "^a  b$"]
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_reviewed_phrases_survive_reopen(tmp_path, seed):
     clauses = ["rain band model", "rain band pattern", "rain band model", "wind speed theory"]

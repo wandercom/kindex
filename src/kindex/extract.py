@@ -160,11 +160,20 @@ def keyword_extract(text: str, existing_titles: list[str] | None = None) -> dict
     bridge_opportunities = []
     # ── Concept extraction ─────────────────────────────────────────────
 
+    noun_phrase = re.compile(
+        r'\b([a-z]+(?:\s+[a-z]+){1,3})\s+(system|pattern|architecture|model|framework|'
+        r'algorithm|method|approach|technique|protocol|strategy|mechanism|process|structure|'
+        r'design|concept|principle|theory|analysis)\b',
+        re.IGNORECASE,
+    )
     by_phrase = {}
 
     def add_concept(phrase: str, content: str = "") -> None:
         # Compare complete phrases before truncating learned titles for display.
-        key = " ".join(phrase.lower().split())
+        key = phrase.lower()
+        # Spaces can be significant in quoted literals such as regular expressions.
+        if noun_phrase.fullmatch(phrase):
+            key = " ".join(key.split())
         if key in by_phrase:
             if content and not by_phrase[key]["content"]:
                 by_phrase[key]["content"] = content
@@ -185,13 +194,7 @@ def keyword_extract(text: str, existing_titles: list[str] | None = None) -> dict
             add_concept(phrase)
 
     # 2. Noun phrases: adjective+noun or noun+noun patterns (lowercase)
-    noun_phrases = re.findall(
-        r'\b([a-z]+(?:\s+[a-z]+){1,3})\s+(system|pattern|architecture|model|framework|'
-        r'algorithm|method|approach|technique|protocol|strategy|mechanism|process|structure|'
-        r'design|concept|principle|theory|analysis)\b',
-        text, re.IGNORECASE,
-    )
-    for prefix, head in noun_phrases:
+    for prefix, head in noun_phrase.findall(text):
         full_phrase = f"{prefix} {head}"
         if len(full_phrase) > 5:
             add_concept(full_phrase)
