@@ -43,6 +43,9 @@ def check_books(books):
     ("disk", 'Cookie:\n\n"disk" pleated outward'),
     ("disk", 'Cookie:\n\n"disk": pleated outward'),
     ("disk", "Cookie:\n\n  disk pleated outward"),
+    ("disk", "Cookie:\n\n  • disk pleated outward"),
+    ("disk", "Cookie:\n\n  disk pleated outward at angle = 30 degrees"),
+    ("disk", "  Cookie:\n\ndisk pleated outward"),
     ("rosette", "Cookie:\n\n'paper rosette' twisted clockwise"),
     ("disk", "Cookie.\n\ndisk pleated outward"),
     ("rosette", "Cookie:\r\n\r\nrosette twisted clockwise"),
@@ -79,6 +82,11 @@ def test_quoted_cookie_value_is_redacted(value):
     assert redact_text("Cookie:\n\n" + value) == "Cookie:\n\n" + REDACTED
 
 
+def test_indented_cookie_scalar_is_redacted():
+    prefix = "Cookie:\n\n  "
+    assert redact_text(prefix + "paperfold") == prefix + REDACTED
+
+
 @pytest.mark.parametrize("separator", ["\n", "\n  ", "\n\n  ", "\r\n  \r\n\r\n    "])
 def test_continued_cookie_is_redacted(notebooks, separator):
     store, ids, notes = notebooks[0]
@@ -100,6 +108,7 @@ def test_continued_cookie_is_redacted(notebooks, separator):
     ('headers: {Cookie:\n\n"', '"}'),
     ("headers: { Cookie:\n\n", "}"),
     ("Cookie:\n\n", ""),
+    ("  Cookie:\n\n  ", ""),
 ])
 def test_cookie_pair_after_blank_line(notebooks, prefix, suffix):
     store, ids, notes = notebooks[0]

@@ -54,16 +54,19 @@ _AUTH = re.compile(
     r"(?P<prefix>\b(?:Authorization|Proxy-Authorization)[\"']?\s*[:=]\s*"
     r"[\"']?(?:Bearer|Basic|Token)\s+)(?P<value>[A-Za-z0-9._~+/=-]+)", re.I,
 )
-# Only a standalone Cookie heading can introduce a new paragraph. Keep
-# inline assignments, quoted scalars and cookie pairs masked. Indented or
-# quoted labels can begin a paragraph when followed by prose.
-_NOT_EMPTY_COOKIE = (
-    r"(?!(?m:^Cookie:)(?:[^\S\r\n]*\r?\n){2,}"
+# Match a standalone empty heading first in both passes. Leave the following
+# paragraph available for independent credential checks. A leading cookie
+# pair, indented scalar or quoted scalar still belongs to the header.
+_EMPTY_COOKIE = (
+    r"(?P<heading>(?m:^[ \t]*Cookie:))"
+    r"(?=(?:[^\S\r\n]*\r?\n){2,}"
+    r"(?![ \t]+\S+[ \t]*(?:[\r\n]|\Z))[ \t]*"
     r"""(?:(?![^\s=]+[ \t]*=)[^\s"']"""
-    r"""|(?![^\r\n]*=)[ \t]*(?:'[^'\r\n]+'|"[^"\r\n]+"|[\w-]+)[:.,;!?]?[ \t]+\w))"""
+    r"""|(?:'[^'=\r\n]+'|"[^"=\r\n]+")[:.,;!?]?[ \t]+\w))"""
 )
 _HEADER = re.compile(
-    rf"^(?P<prefix>\s*{_NOT_EMPTY_COOKIE}(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie):\s*)[^\r\n]+",
+    _EMPTY_COOKIE + r"|"
+    r"^(?P<prefix>[^\S\r\n]*(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie):\s*)[^\r\n]+",
     re.I | re.M,
 )
 _KEY_DECLARATION = re.compile(
@@ -73,7 +76,7 @@ _KEY_DECLARATION = re.compile(
 # Explicit assignments in prose, shell, JSON, YAML and URL query strings.
 # Environment key prefixes are recognized; *_env names are deliberately not.
 _ASSIGNMENT = re.compile(
-    _NOT_EMPTY_COOKIE +
+    _EMPTY_COOKIE + r"|"
     r"(?P<prefix>(?<![A-Za-z0-9_])(?:[A-Za-z][A-Za-z0-9_]*[_-])?"
     r"(?:api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|"
     r"client[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|"
@@ -107,7 +110,7 @@ def redact_text(text: str) -> str:
         return text
     text = mask_known_secrets(text)
     text = _PRIVATE_KEY.sub(REDACTED, text)
-    text = _HEADER.sub(lambda m: m["prefix"] + REDACTED, text)
+    text = _HEADER.sub(lambda m: m["heading"] or m["prefix"] + REDACTED, text)
     text = _KEY_DECLARATION.sub(lambda m: m["prefix"] + _hidden(m["value"]), text)
     text = _URL_USERINFO.sub(lambda m: m["scheme"] + REDACTED + "@", text)
     text = _URL_CREDENTIAL.sub(lambda m: m["prefix"] + _hidden(m["value"]), text)
@@ -115,6 +118,8 @@ def redact_text(text: str) -> str:
     text = _AUTH.sub(lambda m: m["prefix"] + _hidden(m["value"]), text)
 
     def assignment(match: re.Match) -> str:
+        if match["heading"]:
+            return match["heading"]
         value = match["value"]
         quote = value[0] if value[:1] in ("'", '"') else ""
         inside = value[1:-1] if quote else value
