@@ -3,15 +3,49 @@
 import unittest
 from datetime import datetime, timezone
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from kindex import coordination
-from kindex.config import Config
-from kindex.store import Store
+
+
+class ConversationLookupScope(unittest.TestCase):
+    def test_existing_member_rejected_at_atomic_expiry(self):
+        store = Mock()
+        member = {"agent": "agent-a", "last_read_id": 3}
+        extra = {"members": [member.copy()], "coord_status": "active",
+                 "expires_at": "2026-01-01T10:05:00"}
+        store.get_node.return_value = {"id": "room", "type": "coordination", "extra": extra}
+
+        with patch.object(coordination, "_now_dt", return_value=datetime(2026, 1, 1, 10)) as now:
+            def update(node_id, mutate):
+                now.return_value = datetime(2026, 1, 1, 10, 5)
+                mutate(extra)
+
+            store.atomic_extra_update.side_effect = update
+            with self.assertRaisesRegex(ValueError, "Conversation expired"):
+                coordination.join_conversation(store, "room", "agent-a")
+        self.assertEqual(extra["members"], [member])
+
+    def test_offset_handling_is_local_to_join(self):
+        room = {"extra": {"coord_status": "active", "expires_at": "2026-01-01T10:05:00+00:00"}}
+        store = Mock()
+        store.get_node.return_value = None
+        now = datetime(2026, 1, 1, 10, 6, tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
+        with patch.object(coordination, "_named", return_value=[room]), patch.object(
+            coordination, "_now_dt", return_value=now
+        ):
+            with self.assertRaises(TypeError):
+                coordination.get_conversation(store, "handoff")
+            with self.assertRaisesRegex(ValueError, "Conversation expired"):
+                coordination.join_conversation(store, "handoff", "agent-b")
+            store.atomic_extra_update.assert_not_called()
 
 
 class ConversationJoinExpiry(unittest.TestCase):
     def setUp(self):
+        from kindex.config import Config
+        from kindex.store import Store
+
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.store = Store(Config(data_dir=directory.name))

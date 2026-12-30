@@ -82,14 +82,9 @@ def _is_expired(value: str | None) -> bool:
     if not value:
         return False
     try:
-        expires = datetime.datetime.fromisoformat(value)
+        return datetime.datetime.fromisoformat(value) <= _now_dt()
     except ValueError:
         return False
-    now = _now_dt()
-    if expires.tzinfo is not None:
-        # _now_dt returns local wall time. Compare instants for explicit offsets.
-        now = now.astimezone(expires.tzinfo)
-    return expires <= now
 
 
 def _member_entry(agent: str) -> dict:
@@ -283,12 +278,33 @@ def _conversation_rows(
     return [store._row_to_dict(row) for row in store.conn.execute(q, params).fetchall()]
 
 
+def _join_deadline(value: str | None) -> datetime.datetime | None:
+    """Parse explicit offsets for admission without changing shared expiry rules."""
+    if not value:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
 def join_conversation(store: Store, conversation: str, agent: str) -> dict:
     """Join a live conversation as a member. Idempotent; returns the member entry."""
     agent = (agent or "").strip()
     if not agent:
         raise ValueError("Agent is required to join a conversation")
-    node = get_conversation(store, conversation)
+    try:
+        node = get_conversation(store, conversation)
+    except TypeError:
+        # Name lookup compares local wall time with the stored deadline.
+        # Diagnose an expired offset without admitting anyone on a failed lookup.
+        named = _named(store, _slug(conversation))
+        if len(named) != 1:
+            raise
+        deadline = _join_deadline(named[0]["extra"].get("expires_at"))
+        if deadline and deadline.tzinfo and deadline <= _now_dt().astimezone(deadline.tzinfo):
+            raise ValueError(f"Conversation expired: {conversation}") from None
+        raise
     if not node:
         raise ValueError(f"Conversation not found: {conversation}")
 
@@ -301,8 +317,13 @@ def join_conversation(store: Store, conversation: str, agent: str) -> dict:
         existing = next((m for m in members if m.get("agent") == agent), None)
         entry = existing if existing is not None else _member_entry(agent)
         # The room can expire while scanning members or preparing the entry.
-        if _is_expired(extra.get("expires_at")):
-            raise ValueError(f"Conversation expired: {conversation}")
+        deadline = _join_deadline(extra.get("expires_at"))
+        if deadline is not None:
+            now = _now_dt()
+            if deadline.tzinfo is not None:
+                now = now.astimezone(deadline.tzinfo)
+            if deadline <= now:
+                raise ValueError(f"Conversation expired: {conversation}")
         if existing is None:
             members.append(entry)
         extra["members"] = members
