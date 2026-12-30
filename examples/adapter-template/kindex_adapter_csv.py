@@ -26,36 +26,65 @@ def _slug(title: str) -> str:
     return title.lower().replace(" ", "-")
 
 
+def _title_digest(title: str) -> str:
+    return hashlib.sha256(title.encode()).hexdigest()
+
+
+def _legacy_owner(
+    store: Store, existing: dict, source: str, candidates: dict[str, str]
+) -> str | None:
+    """Resolve a truncated ID against the bounded input before importing any collision."""
+    legacy_id = existing["id"]
+    original = store.conn.execute(
+        "SELECT target_title FROM activity_log WHERE target_id = ? "
+        "AND action = 'add_node' ORDER BY id DESC LIMIT 1",
+        (legacy_id,),
+    ).fetchone()
+    if original:
+        return original[0]
+    if existing["prov_activity"] != "csv-ingest" or existing["prov_source"] != source:
+        return existing["title"]
+
+    key = "_csv_legacy_title_sha256"
+    digest = existing["extra"].get(key)
+    if digest:
+        return next((name for name in candidates if _title_digest(name) == digest), None)
+
+    # edit_node retains aliases, but update_node can leave only the content.
+    for name in [*existing["aka"], existing["title"]]:
+        if name in candidates:
+            return name
+    matches = [name for name, content in candidates.items() if content == existing["content"]]
+    if len(matches) == 1:
+        return matches[0]
+
+    # Both fields may have changed. Remember a sole replay candidate after
+    # a complete rename so later additions cannot displace it by row order.
+    if len(candidates) == 1 and f"csv-{_slug(existing['title'])[:40]}" != legacy_id:
+        name = next(iter(candidates))
+
+        def remember(extra):
+            extra.setdefault(key, _title_digest(name))
+
+        saved = store.atomic_extra_update(legacy_id, remember)
+        if saved[key] == _title_digest(name):
+            return name
+    return None
+
+
 def _import_id(
-    store: Store, title: str, source: str, legacy_titles: dict[str, str]
+    store: Store, title: str, source: str, candidates: dict[str, str]
 ) -> str | None:
     """Return a free ID, or None for a previously imported title."""
     slug = _slug(title)
     legacy_id = f"csv-{slug[:40]}"
-    full_id = f"{legacy_id}-{hashlib.sha256(title.encode()).hexdigest()}"
+    full_id = f"{legacy_id}-{_title_digest(title)}"
     if store.peek_node(full_id):
         return None
 
     existing = store.peek_node(legacy_id)
-    if existing:
-        # A title edit doesn't change which CSV row owns the legacy ID.
-        original = store.conn.execute(
-            "SELECT target_title FROM activity_log WHERE target_id = ? "
-            "AND action = 'add_node' ORDER BY id DESC LIMIT 1",
-            (legacy_id,),
-        ).fetchone()
-        owner = original[0] if original else existing["title"]
-        if (
-            not original
-            and _slug(owner)[:40] != slug[:40]
-            and existing["prov_activity"] == "csv-ingest"
-            and existing["prov_source"] == source
-        ):
-            # A rename and log pruning erased the original title. On replay
-            # the old importer kept the first row for this ID in this file.
-            owner = legacy_titles.setdefault(legacy_id, title)
-        if owner == title:
-            return None
+    if existing and _legacy_owner(store, existing, source, candidates) == title:
+        return None
 
     # At the truncation boundary another writer can independently see a
     # free slug. Always use the full-title digest there, even for row one.
@@ -96,16 +125,21 @@ class CSVAdapter:
 
         created = 0
         skipped = 0
-        legacy_titles: dict[str, str] = {}
+        candidates: dict[str, dict[str, str]] = {}
 
         with open(path, newline="", encoding="utf-8") as f:
             # Check the range first so DictReader never parses a row past the limit.
-            for i, row in zip(range(limit), csv.DictReader(f)):
+            rows = list(zip(range(limit), csv.DictReader(f)))
+            for i, row in rows:
+                title = row.get("title", f"row-{i}")
+                candidates.setdefault(_slug(title)[:40], {})[title] = row.get("content", "")
+
+            for i, row in rows:
                 title = row.get("title", f"row-{i}")
                 content = row.get("content", "")
                 node_type = row.get("type", "concept")
 
-                node_id = _import_id(store, title, str(path), legacy_titles)
+                node_id = _import_id(store, title, str(path), candidates[_slug(title)[:40]])
                 if node_id is None:
                     skipped += 1
                     continue

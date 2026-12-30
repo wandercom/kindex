@@ -183,8 +183,9 @@ def test_simultaneous_colliding_imports(tmp_path):
     from threading import Barrier
 
     config = Config(data_dir=str(tmp_path))
-    with closing(Store(config)):
-        pass  # Initialize the schema before starting independent writers.
+    with closing(Store(config)) as store:
+        # Store opens SQLite lazily. Initialize WAL before starting both writers.
+        assert store.all_nodes() == []
     ready = Barrier(2, timeout=5)
 
     class ConcurrentStore(Store):
@@ -246,3 +247,42 @@ def test_legacy_replay_after_activity_pruning(tmp_path, title):
                 assert not result.errors
                 assert (result.created, result.skipped) == expected
                 assert store.get_node_by_title(other)["content"] == "gold"
+
+
+@pytest.mark.parametrize("prepend", [False, True])
+def test_pruned_legacy_title_correction(tmp_path, prepend):
+    config = Config(data_dir=str(tmp_path))
+    adapter = runpy.run_path(str(ADAPTER))["adapter"]
+    path = tmp_path / "log.csv"
+    prefix = "A" * 40
+    legacy_id = "csv-" + prefix.lower()
+    corrected = "Corrected" if prepend else prefix + "corrected"
+    blue = (prefix + "1", "Fold flat. Blue.")
+    gold = (prefix + "2", "Fold flat. Gold.")
+    with closing(Store(config)) as store:
+        store.add_node(*blue, node_id=legacy_id, prov_activity="csv-ingest",
+                       prov_source=str(path))
+        store.update_node(legacy_id, title=corrected)
+        store.conn.execute("UPDATE activity_log SET timestamp = '2000-01-01 00:00:00'")
+        assert store.prune_activity() > 0
+
+    rows = [gold, blue] if prepend else [blue]
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        csv.writer(stream).writerows([("title", "content"), *rows])
+
+    expected = {corrected: blue[1]}
+    if prepend:
+        expected[gold[0]] = gold[1]
+    for created in (len(rows) - 1, 0):
+        with closing(Store(config)) as store:
+            result = adapter.ingest(store, path=str(path))
+            assert not result.errors
+            assert (result.created, result.skipped) == (created, len(rows) - created)
+        with closing(Store(config)) as store:
+            nodes = store.all_nodes()
+            assert len(nodes) == len(expected)
+            assert {node["title"]: node["content"] for node in nodes} == expected
+            assert store.peek_node(legacy_id)["title"] == corrected
+            for node in nodes:
+                assert node["prov_source"] == str(path)
+                assert node["prov_activity"] == "csv-ingest"
