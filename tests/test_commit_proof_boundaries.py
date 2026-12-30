@@ -1,6 +1,7 @@
 """Boundary checks for local commit evidence."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from kindex import commit_proof as cp
@@ -27,7 +28,7 @@ def make_binding():
         "receipt_digest": cp.digest("receipt"), "authorized_at": 100, "expires_at": 130,
     }
     admitted = {"wall_upper_ms": 100_000, "monotonic_ns": 0}
-    seed = cp._BindingSeed(
+    seed = SimpleNamespace(
         proof=proof, permit_digest=cp.digest("permit"), expires_monotonic_ns=60_000_000_000,
         admission=tuple(admission.items()), capability_valid_until=140,
         admission_anchor=tuple(admitted.items()),
@@ -42,12 +43,18 @@ def make_binding():
 
 class TestSampling(unittest.TestCase):
     def test_fractional_start_preserves_the_full_sampling_bracket(self):
-        clock = Mock()
-        # A millisecond between readings spans 1,000,001 ns after rounding
-        # the start down and the end up to enclosing nanoseconds.
-        clock.monotonic.side_effect = [1.25000000075, 1.25100000075]
-        clock.time.return_value = 100
-        self.assertEqual(cp.sample(clock, uncertainty_ms=0)["wall_upper_ms"], 100_002)
+        # Both intervals last exactly 1 ms. Enclosing each endpoint in
+        # whole nanoseconds expands the bracket by 1 ns.
+        for start, end in [(1.25000000025, 1.25100000025),
+                           (1.25000000075, 1.25100000075)]:
+            with self.subTest(start=start):
+                clock = Mock()
+                clock.monotonic.side_effect = [start, end]
+                clock.time.return_value = 100
+                self.assertEqual(
+                    cp.sample(clock, uncertainty_ms=0),
+                    {"wall_upper_ms": 100_002, "monotonic_ns": 1_251_000_001},
+                )
 
     def test_fractional_wall_time_rounds_up_without_elapsed_time(self):
         clock = Mock()
@@ -59,7 +66,7 @@ class TestSampling(unittest.TestCase):
         for elapsed, added_ms in [(0, 0), (0.0001, 1), (0.001, 1)]:
             with self.subTest(elapsed=elapsed):
                 clock = Mock()
-                clock.monotonic.side_effect = [0, elapsed]
+                clock.monotonic.side_effect = [1.25, 1.25 + elapsed]
                 clock.time.return_value = 100
                 self.assertEqual(cp.sample(clock, uncertainty_ms=2)["wall_upper_ms"],
                                  100_002 + added_ms)
