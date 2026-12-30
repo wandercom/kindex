@@ -1152,11 +1152,16 @@ def format_context_block(
     output = annotated(1)
     marker = "\n\n*[truncated to fit token budget]*"
     max_chars = max(0, budget * 4 - len(prefix) - len(marker))
-    if max_chars == 0:
-        return prefix
-    if len(output) > max_chars:
-        output = output[:max_chars] + marker
-    return prefix + output
+    # Dense text can exceed the word estimate even inside the character cap.
+    # Find the longest prefix that fits with the truncation marker included.
+    low, high = 0, min(len(output), max_chars)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if _estimate_tokens(prefix + output[:mid] + marker) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return prefix + output[:low] + marker if low else prefix
 
 
 def _gather_domains(results: list[dict]) -> set[str]:

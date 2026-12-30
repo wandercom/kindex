@@ -6,7 +6,7 @@ from copy import deepcopy
 import pytest
 
 from kindex.config import Config
-from kindex.retrieve import format_context_block
+from kindex.retrieve import _estimate_tokens, format_context_block
 from kindex.store import Store
 
 
@@ -69,4 +69,14 @@ def test_full_budget(store):
     assert len(clipped) <= 100 * 4
     assert expected[0]["title"] in clipped
     assert clipped.endswith("*[truncated to fit token budget]*")
+    assert records == expected
+
+
+def test_dense_description_respects_default_budget(store):
+    records = [{"id": "port", "title": "Port hull", "content": "1 2 3 4\n" * 1000}]
+    expected = deepcopy(records)
+    block = format_context_block(store, records, level="full")
+    assert _estimate_tokens(block) <= 4000
+    assert expected[0]["content"][:601] in block
+    assert block.endswith("*[truncated to fit token budget]*")
     assert records == expected
