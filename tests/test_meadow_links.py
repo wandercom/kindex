@@ -54,7 +54,7 @@ class MeadowLinksTest(TestCase):
                 assert graph["survey"][target] == {"weight": weight, "reason": reason}
                 assert graph["survey"][other] == {"weight": 0.25, "reason": control.reason}
 
-    def test_relink_legacy_skill_duplicates_updates_graph(self):
+    def test_relink_legacy_skill_preserves_last_edge_in_graph(self):
         vault = self.make_vault()
         original = Edge(target="east", weight=0.5, reason="")
         other = Edge(target="west", weight=0.6, reason="Independent")
@@ -68,7 +68,10 @@ class MeadowLinksTest(TestCase):
             for _ in range(2):
                 vault.load()
                 graph = build_nx(vault)
-                assert graph["survey"]["east"] == {"weight": 0.9, "reason": "Revised"}
+                assert graph["survey"]["east"] == {"weight": 0.5, "reason": ""}
+                visits = {visit.slug: visit for visit in weighted_bfs(vault, "survey")}
+                assert visits["east"].edge_weight == revised.weight
+                assert visits["east"].reason == revised.reason
                 assert vault.edges_from("survey") == [revised, original, other]
                 assert vault.get("survey").edge_to("east") == revised
 
@@ -86,11 +89,27 @@ class MeadowLinksTest(TestCase):
         for _ in range(2):
             vault.load()
             assert vault.edges_from("survey") == [revised, other, second]
-            assert build_nx(vault)["survey"]["east"] == {"weight": 0.3, "reason": "Revised"}
+            assert vault.get("survey").edge_to("east") == revised
+            assert build_nx(vault)["survey"]["east"] == {"weight": 0.8, "reason": "Second"}
             visits = {visit.slug: visit for visit in weighted_bfs(vault, "survey")}
-            assert visits["east"].edge_weight == 0.3
-            assert visits["east"].reason == "Revised"
+            assert visits["east"].edge_weight == second.weight
+            assert visits["east"].reason == second.reason
             assert visits["west"].edge_weight == other.weight
+
+    def test_legacy_skill_traversal_keeps_later_qualifying_edge(self):
+        vault = self.make_vault()
+        weak = Edge(target="east", weight=0.05, reason="First")
+        strong = Edge(target="east", weight=0.8, reason="Second")
+        vault.save_skill(SkillNode(slug="survey", connects_to=[weak, strong]))
+
+        for _ in range(2):
+            vault.load()
+            assert vault.edges_from("survey") == [weak, strong]
+            start, visit = weighted_bfs(vault, "survey")
+            assert start.slug == "survey"
+            assert visit.slug == "east"
+            assert visit.edge_weight == strong.weight
+            assert visit.reason == strong.reason
 
     def test_legacy_topic_duplicates_still_update_first_matching_edge(self):
         vault = self.make_vault()
