@@ -296,16 +296,14 @@ def join_conversation(store: Store, conversation: str, agent: str) -> dict:
     def _mutate(extra: dict) -> None:
         if extra.get("coord_status") != "active":
             raise ValueError(f"Conversation is not active: {conversation}")
+        members = _members_of(extra)
+        existing = next((m for m in members if m.get("agent") == agent), None)
+        entry = existing if existing is not None else _member_entry(agent)
+        # The room can expire while scanning members or preparing the entry.
         if _is_expired(extra.get("expires_at")):
             raise ValueError(f"Conversation expired: {conversation}")
-        members = _members_of(extra)
-        for member in members:
-            if member.get("agent") == agent:
-                joined["member"] = member
-                extra["members"] = members
-                return
-        entry = _member_entry(agent)
-        members.append(entry)
+        if existing is None:
+            members.append(entry)
         extra["members"] = members
         joined["member"] = entry
 

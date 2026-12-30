@@ -77,6 +77,18 @@ class ConversationJoinExpiry(unittest.TestCase):
         with patch.object(self.store, "atomic_extra_update", delayed_update):
             self.assert_join_rejected("handoff")
 
+    def test_expires_while_reading_members(self):
+        self.now.return_value = datetime(2026, 1, 1, 10, 4, 59, 999999)
+        members_of = coordination._members_of
+
+        def delayed_members(extra):
+            members = members_of(extra)
+            self.now.return_value = datetime(2026, 1, 1, 10, 5, 1)
+            return members
+
+        with patch.object(coordination, "_members_of", delayed_members):
+            self.assert_join_rejected("handoff")
+
     def test_live_join_is_idempotent(self):
         before = self.members()
         entry = coordination.join_conversation(self.store, "handoff", "agent-b")
