@@ -40,6 +40,8 @@ def check_books(books):
 
 @pytest.mark.parametrize("label,note", [
     ("disk", "Cookie:\n\ndisk pleated outward"),
+    ("disk", 'Cookie:\n\n"disk" pleated outward'),
+    ("rosette", "Cookie:\n\n'paper rosette' twisted clockwise"),
     ("disk", "Cookie.\n\ndisk pleated outward"),
     ("rosette", "Cookie:\r\n\r\nrosette twisted clockwise"),
 ])
@@ -68,6 +70,11 @@ def test_repeated_edits(notebooks, seed):
 def test_header_value_is_still_redacted(header):
     text = f"{header}: sample=value; other=example\n\ndisk pleated outward"
     assert redact_text(text) == f"{header}: {REDACTED}\n\ndisk pleated outward"
+
+
+@pytest.mark.parametrize("value", ['"paperfold"', '"sid=paperfold" extra text', "'sid' =paperfold"])
+def test_quoted_cookie_value_is_redacted(value):
+    assert redact_text("Cookie:\n\n" + value) == "Cookie:\n\n" + REDACTED
 
 
 @pytest.mark.parametrize("separator", ["\n", "\n  ", "\n\n  ", "\r\n  \r\n\r\n    "])
