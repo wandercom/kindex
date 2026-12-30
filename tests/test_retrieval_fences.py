@@ -127,6 +127,28 @@ def test_the_prime_topic_is_the_project_not_the_path(store, tmp_path):
     assert detect_domain_from_path(store, str(project)) == ["myproj", "rust"]
 
 
+@pytest.mark.parametrize(("root", "remote", "expected"), [
+    (b"/demo/myproj", b"repo\xc3", ["myproj", "rust"]),
+    (b"/demo/myproj\xc3", b"", ["local"]),
+    (b"/demo/myproj", b"origin:repo.git", ["myproj", "repo", "rust"]),
+    (subprocess.TimeoutExpired("git", 3), b"", ["local"]),
+    (FileNotFoundError("git"), b"", ["local"]),
+])
+def test_project_domains_from_git_replies(store, monkeypatch, root, remote, expected):
+    store.add_node("project", "layers", node_id="p", domains=["myproj", "rust"])
+    store.add_node("remote", "layers", node_id="r", domains=["repo"])
+    store.add_node("directory", "layers", node_id="d", domains=["local"])
+
+    def git_run(args, **kwargs):
+        reply = {"rev-parse": root, "config": remote}[args[3]]
+        if isinstance(reply, Exception):
+            raise reply
+        return subprocess.CompletedProcess(args, 0, stdout=reply.decode("utf-8"))
+
+    monkeypatch.setattr(subprocess, "run", git_run)
+    assert detect_domain_from_path(store, "/demo/myproj/local") == expected
+
+
 def test_a_project_nothing_names_has_no_detected_domains(store, tmp_path):
     project = tmp_path / "users" / "code" / "unnamed"
     project.mkdir(parents=True)
