@@ -682,31 +682,51 @@ def _bare_claim(store, node: dict, claim: dict, scope: dict) -> bool:
             and "claim.agent: claude -> " + holder in json.loads(row["details"]).get("changes", [])):
         return False
 
-    # Before claim_task events, both edits and releases logged update_node.
-    # Match later versions to saved service results. A refresh can reuse
-    # the repaired name without ever recording an empty claim. Receipt keys
-    # identify the writing session even when timestamps and holders coincide.
+    # Older receipts omit the operation name. A claim write cannot change
+    # the title, so compare each audited version with its immediate predecessor
+    # (including storage-only edits), starting at the repair itself.
     agent, _, session = holder.partition(":")
     session_scope = dict(scope, agent=agent.replace("%3A", ":").replace("%25", "%"),
                          session_id=session)
     receipts = store.conn.execute(
-        """SELECT key, json_extract(value, '$.result.operation_id') AS operation_id,
-                  json_extract(value, '$.result.task.claim.agent') AS holder
-           FROM meta
+        """WITH writes AS (
+               SELECT json_extract(details, '$.task_version') AS version,
+                      target_title != lag(target_title) OVER (ORDER BY id) AS renamed
+               FROM activity_log
+               WHERE target_id=? AND id>=? AND action IN ('repair_task_owner','update_node')
+                 AND json_valid(details)
+           )
+           SELECT key, json_extract(value, '$.result.operation_id') AS operation_id,
+                  json_extract(value, '$.result.task.claim.agent') AS holder,
+                  json_extract(value, '$.result.task.project_path') AS project_path,
+                  json_extract(value, '$.result.task.scope') AS task_scope, renamed
+           FROM meta JOIN writes ON version=json_extract(value, '$.result.task.version')
            WHERE key GLOB 'task.operation.*'
-             AND json_extract(value, '$.result.task.id') = ?
-             AND json_extract(value, '$.result.task.version') IN (
-                 SELECT json_extract(details, '$.task_version') FROM activity_log
-                 WHERE target_id=? AND id>? AND action='update_node' AND json_valid(details)
-             )""", (node["id"], node["id"], row["id"])
+             AND json_extract(value, '$.result.task.id') = ?""",
+        (node["id"], row["id"], node["id"])
     )
     for receipt in receipts:
         if receipt["holder"] != holder:
             return False
-        for include_global in (False, True):
-            session_scope["include_global"] = include_global
-            if receipt["key"] == "task.operation." + _operation_key(session_scope, receipt["operation_id"]):
-                return False
+        if receipt["renamed"]:
+            continue
+        # A global task may have been claimed outside its home project.
+        # If neither project identifies the writer, do not grant either
+        # colliding identity an unforced mutation on ambiguous evidence.
+        projects = {scope["project_path"], receipt["project_path"]}
+        known_owner_edit = False
+        for project in projects - {None}:
+            for include_global in (False, True):
+                session_scope.update(project_path=project, include_global=include_global)
+                operation_id = receipt["operation_id"]
+                if receipt["key"] == "task.operation." + _operation_key(session_scope, operation_id):
+                    return False
+                if scope["agent"] == holder:
+                    owner_scope = dict(scope, project_path=project, include_global=include_global)
+                    if receipt["key"] == "task.operation." + _operation_key(owner_scope, operation_id):
+                        known_owner_edit = True
+        if receipt["task_scope"] == "global" and not known_owner_edit:
+            raise tasks.TaskClaimedError(f"Cannot verify historical claim by {holder}")
     return True
 
 
