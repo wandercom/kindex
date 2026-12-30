@@ -57,17 +57,38 @@ def test_staging_preserves_decision_metadata_and_distinguishes_content():
     store = Mock(spec=["add_capture_candidate"])
     result = ExtractionResult(decisions=[
         {"title": "Sampling", "content": "Daily", "domains": ["weather", "fieldwork"]},
-        {"title": "Sampling", "content": "Hourly", "domains": ["weather", "fieldwork"]},
+        {"title": "Sampling", "content": "Hourly", "domains": ["monitoring"]},
     ])
 
     stage_candidates(store, result, ttl_days=7)
 
     first, second = store.add_capture_candidate.call_args_list
+    assert first.kwargs["content"] == "Daily"
+    assert first.kwargs["domains"] == ["weather", "fieldwork"]
+    assert second.kwargs["content"] == "Hourly"
+    assert second.kwargs["domains"] == ["monitoring"]
     for call in (first, second):
+        assert call.kwargs["title"] == "Sampling"
         assert call.kwargs["node_type"] == "decision"
-        assert call.kwargs["domains"] == ["weather", "fieldwork"]
         assert call.kwargs["ttl_days"] == 7
     assert first.kwargs["source_digest"] != second.kwargs["source_digest"]
+
+
+def test_decision_digest_follows_content_across_batch_positions():
+    def digests(*contents):
+        store = Mock(spec=["add_capture_candidate"])
+        result = ExtractionResult(decisions=[
+            {"title": "Sampling", "content": content, "domains": ["weather", "fieldwork"]}
+            for content in contents
+        ])
+        stage_candidates(store, result, ttl_days=7)
+        return [call.kwargs["source_digest"] for call in store.add_capture_candidate.call_args_list]
+
+    daily, hourly = digests("Daily", "Hourly")
+    assert daily != hourly
+    assert digests("Hourly", "Daily") == [hourly, daily]
+    assert digests("Daily") == [daily]
+    assert digests("Hourly") == [hourly]
 
 
 def test_staging_continues_after_middle_candidate_is_rejected():
