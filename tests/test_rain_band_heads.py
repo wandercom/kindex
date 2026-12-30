@@ -8,6 +8,7 @@ from contextlib import closing
 import pytest
 
 from kindex.config import Config
+from kindex.daemon import _process_inbox
 from kindex.extract import keyword_extract
 from kindex.extractors import KeywordExtractor, stage_candidates
 from kindex.store import Store
@@ -20,6 +21,8 @@ from kindex.store import Store
     ("rain band pattern", ["rain band pattern"]),
     ("rain band model. rain band model", ["rain band model"]),
     ("rain band model. wind speed pattern", ["rain band model", "wind speed pattern"]),
+    ("rain band model. Rain Band  Pattern", ["Rain Band  Pattern", "rain band model"]),
+    ('rain band pattern. "rain  band pattern"', ["rain band pattern"]),
     ("rain band data. rain band  model", ["rain band model"]),
     ("", []),
 ])
@@ -64,3 +67,18 @@ def test_reviewed_phrases_survive_reopen(tmp_path, seed):
             ]
             head = title.split()[-1]
             assert [hit["id"] for hit in store.fts_search(head)] == [node["id"]]
+
+
+def test_inbox_preserves_learned_content(tmp_path):
+    config = Config(data_dir=str(tmp_path))
+    config.inbox_dir.mkdir(exist_ok=True)
+    note = config.inbox_dir / "weather.md"
+    note.write_text(
+        "rain band model. rain band pattern. learned that rain band pattern.",
+        encoding="utf-8",
+    )
+    with closing(Store(config)) as store:
+        _process_inbox(config, store)
+    assert (config.inbox_dir / ".processed" / note.name).is_file()
+    with closing(Store(config)) as store:
+        assert store.get_node_by_title("rain band pattern")["content"] == "rain band pattern"

@@ -158,22 +158,31 @@ def keyword_extract(text: str, existing_titles: list[str] | None = None) -> dict
     decisions = []
     questions = []
     bridge_opportunities = []
-    seen = set()
-
     # ── Concept extraction ─────────────────────────────────────────────
+
+    by_phrase = {}
+
+    def add_concept(phrase: str, content: str = "") -> None:
+        # Compare complete phrases before truncating learned titles for display.
+        key = " ".join(phrase.lower().split())
+        if key in by_phrase:
+            if content and not by_phrase[key]["content"]:
+                by_phrase[key]["content"] = content
+            return
+        concept = {
+            "title": phrase[:60] if content else phrase,
+            "content": content,
+            "domains": [],
+            "type": "concept",
+        }
+        by_phrase[key] = concept
+        concepts.append(concept)
 
     # 1. Capitalized multi-word phrases (proper nouns / concepts)
     phrases = re.findall(r'\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\b', text)
     for phrase in phrases:
-        lower = phrase.lower()
-        if lower not in seen and len(phrase) > 5:
-            seen.add(lower)
-            concepts.append({
-                "title": phrase,
-                "content": "",
-                "domains": [],
-                "type": "concept",
-            })
+        if len(phrase) > 5:
+            add_concept(phrase)
 
     # 2. Noun phrases: adjective+noun or noun+noun patterns (lowercase)
     noun_phrases = re.findall(
@@ -184,28 +193,13 @@ def keyword_extract(text: str, existing_titles: list[str] | None = None) -> dict
     )
     for prefix, head in noun_phrases:
         full_phrase = f"{prefix} {head}"
-        lower = full_phrase.lower()
-        if lower not in seen and len(full_phrase) > 5:
-            seen.add(lower)
-            concepts.append({
-                "title": full_phrase,
-                "content": "",
-                "domains": [],
-                "type": "concept",
-            })
+        if len(full_phrase) > 5:
+            add_concept(full_phrase)
 
     # 3. Quoted terms
     quoted = re.findall(r'"([^"]{3,50})"', text)
     for q in quoted:
-        lower = q.lower()
-        if lower not in seen:
-            seen.add(lower)
-            concepts.append({
-                "title": q,
-                "content": "",
-                "domains": [],
-                "type": "concept",
-            })
+        add_concept(q)
 
     # 4. "learned that ..." patterns
     learned_patterns = re.findall(
@@ -214,15 +208,7 @@ def keyword_extract(text: str, existing_titles: list[str] | None = None) -> dict
         text, re.IGNORECASE,
     )
     for finding in learned_patterns:
-        lower = finding.strip().lower()
-        if lower not in seen:
-            seen.add(lower)
-            concepts.append({
-                "title": finding.strip()[:60],
-                "content": finding.strip(),
-                "domains": [],
-                "type": "concept",
-            })
+        add_concept(finding.strip(), content=finding.strip())
 
     # ── Decision extraction ────────────────────────────────────────────
 
