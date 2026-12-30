@@ -73,6 +73,8 @@ def test_javascript_cue_order(store, stamp, order):
 
 
 @pytest.mark.parametrize(("stamp", "order"), [
+    ("2024-05-01 09:00:00 GMT+0200 [Europe/Paris]", ["blue", "gold"]),
+    ("2024-05-01 09:00:00 GMT-0400 [America/New_York]", ["gold", "blue"]),
     ("2024-05-01 09:00:00 GMT+02:00", ["blue", "gold"]),
     ("2024-05-01 09:00:00 GMT-01:30", ["gold", "blue"]),
     ("2024-05-01 09:00:00 UTC+02:00", ["blue", "gold"]),
@@ -87,6 +89,19 @@ def test_prefixed_offset_cue_order(store, stamp, order):
     for key, (when, content) in cues.items():
         store.add_node(content, node_id=key, content=content, prov_when=when)
     check_cues(store, cues, order)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_nanosecond_cue_order(store, reverse):
+    cues = {
+        "gold": ("2024-05-01T10:00:00.000000900Z", "curtain gold"),
+        "blue": ("2024-05-01T06:00:00.000000100-04:00", "curtain blue"),
+    }
+    if reverse:
+        cues = dict(reversed(list(cues.items())))
+    for key, (stamp, content) in cues.items():
+        store.add_node(content, node_id=key, content=content, prov_when=stamp)
+    check_cues(store, cues, ["blue", "gold"])
 
 
 @pytest.mark.parametrize("compact", [False, True], ids=["isoformat", "strftime"])

@@ -333,10 +333,11 @@ def _parse_date(raw: str, *, utc: bool = False) -> datetime | None:
         except ValueError:
             from dateutil import parser
 
-            # dateutil reverses the sign after GMT or UTC. Pass the signed offset
-            # alone, dropping any trailing JavaScript time zone description.
+            # dateutil reverses the sign after GMT or UTC. Strip the prefix
+            # independently of any trailing zone label.
             raw = re.sub(
-                r"(?<![a-z])(?:GMT|UTC)([+-](?:\d{4}|\d{1,2}(?::\d{2})?))(?:\s*\([^()]*\))?\s*$",
+                r"(?<![a-z])(?:GMT|UTC)([+-]\d+(?::\d{2})?)"
+                r"(?:\s*(?:\([^()]*\)|\[[^\]]*\]))?",
                 r"\1", raw, flags=re.IGNORECASE,
             )
             parsed = parser.parse(raw, fuzzy=True)
@@ -348,15 +349,29 @@ def _parse_date(raw: str, *, utc: bool = False) -> datetime | None:
         return None
 
 
-def node_date(node: dict, *, utc: bool = False) -> datetime | None:
-    """When a node's content was recorded: its provenance time, else its creation."""
+def _recording(node: dict, *, utc: bool) -> tuple[datetime | None, str]:
     for key in ("prov_when", "created_at"):
         raw = node.get(key)
         if raw:
             parsed = _parse_date(str(raw), utc=utc)
             if parsed is not None:
-                return parsed
-    return None
+                return parsed, str(raw)
+    return None, ""
+
+
+def node_date(node: dict, *, utc: bool = False) -> datetime | None:
+    """When a node's content was recorded: its provenance time, else its creation."""
+    return _recording(node, utc=utc)[0]
+
+
+def _recording_key(node: dict) -> tuple[datetime, str] | None:
+    recorded, raw = _recording(node, utc=True)
+    if recorded is None:
+        return None
+    # datetime truncates fractional seconds at six digits. Compare the remaining
+    # decimal places lexically, treating trailing zeroes as equal precision.
+    fraction = re.search(r"[Tt\s]\d{2}:?\d{2}:?\d{2}[.,]\d{6}(\d+)", raw)
+    return recorded, fraction[1].rstrip("0") if fraction else ""
 
 
 def node_text(node: dict) -> str:
@@ -964,7 +979,7 @@ def assemble(results: list[dict], directives: list[dict], budget_tokens: int,
         return Assembly(text, estimate_tokens(text), chosen, omitted, truncated, lines)
 
     def source_key(node):
-        recorded = node_date(node, utc=True) or datetime.max
+        recorded = _recording_key(node) or (datetime.max, "")
         if not history_coverage and not source_order:
             return (recorded, node.get("created_at") or "", order[node["id"]])
         extra = node.get("extra") or {}
@@ -1090,7 +1105,7 @@ def surface_latest(results: list[dict], terms: set[str], window: int = 30, earli
     best, best_when = None, None
     for i, node in enumerate(results[:window]):
         words = {_stem(w) for w in _WORD.findall((node_text(node) or "").lower())}
-        when = node_date(node, utc=True)
+        when = _recording_key(node)
         if len(terms & words) >= need and when and (best_when is None or (when < best_when if earliest else when > best_when)):
             best, best_when = i, when
     if best is None or best == 0:
