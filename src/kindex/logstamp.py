@@ -21,7 +21,7 @@ import sys
 from datetime import datetime
 from io import BytesIO, StringIO, TextIOWrapper
 from itertools import count
-from threading import RLock
+from threading import RLock, get_ident
 from typing import Callable, TextIO
 
 ENV_VAR = "KIN_LOG_TIMESTAMPS"
@@ -47,7 +47,7 @@ class TimestampedStream:
         self._state_lock = RLock()
         self._at_line_start = True
         self._sequence = count()
-        self._pending: dict[int, tuple[int | None, bool]] = {}
+        self._pending: dict[int, tuple[int | None, bool, int]] = {}
 
     def _position(self) -> int | None:
         stream = self._stream
@@ -108,9 +108,13 @@ class TimestampedStream:
         with self._state_lock:
             at_line_start = self._at_line_start
             position = self._position()
-            # A pending call may still reject without writing anything.
-            # Only use its line state if the sink shows progress.
-            for start, line_end in reversed(self._pending.values()):
+            writer = get_ident()
+            # Prefer observable progress. For write-only sinks, preserve
+            # call order for synchronous callbacks on the same thread.
+            for start, line_end, owner in reversed(self._pending.values()):
+                if start is None and position is None and owner == writer:
+                    at_line_start = line_end
+                    break
                 if start is not None and position is not None and position > start:
                     at_line_start = line_end
                     break
@@ -123,7 +127,7 @@ class TimestampedStream:
                 at_line_start = line.endswith("\n")
             rendered = "".join(out)
             token = next(self._sequence)
-            self._pending[token] = (position, at_line_start)
+            self._pending[token] = (position, at_line_start, writer)
         succeeded = False
         try:
             self._stream.write(rendered)
@@ -132,7 +136,7 @@ class TimestampedStream:
             with self._state_lock:
                 pending = self._pending.pop(token, None)
                 if succeeded and pending is not None:
-                    start, _ = pending
+                    start, _, _ = pending
                     if (
                         not self._pending
                         and start is not None
@@ -144,10 +148,10 @@ class TimestampedStream:
                     for earlier in list(self._pending):
                         if earlier > token:
                             break
-                        cursor, line_end = self._pending[earlier]
+                        cursor, line_end, owner = self._pending[earlier]
                         if cursor is not None and cursor == start:
                             # Still waiting to write at the old cursor.
-                            self._pending[earlier] = (self._position(), line_end)
+                            self._pending[earlier] = (self._position(), line_end, owner)
                         else:
                             del self._pending[earlier]
                 self._pending.pop(token, None)

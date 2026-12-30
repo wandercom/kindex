@@ -46,6 +46,22 @@ def test_successful_first_write():
     assert single_batch("p") == "2040-03-04T05:06:07+00:00 p"
 
 
+def test_write_only_callback_continues_accepted_line():
+    chunks = []
+
+    class WriteOnly:
+        def write(self, text):
+            chunks.append(text)
+            if len(chunks) == 1:
+                assert stream.write("q\n") == 2
+            return len(text)
+
+    stream = TimestampedStream(WriteOnly(), fixed_clock)
+    assert stream.write("p") == 1
+    assert stream.write("r") == 1
+    assert "".join(chunks) == single_batch("pq\nr")
+
+
 def test_write_after_text_wrapper_iteration():
     with TextIOWrapper(BytesIO(b"previous\n"), encoding="utf-8") as buffer:
         assert next(buffer) == "previous\n"
