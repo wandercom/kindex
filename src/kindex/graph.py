@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import networkx as nx
 
+from .models import Edge, SkillNode, TopicNode
 from .schema import (
     SEMANTIC_GRAPH_EXCLUDED_NODE_TYPES,
     SEMANTIC_METRICS_SCHEMA_VERSION,
@@ -33,6 +35,19 @@ class GraphStats:
     max_degree: int = 0
 
 
+def _graph_edges(node: TopicNode | SkillNode | None, edges: list[Edge]) -> Iterator[Edge]:
+    """Match SkillNode.edge_to before sorting or collapsing legacy duplicates."""
+    if not isinstance(node, SkillNode):
+        yield from edges
+        return
+
+    seen: set[str] = set()
+    for edge in edges:
+        if edge.target not in seen:
+            seen.add(edge.target)
+            yield edge
+
+
 def build_nx(vault: Vault) -> nx.DiGraph:
     """Build a NetworkX directed graph from all vault nodes."""
     G = nx.DiGraph()
@@ -46,7 +61,7 @@ def build_nx(vault: Vault) -> nx.DiGraph:
                    level=node.level, domains=node.domains)
 
     for slug in list(vault.topics) + list(vault.skills):
-        for edge in vault.edges_from(slug):
+        for edge in _graph_edges(vault.get(slug), vault.edges_from(slug)):
             if edge.target in vault.topics or edge.target in vault.skills:
                 G.add_edge(slug, edge.target, weight=edge.weight, reason=edge.reason)
 
@@ -72,7 +87,9 @@ def weighted_bfs(vault: Vault, start: str, max_hops: int = 2,
         if node is None:
             continue
 
-        edges = sorted(node.connects_to, key=lambda e: e.weight, reverse=True)
+        edges = sorted(
+            _graph_edges(node, node.connects_to), key=lambda e: e.weight, reverse=True
+        )
         for edge in edges:
             if edge.target in visited:
                 continue
