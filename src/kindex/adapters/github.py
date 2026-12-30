@@ -269,10 +269,16 @@ class GitHubAdapter:
         if not repo:
             return IngestResult(errors=["--repo required for github adapter"])
         result = IngestResult()
-        for ingest in (ingest_issues, ingest_prs, ingest_commits):
-            result.created += ingest(
-                store, repo, since=since, limit=limit, verbose=verbose, errors=result.errors
-            )
+        steps = (("issues", ingest_issues), ("pull requests", ingest_prs), ("commits", ingest_commits))
+        for step, ingest in steps:
+            try:
+                result.created += ingest(
+                    store, repo, since=since, limit=limit, verbose=verbose, errors=result.errors
+                )
+            except Exception as exc:
+                # The pipeline replaces the entire result if an exception escapes.
+                result.errors.append(f"github: {step}: {type(exc).__name__}: {exc}")
+                break
         return result
 
 

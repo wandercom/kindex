@@ -768,6 +768,22 @@ def test_github_fetch_failures(store):
         assert "exit 1" in result.errors[0]
 
 
+def test_github_preserves_pull_request_failure_on_commit_timeout():
+    from kindex.adapters.github import adapter
+    from kindex.adapters.pipeline import run_adapter
+
+    ok = subprocess.CompletedProcess([], 0, "[]")
+    responses = [
+        ok, ok,
+        subprocess.CompletedProcess([], 1, ""),
+        subprocess.TimeoutExpired(["gh", "api", "repos/test/repo/commits"], 30),
+    ]
+    with patch("subprocess.run", side_effect=responses):
+        result = run_adapter(adapter, MagicMock(config=None), repo="test/repo")
+    assert any("pull requests" in e and "exit 1" in e for e in result.errors), result.errors
+    assert any("commits" in e and "timed out" in e for e in result.errors)
+
+
 def test_github_partial_fetch(store):
     from kindex.adapters.github import adapter
 
