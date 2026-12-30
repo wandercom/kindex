@@ -1,0 +1,88 @@
+"""Imported retirement markers must fence ordinary search while preserving history."""
+
+import json
+import random
+import subprocess
+import sys
+
+import pytest
+
+from kindex.config import Config
+from kindex.graph_transfer import import_records
+from kindex.store import Store
+
+
+@pytest.fixture
+def graph(tmp_path, monkeypatch):
+    monkeypatch.setattr("kindex.vectors.enqueue_embedding", lambda *args, **kwargs: False)
+    store = Store(Config(data_dir=str(tmp_path)))
+    try:
+        yield store
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["marker", "explicit"])
+def test_retired_binding(graph, tmp_path, explicit):
+    record = {"id": "x", "type": "decision", "title": "Binding", "extra": {"superseded_by": "y"}}
+    if explicit:
+        record["status"] = "superseded"
+    import_records(graph, [record])
+
+    export = subprocess.run(
+        [sys.executable, "-m", "kindex.cli", "export", "--active-only", "--audience", "private",
+         "--format", "json", "--data-dir", str(tmp_path), "--config", "/dev/null"],
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    assert json.loads(export.stdout) == []
+    history = graph.fts_search("Binding", include_archived=True)
+    assert [node["id"] for node in history] == ["x"]
+    assert history[0]["extra"]["superseded_by"] == "y"
+    assert graph.fts_search("Binding") == []
+
+
+@pytest.mark.parametrize("seed", range(10))
+@pytest.mark.parametrize("staged", [True, False], ids=["staged", "batch"])
+def test_binding_revisions(graph, seed, staged):
+    rng = random.Random(seed)
+    revisions = [
+        {"id": key, "title": "Binding", "type": "decision",
+         "created_at": f"2025-01-0{day}T00:00:00Z", "prov_source": f"minutes-{day}"}
+        for day, key in enumerate("xyz", 1)
+    ]
+    revisions[0]["extra"] = {"superseded_by": "y"}
+    revisions[1]["extra"] = {"superseded_by": "z"}
+    batch = rng.sample(revisions, len(revisions))
+    observed, expected = {}, {}
+
+    def check(step, ids):
+        history = graph.fts_search("Binding", include_archived=True)
+        assert {node["id"] for node in history} == set(ids), step
+        for node in history:
+            source = revisions["xyz".index(node["id"])]
+            for field in ("created_at", "prov_source"):
+                assert node[field] == source[field], step
+            if "extra" in source:
+                assert node["extra"]["superseded_by"] == source["extra"]["superseded_by"]
+        observed[step] = {node["id"] for node in graph.fts_search("Binding")}
+        expected[step] = {"z"} if "z" in ids else set()
+
+    if staged:
+        for record, ids in zip(revisions, ("x", "xy", "xyz")):
+            import_records(graph, [record])
+            check(ids, ids)
+    else:
+        import_records(graph, batch)
+        check("batch", "xyz")
+
+    import_records(graph, [{"id": "note", "title": "Orchard"}])
+    check("unrelated", "xyz")
+    rng.shuffle(batch)
+    assert import_records(graph, batch)["skipped"] == 3
+    check("replay", "xyz")
+    with pytest.raises(ValueError, match="Import conflict"):
+        import_records(graph, [{"id": "pending", "title": "Binding"},
+                               {"id": "z", "title": "Conflicting title"}])
+    assert graph.get_node("pending") is None
+    check("rollback", "xyz")
+    assert observed == expected
