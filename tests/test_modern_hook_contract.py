@@ -122,6 +122,18 @@ for (const recognized of ["kindex", "signet-eval"]) {
 """)
 
 
+def test_task_refusal_without_error_uses_default_denial(tmp_path):
+    run_hook(tmp_path, r"""
+await start();
+reply = {ok: false};
+const refusal = {deny: "Kindex refused the operation; no native task fallback was executed"};
+assert.deepEqual(await call(native), refusal);
+assert.deepEqual(await call(task), refusal);
+assert.deepEqual(requests.map(r => r.action), ["describe", "native-task", "task"]);
+assert.deepEqual(invalidations, []);
+""")
+
+
 def test_retry_identity_refusals_and_registered_results(tmp_path):
     run_hook(tmp_path, r"""
 await start();
