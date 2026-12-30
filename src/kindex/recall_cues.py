@@ -79,21 +79,26 @@ def generate_cues(node: dict) -> list[RecallCue]:
     """Select at most three distinct, intact source spans, without a provider."""
     cues: list[RecallCue] = []
     seen: set[str] = set()
+    has_problem = False
 
     def add(field: str, start: int, end: int, kind: str, origin: str) -> None:
+        nonlocal has_problem
         span = _source_text(node, field)[start:end]
         key = " ".join(span.casefold().split()).rstrip(".!?")
         prefix = "" if origin == "source_alias" else f"{kind.title()}: "
         if not key or key in seen or len(prefix) + len(span) > 240:
             return
-        # A source alias may already include the generated framing.
+        # An alias can display the framed span, but the span still counts
+        # for deduplication and determines how later passages are framed.
+        seen.add(key)
+        if kind == "problem":
+            has_problem = True
         text = prefix + span
         if any(cue.text == text for cue in cues):
             return
         cues.append(RecallCue(kind=kind, origin=origin, text=text,
                               support_field=field, support_start=start,
                               support_end=end))
-        seen.add(key)
 
     aliases = _source_text(node, "aka")
     for match in re.finditer(r"[^\n]+", aliases):
@@ -121,7 +126,7 @@ def generate_cues(node: dict) -> list[RecallCue]:
         raw = match.group()
         start = match.start() + len(raw) - len(raw.lstrip())
         end = match.end() - (len(raw) - len(raw.rstrip()))
-        kind = "context" if any(c.kind == "problem" for c in cues) else "problem"
+        kind = "context" if has_problem else "problem"
         add("content", start, end, kind, "generated")
     return cues
 

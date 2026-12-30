@@ -125,3 +125,22 @@ def test_display_sequences(store, seed):
             for k in selected:
                 built[k] = sources[k]
         check_state(store, sources, built, control)
+
+
+def test_alias_covering_title_preserves_context_and_reserves_title_span():
+    from kindex.recall_cues import generate_cues
+
+    node = {
+        "aka": ["Problem: Stage lights"],
+        "title": "Stage lights",
+        "content": "Lift curtain\nSTAGE   LIGHTS!\nDim lamps",
+    }
+    cues = generate_cues(node)
+    assert [(cue.kind, cue.text, cue.support_field) for cue in cues] == [
+        ("alias", "Problem: Stage lights", "aka"),
+        ("context", "Context: Lift curtain", "content"),
+        ("context", "Context: Dim lamps", "content"),
+    ]
+    for cue in cues[1:]:
+        span = node["content"][cue.support_start:cue.support_end]
+        assert cue.text == "Context: " + span
