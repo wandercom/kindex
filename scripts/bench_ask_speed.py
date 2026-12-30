@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import statistics
 import subprocess
@@ -74,14 +75,13 @@ def conversation_files(locomo: Path, index: int, out: Path) -> tuple[list[dict],
     conv = item["conversation"]
     out.mkdir(parents=True)
     written = []
-    n = 1
-    while f"session_{n}" in conv:
+    numbers = [int(match[1]) for key in conv if (match := re.fullmatch(r"session_([1-9][0-9]*)", key))]
+    for n in sorted(numbers):
         record = {"id": f"session_{n}", "date": conv.get(f"session_{n}_date_time"),
                   "messages": [{"role": "user", "name": turn["speaker"], "content": turn["text"]}
                                for turn in conv[f"session_{n}"]]}
         (out / f"session_{n:03d}.json").write_text(json.dumps(record))
         written.append(record)
-        n += 1
     questions = [qa["question"] for qa in item["qa"] if qa.get("category") != 5]
     digest = hashlib.sha256(json.dumps(written, sort_keys=True).encode()).hexdigest()
     return questions, digest

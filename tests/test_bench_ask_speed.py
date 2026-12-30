@@ -1,0 +1,70 @@
+import hashlib
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    from scripts import bench_ask_speed as bench
+
+
+class TestAskSpeed(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.locomo = self.root / "input.json"
+
+    def write_input(self, color, include_ten=False):
+        conv = {
+            "session_3": [{"speaker": "A", "text": color}],
+            "session_1": [{"speaker": "A", "text": "green"}],
+        }
+        if include_ten:
+            conv["session_10"] = [{"speaker": "A", "text": "blue"}]
+            conv["session_3_date_time"] = "2025-01-03"
+        qa = [{"question": "First color?"}, {"question": "Last color?"}]
+        self.locomo.write_text(json.dumps([{"conversation": conv, "qa": qa}]))
+
+    def test_numeric_digest_order_and_date_metadata(self):
+        self.write_input("green", include_ten=True)
+        out = self.root / "sessions"
+        _, digest = bench.conversation_files(self.locomo, 0, out)
+        files = sorted(out.iterdir())
+        self.assertEqual([p.name for p in files], ["session_001.json", "session_003.json", "session_010.json"])
+        records = [json.loads(p.read_text()) for p in files]
+        self.assertEqual(records[1]["date"], "2025-01-03")
+        expected = hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest()
+        self.assertEqual(digest, expected)
+
+    def test_report_includes_session_after_gap(self):
+        def ingest(src, args, env):
+            directory = Path(args[args.index("--directory") + 1])
+            files = sorted(directory.iterdir())
+            self.assertEqual([p.name for p in files], ["session_001.json", "session_003.json"])
+            self.assertEqual([json.loads(p.read_text())["id"] for p in files], ["session_1", "session_3"])
+            Path(args[args.index("--data-dir") + 1]).mkdir()
+            return 0.1, subprocess.CompletedProcess(args, 0)
+
+        argv = ["bench", "--old-src", ".", "--new-src", ".", "--locomo", str(self.locomo), "--no-llm"]
+        timings = json.dumps({"seconds": [0.1, 0.2], "chars": [10, 20]})
+        digests = []
+        for color in ("green", "red"):
+            self.write_input(color)
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(sys, "stdout", new_callable=io.StringIO) as output,
+                patch.object(bench, "revision", return_value="test"),
+                patch.object(bench, "kin", side_effect=ingest),
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, timings)),
+            ):
+                bench.main()
+            workload = json.loads(output.getvalue())["workload"]
+            self.assertEqual(workload["sessions"], 2)
+            self.assertEqual(workload["questions"], 2)
+            digests.append(workload["sha256"])
+        self.assertNotEqual(*digests)
