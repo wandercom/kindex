@@ -1,0 +1,115 @@
+"""Offline notebook edits checked against independent note and link records."""
+
+import random
+from typing import NamedTuple
+from unittest.mock import patch
+
+import pytest
+
+from kindex.models import TopicNode
+from kindex.vault import Vault
+
+
+class Note(NamedTuple):
+    description: str
+    body: str
+    excerpt: str
+
+
+def save(vault, slug, note):
+    node = vault.topics.get(slug)
+    if node is None:
+        node = TopicNode(slug=slug, topic=f"id-{slug}", title="Notebook")
+        vault.topics[slug] = node
+    node.description, node.body, node.excerpt = note
+    vault.save_topic(node)
+
+
+def check(vault, notes, links):
+    for view in (vault, Vault(vault.config).load()):
+        assert view.all_slugs() == sorted(notes)
+        for slug, note in notes.items():
+            node = view.topics[slug]
+            assert (node.slug, node.topic, node.title) == (slug, f"id-{slug}", "Notebook")
+            assert node.description == note.description
+            assert node.body == note.body
+            assert node.excerpt == note.excerpt
+            outgoing = sorted((t, w, r) for (s, t), (w, r) in links.items() if s == slug)
+            incoming = sorted((s, t, w, r) for (s, t), (w, r) in links.items() if t == slug)
+            for edges in (node.connects_to, view.edges_from(slug)):
+                assert sorted((e.target, e.weight, e.reason) for e in edges) == outgoing
+            assert sorted(
+                (s, e.target, e.weight, e.reason) for s, e in view.edges_to(slug)
+            ) == incoming
+
+
+@pytest.mark.parametrize("description", ["up--down", "up\nhold--down", "up---down", "up\nhold---down"])
+def test_description(tmp_vault, description):
+    note = Note(description, "First\n---\nSecond", "Second")
+    save(tmp_vault, "a", note)
+    check(tmp_vault, {"a": note}, {})
+
+
+def interrupted_link(vault, source, target):
+    with patch("kindex.vault.os.replace", side_effect=OSError("interrupted")) as replace:
+        with pytest.raises(OSError, match="interrupted"):
+            vault.add_edge(source, target, 0.9, "interrupted edit")
+        replace.assert_called_once()
+
+
+@pytest.mark.parametrize("action", ["save", "interrupt", "interrupt_update"])
+def test_split_backlink(tmp_vault, action):
+    original = Note("whole", "First\nSecond", "First")
+    save(tmp_vault, "a", original)
+    check(tmp_vault, {"a": original}, {})
+    first, second = original.body.splitlines()
+    notes = {"a": Note("left", first, first), "b": Note("right", second, second)}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    links = {}
+    check(tmp_vault, notes, links)
+    if action != "interrupt":
+        tmp_vault.add_edge("a", "b", 0.6, "split")
+        links["a", "b"] = (0.6, "split")
+        check(tmp_vault, notes, links)
+    if action != "save":
+        interrupted_link(tmp_vault, "a", "b")
+        check(tmp_vault, notes, links)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3, 4, 5, 6, 7, 8, 15])
+def test_notebook_history(tmp_vault, seed):
+    rng = random.Random(seed)
+    vault = tmp_vault
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    links = {}
+    for slug, note in notes.items():
+        save(vault, slug, note)
+    check(vault, notes, links)
+
+    for step in range(50):
+        source, target = rng.sample(list(notes), 2)
+        action = rng.choice(["edit", "link", "interrupt", "reload"])
+        if action == "edit":
+            description = rng.choice(["plain", "up---down", "up\nhold---down"])
+            excerpt = f"Line {step}"
+            notes[source] = Note(description, f"  {source}\n---\n{excerpt}\n", excerpt)
+            save(vault, source, notes[source])
+        elif action == "link":
+            link = (rng.choice([0.3, 0.7]), f"revision {step}")
+            vault.add_edge(source, target, *link)
+            links[source, target] = link
+        elif action == "interrupt":
+            interrupted_link(vault, source, target)
+        else:
+            vault = Vault(vault.config).load()
+        check(vault, notes, links)
+
+
+@pytest.mark.parametrize("text", ["---title: Page\n---\nBody", "---\ntitle: Page\n---Body"])
+def test_partial_boundary_is_plain_text(tmp_vault, text):
+    path = tmp_vault.config.topics_dir / "page.md"
+    path.write_text(text, encoding="utf-8")
+    page = tmp_vault.load().topics["page"]
+    assert not page.has_frontmatter
+    assert page.body == text

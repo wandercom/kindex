@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 from collections import defaultdict
 from pathlib import Path
@@ -13,6 +14,9 @@ from .config import Config, load_config
 from .models import Edge, SkillNode, TopicNode
 
 
+_BOUNDARY = re.compile(r"^---[ \t]*(?:\n|\Z)", re.MULTILINE)
+
+
 def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
     """Extract YAML frontmatter from a markdown file.
 
@@ -20,16 +24,17 @@ def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
     """
     content = filepath.read_text(encoding="utf-8").replace("\r\n", "\n")
 
-    if not content.startswith("---"):
+    opening = _BOUNDARY.match(content)
+    if not opening:
         return {}, content
-
-    parts = content.split("---", 2)
-    if len(parts) < 3:
+    closing = _BOUNDARY.search(content, opening.end())
+    if not closing:
         return {}, content
 
     try:
-        meta = yaml.safe_load(parts[1])
-        return meta or {}, parts[2].strip()
+        meta = yaml.safe_load(content[opening.end():closing.start()])
+        # Remove only the final newline added by serialize_frontmatter.
+        return meta or {}, content[closing.end():].removesuffix("\n")
     except yaml.YAMLError:
         return {}, content
 
@@ -165,16 +170,23 @@ class Vault:
             raise KeyError(f"Node '{source}' not found")
 
         existing = node.edge_to(target) if hasattr(node, "edge_to") else None
-        if existing:
-            existing.weight = weight
-            existing.reason = reason
+        # Existing edges are shared by the node and both indexes. Stage the
+        # write separately so none of those references change on failure.
+        edge = Edge(target=target, weight=weight, reason=reason)
+        edges = [edge if item is existing else item for item in node.connects_to]
+        if existing is None:
+            edges.append(edge)
+        pending = node.model_copy(update={"connects_to": edges})
+        if isinstance(pending, TopicNode):
+            self.save_topic(pending)
         else:
-            edge = Edge(target=target, weight=weight, reason=reason)
+            self.save_skill(pending)
+
+        node.path = pending.path
+        if existing is not None:
+            existing.weight = edge.weight
+            existing.reason = edge.reason
+        else:
             node.connects_to.append(edge)
             self.forward[source].append(edge)
             self.reverse[target].append((source, edge))
-
-        if isinstance(node, TopicNode):
-            self.save_topic(node)
-        else:
-            self.save_skill(node)
