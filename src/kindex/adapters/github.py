@@ -171,7 +171,7 @@ def ingest_commits(store: "Store", repo: str, since: str | None = None,
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
-        if (result.stderr or "").strip() == "gh: Git Repository is empty. (HTTP 409)":
+        if "gh: Git Repository is empty. (HTTP 409)" in (result.stderr or "").strip().splitlines():
             return 0
         if errors is not None:
             errors.append(f"github: fetching commits failed (gh exit {result.returncode})")

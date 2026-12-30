@@ -873,6 +873,21 @@ def test_github_empty_repository(store):
             assert not result.errors
 
 
+def test_github_empty_repository_with_request_diagnostic(store):
+    from kindex.adapters.github import adapter
+
+    empty = subprocess.CompletedProcess([], 0, "[]")
+    stderr = (
+        "* Request to https://api.github.com/repos/test/repo/commits?per_page=50\n"
+        "gh: Git Repository is empty. (HTTP 409)\n"
+    )
+    commits = subprocess.CompletedProcess([], 1, "", stderr)
+    with patch("subprocess.run", side_effect=[empty, empty, commits]):
+        result = adapter.ingest(store, repo="test/repo")
+    assert result.created == 0
+    assert not result.errors
+
+
 def test_ingest_cli_fetch_results(tmp_path):
     script = """
 import subprocess
