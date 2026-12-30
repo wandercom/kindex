@@ -45,6 +45,13 @@ def _archived_titles(store: Store) -> dict[str, tuple[str, str]]:
     return titles
 
 
+def _matches_title(name: str, why: str, display: str, fallback: str) -> bool:
+    """Only legacy rows without a CSV digest need a display-title comparison."""
+    if why and why.startswith("csv-sha256-"):
+        return why == fallback
+    return name == display
+
+
 def _import_id(
     store: Store, title: str, fallback: str,
     archived: dict[str, tuple[str, str]], previous: set[tuple[str, str]]
@@ -66,14 +73,14 @@ def _import_id(
     # Slug owners keep the original title digest in provenance across edits.
     if base in rows:
         name, why, aliases, activity = rows[base]
-        if name == display or why == fallback:
+        if _matches_title(name, why, display, fallback):
             return None
         # Older imports predate the digest. Store preserves renamed titles as aliases.
         if not why and activity == "csv-ingest" and display in json.loads(aliases or "[]"):
             return None
     if base in archived:
         name, why = archived[base]
-        if name == display or why == fallback:
+        if _matches_title(name, why, display, fallback):
             return None
     # Keep literal markers off the legacy slug too, so a later redacted
     # input with the same display title can still get its own digest.
@@ -122,12 +129,14 @@ class CSVAdapter:
         # Recognize imports from the numeric-suffix adapter, even across gaps.
         # Index them once rather than walking the same suffix chain per row.
         previous = {
-            (node_id.rsplit("-", 1)[0], title)
-            for node_id, title in store.conn.execute(
-                "SELECT id, title FROM nodes WHERE id GLOB 'csv-*-[0-9]*' "
-                "AND prov_activity = 'csv-ingest'"
+            (node_id.rsplit("-", 1)[0], spelling)
+            for node_id, title, aliases in store.conn.execute(
+                "SELECT id, title, aka FROM nodes WHERE id GLOB 'csv-*-[0-9]*' "
+                "AND prov_activity = 'csv-ingest' AND COALESCE(prov_why, '') = ''"
             )
             if node_id.rsplit("-", 1)[1].isdigit()
+            for spelling in (title, *json.loads(aliases or "[]"))
+            if isinstance(spelling, str)
         }
 
         with open(path, newline="", encoding="utf-8") as f:
