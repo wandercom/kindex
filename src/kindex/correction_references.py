@@ -1254,6 +1254,7 @@ def _evidence_shape(payload):
         if type(source["applicability"]) is not str or source["applicability"] not in statuses or type(source["body"]) is not str: _fail()
         metadata, ref = source["metadata"], source["reference"]
         _obj(metadata, (*_META, "extra"))
+        if type(metadata["title"]) is not str: _fail()
         if type(metadata["extra"]) is not dict or set(metadata["extra"])-set(_EXTRA): _fail()
         if type(metadata["domains"]) is not list or any(type(tag) is not str for tag in metadata["domains"]): _fail()
         raw = source["body"].encode("utf-8")
