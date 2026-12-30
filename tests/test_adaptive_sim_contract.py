@@ -595,6 +595,37 @@ def test_quiet_eviction_replays_health_discards_after_reopen(box, monkeypatch):
     assert discards == expected * 2
 
 
+@pytest.mark.parametrize("at", [None, "", "2026-01-01T06:00:00+06:00", "9999-12-31T23:59:59Z"])
+def test_quiet_eviction_survives_replacement_receipt(box, monkeypatch, at):
+    alpha = generate_advice(box, "alpha")
+    generate_advice(box, "beta")
+    pending = box.meta(sim.SIM_PENDING_META)
+    pending[0]["at"] = at
+    box.store.set_meta(sim.SIM_PENDING_META, json.dumps(pending))
+    box.cfg.sim.max_queue = 1
+    available = False
+    delivered = []
+
+    def record(scope, kind, **details):
+        if details.get("state") == "discarded":
+            if not available:
+                return False
+            delivered.append(details["event_id"])
+        return True
+
+    monkeypatch.setattr(supervisor, "record_health", record)
+    assert box.outcome(conv="gamma")["quiet_streak"] == 1
+    box.clock += 300
+    assert box.outcome(conv="gamma")["quiet_streak"] == 2
+    available = True
+    box.reopen()
+    assert box.meta(sim.SIM_PENDING_META) == pending[1:]
+    box.drain()
+    assert delivered == [alpha["review_id"] + ":discarded:evicted"]
+    box.drain()
+    assert len(delivered) == 1
+
+
 def test_legacy_pending_without_generation_time_expires_conservatively(box):
     """C7: legacy missing time treated fresh forever fails."""
     generate_advice(box)

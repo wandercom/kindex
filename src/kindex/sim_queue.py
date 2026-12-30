@@ -211,8 +211,15 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
                 if health_state in {"completed", "reviewed_quiet"}:
                     updated["reviewed_at"] = receipt.completed_at
                 _put(store, state_key, updated)
-            # One latest terminal receipt per conversation, not a history/retry ledger.
-            _put(store, "sim.receipt." + conv, receipt.model_dump())
+            # Keep the latest result, carrying forward unsettled discard events
+            # with their original IDs so health replay remains idempotent.
+            receipt_key = "sim.receipt." + conv
+            prior_json = store.get_meta(receipt_key)
+            if prior_json:
+                prior = ReviewReceipt.model_validate_json(prior_json)
+                if prior.health_pending:
+                    receipt.discarded[:0] = prior.discarded
+            _put(store, receipt_key, receipt.model_dump())
             store.conn.execute("DELETE FROM meta WHERE key=?", (CLAIM_META,))
             store.conn.commit()
         except BaseException:
