@@ -42,9 +42,46 @@ class ClaimIdentityTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertNotIn("claim", tasks.get_task(self.store, self.task_id)["extra"])
 
-    def test_repaired_claim(self):
+    def repair(self, owner, *, historical=False):
         tasks.claim_task(self.store, self.task_id, "claude")
-        repair_task_owners(self.store, self.other["agent"])
+        self.assertTrue(repair_task_owners(self.store, owner["agent"]))
+        if historical:
+            # Reproduce the old record while retaining its original audit row.
+            with tasks.transaction(self.store):
+                self.store.conn.execute(
+                    "UPDATE nodes SET extra=json_remove(extra,'$.claim.repaired_from') WHERE id=?",
+                    (self.task_id,))
+
+    def test_pre_marker_owner(self):
+        self.repair(self.owner, historical=True)
+        result = self.operate("release", self.owner)
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("claim", tasks.get_task(self.store, self.task_id)["extra"])
+
+    def test_pre_marker_colon_owner(self):
+        self.repair(self.other, historical=True)
+        self.assertFalse(self.operate("release", self.owner)["ok"])
+        self.assertTrue(self.operate("update", self.other, title="Edited")["ok"])
+        self.assertTrue(self.operate("release", self.other)["ok"])
+
+    def test_old_repair_does_not_authorize_a_replacement_claim(self):
+        self.repair(self.other, historical=True)
+        self.assertTrue(self.operate("release", self.other)["ok"])
+        self.assertTrue(self.operate("claim", self.owner)["ok"])
+        result = execute(self.store, "release", {"id": self.task_id, "operation_id": "another"},
+                         self.other, source_tool="kindex.task_execute")
+        self.assertFalse(result["ok"], result)
+        self.assertTrue(self.operate("release", self.owner)["ok"])
+
+    def test_repaired_claim(self):
+        self.repair(self.other)
+        before = tasks.get_task(self.store, self.task_id)
+        for operation in ("release", "update", "complete", "cancel", "claim"):
+            with self.subTest(operation=operation):
+                args = {"title": "Changed"} if operation == "update" else {}
+                result = self.operate(operation, self.owner, **args)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(tasks.get_task(self.store, self.task_id), before)
         result = self.operate("release", self.other)
         self.assertTrue(result["ok"], result)
         self.assertNotIn("claim", tasks.get_task(self.store, self.task_id)["extra"])

@@ -390,30 +390,42 @@ def _apply(store, operation: str, args: dict, scope: dict, *, source_tool: str =
     task_id = node["id"]
     if "expected_version" in args and args["expected_version"] != int((node.get("extra") or {}).get("task_version", 0)):
         raise TaskServiceError("version_conflict", "Task changed; read it again before updating")
+    actor = claim_holder(scope)
+    force = args.get("force") is True
+    claim = (node.get("extra") or {}).get("claim") or {}
+    holder = claim.get("agent")
+    if not force and holder in (actor, scope["agent"]) and _bare_claim(store, node, claim):
+        # Storage compares strings. A session can encode to another agent's
+        # bare name, including on a refresh of an existing claim.
+        if holder != scope["agent"]:
+            if operation == "release" or not tasks._claim_expired(claim):
+                raise tasks.TaskClaimedError(f"Task claimed by {holder}")
+        elif operation != "claim":
+            actor = holder
     if operation == "update":
-        actor = claim_holder(scope)
-        force = args.get("force") is True or _repaired_owner_matches(node, scope)
         # The storage layer checks only status changes that end a claim.
         tasks._refuse_foreign_claim(node.get("extra") or {}, actor, force)
         fields = {key: args[key] for key in ("title", "content", "priority", "due", "owner", "active_form", "effort", "dependencies") if key in args}
         if "status" in args:
             fields["task_status"] = args["status"]
         result = tasks.update_task(store, task_id, actor=actor, force=force, **fields)
+        # Preserve a pre-marker transfer when this edit supersedes its audit row.
+        if (actor == scope["agent"] and ":" in actor and "repaired_from" not in claim
+                and result["extra"].get("claim") == claim):
+            result["extra"]["claim"]["repaired_from"] = "claude"
+            result = tasks._write_task(store, result)
     elif operation in ("complete", "cancel"):
-        result = tasks.update_task(store, task_id, actor=claim_holder(scope),
-                                   force=args.get("force") is True or _repaired_owner_matches(node, scope),
+        result = tasks.update_task(store, task_id, actor=actor, force=force,
                                    task_status="done" if operation == "complete" else "cancelled")
     elif operation in ("claim", "release"):
-        agent = claim_holder(scope)
         if operation == "claim":
             ttl = args.get("ttl_minutes", 120)
             if type(ttl) is not int or ttl <= 0:
                 raise TaskServiceError("invalid_argument", "ttl_minutes must be positive")
-            result = tasks.claim_task(store, task_id, agent, ttl_minutes=ttl,
-                                      note=args.get("note", ""), force=args.get("force") is True)
+            result = tasks.claim_task(store, task_id, actor, ttl_minutes=ttl,
+                                      note=args.get("note", ""), force=force)
         else:
-            result = tasks.release_task_claim(store, task_id, agent=agent,
-                                              force=args.get("force") is True or _repaired_owner_matches(node, scope))
+            result = tasks.release_task_claim(store, task_id, agent=actor, force=force)
     else:
         raise TaskServiceError("invalid_operation", "Unknown task operation")
     return {"task": task_record(result)}
@@ -648,19 +660,23 @@ def task_owner_findings(store, agent: str) -> list[dict]:
         tasks.list_tasks(store, status="all", limit=None), agent)
 
 
-def _repaired_owner_matches(node: dict, scope: dict) -> bool:
-    """Accept a bare stable identity only after doctor has replaced claude.
-
-    Historical claims predate session-qualified holders. Keeping this narrow
-    lets their repaired owner finish or release work, without reviving the
-    unsafe special treatment for a bare ``claude`` claim.
-    """
-    claim = (node.get("extra") or {}).get("claim") or {}
-    agent = scope.get("agent") or ""
-    # A session holder can also be a valid bare agent name. Require evidence
-    # on this claim, since later claims on the same task replace the record.
-    return (claim.get("repaired_from") == "claude"
-            and agent != "claude" and claim.get("agent") == agent)
+def _bare_claim(store, node: dict, claim: dict) -> bool:
+    """Recognize stable owners without confusing them with session holders."""
+    holder = claim["agent"]
+    if holder == "claude":
+        return False
+    if claim.get("repaired_from") == "claude" or ":" not in holder:
+        # Even before repair markers, a session holder always had a colon.
+        return True
+    # Older doctor repairs logged the transfer immediately after writing
+    # the task. A later write could replace the claim even in the same second.
+    row = store.conn.execute(
+        """SELECT action, actor, details FROM activity_log
+           WHERE target_id=? AND action IN ('repair_task_owner','update_node','add_node')
+           ORDER BY id DESC LIMIT 1""", (node["id"],)
+    ).fetchone()
+    return bool(row and row["action"] == "repair_task_owner" and row["actor"] == holder
+                and "claim.agent: claude -> " + holder in json.loads(row["details"]).get("changes", []))
 
 
 def repair_task_owners(store, agent: str) -> list[dict]:
