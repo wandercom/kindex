@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from sqlite3 import IntegrityError
 from tempfile import TemporaryDirectory
 from threading import Barrier, BrokenBarrierError
 from unittest import TestCase
@@ -27,6 +28,20 @@ class TestModeImport(TestCase):
             self.assertEqual([n["title"] for n in store.all_nodes()], ["mode:雪"])
             for name in ("雪", "mode:雪"):
                 self.assertIn(primer, activate_mode(store, name).splitlines())
+
+    def test_failed_reimport_preserves_primer_and_description(self):
+        with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:
+            mode_id = import_mode(store, {"name": "mode:雪", "primer": "old", "description": "old"})
+            with self.assertRaises(IntegrityError):
+                import_mode(store, {"name": "mode:雪", "primer": "new", "description": None})
+            store.conn.rollback()
+            node = store.get_node(mode_id)
+            self.assertEqual((node["content"], node["extra"]["primer"]), ("old", "old"))
+
+            retry = import_mode(store, {"name": "mode:雪", "primer": "new", "description": "new"})
+            self.assertEqual(retry, mode_id)
+            node = store.get_node(mode_id)
+            self.assertEqual((node["content"], node["extra"]["primer"]), ("new", "new"))
 
     def test_import_with_open_transaction(self):
         with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:

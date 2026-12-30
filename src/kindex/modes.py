@@ -300,6 +300,10 @@ def import_mode(store: Store, artifact: dict) -> str:
     if not name:
         raise ValueError("Artifact missing 'name' field")
 
+    def apply_fields(extra: dict) -> None:
+        for field in ("primer", "boundary", "permissions"):
+            extra[field] = artifact.get(field, extra.get(field, ""))
+
     # Reserve the writer before lookup so concurrent imports cannot both
     # observe a missing mode. Reuse an open transaction as Store writes do.
     conn = store.conn
@@ -316,15 +320,17 @@ def import_mode(store: Store, artifact: dict) -> str:
                 description=artifact.get("description", ""),
             )
 
-    # atomic_extra_update starts its own transaction and reads fresh metadata.
-    def apply_fields(extra: dict) -> None:
-        for field in ("primer", "boundary", "permissions"):
-            extra[field] = artifact.get(field, extra.get(field, ""))
+        mode_id = existing["id"]
+        if "description" in artifact:
+            # Keep the writer lock through the combined UPDATE so a rejected
+            # description cannot leave the new primer committed.
+            extra = existing.get("extra") or {}
+            apply_fields(extra)
+            store.update_node(mode_id, extra=extra, content=artifact["description"])
+            return mode_id
 
-    mode_id = existing["id"]
+    # atomic_extra_update starts its own transaction and reads fresh metadata.
     store.atomic_extra_update(mode_id, apply_fields)
-    if "description" in artifact:
-        store.update_node(mode_id, content=artifact["description"])
     return mode_id
 
 
