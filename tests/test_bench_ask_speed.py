@@ -50,6 +50,18 @@ class TestAskSpeed(unittest.TestCase):
         ids = [json.loads(p.read_text())["id"] for p in sorted(out.rglob("*.json"))]
         self.assertEqual(ids, ["session_1", "session_999", "session_1000"])
 
+    def test_long_session_id_preserved_without_overlong_filenames(self):
+        long_id = "session_" + "9" * 243
+        conv = {key: [{"speaker": "A", "text": "green"}] for key in (long_id, "session_1")}
+        qa = [{"question": "First color?"}, {"question": "Last color?"}]
+        self.locomo.write_text(json.dumps([{"conversation": conv, "qa": qa}]))
+        out = self.root / "sessions"
+        questions, digest = bench.conversation_files(self.locomo, 0, out)
+        records = [json.loads(p.read_text()) for p in sorted(out.glob("*.json"))]
+        self.assertEqual([r["id"] for r in records], ["session_1", long_id])
+        self.assertEqual(len(questions), 2)
+        self.assertEqual(digest, hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest())
+
     def test_report_includes_session_after_gap(self):
         def ingest(src, args, env):
             directory = Path(args[args.index("--directory") + 1])
