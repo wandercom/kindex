@@ -374,14 +374,20 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
     bindings, changed = [], []
     store.conn.execute("BEGIN IMMEDIATE")
     try:
-        for item in items:
-            fields = _fields(item)
+        # An explicit ID may split its marker and declaration across records.
+        # Resolve these before SQLite fills in a default type on first insert.
+        prepared = [(item, _fields(item)) for item in items]
+        retired_ids = {item["id"] for item, fields in prepared
+                       if "id" in item and fields.get("extra", {}).get("superseded_by")}
+        declared_types = {item["id"]: fields["type"] for item, fields in prepared
+                          if item.get("id") in retired_ids and "type" in fields}
+        for item, fields in prepared:
+            node_id = item.get("id")
             successor = fields.get("extra", {}).get("superseded_by")
-            if successor:
+            if successor or node_id in retired_ids:
                 # The marker determines status. A stale snapshot status must
                 # neither trigger reactivation checks nor overwrite retirement.
                 fields.pop("status", None)
-            node_id = item.get("id")
             title = fields.get("title", "")
             if not node_id and not title.strip():
                 raise ValueError("Graph record requires an ID or title")
@@ -389,6 +395,8 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
             if isinstance(source, dict) and not node_id:
                 raise ValueError("Kinbase evidence requires an explicit source node ID")
             existing = _resolve(store, node_id) if node_id else _resolve(store, title, by_title=True)
+            if not existing and node_id in declared_types:
+                fields.setdefault("type", declared_types[node_id])
             validate_storage_node_type(fields.get("type", (existing or {}).get("type", "concept")))
             node_id = existing["id"] if existing else node_id or _uuid()
             bindings.append((node_id, item.get("edges", [])))
@@ -400,10 +408,11 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
                     raise ValueError(f"Import conflict for {node_id}: lifecycle metadata")
                 if incoming_extra:
                     fields["extra"] = {**old_extra, **incoming_extra}
-                # Partial replacements retain omitted lifecycle metadata.
-                # Check reactivation above before deriving the stored status.
-                if replace and old_extra.get("superseded_by"):
-                    fields["status"] = "superseded"
+                # A partial update retains the marker even on legacy rows
+                # whose stored status still says active.
+                if old_extra.get("superseded_by"):
+                    successor = old_extra["superseded_by"]
+                    fields.pop("status", None)
                 if not replace:
                     # Weight is this graph's own attention state, and it decays
                     # here: a merge keeps it rather than calling every node

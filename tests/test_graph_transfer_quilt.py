@@ -140,3 +140,64 @@ def test_binding_revisions(graph, seed, staged):
     assert graph.get_node("pending") is None
     check("rollback", "xyz")
     assert observed == expected
+
+
+@pytest.mark.parametrize("merge", [False, True], ids=["reopen", "partial-merge"])
+def test_legacy_marker_retirement(graph, tmp_path, merge):
+    # Reproduce the persisted shape written by the pre-fix importer.
+    import_records(graph, [
+        {"id": "x", "type": "decision", "title": "Binding", "prov_source": "minutes-1",
+         "extra": {"superseded_by": "y"}},
+        {"id": "y", "type": "decision", "title": "Binding"},
+    ])
+    graph.conn.execute("UPDATE nodes SET status = 'active' WHERE id = 'x'")
+    graph.conn.commit()
+    reopened = Store(Config(data_dir=str(tmp_path)))
+    try:
+        if merge:
+            patch = [{"id": "x", "prov_why": "Recorded vote"}]
+            assert import_records(reopened, patch)["updated"] == 1
+            assert import_records(reopened, patch)["skipped"] == 1
+        history = {n["id"]: n for n in reopened.fts_search("Binding", include_archived=True)}
+        assert set(history) == {"x", "y"}
+        assert history["x"]["prov_source"] == "minutes-1"
+        assert history["x"]["extra"]["superseded_by"] == "y"
+        if merge:
+            assert history["x"]["prov_why"] == "Recorded vote"
+            assert history["x"]["status"] == "superseded"
+        assert [n["id"] for n in reopened.fts_search("Binding")] == ["y"]
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_split_marker_replay(graph, reverse):
+    records = [{"id": "x", "type": "decision", "title": "Binding", "status": "active"},
+               {"id": "x", "extra": {"superseded_by": "y"}}]
+    if reverse:
+        records.reverse()
+    import_records(graph, records)
+    assert import_records(graph, records)["skipped"] == 2
+    assert graph.fts_search("Binding") == []
+    history = graph.fts_search("Binding", include_archived=True)
+    assert [n["id"] for n in history] == ["x"]
+    assert history[0]["type"] == "decision"
+    assert history[0]["status"] == "superseded"
+    assert history[0]["extra"]["superseded_by"] == "y"
+    with pytest.raises(ValueError, match="cannot reactivate"):
+        import_records(graph, [{"id": "x", "status": "active"}])
+
+
+def test_legacy_marker_neighbor(graph):
+    import_records(graph, [
+        {"id": "x", "type": "decision", "title": "Earlier ruling",
+         "extra": {"superseded_by": "y"}},
+        {"id": "y", "type": "decision", "title": "Binding",
+         "edges": [{"to": "x", "type": "relates_to"}]},
+    ])
+    graph.conn.execute("UPDATE nodes SET status = 'active' WHERE id = 'x'")
+    graph.conn.commit()
+    ordinary = hybrid_search(graph, "Binding", use_vectors=False)
+    assert {n["id"] for n in ordinary} == {"y"}
+    history = hybrid_search(graph, "Binding", use_vectors=False, include_archived=True)
+    assert {n["id"] for n in history} == {"x", "y"}

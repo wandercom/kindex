@@ -4,6 +4,13 @@ from __future__ import annotations
 
 SCHEMA_VERSION = 16
 
+# Legacy imports can carry the successor marker without a status change.
+# Apply before ranking/limiting, tolerating non-JSON legacy metadata.
+SEARCH_FENCE = """{prefix}status NOT IN ('archived', 'superseded')
+    AND CASE WHEN json_valid({prefix}extra)
+        THEN coalesce(json_extract({prefix}extra, '$.superseded_by'), '') = ''
+        ELSE 1 END"""
+
 STANDINGS = ("unruled", "present", "prevalent", "exemplary", "enforced", "ratified", "authoritative")
 
 # Audience scopes for tenancy model

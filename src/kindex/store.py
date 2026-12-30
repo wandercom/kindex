@@ -40,6 +40,7 @@ def _guard_action_credentials(extra):
 
 from .config import Config
 from .schema import (
+    SEARCH_FENCE,
     ALL_NODE_TYPES,
     CREATE_TABLES,
     RECALL_CUES_SCHEMA,
@@ -4027,8 +4028,8 @@ class Store:
             fts_fence = "1=1"
             like_fence = "1=1"
         else:
-            fts_fence = "n.status NOT IN ('archived', 'superseded')"
-            like_fence = "status NOT IN ('archived', 'superseded')"
+            fts_fence = SEARCH_FENCE.format(prefix="n.")
+            like_fence = SEARCH_FENCE.format(prefix="")
         # Build FTS5 query: quoted phrase OR individual tokens
         phrase = " ".join(tokens)
         safe_phrase = phrase.replace('"', '""')

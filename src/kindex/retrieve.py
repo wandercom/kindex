@@ -26,7 +26,9 @@ from typing import TYPE_CHECKING, Callable
 
 from .agent_adapters import adapter_scoped_out
 
+from .graph_transfer import canonical_status
 from .privacy import protect_logger
+from .schema import SEARCH_FENCE
 
 _log = protect_logger(logging.getLogger(__name__))
 
@@ -593,7 +595,7 @@ def hybrid_search(
             from .recall_cues import GENERATOR_VERSION, cue_candidates, source_fingerprint
 
             def cue_eligible(node):
-                return (node.get("status") not in ("archived", "superseded")
+                return (canonical_status(node) not in ("archived", "superseded")
                         and (include_expired or not node_expired(node, today=admission_today))
                         and candidate_eligible(node))
 
@@ -732,7 +734,7 @@ def hybrid_search(
             node = (cue_snapshot.get(nid) if cue_snapshot is not None else store.get_node(nid))
             orig = node
             hops = 0
-            while node is not None and node.get("status") == "superseded":
+            while node is not None and canonical_status(node) == "superseded":
                 # When include_archived is True, the caller opted into
                 # retired content — show the superseded node itself,
                 # do not redirect to its successor (R3.1 identity: the
@@ -827,7 +829,7 @@ def hybrid_search(
                         continue
                     if not (include_expired or not node_expired(r)):
                         continue
-                    status = r.get("status")
+                    status = canonical_status(r)
                     if status in ("archived", "superseded"):
                         fenced_nodes[r["id"]] = r
             except Exception:
@@ -1725,7 +1727,7 @@ def detect_domain_from_path(store: Store, cwd: str) -> list[str]:
         try:
             rows = store.conn.execute(
                 "SELECT n.domains FROM nodes_fts JOIN nodes n ON n.id = nodes_fts.id "
-                "WHERE nodes_fts MATCH ? AND n.status NOT IN ('archived', 'superseded') "
+                f"WHERE nodes_fts MATCH ? AND {SEARCH_FENCE.format(prefix='n.')} "
                 "ORDER BY rank",
                 (f'domains : "{wanted}"',),
             ).fetchall()
@@ -1832,7 +1834,7 @@ def visible_neighbours(
         target = store._row_to_dict(row)
         if node_filter is not None and not node_filter(target):
             continue
-        if not include_archived and target.get("status") in ("archived", "superseded"):
+        if not include_archived and canonical_status(target) in ("archived", "superseded"):
             continue
         if not include_expired and node_expired(target, today=trusted_today):
             continue
