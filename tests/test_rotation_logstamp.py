@@ -71,7 +71,19 @@ class Pipe:
         return self._sink.getvalue()
 
 
-@pytest.mark.parametrize("backend", [StringIO, TextIOWrapper, Pipe])
+class BufferedPipe(TextIOWrapper):
+    def __init__(self):
+        super().__init__(BytesIO(), encoding="utf-8")
+
+    def seekable(self):
+        return False
+
+    def getvalue(self):
+        self.flush()
+        return self.buffer.getvalue().decode("utf-8")
+
+
+@pytest.mark.parametrize("backend", [StringIO, TextIOWrapper, Pipe, BufferedPipe])
 def test_writer_can_continue_line_before_first_write_returns(backend):
     accepted = Event()
     release = Event()
@@ -103,18 +115,6 @@ def test_writer_can_continue_line_before_first_write_returns(backend):
         assert buffer.read() == single_batch("pq\nr")
     else:
         assert buffer.getvalue() == single_batch("pq\nr")
-
-
-class BufferedPipe(TextIOWrapper):
-    def __init__(self):
-        super().__init__(BytesIO(), encoding="utf-8")
-
-    def seekable(self):
-        return False
-
-    def getvalue(self):
-        self.flush()
-        return self.buffer.getvalue().decode("utf-8")
 
 
 @pytest.mark.parametrize("backend", [StringIO, TextIOWrapper, Pipe, BufferedPipe])

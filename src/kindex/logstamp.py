@@ -51,28 +51,27 @@ class TimestampedStream:
 
     def _position(self) -> int | None:
         stream = self._stream
-        if not isinstance(stream, (StringIO, TextIOWrapper)):
-            # In-memory pipe adapters may expose accepted text without tell().
-            snapshot = getattr(stream, "getvalue", None)
-            if callable(snapshot):
-                try:
-                    value = snapshot()
-                except (OSError, ValueError):
-                    return None
-                if isinstance(value, (str, bytes)):
-                    return len(value)
-            return None
-        if stream.seekable():
+        if isinstance(stream, (StringIO, TextIOWrapper)) and stream.seekable():
             try:
                 return stream.tell()
             except OSError:
                 # Iteration can disable tell() while writes still work.
                 return None
-        # Append progress is still observable on in-memory sinks that
-        # expose no cursor. Never use a length as a seek offset.
-        if isinstance(stream, StringIO):
-            return len(stream.getvalue())
-        if isinstance(stream.buffer, BytesIO) and stream.write_through:
+        # Nonseekable adapters can expose accepted text even when the
+        # underlying byte buffer hasn't received it yet.
+        snapshot = getattr(stream, "getvalue", None)
+        if callable(snapshot):
+            try:
+                value = snapshot()
+            except (OSError, ValueError):
+                return None
+            if isinstance(value, (str, bytes)):
+                return len(value)
+        if (
+            isinstance(stream, TextIOWrapper)
+            and isinstance(stream.buffer, BytesIO)
+            and stream.write_through
+        ):
             return len(stream.buffer.getvalue())
         return None
 
