@@ -838,3 +838,83 @@ def test_fetch_exit_codes(store):
             response = request.return_value.__enter__.return_value
             response.read.return_value = b'{"data":{"issues":{"nodes":[]}}}'
             assert cmd_ingest(args) is None
+
+
+def test_linear_partial_response(store):
+    from kindex.adapters import linear
+
+    response = {
+        "data": {"issues": {"nodes": [
+            {"identifier": "T-1", "title": "A"},
+            {"identifier": "T-2", "title": "B", "assignee": None},
+        ]}},
+        "errors": [{"message": "Unavailable", "path": ["issues", "nodes", 1, "assignee"]}],
+    }
+    with patch.object(linear, "_linear_query", return_value=response):
+        result = linear.adapter.ingest(store)
+    assert result.created == 2
+    assert store.get_node("linear-T-1")
+    assert store.get_node("linear-T-2")
+    assert result.errors == ["linear: fetching issues failed"]
+
+
+def test_github_empty_repository(store):
+    from kindex.adapters.github import adapter
+
+    empty = subprocess.CompletedProcess([], 0, "[]")
+    for message in ("Git Repository is empty.", "Conflict"):
+        failed = subprocess.CompletedProcess([], 1, "", f"gh: {message} (HTTP 409)\n")
+        with patch("subprocess.run", side_effect=[empty, empty, failed]):
+            result = adapter.ingest(store, repo="test/repo")
+        assert result.created == 0
+        if message == "Conflict":
+            assert result.errors == ["github: fetching commits failed (gh exit 1)"]
+        else:
+            assert not result.errors
+
+
+def test_ingest_cli_fetch_results(tmp_path):
+    script = """
+import subprocess
+import sys
+from unittest.mock import patch
+from urllib.error import URLError
+from kindex.cli import main
+
+failed = sys.argv.pop(1) == "failure"
+
+def gh(cmd, **kwargs):
+    if cmd[1] == "pr" and failed:
+        return subprocess.CompletedProcess(cmd, 1, "")
+    if cmd[1] == "api":
+        return subprocess.CompletedProcess(cmd, 1, "", "gh: Git Repository is empty. (HTTP 409)")
+    return subprocess.CompletedProcess(cmd, 0, "[]")
+
+with patch("subprocess.run", gh), patch("urllib.request.urlopen") as fetch:
+    if failed:
+        fetch.side_effect = URLError("offline")
+    else:
+        fetch.return_value.__enter__.return_value.read.return_value = b'{"data":{"issues":{"nodes":[]}}}'
+    sys.exit(main())
+"""
+    env = {
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        "LINEAR_API_KEY": "dummy",
+    }
+    for source, diagnostic in (
+        ("github", "Error: github: fetching pull requests failed (gh exit 1)"),
+        ("linear", "Error: linear: fetching issues failed"),
+    ):
+        for scenario in ("failure", "empty"):
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", script, scenario, "ingest", source,
+                 "--repo", "test/repo"],
+                cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+            )
+            if scenario == "failure":
+                assert result.returncode == 1, result.stderr
+                assert diagnostic in result.stderr, result.stderr
+            else:
+                assert result.returncode == 0, result.stderr
+                assert "Error:" not in result.stderr

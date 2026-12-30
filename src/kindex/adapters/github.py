@@ -98,7 +98,7 @@ def ingest_issues(store: "Store", repo: str, since: str | None = None,
 
 def ingest_prs(store: "Store", repo: str, since: str | None = None,
                limit: int = 30, verbose: bool = False,
-                  *, errors: list[str] | None = None) -> int:
+               *, errors: list[str] | None = None) -> int:
     """Ingest GitHub PRs as knowledge nodes."""
     cmd = ["gh", "pr", "list", "--repo", repo, "--json",
            "number,title,body,state,labels,author,createdAt,url,mergedAt",
@@ -157,7 +157,7 @@ def ingest_prs(store: "Store", repo: str, since: str | None = None,
 
 def ingest_commits(store: "Store", repo: str, since: str | None = None,
                    limit: int = 50, verbose: bool = False,
-                  *, errors: list[str] | None = None) -> int:
+                   *, errors: list[str] | None = None) -> int:
     """Ingest recent commits as session-like nodes."""
     cmd = ["gh", "api", f"repos/{repo}/commits",
            "--jq", ".[].sha, .[].commit.message, .[].commit.author.name, .[].commit.author.date",
@@ -171,6 +171,8 @@ def ingest_commits(store: "Store", repo: str, since: str | None = None,
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
+        if (result.stderr or "").strip() == "gh: Git Repository is empty. (HTTP 409)":
+            return 0
         if errors is not None:
             errors.append(f"github: fetching commits failed (gh exit {result.returncode})")
         return 0

@@ -78,9 +78,9 @@ def ingest_issues(store: "Store", team: str | None = None,
     payload = data.get("data") if isinstance(data, dict) else None
     connection = payload.get("issues") if isinstance(payload, dict) else None
     issues = connection.get("nodes") if isinstance(connection, dict) else None
-    if not isinstance(issues, list) or data.get("errors"):
-        if errors is not None:
-            errors.append("linear: fetching issues failed")
+    if errors is not None and (not isinstance(issues, list) or data.get("errors")):
+        errors.append("linear: fetching issues failed")
+    if not isinstance(issues, list):
         return 0
 
     count = 0
