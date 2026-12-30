@@ -186,7 +186,7 @@ def main() -> int:
             result = response(line, None, "invalid-input")
         else:
             result = evaluate(rows, line, data.removesuffix(b"\n"))
-        print(json.dumps(result, separators=(",", ":")))
+        print(json.dumps(result, separators=(",", ":")), flush=True)
     return 0
 
 
