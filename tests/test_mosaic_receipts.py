@@ -66,3 +66,47 @@ def test_mosaic_receipts(tmp_path, seed, length):
                 register = writer.peek_node(session)["extra"]["practical_memory_v1"]
                 assert register["retained"] == {}
                 assert prepared["projection_sha256"] in register["projections"]
+
+
+def test_retention_preserves_v056_register(tmp_path):
+    from kindex.practical_memory import PracticalMemoryError
+
+    project = str(tmp_path.resolve())
+    extra = {"project_path": project}
+    short = "é" * 128
+    long = short + "x"
+    with closing(make_store(tmp_path)) as writer:
+        session = writer.add_node("session", node_type="session", extra=extra,
+                                  queue_embedding=False)
+        for key, body in ((short, "mosaic tile"), (long, "mosaic base")):
+            writer.add_node(body, body, node_id=key, extra=extra, queue_embedding=False)
+            writer.verify_node(key, verified_by="fixture", prov_method="synthetic",
+                               verified_at="2026-10-01T00:00:00Z")
+        scope = dict(graph_id=writer.graph_id, profile="", project_path=project,
+                     client="codex", session_id=session)
+        common = dict(scope=scope, evaluation_time="2026-10-19T12:00:00Z")
+        request = dict(common, query="mosaic", top_k=2, retained_ids=[],
+                       features={f: f == "continuity" for f in FLAGS},
+                       budgets={c: 16384 for c in COMPONENTS}, total_max_bytes=16384)
+        with closing(make_store(tmp_path, read_only=True)) as reader:
+            prepared = prepare(reader, request)
+        ids = {e["source"]["node_id"]: e["entry_id"]
+               for e in prepared["components"]["sources"]["entries"]}
+        persist(writer, dict(common, operation_id="keep", prepared=prepared,
+                             entry_ids=[ids[short]]))
+        before = writer.peek_node(session)["extra"]["practical_memory_v1"]
+        with pytest.raises(PracticalMemoryError) as error:
+            persist(writer, dict(common, operation_id="reject", prepared=prepared,
+                                 entry_ids=[ids[long]]))
+        assert error.value.code == "invalid_request"
+
+    with closing(make_store(tmp_path, read_only=True)) as reader:
+        register = reader.peek_node(session)["extra"]["practical_memory_v1"]
+        assert register == before
+        # v0.56.0 rejects the entire register if any retained ID exceeds 256 bytes.
+        for record in register["retained"].values():
+            assert len(record["entry"]["source"]["node_id"].encode("utf-8")) <= 256
+        # Match only the other source so continuity isn't deduplicated.
+        resumed = prepare(reader, dict(request, query="base", retained_ids=[ids[short]]))
+        retained, = resumed["components"]["continuity"]["entries"]
+        assert retained["entry_id"] == ids[short]

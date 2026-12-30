@@ -526,12 +526,15 @@ def _source_shape(source, scope):
         _fail()
 
 
-def _entry_shape(entry, scope, bounded=False):
+def _entry_shape(entry, scope, *, for_retention=False):
     _obj(entry, ("entry_id", "kind", "source", "group"))
     if entry["kind"] not in ("whole_source", "retained", "assertion", "episode"):
         _fail()
     _source_shape(entry["source"], scope)
-    _group(entry["group"], kind=entry["kind"], bounded=bounded or entry["kind"] not in ("whole_source",))
+    if for_retention:
+        # Older v1 readers reject the entire register for one oversized ID.
+        _string(entry["source"]["node_id"], minimum=1, maximum=256)
+    _group(entry["group"], kind=entry["kind"], bounded=for_retention or entry["kind"] != "whole_source")
     if entry["kind"] == "whole_source":
         _whole_shape(entry["group"], entry["source"])
     if entry["entry_id"] != _d("group", {"source": entry["source"], "group": entry["group"]}):
@@ -579,7 +582,7 @@ def _register(extra, scope, *, absent=True):
                 _fail()
         for key, record in register["retained"].items():
             _obj(record, ("entry", "captured_at"))
-            _entry_shape(record["entry"], scope, bounded=True)
+            _entry_shape(record["entry"], scope, for_retention=True)
             if key != record["entry"]["entry_id"]:
                 _fail()
             _time(record["captured_at"])
@@ -1031,7 +1034,7 @@ def persist(store, request):
         if entry_id not in entries:
             _fail()
         entry = entries[entry_id]
-        _entry_shape(entry, request["scope"], bounded=True)
+        _entry_shape(entry, request["scope"], for_retention=True)
         selected.append(entry)
 
     def mutate(extra, node, owner):
