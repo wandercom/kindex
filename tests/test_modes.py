@@ -1,6 +1,9 @@
 """Regression tests for portable mode imports."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from tempfile import TemporaryDirectory
+from threading import Barrier, BrokenBarrierError
 from unittest import TestCase
 
 from kindex.config import Config
@@ -24,3 +27,41 @@ class TestModeImport(TestCase):
             self.assertEqual([n["title"] for n in store.all_nodes()], ["mode:雪"])
             for name in ("雪", "mode:雪"):
                 self.assertIn(primer, activate_mode(store, name).splitlines())
+
+    def test_concurrent_prefixed_imports_reuse_one_mode(self):
+        ready = Barrier(2)
+        inserting = Barrier(2)
+
+        class RacingStore(Store):
+            def add_node(self, *args, **kwargs):
+                try:
+                    inserting.wait(timeout=1)
+                except BrokenBarrierError:
+                    # A serialized second importer never reaches insertion.
+                    pass
+                return super().add_node(*args, **kwargs)
+
+        with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:
+            config = Config(data_dir=directory)
+            self.assertEqual(store.all_nodes(), [])
+
+            def import_once():
+                worker = RacingStore(config)
+                try:
+                    _ = worker.conn  # Open both connections before racing.
+                    ready.wait(timeout=10)
+                    return import_mode(worker, {"name": "mode:雪", "primer": "hello"})
+                finally:
+                    worker.close()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first, second = [pool.submit(import_once) for _ in range(2)]
+                mode_id = first.result()
+                self.assertEqual(second.result(), mode_id)
+
+            self.assertEqual([n["title"] for n in store.all_nodes()], ["mode:雪"])
+            retry = import_mode(store, {"name": "mode:雪", "primer": "updated"})
+            self.assertEqual(retry, mode_id)
+            self.assertEqual([n["extra"]["primer"] for n in store.all_nodes()], ["updated"])
+            for name in ("雪", "mode:雪"):
+                self.assertIn("updated", activate_mode(store, name).splitlines())

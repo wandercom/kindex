@@ -300,9 +300,21 @@ def import_mode(store: Store, artifact: dict) -> str:
     if not name:
         raise ValueError("Artifact missing 'name' field")
 
-    existing = get_mode(store, name)
-    if existing:
-        # Update existing
+    # Reserve the writer before lookup so concurrent imports cannot both
+    # observe a missing mode. Store commits the insert or update itself.
+    conn = store.conn
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        existing = get_mode(store, name)
+        if not existing:
+            return create_mode(
+                store, name.removeprefix("mode:"),
+                primer=artifact.get("primer", ""),
+                boundary=artifact.get("boundary", ""),
+                permissions=artifact.get("permissions", ""),
+                description=artifact.get("description", ""),
+            )
+
         extra = existing.get("extra") or {}
         extra["primer"] = artifact.get("primer", extra.get("primer", ""))
         extra["boundary"] = artifact.get("boundary", extra.get("boundary", ""))
@@ -310,14 +322,6 @@ def import_mode(store: Store, artifact: dict) -> str:
         store.update_node(existing["id"], extra=extra,
                          content=artifact.get("description", existing.get("content", "")))
         return existing["id"]
-
-    return create_mode(
-        store, name.removeprefix("mode:"),
-        primer=artifact.get("primer", ""),
-        boundary=artifact.get("boundary", ""),
-        permissions=artifact.get("permissions", ""),
-        description=artifact.get("description", ""),
-    )
 
 
 def format_mode_list(modes: list[dict], defaults: dict | None = None) -> str:
