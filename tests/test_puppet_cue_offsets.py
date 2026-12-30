@@ -48,6 +48,19 @@ def test_curtain_order(store, cues):
     check_cues(store, cues)
 
 
+@pytest.mark.parametrize("stamp", [
+    "2024-05-01T11:59:00+02:00:00",
+    "2024-05-01T12:00:15+02:00:30",
+])
+def test_offset_seconds_take_precedence_over_creation(store, stamp):
+    cues = {"gold": GOLD, "blue": (stamp, "curtain blue")}
+    for key, (when, content) in cues.items():
+        store.add_node(content, node_id=key, content=content, prov_when=when)
+    # Falling back to creation would put blue after gold.
+    store.conn.execute("UPDATE nodes SET created_at = '2024-05-02T00:00:00Z' WHERE id = 'blue'")
+    check_cues(store, cues, ["blue", "gold"])
+
+
 @pytest.mark.parametrize(("stamp", "order"), [
     ("Wed May 01 2024 09:00:00 GMT+0200 (Central European Summer Time)", ["blue", "gold"]),
     ("Wed May 01 2024 09:00:00 GMT-0400 (Eastern Daylight Time)", ["gold", "blue"]),
