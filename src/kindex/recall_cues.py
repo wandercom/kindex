@@ -86,7 +86,11 @@ def generate_cues(node: dict) -> list[RecallCue]:
         prefix = "" if origin == "source_alias" else f"{kind.title()}: "
         if not key or key in seen or len(prefix) + len(span) > 240:
             return
-        cues.append(RecallCue(kind=kind, origin=origin, text=prefix + span,
+        # A source alias may already include the generated framing.
+        text = prefix + span
+        if any(cue.text == text for cue in cues):
+            return
+        cues.append(RecallCue(kind=kind, origin=origin, text=text,
                               support_field=field, support_start=start,
                               support_end=end))
         seen.add(key)
