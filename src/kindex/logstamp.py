@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import sys
 from datetime import datetime
+from io import StringIO
 from threading import RLock
 from typing import Callable, TextIO
 
@@ -43,31 +44,40 @@ class TimestampedStream:
         self._stream = stream
         self._clock = clock
         self._state_lock = RLock()
-        self._line_state = (True, object())
+        self._at_line_start = True
+        self._pending = 0
+        self._generation = 0
 
     def write(self, text: str) -> int:
         if not text:
             return 0
         with self._state_lock:
-            previous = self._line_state
-            at_line_start, _ = previous
+            generation = self._generation
+            at_line_start = self._at_line_start
+            # An in-memory write can be visible before its caller returns.
+            # During overlap, use accepted text instead of guessing whether
+            # the pending write will succeed.
+            if self._pending and isinstance(self._stream, StringIO):
+                pos = self._stream.tell()
+                if pos:
+                    at_line_start = self._stream.getvalue()[pos - 1:pos] == "\n"
             out = []
             for line in text.splitlines(keepends=True):
                 if at_line_start:
                     out.append(self._clock().isoformat(timespec="seconds") + " ")
                 out.append(line)
                 at_line_start = line.endswith("\n")
-            # Publish before I/O so another writer can continue an accepted
-            # line before write() returns. Each write owns a distinct state.
-            current = (at_line_start, object())
-            self._line_state = current
+            self._pending += 1
         try:
             self._stream.write("".join(out))
-        except Exception:
             with self._state_lock:
-                if self._line_state is current:
-                    self._line_state = previous
-            raise
+                # A writer that continued our line already advanced the state.
+                if self._generation == generation:
+                    self._at_line_start = at_line_start
+                    self._generation += 1
+        finally:
+            with self._state_lock:
+                self._pending -= 1
         return len(text)
 
     def writelines(self, lines) -> None:

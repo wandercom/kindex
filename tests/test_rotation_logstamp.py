@@ -72,7 +72,8 @@ def test_writer_can_continue_line_before_first_write_returns():
     assert buffer.getvalue() == single_batch("pq\nr")
 
 
-def test_rejection_preserves_intervening_successful_write():
+@pytest.mark.parametrize("rejected", ["p\n", "p"])
+def test_rejection_preserves_intervening_successful_write(rejected):
     pending = Event()
     release = Event()
 
@@ -87,7 +88,7 @@ def test_rejection_preserves_intervening_successful_write():
     buffer = PausingBuffer()
     stream = TimestampedStream(buffer, fixed_clock)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        first = pool.submit(stream.write, "p\n")
+        first = pool.submit(stream.write, rejected)
         try:
             assert pending.wait(timeout=5)
             assert stream.write("q") == 1
