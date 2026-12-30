@@ -72,6 +72,33 @@ def test_writer_can_continue_line_before_first_write_returns():
     assert buffer.getvalue() == single_batch("pq\nr")
 
 
+def test_rejection_preserves_intervening_successful_write():
+    pending = Event()
+    release = Event()
+
+    class PausingBuffer(StringIO):
+        def write(self, text):
+            if not pending.is_set():
+                pending.set()
+                assert release.wait(timeout=5)
+                raise OSError("write rejected")
+            return super().write(text)
+
+    buffer = PausingBuffer()
+    stream = TimestampedStream(buffer, fixed_clock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(stream.write, "p\n")
+        try:
+            assert pending.wait(timeout=5)
+            assert stream.write("q") == 1
+        finally:
+            release.set()
+        with pytest.raises(OSError, match="write rejected"):
+            first.result()
+    assert stream.write("p\n") == 2
+    assert buffer.getvalue() == "2040-03-04T05:06:07+00:00 qp\n"
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_accepted_writes_match_single_batch(seed):
     rng = random.Random(seed)

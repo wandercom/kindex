@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import sys
 from datetime import datetime
+from threading import RLock
 from typing import Callable, TextIO
 
 ENV_VAR = "KIN_LOG_TIMESTAMPS"
@@ -41,26 +42,31 @@ class TimestampedStream:
     def __init__(self, stream: TextIO, clock: Callable[[], datetime] = _now):
         self._stream = stream
         self._clock = clock
-        self._at_line_start = True
+        self._state_lock = RLock()
+        self._line_state = (True, object())
 
     def write(self, text: str) -> int:
         if not text:
             return 0
-        out = []
-        previous = self._at_line_start
-        at_line_start = previous
-        for line in text.splitlines(keepends=True):
-            if at_line_start:
-                out.append(self._clock().isoformat(timespec="seconds") + " ")
-            out.append(line)
-            at_line_start = line.endswith("\n")
-        # Another writer can continue this line once the buffer accepts it,
-        # even before write() returns. Don't overwrite its state on success.
-        self._at_line_start = at_line_start
+        with self._state_lock:
+            previous = self._line_state
+            at_line_start, _ = previous
+            out = []
+            for line in text.splitlines(keepends=True):
+                if at_line_start:
+                    out.append(self._clock().isoformat(timespec="seconds") + " ")
+                out.append(line)
+                at_line_start = line.endswith("\n")
+            # Publish before I/O so another writer can continue an accepted
+            # line before write() returns. Each write owns a distinct state.
+            current = (at_line_start, object())
+            self._line_state = current
         try:
             self._stream.write("".join(out))
         except Exception:
-            self._at_line_start = previous
+            with self._state_lock:
+                if self._line_state is current:
+                    self._line_state = previous
             raise
         return len(text)
 
