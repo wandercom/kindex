@@ -39,7 +39,8 @@ def release_files(version, count):
 
 class TestSyncVersion(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        # Keep the path separator in the fixture to catch absolute PATH entries.
+        tmp = tempfile.TemporaryDirectory(prefix="sync:version-")
         self.addCleanup(tmp.cleanup)
         self.repo = Path(tmp.name).resolve()
         self.env = {"HOME": str(self.repo), "PATH": os.environ["PATH"]}
@@ -100,7 +101,8 @@ class TestSyncVersion(unittest.TestCase):
         launcher = self.repo / LAUNCHER
         original = launcher.read_bytes()
         # Delegate every earlier substitution to the system sed.
-        shim = self.repo / "sed"
+        shim = self.repo / "bin" / "sed"
+        shim.parent.mkdir()
         shim.write_text(
             '#!/bin/sh\n'
             'if [ "$3" = "$FAIL_FILE" ]; then\n'
@@ -112,7 +114,8 @@ class TestSyncVersion(unittest.TestCase):
         shim.chmod(0o755)
         self.env.update(
             FAIL_FILE=str(launcher), REAL_SED=shutil.which("sed"),
-            PATH=f"{self.repo}{os.pathsep}{self.env['PATH']}",
+            # sync() runs at the fixture root, whose absolute path can contain ':'.
+            PATH=f"./bin{os.pathsep}{self.env['PATH']}",
         )
         done = self.sync()
         self.assertNotEqual(done.returncode, 0)
