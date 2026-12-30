@@ -55,12 +55,12 @@ _AUTH = re.compile(
     r"[\"']?(?:Bearer|Basic|Token)\s+)(?P<value>[A-Za-z0-9._~+/=-]+)", re.I,
 )
 # Only a standalone Cookie heading can introduce a new paragraph. Keep
-# inline assignments, indented values, quoted scalars and cookie pairs masked.
-# A quoted label followed by prose can start a paragraph without an assignment.
+# inline assignments, quoted scalars and cookie pairs masked. Indented or
+# quoted labels can begin a paragraph when followed by prose.
 _NOT_EMPTY_COOKIE = (
     r"(?!(?m:^Cookie:)(?:[^\S\r\n]*\r?\n){2,}"
     r"""(?:(?![^\s=]+[ \t]*=)[^\s"']"""
-    r"""|(?![^\r\n]*=)(?:'[^'\r\n]+'|"[^"\r\n]+")[ \t]+\w))"""
+    r"""|(?![^\r\n]*=)[ \t]*(?:'[^'\r\n]+'|"[^"\r\n]+"|[\w-]+)[:.,;!?]?[ \t]+\w))"""
 )
 _HEADER = re.compile(
     rf"^(?P<prefix>\s*{_NOT_EMPTY_COOKIE}(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie):\s*)[^\r\n]+",

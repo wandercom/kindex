@@ -41,6 +41,8 @@ def check_books(books):
 @pytest.mark.parametrize("label,note", [
     ("disk", "Cookie:\n\ndisk pleated outward"),
     ("disk", 'Cookie:\n\n"disk" pleated outward'),
+    ("disk", 'Cookie:\n\n"disk": pleated outward'),
+    ("disk", "Cookie:\n\n  disk pleated outward"),
     ("rosette", "Cookie:\n\n'paper rosette' twisted clockwise"),
     ("disk", "Cookie.\n\ndisk pleated outward"),
     ("rosette", "Cookie:\r\n\r\nrosette twisted clockwise"),
