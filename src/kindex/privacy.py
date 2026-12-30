@@ -62,6 +62,9 @@ _EMPTY_COOKIE = (
     r"(?=(?:[^\S\r\n]*\r?\n){2,}"
     r"(?![ \t]+\S+[ \t]*(?:[\r\n]|\Z))[ \t]*"
     r"""(?:(?![^\s=]+[ \t]*=)[^\s"']"""
+    # Punctuation can join a quoted label directly to the next word.
+    # Keep the separator outside the quotes to protect quoted scalars.
+    r"""|(?:'[^'=\r\n]+'|"[^"=\r\n]+")[:–—-]\w"""
     # Require a second word before any "=" so a leading cookie pair stays
     # sensitive. Later prose may contain measurements such as "angle = 30".
     # A quoted name followed by "=" is still a cookie assignment.
