@@ -46,6 +46,15 @@ def test_successful_first_write():
     assert single_batch("p") == "2040-03-04T05:06:07+00:00 p"
 
 
+def test_write_after_text_wrapper_iteration():
+    with TextIOWrapper(BytesIO(b"previous\n"), encoding="utf-8") as buffer:
+        assert next(buffer) == "previous\n"
+        stream = TimestampedStream(buffer, fixed_clock)
+        assert stream.write("p") == 1
+        buffer.seek(0)
+        assert buffer.read() == "previous\n2040-03-04T05:06:07+00:00 p"
+
+
 @pytest.mark.parametrize("backend", [StringIO, TextIOWrapper])
 def test_writer_can_continue_line_before_first_write_returns(backend):
     accepted = Event()

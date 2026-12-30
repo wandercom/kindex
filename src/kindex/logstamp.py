@@ -56,7 +56,11 @@ class TimestampedStream:
             # buffering it. Only the latter advances a seekable stream.
             position = None
             if isinstance(self._stream, (StringIO, TextIOWrapper)) and self._stream.seekable():
-                position = self._stream.tell()
+                try:
+                    position = self._stream.tell()
+                except OSError:
+                    # Iteration can disable tell() while writes still work.
+                    position = None
             for start, line_end in reversed(self._pending.values()):
                 if position is None or position != start:
                     at_line_start = line_end
