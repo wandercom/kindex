@@ -902,6 +902,20 @@ def test_github_empty_repository_does_not_hide_another_error(store):
         assert result.errors == ["github: fetching commits failed (gh exit 1)"]
 
 
+@pytest.mark.parametrize("code,extra", [
+    (1, "\nfailed to read response body: unexpected EOF"),
+    (-9, ""),
+])
+def test_github_empty_repository_requires_clean_failure(store, code, extra):
+    from kindex.adapters.github import adapter
+
+    empty = subprocess.CompletedProcess([], 0, "[]")
+    commits = subprocess.CompletedProcess([], code, "", "gh: Git Repository is empty. (HTTP 409)" + extra)
+    with patch("subprocess.run", side_effect=[empty, empty, commits]):
+        result = adapter.ingest(store, repo="test/repo")
+    assert result.errors == [f"github: fetching commits failed (gh exit {code})"]
+
+
 def test_github_empty_repository_with_request_diagnostic(store):
     from kindex.adapters.github import adapter
 

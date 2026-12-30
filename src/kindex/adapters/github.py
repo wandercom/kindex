@@ -171,13 +171,14 @@ def ingest_commits(store: "Store", repo: str, since: str | None = None,
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
-        # HTTP debug output includes headers and response bodies. Only gh's
-        # own error lines identify the failure, and a second error must surface.
+        # Ignore known HTTP trace lines, but keep unprefixed errors such as EOF.
+        trace_prefixes = ("* Request to ", "* Request at ", "* Request took ", "> ", "< ")
         messages = [
-            line.strip() for line in (result.stderr or "").splitlines()
-            if line.lstrip().startswith("gh:")
+            line for line in map(str.strip, (result.stderr or "").splitlines())
+            if line and not line.startswith(trace_prefixes)
+            and line != '{"message":"Git Repository is empty."}'
         ]
-        if messages == ["gh: Git Repository is empty. (HTTP 409)"]:
+        if result.returncode == 1 and messages == ["gh: Git Repository is empty. (HTTP 409)"]:
             return 0
         if errors is not None:
             errors.append(f"github: fetching commits failed (gh exit {result.returncode})")
