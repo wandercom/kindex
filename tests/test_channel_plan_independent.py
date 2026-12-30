@@ -1,13 +1,17 @@
 import concurrent.futures
+import errno
 import hashlib
+import io
 import json
 import os
 import pathlib
+import runpy
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "src/kindex/channel_plan.py"
 KEYS = {
@@ -200,6 +204,51 @@ class Oracle(unittest.TestCase):
             (s.st_mtime_ns, s.st_ino),
         )
         self.deny(self.create(4), before)
+
+    def check_init_lookup_error(self, fail_at):
+        main = runpy.run_path(str(SCRIPT))["main"]
+
+        def invoke(*args):
+            argv = [str(SCRIPT), "--file", str(self.file), *args]
+            with patch.object(sys, "argv", argv), patch("sys.stdout", new=io.StringIO()) as out:
+                return main(), out.getvalue()
+
+        status, output = invoke("init", "--workspace", "first")
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output)["manifest"]["generation"], 1)
+        status, output = invoke(
+            "create", "--expected-generation", "1", "--scope-kind", "channel",
+            "--scope-id", "a", "--kind", "topic", "--id", "t", "--label", "Topic",
+            "--source-ref", "source-a", "--classification", "restricted",
+        )
+        self.assertEqual(status, 0)
+        before = self.file.read_bytes()
+        self.assertEqual(json.loads(before)["generation"], 2)
+        real_lstat = os.lstat
+        lookups = 0
+
+        def lookup(path, *args, **kwargs):
+            nonlocal lookups
+            if pathlib.Path(path) != self.file:
+                return real_lstat(path, *args, **kwargs)
+            lookups += 1
+            if lookups < fail_at:
+                # Simulate absence before locking so the locked check runs.
+                raise FileNotFoundError(errno.ENOENT, "No such file")
+            raise OSError(errno.EIO, "I/O error")
+
+        with patch("os.lstat", lookup), patch("sys.stderr", new=io.StringIO()):
+            status, output = invoke("init", "--workspace", "second")
+        self.assertNotEqual(status, 0)
+        self.assertEqual(output, "")
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertEqual(lookups, fail_at)
+
+    def test_init_lookup_error_before_lock(self):
+        self.check_init_lookup_error(1)
+
+    def test_init_lookup_error_under_lock(self):
+        self.check_init_lookup_error(2)
 
     def test_exact_cas_no_reset_or_scope_change(self):
         self.init()
