@@ -5,9 +5,28 @@ from contextlib import closing
 import pytest
 
 from kindex.config import Config, bound_root
-from kindex.evidence import inspect_evidence, retain_evidence, source_snapshot
+from kindex.evidence import inspect_evidence, project_evidence, retain_evidence, source_snapshot
 from kindex.sessions import start_tag
 from kindex.store import Store
+
+
+def test_interrupted_snapshot_preserves_caller_savepoint(tmp_path, monkeypatch):
+    cfg = Config(data_dir=str(tmp_path / "store"))
+    project = str(tmp_path.resolve())
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt("inside snapshot")
+
+    with bound_root(tmp_path), closing(Store(cfg)) as writer:
+        session = start_tag(writer, "quilt", focus="patterns", project_path=project)
+        with closing(Store(cfg, read_only=True)) as reader:
+            conn = reader.conn
+            conn.execute("SAVEPOINT caller")
+            monkeypatch.setattr("kindex.evidence._inspect_snapshot", interrupt)
+            with pytest.raises(KeyboardInterrupt, match="inside snapshot"):
+                project_evidence(reader, session_id=session, project_path=project)
+            assert conn.in_transaction
+            conn.execute("RELEASE caller")
 
 
 @pytest.mark.parametrize("seed", range(10))
