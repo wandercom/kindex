@@ -18,10 +18,8 @@ Research basis (Papers 35-40):
 from __future__ import annotations
 
 import datetime
-import json
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Optional
-
-from .privacy import redact
 
 if TYPE_CHECKING:
     from .store import Store
@@ -303,10 +301,11 @@ def import_mode(store: Store, artifact: dict) -> str:
         raise ValueError("Artifact missing 'name' field")
 
     # Reserve the writer before lookup so concurrent imports cannot both
-    # observe a missing mode. Reuse an open transaction as Store writes do.
+    # observe a missing mode. Only manage rollback for our own transaction.
     conn = store.conn
-    with conn:
-        if not conn.in_transaction:
+    pending = conn.in_transaction
+    with nullcontext() if pending else conn:
+        if not pending:
             conn.execute("BEGIN IMMEDIATE")
         existing = get_mode(store, name)
         if not existing:
@@ -320,20 +319,23 @@ def import_mode(store: Store, artifact: dict) -> str:
 
         mode_id = existing["id"]
 
-    def apply_fields(extra: dict) -> None:
-        for field in ("primer", "boundary", "permissions"):
-            extra[field] = artifact.get(field, extra.get(field, ""))
-        if "description" in artifact:
-            # Stay inside atomic_extra_update's transaction. update_node
-            # would commit the description before the metadata write.
-            content = redact(artifact["description"])
-            if isinstance(content, (list, dict)):
-                content = json.dumps(content)
-            conn.execute("UPDATE nodes SET content = ? WHERE id = ?", (content, mode_id))
+        def apply_fields(extra: dict) -> None:
+            for field in ("primer", "boundary", "permissions"):
+                extra[field] = artifact.get(field, extra.get(field, ""))
+
+        # atomic_extra_update starts its own transaction. Keep the writer
+        # lock for a combined update or when the caller already has one.
+        if pending or "description" in artifact:
+            extra = existing.get("extra") or {}
+            apply_fields(extra)
+            fields = {"extra": extra}
+            if "description" in artifact:
+                fields["content"] = artifact["description"]
+            store.update_node(mode_id, **fields)
+            return mode_id
 
     store.atomic_extra_update(mode_id, apply_fields)
-    fields = ["extra", "content"] if "description" in artifact else ["extra"]
-    store._log("update_node", mode_id, details={"fields": fields})
+    store._log("update_node", mode_id, details={"fields": ["extra"]})
     return mode_id
 
 

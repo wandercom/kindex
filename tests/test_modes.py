@@ -6,7 +6,7 @@ from sqlite3 import IntegrityError
 from tempfile import TemporaryDirectory
 from threading import Barrier, BrokenBarrierError
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from kindex.config import Config
 from kindex.modes import activate_mode, import_mode
@@ -47,8 +47,16 @@ class TestModeImport(TestCase):
             node = store.get_node(mode_id)
             self.assertEqual((node["content"], node["extra"]["primer"]), ("old", "old"))
 
-            with patch.object(store, "atomic_extra_update", wraps=store.atomic_extra_update) as update:
+            with patch.object(store, "update_node", wraps=store.update_node) as combined:
                 retry = import_mode(store, {"name": "mode:雪", "primer": "new", "description": "new"})
+            combined.assert_called_once_with(mode_id, extra=ANY, content="new")
+            self.assertEqual(combined.call_args.kwargs["extra"]["primer"], "new")
+            self.assertEqual(retry, mode_id)
+            node = store.get_node(mode_id)
+            self.assertEqual((node["content"], node["extra"]["primer"]), ("new", "new"))
+
+            with patch.object(store, "atomic_extra_update", wraps=store.atomic_extra_update) as update:
+                retry = import_mode(store, {"name": "mode:雪", "primer": "new"})
             update.assert_called_once()
             self.assertEqual(update.call_args.args[0], mode_id)
             self.assertEqual(retry, mode_id)
@@ -68,6 +76,40 @@ class TestModeImport(TestCase):
                 import_mode(store, {"name": "mode:雪", "primer": "new", "description": "second"})
 
             self.assertFalse(store.conn.in_transaction)
+            node = store.get_node(mode_id)
+            self.assertEqual((node["content"], node["extra"]["primer"]), ("first", "old"))
+
+    def test_failed_import_leaves_pending_writes_for_caller(self):
+        with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:
+            import_mode(store, {"name": "mode:雪", "primer": "old"})
+            conn = store.conn
+            conn.execute("CREATE TEMP TABLE pending (value TEXT)")
+            conn.execute("""
+                CREATE TEMP TRIGGER reject_create BEFORE INSERT ON nodes
+                BEGIN
+                    SELECT RAISE(ABORT, 'creation rejected');
+                END
+            """)
+            for name in ("mode:雪", "mode:rain"):
+                with self.subTest(name=name):
+                    conn.execute("INSERT INTO pending VALUES ('pending')")
+                    with self.assertRaises(IntegrityError):
+                        import_mode(store, {"name": name, "description": None})
+                    self.assertTrue(conn.in_transaction)
+                    self.assertEqual(conn.execute("SELECT count(*) FROM pending").fetchone()[0], 1)
+                    conn.rollback()
+                    self.assertEqual(conn.execute("SELECT count(*) FROM pending").fetchone()[0], 0)
+
+    def test_ignored_metadata_cannot_change_description_alone(self):
+        with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:
+            mode_id = import_mode(store, {"name": "雪", "primer": "old", "description": "first"})
+            store.conn.execute("""
+                CREATE TEMP TRIGGER ignore_metadata BEFORE UPDATE OF extra ON nodes
+                BEGIN
+                    SELECT RAISE(IGNORE);
+                END
+            """)
+            import_mode(store, {"name": "mode:雪", "primer": "new", "description": "second"})
             node = store.get_node(mode_id)
             self.assertEqual((node["content"], node["extra"]["primer"]), ("first", "old"))
 
