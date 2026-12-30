@@ -412,9 +412,12 @@ def _windows(text, query_tokens):
                     # budget. Keep the cutoff if the next window already matches.
                     following = body[end:next_end].decode("utf-8")
                     if not _window_score(paragraph, cut, following, query_tokens):
-                        fixed_end = next_end
                         literal = literal[:word.start() - char_start]
                         end = start + len(literal.encode("utf-8"))
+                        # Consecutive shifts can leave the old cutoff inside
+                        # this word. The next window starts at the word and
+                        # the byte check above guarantees it fits in full.
+                        fixed_end = max(next_end, end + len(word.group().encode("utf-8")))
             if literal.strip():
                 score = _window_score(paragraph, char_start, literal, query_tokens)
                 yield offset + start, offset + end, literal, score
