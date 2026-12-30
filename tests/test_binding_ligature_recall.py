@@ -1,0 +1,111 @@
+"""Exact source wording and freshness in the recall cue index."""
+
+import json
+import random
+
+import pytest
+
+from kindex.config import Config
+from kindex.recall_cues import build_cues, cue_candidates
+from kindex.store import Store
+
+
+WORDS = {"ﬁnishing": "finishing", "ﬂatten": "flatten"}
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    for key in ("KIN_PROFILE", "KIN_PROJECT", "KIN_PROJECT_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    db = Store(Config(data_dir=str(tmp_path / "data")))
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def ids(store, query, **kwargs):
+    return [key for key, _ in cue_candidates(store, query, **kwargs)]
+
+
+@pytest.mark.parametrize("word", WORDS)
+def test_exact_before_plain(store, word):
+    store.add_node("Binding", content=word, node_id="leaf")
+    build_cues(store)
+    assert ids(store, word) == ["leaf"]
+    store.add_node("Binding", content=WORDS[word], node_id="competitor")
+    build_cues(store)
+    assert ids(store, word, limit=1) == ["leaf"]
+    assert ids(store, WORDS[word]) == ["competitor"]
+    store.update_node("leaf", title="Revised binding")
+    assert ids(store, word) == ["competitor"]
+    build_cues(store, node_ids=["leaf"])
+    assert ids(store, word) == ["leaf", "competitor"]
+
+
+def check_index(store, current, indexed):
+    for query in (*WORDS, *WORDS.values()):
+        exact = {key for key, word in current.items()
+                 if word == query and indexed[key] == word}
+        fallback = {key for key, word in current.items()
+                    if word == WORDS.get(query) and indexed[key] == word}
+        hits = ids(store, query)
+        assert len(hits) == len(exact | fallback)
+        assert set(hits[:len(exact)]) == exact
+        assert set(hits[len(exact):]) == fallback
+
+    rows = store.conn.execute(
+        "SELECT source_id, cues_json FROM recall_cue_sets ORDER BY source_id"
+    )
+    snippets = {}
+    for key, encoded in rows:
+        snippet, = [c for c in json.loads(encoded) if c["support_field"] == "content"]
+        word = indexed[key]
+        assert (snippet["support_start"], snippet["support_end"]) == (0, len(word))
+        assert snippet["text"] == "Context: " + word
+        snippets[key] = word
+    assert snippets == indexed
+
+
+@pytest.mark.parametrize("seed", range(10))
+@pytest.mark.parametrize("reverse", [False, True])
+def test_refresh_order_and_rebuild(store, seed, reverse):
+    rng = random.Random(seed)
+    words = [*WORDS, *WORDS.values()]
+    current = dict(zip(("leaf", "page", "cover", "spine"), words))
+    for key, word in current.items():
+        store.add_node("Binding", content=word, node_id=key)
+    build_cues(store)
+    indexed = current.copy()
+
+    for _ in range(25):
+        pair = rng.sample(list(current), 2)
+        for key in pair:
+            word = rng.choice([w for w in words if w != current[key]])
+            store.update_node(key, content=word)
+            current[key] = word
+            check_index(store, current, indexed)
+        for key in reversed(pair) if reverse else pair:
+            build_cues(store, node_ids=[key])
+            indexed[key] = current[key]
+            check_index(store, current, indexed)
+        assert build_cues(store, node_ids=pair)["unchanged"] == 2
+        check_index(store, current, indexed)
+
+    # Reconstruct only the derived index in this disposable fixture.
+    with store.conn:
+        store.conn.execute("DELETE FROM recall_cues_fts")
+        store.conn.execute("DELETE FROM recall_cue_sets")
+    assert build_cues(store)["built"] == len(current)
+    check_index(store, current, current)
+
+
+def test_nonligature_folding_and_token_budget(store):
+    for key, word in (("script", "ᏣᎳᎩ"), ("unit", "MASS"), ("last", "needle")):
+        store.add_node("Binding", content=word, node_id=key)
+    build_cues(store)
+    assert ids(store, "ᏣᎳᎩ") == ["script"]
+    assert ids(store, "Maß") == ["unit"]
+    terms = " ".join(f"unused{i}" for i in range(30))
+    assert ids(store, f"µm μm {terms} needle") == ["last"]
