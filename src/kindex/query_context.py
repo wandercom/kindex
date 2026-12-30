@@ -357,8 +357,18 @@ def _window_end(body, start):
     return end
 
 
-def _window_score(literal, query_tokens):
-    return len(query_tokens & set(_TOKENS.findall(literal.casefold())))
+def _window_score(paragraph, start, literal, query_tokens):
+    # One neighboring character on each side exposes split tokens. Measure
+    # match bounds after folding because a character can expand.
+    end = start + len(literal)
+    left = paragraph[max(0, start - 1):start].casefold()
+    right = paragraph[end:end + 1].casefold()
+    folded = literal.casefold()
+    complete = {
+        match.group() for match in _TOKENS.finditer(left + folded + right)
+        if match.start() >= len(left) and match.end() <= len(left) + len(folded)
+    }
+    return len(query_tokens & complete)
 
 
 def _windows(text, query_tokens):
@@ -401,13 +411,17 @@ def _windows(text, query_tokens):
                     # Extending a matching window backward can push it over
                     # budget. Keep the cutoff if the next window already matches.
                     following = body[end:next_end].decode("utf-8")
-                    if not _window_score(following, query_tokens):
-                        fixed_end = next_end
+                    if not _window_score(paragraph, cut, following, query_tokens):
                         literal = literal[:word.start() - char_start]
                         end = start + len(literal.encode("utf-8"))
-            char_start += len(literal)
+                        # Consecutive shifts can leave the old cutoff inside
+                        # this word. The next window starts at the word and
+                        # the byte check above guarantees it fits in full.
+                        fixed_end = max(next_end, end + len(word.group().encode("utf-8")))
             if literal.strip():
-                yield offset + start, offset + end, literal
+                score = _window_score(paragraph, char_start, literal, query_tokens)
+                yield offset + start, offset + end, literal, score
+            char_start += len(literal)
             start = end
         next_cursor = boundary.end() if boundary else len(text)
         after_bare_cr_break = bool(boundary and re.search(r"\r(?!\n)", boundary.group()))
@@ -488,8 +502,7 @@ def _baseline(store, request, graph, evaluation, scope):
             text = candidate
             continue
         ranked = []
-        for start, end, literal in _windows(node["content"], tokens):
-            score = _window_score(literal, tokens)
+        for start, end, literal, score in _windows(node["content"], tokens):
             if score > 0:
                 ranked.append((-score, start, end, literal))
         ranked.sort(key=lambda value: (value[0], value[1]))
