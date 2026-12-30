@@ -47,12 +47,14 @@ class TimestampedStream:
         if not text:
             return 0
         out = []
+        at_line_start = self._at_line_start
         for line in text.splitlines(keepends=True):
-            if self._at_line_start:
+            if at_line_start:
                 out.append(self._clock().isoformat(timespec="seconds") + " ")
             out.append(line)
-            self._at_line_start = line.endswith("\n")
+            at_line_start = line.endswith("\n")
         self._stream.write("".join(out))
+        self._at_line_start = at_line_start
         return len(text)
 
     def writelines(self, lines) -> None:
