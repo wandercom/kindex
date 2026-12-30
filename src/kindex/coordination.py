@@ -732,7 +732,13 @@ def _archive_conversation(store: Store, node: dict, *, summary: str,
         extra["messages"] = []
         ended = True
 
-    store.atomic_extra_update(node["id"], _mutate)
+    try:
+        store.atomic_extra_update(node["id"], _mutate)
+    except KeyError:
+        # Another writer may have deleted the room after selection.
+        if expired_only and store.peek_node(node["id"]) is None:
+            return False
+        raise
     if ended:
         content = summary or node.get("content") or "Ended coordination conversation."
         store.update_node(node["id"], status="archived", content=content)

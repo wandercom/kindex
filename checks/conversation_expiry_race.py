@@ -82,6 +82,26 @@ class ConversationExpiry(unittest.TestCase):
         self.assertEqual(room["extra"]["messages"], [])
         self.assertEqual(room["extra"]["message_count"], 1)
 
+    def test_deleted_selection_does_not_count_or_abort_sweep(self):
+        coord.create_conversation(self.writer, "second", ttl_minutes=60, created_by="alice")
+        self.now = self.deadline
+        rows = coord._conversation_rows
+        selected = []
+
+        def select_then_delete(*args, **kwargs):
+            result = rows(*args, **kwargs)
+            selected.extend(row["id"] for row in result)
+            self.assertEqual(len(selected), 2)
+            self.writer.delete_node(selected[0])
+            return result
+
+        with patch.object(coord, "_conversation_rows", select_then_delete):
+            self.assertEqual(coord.cleanup_expired_conversations(self.sweeper), 1)
+        self.assertIsNone(self.sweeper.peek_node(selected[0]))
+        remaining = self.sweeper.peek_node(selected[1])
+        self.assertEqual(remaining["status"], "archived")
+        self.assertEqual(remaining["extra"]["coord_status"], "ended")
+
     def test_creator_can_end_live_room(self):
         coord.post_message(self.writer, self.room, "alice", "hello")
         room = coord.end_conversation(self.writer, self.room, actor="alice")
