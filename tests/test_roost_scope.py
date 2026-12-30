@@ -7,6 +7,7 @@ from contextlib import closing
 import pytest
 
 from kindex.config import Config
+from kindex.project_store import is_transient_workspace
 from kindex.session_provenance import session_deferrals, session_indexing_allowed
 from kindex.sessions import format_resume_context, start_tag
 from kindex.store import Store
@@ -52,10 +53,15 @@ def test_mixed_metadata(tmp_path, seed):
             assert store.get_meta(key) == value
 
 
-def test_deferral_and_project_handoffs_after_reopen(tmp_path):
+def test_deferral_and_project_handoffs_after_reopen(tmp_path, monkeypatch):
     config = Config(data_dir=str(tmp_path))
     transcript = tmp_path / "tern.jsonl"
     transcript.write_text("{}\n")
+    # Treat only this source as ordinary even when TMPDIR is in a worktree.
+    monkeypatch.setattr(
+        "kindex.session_provenance.is_transient_workspace",
+        lambda path: False if path == transcript else is_transient_workspace(path),
+    )
     # A relative cwd stays unknown even inside an established checkout.
     cwd = "survey-workspace"
     projects = {"east": "count nests", "west": "map shoreline"}
