@@ -7535,7 +7535,8 @@ sessions. Use the tools of the `kindex` MCP server proactively, as described bel
 `tag_resume` if continuing previous work.
 2. **Orient**: call `search` or `context` before significant work to see what is \
 already known. `search` returns only the start of each node, so `show` the relevant \
-results before relying on them.
+results before relying on them. To list a tag, use `list_nodes` with `tags` and \
+`status=active`, since `search` can miss tagged nodes.
 3. **Policy**: if the repo has `.kin/config`, treat it as tracked project context. \
 Run `kin policy check --event agent-start` when shell access is available.
 4. **During**: capture important discoveries, decisions, tasks, and connections as \

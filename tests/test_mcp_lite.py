@@ -126,9 +126,11 @@ def test_lookup_steps_name_only_tools_this_server_has(isolated):
     guide = importlib.import_module("kindex.mcp_server").LOOKUP_GUIDE
     server = _server(isolated["repo"])
     assert server.instructions.startswith(guide)
-    named = {name for name in ("search", "show", "list_nodes", "ask") if f"`{name}" in guide}
-    assert named == {"search", "show", "list_nodes"}
-    assert named <= {tool.name for tool in asyncio.run(server.list_tools())}
+    tools = asyncio.run(server.list_tools())
+    arguments = {arg for tool in tools for arg in tool.inputSchema.get("properties", {})}
+    named = set(re.findall(r"`(\w+)", guide)) - arguments
+    assert "show" in named
+    assert named <= {tool.name for tool in tools}
 
 
 def test_positive_local_read_write_and_exclusion(isolated):

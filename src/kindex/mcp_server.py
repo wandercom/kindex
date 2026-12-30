@@ -52,7 +52,8 @@ except ImportError:
 # Shared with mcp_lite. Some clients cut long server instructions off, so this goes first.
 LOOKUP_GUIDE = (
     "## Looking things up\n"
-    "1. `search` with an exact identifier or specific terms (`top_k` 5-8 is usually enough)\n"
+    "1. `search` with specific terms, such as a ticket ID or error text (`top_k` 5-8 is "
+    "usually enough). Already have a node ID? Go straight to `show`\n"
     "2. `show` the 1-3 relevant results by ID before relying on them: `search` returns "
     "only the first 150 characters of each node\n"
     "- To list a tag, use `list_nodes(tags=..., status=\"active\")`; `search` applies `tags` "
@@ -70,7 +71,7 @@ mcp = FastMCP(
         + LOOKUP_GUIDE +
         "- Omit `graph` unless you need one store; `global` needs a configured outer graph "
         "and no active profile\n"
-        "- `ask` returns longer evidence plus the standing directives: use it for broad "
+        "- `ask` returns longer evidence, usually with standing directives: use it for broad "
         "questions, not lookups\n\n"
 
         "## Session lifecycle\n"
@@ -2259,6 +2260,7 @@ def list_nodes(
         node_type: Filter by type (concept, decision, skill, person, project, etc.).
         status: Filter by status (active, archived, superseded, deprecated).
             Empty returns every status, without marking which is which.
+            "active" can still include nodes past their expiry date.
         audience: Filter by audience (private, team, org, public).
         tags: Filter by tags (comma-separated, AND logic — node must have all).
         limit: Maximum number of nodes to return, up to 200. A full page may
