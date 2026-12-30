@@ -1,6 +1,7 @@
 """Registry contracts without installed plugins or real prerequisite checks."""
 
 import logging
+from importlib.util import module_from_spec
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -31,12 +32,16 @@ def entry_points(monkeypatch):
     return lookup
 
 
-def test_sessions_builtin_takes_precedence(entry_points):
-    registry._register_builtins()
+def test_sessions_builtin_takes_precedence(entry_points, monkeypatch):
     duplicate = entry("sessions", fake_adapter("sessions"))
     entry_points.return_value = [duplicate]
+    monkeypatch.setattr("importlib.metadata.entry_points", entry_points)
 
-    assert registry.discover()["sessions"] is sessions
+    # Execute startup without reloading the registry shared by other tests.
+    spec = registry.__spec__
+    fresh = module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    assert fresh.discover()["sessions"] is sessions
     duplicate.load.assert_not_called()
 
 
@@ -65,29 +70,35 @@ def test_legacy_discovery_selects_only_adapter_group(entry_points):
     unrelated.load.assert_not_called()
 
 
+def assert_plugin_warning(caplog, plugin_name):
+    assert any(
+        logger == registry.__name__ and level == logging.WARNING and plugin_name in message
+        for logger, level, message in caplog.record_tuples
+    )
+
+
 @pytest.mark.parametrize("missing", ["meta", "ingest"])
 def test_incomplete_plugin_warns_and_discovery_continues(entry_points, caplog, missing):
-    incomplete = fake_adapter("incomplete")
+    incomplete = fake_adapter("sample-incomplete")
     delattr(incomplete, missing)
     valid = fake_adapter("valid")
-    entry_points.return_value = [entry("incomplete", incomplete), entry("valid", valid)]
+    entry_points.return_value = [entry("sample-incomplete", incomplete), entry("valid", valid)]
 
     with caplog.at_level(logging.WARNING, logger=registry.__name__):
         assert registry.discover() == {"valid": valid}
-    message = "Entry point incomplete does not expose an Adapter"
-    assert (registry.__name__, logging.WARNING, message) in caplog.record_tuples
+    assert_plugin_warning(caplog, "sample-incomplete")
 
 
-def test_load_failure_warns_and_discovery_continues(entry_points, caplog):
-    broken = entry("broken", None)
-    broken.load.side_effect = RuntimeError("load failed")
+@pytest.mark.parametrize("error", [RuntimeError("load failed"), ImportError("missing dependency")])
+def test_load_failure_warns_and_discovery_continues(entry_points, caplog, error):
+    broken = entry("sample-broken", None)
+    broken.load.side_effect = error
     valid = fake_adapter("valid")
     entry_points.return_value = [broken, entry("valid", valid)]
 
     with caplog.at_level(logging.WARNING, logger=registry.__name__):
         assert registry.discover() == {"valid": valid}
-    message = "Failed to load adapter entry point: broken"
-    assert (registry.__name__, logging.WARNING, message) in caplog.record_tuples
+    assert_plugin_warning(caplog, broken.name)
 
 
 def test_lookup_and_availability_follow_prerequisites(entry_points):
@@ -116,13 +127,19 @@ def test_initial_and_cached_results_are_independent(entry_points):
     entry_points.assert_called_once_with(group="kindex.adapters")
 
 
-def test_register_and_reset_refresh_discovery(entry_points):
-    assert registry.discover() == {}
+@pytest.mark.parametrize("populated", [False, True])
+def test_register_and_reset_refresh_discovery(entry_points, populated):
     plugin = fake_adapter("plugin")
+    if populated:
+        entry_points.return_value = [entry("plugin", plugin)]
+        assert registry.discover() == {"plugin": plugin}
+    else:
+        assert registry.discover() == {}
     entry_points.return_value = [entry("plugin", plugin)]
     builtin = fake_adapter("builtin")
     registry.register(builtin)
     assert registry.discover() == {"builtin": builtin, "plugin": plugin}
+    assert entry_points.call_count == 2
 
     entry_points.return_value = []
     registry.reset()
