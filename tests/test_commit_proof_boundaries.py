@@ -63,7 +63,8 @@ class TestSampling(unittest.TestCase):
         self.assertEqual(cp.sample(clock, uncertainty_ms=0)["wall_upper_ms"], 100_251)
 
     def test_rounds_interval_up_to_whole_milliseconds(self):
-        for elapsed, added_ms in [(0, 0), (0.0001, 1), (0.001, 1)]:
+        for elapsed, added_ms in [(0, 0), (1e-9, 1), (0.0001, 1), (0.001, 1),
+                                  (0.001000001, 2)]:
             with self.subTest(elapsed=elapsed):
                 clock = Mock()
                 clock.monotonic.side_effect = [1.25, 1.25 + elapsed]
@@ -104,6 +105,13 @@ class TestCommitEvidence(unittest.TestCase):
     def test_missing_proof_field_returns_false(self):
         del self.binding["proof"]["request_id"]
         self.assertIs(cp.valid_binding(self.binding), False)
+
+    def test_malformed_binding_fields_return_false(self):
+        for field, value in [("proof", None), ("admission", []),
+                             ("capability_valid_until", "invalid")]:
+            with self.subTest(field=field):
+                malformed = {**self.binding, field: value}
+                self.assertIs(cp.valid_binding(malformed), False)
 
     def test_observation_epoch_must_match_even_with_valid_digest(self):
         expected = cp.binding_digest(self.binding)
