@@ -57,10 +57,8 @@ class CSVAdapter:
         skipped = 0
 
         with open(path, newline="", encoding="utf-8") as f:
-            for i, row in enumerate(csv.DictReader(f)):
-                if i >= limit:
-                    break
-
+            # Check the range first so DictReader never parses a row past the limit.
+            for i, row in zip(range(limit), csv.DictReader(f)):
                 title = row.get("title", f"row-{i}")
                 content = row.get("content", "")
                 node_type = row.get("type", "concept")
