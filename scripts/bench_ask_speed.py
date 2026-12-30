@@ -76,11 +76,13 @@ def conversation_files(locomo: Path, index: int, out: Path) -> tuple[list[dict],
     out.mkdir(parents=True)
     written = []
     numbers = [int(match[1]) for key in conv if (match := re.fullmatch(r"session_([1-9][0-9]*)", key))]
+    # Ingestion sorts filenames lexicographically, so use one width for all sessions.
+    width = max(3, len(str(max(numbers, default=0))))
     for n in sorted(numbers):
         record = {"id": f"session_{n}", "date": conv.get(f"session_{n}_date_time"),
                   "messages": [{"role": "user", "name": turn["speaker"], "content": turn["text"]}
                                for turn in conv[f"session_{n}"]]}
-        (out / f"session_{n:03d}.json").write_text(json.dumps(record))
+        (out / f"session_{n:0{width}d}.json").write_text(json.dumps(record))
         written.append(record)
     questions = [qa["question"] for qa in item["qa"] if qa.get("category") != 5]
     digest = hashlib.sha256(json.dumps(written, sort_keys=True).encode()).hexdigest()

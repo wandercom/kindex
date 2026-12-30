@@ -41,6 +41,15 @@ class TestAskSpeed(unittest.TestCase):
         expected = hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest()
         self.assertEqual(digest, expected)
 
+    def test_ingestion_order_across_four_digit_boundary(self):
+        conv = {f"session_{n}": [{"speaker": "A", "text": "green"}] for n in (1, 999, 1000)}
+        qa = [{"question": "First color?"}, {"question": "Last color?"}]
+        self.locomo.write_text(json.dumps([{"conversation": conv, "qa": qa}]))
+        out = self.root / "sessions"
+        bench.conversation_files(self.locomo, 0, out)
+        ids = [json.loads(p.read_text())["id"] for p in sorted(out.rglob("*.json"))]
+        self.assertEqual(ids, ["session_1", "session_999", "session_1000"])
+
     def test_report_includes_session_after_gap(self):
         def ingest(src, args, env):
             directory = Path(args[args.index("--directory") + 1])
