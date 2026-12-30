@@ -1,4 +1,4 @@
-"""A ten-minute tile lock must survive a forward change of local time."""
+"""A ten-minute tile lock must survive seasonal changes of local time."""
 
 from contextlib import closing
 from datetime import datetime
@@ -15,8 +15,22 @@ from kindex.graph_transfer import export_record
 @pytest.mark.parametrize("seed", range(10))
 @pytest.mark.parametrize("day", [8, 9], ids=["spring-forward", "ordinary"])
 def test_elapsed_tile_lock(tmp_path, monkeypatch, seed, day):
+    # Seed 2 keeps just the minimized 01:59 -> 03:00 competing edit.
+    probes = [60]
+    if seed != 2:
+        probes.extend([Random(seed).randrange(61, 599), 599])
+    _check_tile_lock(tmp_path, monkeypatch, 3, day, probes, 600)
+
+
+def test_rollback_keeps_foreign_edit_blocked(tmp_path, monkeypatch):
+    # The first 01:59 must not see a second-hour 01:09 as already past.
+    # The legacy local deadline of 02:09 is 70 elapsed minutes later.
+    _check_tile_lock(tmp_path, monkeypatch, 11, 1, [1, 60, 599], 70 * 60)
+
+
+def _check_tile_lock(tmp_path, monkeypatch, month, day, probes, release_at):
     zone = ZoneInfo("America/Chicago")
-    start = datetime(2026, 3, day, 1, 59, tzinfo=zone).timestamp()
+    start = datetime(2026, month, day, 1, 59, tzinfo=zone).timestamp()
     elapsed = 0
 
     class Clock(datetime):
@@ -46,15 +60,11 @@ def test_elapsed_tile_lock(tmp_path, monkeypatch, seed, day):
                        for n in notebook.all_nodes()]
             assert [(r["id"], r["content"]) for r in records] == [(tile, expected)]
 
-        # Seed 2 keeps just the minimized 01:59 -> 03:00 competing edit.
-        probes = [60]
-        if seed != 2:
-            probes.extend([Random(seed).randrange(61, 599), 599])
         for elapsed in probes:
             with pytest.raises(store.LockHeldError):
                 notebook.edit_node(tile, actor="wheel", content="glossy")
             check_observation("matte", "glossy")
 
-        elapsed = 600
+        elapsed = release_at
         notebook.edit_node(tile, actor="wheel", content="glossy")
         check_observation("glossy", "matte")

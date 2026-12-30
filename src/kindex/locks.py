@@ -10,7 +10,7 @@ cron pass) clears expired locks from storage. All mutations go through
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from .store import LockHeldError, active_lock
@@ -43,6 +43,10 @@ def lock_node(store: Store, node_id: str, agent: str, ttl_minutes: int = 60,
         # Count elapsed seconds across local clock jumps, then store the
         # naive local deadline expected by store.active_lock.
         expires_at = type(acquired_at).fromtimestamp(acquired_at.timestamp() + ttl_minutes * 60)
+        if expires_at.fold and not acquired_at.fold and ttl_minutes > 0:
+            # A naive deadline in the second occurrence would also expire
+            # in the first. Preserve the legacy wall deadline in this case.
+            expires_at = acquired_at + timedelta(minutes=ttl_minutes)
         lock = {
             "agent": agent,
             "acquired_at": acquired_at.isoformat(timespec="seconds"),
