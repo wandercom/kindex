@@ -889,6 +889,19 @@ def test_github_empty_repository(store):
             assert not result.errors
 
 
+def test_github_empty_repository_does_not_hide_another_error(store):
+    from kindex.adapters.github import adapter
+
+    empty = subprocess.CompletedProcess([], 0, "[]")
+    conflict = "gh: Git Repository is empty. (HTTP 409)"
+    unauthorized = "gh: Bad credentials (HTTP 401)"
+    for stderr in (f"{conflict}\n{unauthorized}", f"{unauthorized}\n{conflict}"):
+        commits = subprocess.CompletedProcess([], 1, "", stderr)
+        with patch("subprocess.run", side_effect=[empty, empty, commits]):
+            result = adapter.ingest(store, repo="test/repo")
+        assert result.errors == ["github: fetching commits failed (gh exit 1)"]
+
+
 def test_github_empty_repository_with_request_diagnostic(store):
     from kindex.adapters.github import adapter
 
