@@ -33,6 +33,7 @@ def test_retained_evidence_detects_verifier_change(graph, tmp_path):
 
     result = replay(reader, request)
     source, retained = result["evidence"]
+    assert source["id"] == "source"
     assert source["status"] == "current"
     assert retained["id"] == pin
     assert (retained["status"], retained["reason"]) == ("stale", "evidence_changed")
@@ -49,6 +50,9 @@ def test_replay_accepts_twelve_evidence_nodes_and_rejects_thirteen(graph):
     result = replay(reader, request, evidence_node_ids=ids[:12])
     assert result["outcome"] == "changed"
     assert result["proposed"]["matching_evidence_ids"] == sorted(ids[:12])
+    assert {item["id"]: item["status"] for item in result["evidence"]} == {
+        node_id: "current" for node_id in ids[:12]
+    }
     with pytest.raises(ValidationError) as exc:
         replay(reader, request, evidence_node_ids=ids)
     assert exc.value.errors()[0]["loc"] == ("evidence_node_ids",)
@@ -60,7 +64,11 @@ def test_replay_accepts_64_incident_edges_and_blocks_the_65th(graph):
         peer = writer.add_node(f"peer {i}", queue_embedding=False)
         writer.add_edge("target", peer, "relates_to", bidirectional=False)
 
-    assert replay(reader, request)["outcome"] == "changed"
+    control = replay(reader, request)
+    assert control["outcome"] == "changed"
+    assert control["baseline"]["id"] == "target"
+    assert control["proposed"]["matching_evidence_ids"] == ["source"]
+
     writer.add_edge("target", "decoy", "relates_to", bidirectional=False)
     result = replay(reader, request)
     assert (result["outcome"], result["reason"]) == ("unknown", "edge_limit")
@@ -75,7 +83,11 @@ def test_replay_counts_incoming_and_outgoing_edges_together(graph):
         writer.add_edge(incoming, "target", "relates_to", bidirectional=False)
         writer.add_edge("target", outgoing, "relates_to", bidirectional=False)
 
-    assert replay(reader, request)["outcome"] == "changed"
+    control = replay(reader, request)
+    assert control["outcome"] == "changed"
+    assert control["baseline"]["id"] == "target"
+    assert control["proposed"]["matching_evidence_ids"] == ["source"]
+
     writer.add_edge("decoy", "target", "relates_to", bidirectional=False)
     result = replay(reader, request)
     assert (result["outcome"], result["reason"]) == ("unknown", "edge_limit")
