@@ -104,3 +104,29 @@ def test_copied_graph_prefers_analysis_date_then_falls_back_to_mtime(tmp_path):
         assert not result.errors
         assert (result.created, result.updated) == (3, 0)
         assert_snapshot(store, path, 1)
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_replacement_after_decode_cannot_change_import(tmp_path, monkeypatch, direct):
+    path = write_graph(tmp_path / "current", 3, ["rail", "leg"])
+    older = write_graph(tmp_path / "incoming", 1, ["leg", "rail"])
+    original = path.read_text(encoding="utf-8")
+    loads = json.loads
+
+    def replace_after_decode(data, *args, **kwargs):
+        graph = loads(data, *args, **kwargs)
+        if data == original and older.exists():
+            older.replace(path)
+        return graph
+
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        assert adapter.ingest(store, directory=path).created == 3
+        with monkeypatch.context() as patch:
+            patch.setattr(json, "loads", replace_after_decode)
+            result = adapter.ingest(
+                store, directory=path if direct else path.parent.parent, since="2024-02-02"
+            )
+        assert not older.exists()
+        assert not result.errors
+        assert (result.created, result.updated) == (0, 3)
+        assert_snapshot(store, path, 3)

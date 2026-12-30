@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -53,7 +54,9 @@ class UnderstandAnythingAdapter:
                 return IngestResult(errors=[f"Invalid ISO date for --since: {since}"])
 
             try:
-                graph = json.loads(path.read_text(encoding="utf-8"))
+                with path.open(encoding="utf-8") as source:
+                    mtime = os.fstat(source.fileno()).st_mtime
+                    graph = json.loads(source.read())
             except FileNotFoundError:
                 return IngestResult(errors=[f"Understand-Anything graph not found: {path}"])
             except json.JSONDecodeError as exc:
@@ -64,10 +67,10 @@ class UnderstandAnythingAdapter:
             try:
                 snapshot_date = date.fromisoformat(str(analyzed)[:10])
             except ValueError:
-                snapshot_date = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).date()
+                snapshot_date = datetime.fromtimestamp(mtime, timezone.utc).date()
             if snapshot_date <= cutoff:
                 return IngestResult(skipped=len((graph.get("nodes") or [])[:limit]))
-            del graph
+            return _import_snapshot(store, graph, path, limit, verbose)
 
         return ingest_understand_anything(
             store,
@@ -75,6 +78,94 @@ class UnderstandAnythingAdapter:
             limit=limit,
             verbose=verbose,
         )
+
+
+def _import_snapshot(
+    store: "Store", graph: dict[str, Any], graph_path: Path, limit: int, verbose: bool
+) -> IngestResult:
+    """Apply the checked graph without reopening a potentially replaced file.
+
+    Keep the mapping aligned with code_map.ingest_understand_anything, which
+    accepts only filesystem inputs.
+    """
+    from ..code_map import _ua_kindex_id
+
+    nodes = graph.get("nodes") or []
+    edges = graph.get("edges") or []
+    project = graph.get("project") or {}
+
+    created = updated = skipped = edges_created = 0
+    id_map: dict[str, str] = {}
+
+    for item in nodes[:limit]:
+        source_id = str(item.get("id") or "")
+        if not source_id:
+            skipped += 1
+            continue
+        node_id = _ua_kindex_id(source_id)
+        id_map[source_id] = node_id
+
+        title = item.get("name") or item.get("filePath") or source_id
+        content = item.get("summary") or ""
+        tags = ["code", "understand-anything"] + list(item.get("tags") or [])
+        extra = {
+            "source": "understand-anything",
+            "source_id": source_id,
+            "source_type": item.get("type", ""),
+            "relative_path": item.get("filePath", ""),
+            "complexity": item.get("complexity", 1),
+            "project": project.get("name", ""),
+            "language_notes": item.get("languageNotes", {}),
+        }
+        node_type = "artifact" if item.get("type") in ("file", "module") else "concept"
+
+        fields = dict(
+            title=title,
+            content=content,
+            domains=sorted(set(tags)),
+            extra=extra,
+            prov_source=str(graph_path),
+        )
+        if store.get_node(node_id):
+            store.update_node(node_id, **fields)
+            updated += 1
+        else:
+            store.add_node(
+                node_id=node_id,
+                node_type=node_type,
+                prov_activity="understand-anything-import",
+                **fields,
+            )
+            created += 1
+
+    for edge in edges:
+        source = str(edge.get("source") or "")
+        target = str(edge.get("target") or "")
+        from_id = id_map.get(source)
+        to_id = id_map.get(target)
+        if not from_id or not to_id:
+            continue
+        edge_type = edge.get("type") or "related"
+        if edge_type in ("imports", "depends_on", "calls"):
+            kindex_type = "depends_on" if edge_type != "calls" else "relates_to"
+        elif edge_type == "contains":
+            kindex_type = "context_of"
+        else:
+            kindex_type = "relates_to"
+        store.add_edge(
+            from_id,
+            to_id,
+            edge_type=kindex_type,
+            weight=float(edge.get("weight", 0.5) or 0.5),
+            provenance=f"understand-anything import: {edge_type}",
+            bidirectional=False,
+        )
+        edges_created += 1
+
+    if verbose:
+        print(f"  Imported {created} created, {updated} updated, {edges_created} edges from {graph_path}")
+
+    return IngestResult(created=created, updated=updated, skipped=skipped)
 
 
 adapter = UnderstandAnythingAdapter()
