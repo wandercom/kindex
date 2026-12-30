@@ -498,6 +498,14 @@ def attach_resource(store: Store, conversation: str, node_id: str) -> list:
     return result["resources"]
 
 
+def _last_inject_id(extra: dict, msgs: list[dict]) -> int:
+    # Include legacy entries before a clear or expiry pruning can discard them.
+    return max(
+        int(extra.get("last_inject_id", 0)),
+        max((int(m.get("id", 0)) for m in msgs), default=0),
+    )
+
+
 def set_inject_message(
     store: Store,
     conversation: str,
@@ -533,8 +541,9 @@ def set_inject_message(
         msgs = [m for m in (extra.get("inject_messages") or [])
                 if isinstance(m, dict)]
         ttl = ttl_minutes if ttl_minutes is not None else _ttl_from_extra(extra)
+        extra["last_inject_id"] = _last_inject_id(extra, msgs) + 1
         entry = {
-            "id": max((int(m.get("id", 0)) for m in msgs), default=0) + 1,
+            "id": extra["last_inject_id"],
             "text": text,
             "to": (to or "").strip(),
             "set_by": (set_by or "").strip(),
@@ -589,6 +598,7 @@ def clear_inject_messages(
         else:
             kept = []
         cleared["count"] = len(msgs) - len(kept)
+        extra["last_inject_id"] = _last_inject_id(extra, msgs)
         extra["inject_messages"] = kept
 
     store.atomic_extra_update(node["id"], _mutate)
