@@ -147,3 +147,67 @@ def test_replay_after_deleting_first_colliding_log(tmp_path):
         assert survivor["content"] == "Fold flat. Gold."
         assert survivor["prov_source"] == str(gold)
         assert survivor["prov_activity"] == "csv-ingest"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_replay_after_renaming_log(tmp_path, legacy):
+    config = Config(data_dir=str(tmp_path))
+    adapter = runpy.run_path(str(ADAPTER))["adapter"]
+    path = tmp_path / "blue.csv"
+    title = "A" * 40 + "1"
+    path.write_text(f"title,content\n{title},blue\n", encoding="utf-8")
+    with closing(Store(config)) as store:
+        if legacy:
+            store.add_node(title, "blue", node_id="csv-" + "a" * 40,
+                           prov_activity="csv-ingest", prov_source=str(path))
+        else:
+            assert adapter.ingest(store, path=str(path)).created == 1
+        node_id = store.get_node_by_title(title)["id"]
+        store.update_node(node_id, title="Corrected", content="Edited")
+
+    with closing(Store(config)) as store:
+        replay = adapter.ingest(store, path=str(path))
+
+    with closing(Store(config)) as store:
+        survivor, = store.all_nodes()
+        assert (survivor["id"], survivor["title"], survivor["content"]) == (
+            node_id, "Corrected", "Edited"
+        )
+        assert survivor["prov_source"] == str(path)
+        assert not replay.errors
+        assert (replay.created, replay.updated, replay.skipped) == (0, 0, 1)
+
+
+def test_simultaneous_colliding_imports(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)):
+        pass  # Initialize the schema before starting independent writers.
+    ready = Barrier(2, timeout=5)
+
+    class ConcurrentStore(Store):
+        def add_node(self, *args, **kwargs):
+            # Both imports have chosen their IDs before either upsert runs.
+            ready.wait()
+            return super().add_node(*args, **kwargs)
+
+    def ingest(color):
+        path = tmp_path / f"{color}.csv"
+        adapter = runpy.run_path(str(ADAPTER))["adapter"]
+        with closing(ConcurrentStore(config)) as store:
+            return adapter.ingest(store, path=str(path))
+
+    ledger = {"A" * 40 + "1": "blue", "A" * 40 + "2": "gold"}
+    for title, color in ledger.items():
+        (tmp_path / f"{color}.csv").write_text(
+            f"title,content\n{title},{color}\n", encoding="utf-8"
+        )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for result in pool.map(ingest, ledger.values()):
+            assert not result.errors
+            assert (result.created, result.skipped) == (1, 0)
+
+    with closing(Store(config)) as store:
+        assert {node["title"]: node["content"] for node in store.all_nodes()} == ledger

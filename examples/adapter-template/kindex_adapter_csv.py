@@ -22,6 +22,30 @@ if TYPE_CHECKING:
     from kindex.store import Store
 
 
+def _import_id(store: Store, title: str) -> str | None:
+    """Return a free ID, or None for a previously imported title."""
+    slug = title.lower().replace(" ", "-")
+    legacy_id = f"csv-{slug[:40]}"
+    full_id = f"{legacy_id}-{hashlib.sha256(title.encode()).hexdigest()}"
+    if store.peek_node(full_id):
+        return None
+
+    existing = store.peek_node(legacy_id)
+    if existing:
+        # A title edit doesn't change which CSV row owns the legacy ID.
+        original = store.conn.execute(
+            "SELECT target_title FROM activity_log WHERE target_id = ? "
+            "AND action = 'add_node' ORDER BY id DESC LIMIT 1",
+            (legacy_id,),
+        ).fetchone()
+        if (original[0] if original else existing["title"]) == title:
+            return None
+
+    # At the truncation boundary another writer can independently see a
+    # free slug. Always use the full-title digest there, even for row one.
+    return full_id if existing or len(slug) >= 40 else legacy_id
+
+
 class CSVAdapter:
     """Ingest knowledge nodes from a CSV file.
 
@@ -64,16 +88,8 @@ class CSVAdapter:
                 content = row.get("content", "")
                 node_type = row.get("type", "concept")
 
-                # Recognize existing imports, including legacy truncated IDs.
-                node_id = f"csv-{title.lower().replace(' ', '-')[:40]}"
-                existing = store.get_node(node_id)
-                if not existing or existing["title"] != title:
-                    # A previous collision may outlive the original slug owner.
-                    fallback_id = f"{node_id}-{hashlib.sha256(title.encode()).hexdigest()}"
-                    if existing:
-                        node_id = fallback_id
-                    existing = store.get_node(fallback_id)
-                if existing:
+                node_id = _import_id(store, title)
+                if node_id is None:
                     skipped += 1
                     continue
 
