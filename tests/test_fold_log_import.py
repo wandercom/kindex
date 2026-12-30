@@ -1,0 +1,89 @@
+"""Reading logs with long, nearly identical titles must survive CSV import."""
+
+import csv
+import random
+import runpy
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from kindex.config import Config
+from kindex.store import Store
+
+ADAPTER = Path(__file__).resolve().parents[1] / "examples/adapter-template/kindex_adapter_csv.py"
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_fold_log_import(tmp_path, seed):
+    rng = random.Random(seed)
+    config = Config(data_dir=str(tmp_path))
+    adapter = runpy.run_path(str(ADAPTER))["adapter"]
+    ledger = {}
+    sources = []
+    for length in (39, 40):
+        path = tmp_path / f"log-{length}.csv"
+        sources.append(str(path))
+        with path.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(("title", "content"))
+            for suffix, color in (("1", "Blue"), ("2", "Gold")):
+                title = "A" * length + suffix
+                content = f"Fold flat. {color}."
+                writer.writerow((title, content))
+                ledger[title] = (content, str(path))
+
+    def recall(store, title):
+        node = store.get_node_by_title(title)
+        assert node is not None, f"Missing reading log {title!r}"
+        assert node["title"] == title
+        assert (node["content"], node["prov_source"]) == ledger[title]
+        assert node["prov_activity"] == "csv-ingest"
+        return node
+
+    def verify(store):
+        for title in ledger:
+            recall(store, title)
+        counts = Counter(node["prov_source"] for node in store.all_nodes())
+        assert counts == Counter(source for _, source in ledger.values())
+
+    # 50 actions per seed, excluding verification reads. Open a fresh
+    # connection for each checkpoint so uncommitted writes cannot mask loss.
+    with closing(Store(config)) as store:
+        imports = [adapter.ingest(store, path=source) for source in sources]
+
+    with closing(Store(config)) as store:
+        verify(store)
+        for result in imports:
+            assert not result.errors
+            assert (result.created, result.skipped) == (2, 0)
+
+        pair = ["A" * 40 + suffix for suffix in ("1", "2")]
+        rng.shuffle(pair)
+
+        def repeated_reads(repetitions):
+            reads = [pair[0]] * (repetitions - 3) + [pair[1]] * 3
+            rng.shuffle(reads)
+            for title in reads:
+                recall(store, title)
+
+        repeated_reads(20)
+        for title in pair:
+            node = recall(store, title)
+            content, source = ledger[title]
+            corrected = content.replace("flat", "twice")
+            store.update_node(node["id"], content=corrected)
+            ledger[title] = (corrected, source)
+            verify(store)
+
+        for source in sources:
+            replay = adapter.ingest(store, path=source)
+            assert not replay.errors
+            assert (replay.created, replay.updated, replay.skipped) == (0, 0, 2)
+            verify(store)
+
+        repeated_reads(22)
+
+    with closing(Store(config)) as store:
+        verify(store)
