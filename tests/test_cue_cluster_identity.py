@@ -38,7 +38,8 @@ def _evidence(store, cue_id, curtain_title, curtain_content):
     summary = summaries[0]
     assert summary["status"] == "active"
     signature = hashlib.sha256(f"{cue_id}\nlight\nmoon\nrope".encode()).hexdigest()
-    assert summary["title"] == f"{signature[:8]} · Final beat"
+    assert summary["extra"]["cluster_signature"] == signature
+    assert summary["content"] == "Lift the moon on the last cue."
     assert store.resolve_node_for_write(curtain_title)["id"] == "curtain"
     assert summary["id"] != "curtain"
     members = sorted(
@@ -89,8 +90,8 @@ def _organize(path, reverse, seed, curtain_title, curtain_content, staged):
 ])
 def test_cluster_identity(tmp_path, local_summary, reverse, seed, curtain_title, curtain_content):
     args = reverse, seed, curtain_title, curtain_content
-    staged = _organize(tmp_path / "staged", *args, staged=True)
     batch = _organize(tmp_path / "batch", *args, staged=False)
+    staged = _organize(tmp_path / "staged", *args, staged=True)
     assert staged == batch == (2, 1, 4)
 
 
@@ -117,6 +118,9 @@ def test_disjoint_clusters_keep_identical_summaries(tmp_path, local_summary):
         assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 2
         first = memberships(store)
         assert sorted(first.values()) == sorted(sorted(group) for group in groups)
+        for summary_id, members in first.items():
+            signature = hashlib.sha256("\n".join(members).encode()).hexdigest()
+            assert store.get_node(summary_id)["title"] == f"{signature[:8]} · Final beat"
 
     with closing(Store(config)) as store:
         assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
