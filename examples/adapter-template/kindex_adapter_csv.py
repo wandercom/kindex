@@ -19,7 +19,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
 from kindex.adapters.base import AdapterMeta, AdapterOption, IngestResult
-from kindex.privacy import redact_text, redacting_print as print
+from kindex.privacy import REDACTED, redact_text, redacting_print as print
 
 if TYPE_CHECKING:
     from kindex.store import Store
@@ -41,23 +41,26 @@ def _import_id(
 ) -> str | None:
     """Resolve an exact title while holding the SQLite writer lock."""
     base = f"csv-{title.lower().replace(' ', '-')[:40]}"
-    if (base, title) in previous:
+    display = redact_text(title)
+    if (base, display) in previous:
         return None
     # Longer than any natural slug. Never expose a sensitive title in a new ID.
     fallback = "csv-sha256-" + sha256(title.encode("utf-8")).hexdigest()
     rows = dict(store.conn.execute(
         "SELECT id, title FROM nodes WHERE id IN (?, ?)", (base, fallback)
     ))
-    display = redact_text(title)
     if rows.get(fallback) == display or fallback in archived:
         return None
-    # A literal redaction marker can share the slug and display text of a
-    # different title. Only the digest identifies a redacted input on retry.
-    if rows.get(base) == title or archived.get(base) == title:
+    # Legacy slugs retain only the display title after Store redaction.
+    if rows.get(base) == display or archived.get(base) == display:
         return None
     if fallback in rows:
         raise ValueError("CSV title digest ID is already occupied")
-    if base in rows or base in archived or display != title or redact_text(base) != base:
+    # Keep literal markers off the legacy slug too, so a later redacted
+    # input with the same display title can still get its own digest.
+    if display != title or REDACTED in title or redact_text(base) != base:
+        return fallback
+    if base in rows or base in archived:
         return fallback
     return base
 

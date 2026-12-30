@@ -128,6 +128,25 @@ def test_redacted_titles_retry(tmp_path, first, second):
         store.close()
 
 
+def test_retry_legacy_redacted_title(tmp_path):
+    prefix = "Notes on the history of imaginary waterways password="
+    title = prefix + "fictionalA"
+    path = tmp_path / "books.csv"
+    path.write_text(f"title,content\n{title},leaf\n", encoding="utf-8")
+    store = Store(Config(data_dir=str(tmp_path)))
+    try:
+        # The original adapter supplied a truncated ID and Store redacted the title.
+        legacy_id = "csv-" + title.lower().replace(" ", "-")[:40]
+        store.add_node(title, "leaf", node_id=legacy_id,
+                       prov_activity="csv-ingest", prov_source=str(path))
+        result = load_adapter().ingest(store, path=str(path))
+        assert not result.errors
+        assert (result.created, result.updated, result.skipped) == (0, 0, 1)
+        check_rows(store, {prefix + "[REDACTED]": "leaf"})
+    finally:
+        store.close()
+
+
 def test_concurrent_csv_imports(tmp_path):
     adapter = load_adapter()
     config = Config(data_dir=str(tmp_path))
