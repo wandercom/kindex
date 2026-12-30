@@ -557,7 +557,7 @@ def test_v16_legacy_rejection_after_both_titles_change(store):
     store.close()
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "17"
+        assert upgraded.get_meta("schema_version") == "18"
         upgraded.update_node(first, title=TITLE + " v2")
         upgraded.update_node(second, title=TITLE + " v3")
         upgraded.update_suggestion(legacy, "rejected")
@@ -582,6 +582,73 @@ def test_reused_title_cannot_redirect_legacy_suggestion(store):
     daemon._suggest_links(store)
     assert not store.suggestion_exists(first, second, identity_kind="node_id")
     assert not store.edges_from(first)
+
+
+@pytest.mark.parametrize("consumer", ["cli", "dream"])
+def test_repeated_peer_edits_cannot_redirect_legacy_suggestion(store, tmp_path, consumer):
+    import os
+    import sys
+
+    from kindex import dream
+
+    original = store.add_node("Ledger schedule", node_id="original")
+    peer = store.add_node("Ledger schedule notes", node_id="peer")
+    legacy = store.add_suggestion("Ledger schedule", "Ledger schedule notes",
+                                  source="cron-auto-suggest")
+    store.update_node(original, title="Revised schedule")
+    store.add_node("Ledger schedule", node_id="newcomer")
+    store.update_node(peer, title="Temporary notes")
+    store.update_node(peer, title="Ledger schedule notes")
+
+    if consumer == "cli":
+        result = subprocess.run(
+            [sys.executable, "-m", "kindex.cli", "suggest", "--accept", str(legacy),
+             "--data-dir", str(tmp_path / "kindex")],
+            capture_output=True, text=True, timeout=60,
+            env=dict(os.environ, HOME=str(tmp_path / "home")),
+        )
+        assert result.returncode == 1, result.stdout
+        assert "endpoints changed" in result.stderr
+    else:
+        with pytest.raises(ValueError, match="endpoints changed"):
+            dream.auto_apply_suggestions(store)
+    assert [s["id"] for s in store.pending_suggestions()] == [legacy]
+    assert not store.conn.execute("SELECT 1 FROM edges WHERE type = 'relates_to'").fetchone()
+    assert [tuple(row) for row in store.conn.execute(
+        "SELECT node_a, node_b FROM suggestion_pairs WHERE suggestion_id = ?", (legacy,)
+    )] == [(original, peer)]
+
+
+def test_v17_accumulated_pairs_cannot_authorize_acceptance(store):
+    from kindex.schema import SUGGESTION_PAIRS_SCHEMA
+
+    store.conn.executescript(
+        "DROP TRIGGER preserve_suggestion_pairs;"
+        "UPDATE meta SET value = '17' WHERE key = 'schema_version';"
+        + SUGGESTION_PAIRS_SCHEMA
+    )
+    original = store.add_node("Schedule", node_id="original")
+    peer = store.add_node("Schedule notes", node_id="peer")
+    legacy = store.add_suggestion("Schedule", "Schedule notes", source="cron-auto-suggest")
+    store.update_node(original, title="Revised schedule")
+    newcomer = store.add_node("Schedule", node_id="newcomer")
+    store.update_node(peer, title="Temporary notes")
+    store.update_node(peer, title="Schedule notes")
+    assert store.conn.execute("SELECT count(*) FROM suggestion_pairs").fetchone()[0] == 2
+    store.close()
+
+    upgraded = Store(store.config)
+    try:
+        assert upgraded.get_meta("schema_version") == "18"
+        with pytest.raises(ValueError, match="endpoints changed"):
+            upgraded.accept_suggestion(legacy, newcomer, peer)
+        assert not upgraded.edges_from(newcomer)
+        upgraded.update_suggestion(legacy, "rejected")
+        with pytest.raises(ValueError, match="already exists"):
+            upgraded.add_suggestion(original, peer, identity_kind="node_id",
+                                    source="cron-auto-suggest")
+    finally:
+        upgraded.close()
 
 
 def test_failed_replacement_keeps_legacy_suggestion_pending(store):

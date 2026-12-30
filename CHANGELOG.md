@@ -13,7 +13,12 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   Title comparisons follow the resolver's case-insensitive matching.
   Schema v17 records possible node pairs for legacy cron suggestions when
   a title changes, so a later cron pass honors an earlier decision or retires
-  the pending row with its replacement. Edits predating the upgrade cannot
+  the pending row with its replacement. Schema v18 freezes those candidates
+  on the first rename. Later edits cannot add a new owner of a reused title.
+  If v17 already recorded multiple pairs, acceptance refuses the ambiguity
+  and rejection still covers every recorded pair. Older stores missing the
+  suggestions table now create it before applying v17 indexes.
+  Edits predating the upgrade cannot
   be reconstructed from titles alone. Suggestion acceptance refuses self-links.
   Cron rechecks both nodes and prior decisions under the insertion lock.
   Cron retires the title suggestion and inserts its replacement in one

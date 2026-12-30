@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 STANDINGS = ("unruled", "present", "prevalent", "exemplary", "enforced", "ratified", "authoritative")
 
@@ -234,6 +234,9 @@ CREATE TABLE IF NOT EXISTS activity_log (
 CREATE INDEX IF NOT EXISTS idx_activity_timestamp ON activity_log(timestamp);
 CREATE INDEX IF NOT EXISTS idx_activity_action ON activity_log(action);
 
+"""
+
+SUGGESTIONS_SCHEMA = """
 -- Suggestions table for bridge opportunities
 CREATE TABLE IF NOT EXISTS suggestions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -256,6 +259,9 @@ CREATE INDEX IF NOT EXISTS idx_suggestions_status_pair
 CREATE INDEX IF NOT EXISTS idx_suggestions_pair
     ON suggestions(concept_a, concept_b);
 
+"""
+CREATE_TABLES += SUGGESTIONS_SCHEMA
+CREATE_TABLES += """
 -- Automatic extraction is staged here for explicit review. Candidate rows are
 -- deliberately separate from nodes/edges/FTS so no query can accidentally
 -- promote or recall unreviewed material.
@@ -390,7 +396,7 @@ CREATE_TABLES += RECALL_CUES_SCHEMA
 
 # Capture possible pairs while the old title still identifies the renamed
 # endpoint. Keep the original suggestion as the sole record of its status.
-SUGGESTION_PAIRS_SCHEMA = f"""
+SUGGESTION_PAIR_TABLES = """
 CREATE TABLE IF NOT EXISTS suggestion_pairs (
     suggestion_id INTEGER NOT NULL REFERENCES suggestions(id) ON DELETE CASCADE,
     node_a TEXT NOT NULL,
@@ -401,6 +407,8 @@ CREATE INDEX IF NOT EXISTS idx_suggestion_pairs_id ON suggestion_pairs(suggestio
 CREATE INDEX IF NOT EXISTS idx_suggestions_title_pair
     ON suggestions(concept_a COLLATE NOCASE, concept_b COLLATE NOCASE)
     WHERE identity_kind = 'title' AND kind = 'bridge';
+"""
+SUGGESTION_PAIRS_SCHEMA = SUGGESTION_PAIR_TABLES + f"""
 CREATE TRIGGER IF NOT EXISTS preserve_suggestion_pairs BEFORE UPDATE OF title ON nodes
 WHEN lower(OLD.title) != lower(NEW.title)
 BEGIN
@@ -415,4 +423,24 @@ BEGIN
         OR (lower(s.concept_b) = lower(OLD.title) AND lower(s.concept_a) = lower(n.title)));
 END;
 """
-CREATE_TABLES += SUGGESTION_PAIRS_SCHEMA
+CREATE_TABLES += SUGGESTION_PAIR_TABLES
+
+
+# Freeze all candidate pairs together on the first rename. A later owner of
+# either title must never become a candidate when the other endpoint moves.
+FREEZE_SUGGESTION_PAIRS = f"""
+CREATE TRIGGER IF NOT EXISTS preserve_suggestion_pairs BEFORE UPDATE OF title ON nodes
+WHEN lower(OLD.title) != lower(NEW.title)
+BEGIN
+    INSERT OR IGNORE INTO suggestion_pairs (suggestion_id, node_a, node_b)
+    SELECT s.id, min(a.id, b.id), max(a.id, b.id)
+    FROM suggestions s
+    JOIN nodes a ON a.title = s.concept_a COLLATE NOCASE
+    JOIN nodes b ON b.title = s.concept_b COLLATE NOCASE AND b.id != a.id
+    WHERE s.kind = 'bridge' AND s.identity_kind = 'title'
+      AND s.source = '{CROSS_COMPONENT_SUGGESTION_SOURCE}' AND s.status != 'stale'
+      AND (s.concept_a = OLD.title COLLATE NOCASE OR s.concept_b = OLD.title COLLATE NOCASE)
+      AND NOT EXISTS (SELECT 1 FROM suggestion_pairs p WHERE p.suggestion_id = s.id);
+END;
+"""
+CREATE_TABLES += FREEZE_SUGGESTION_PAIRS

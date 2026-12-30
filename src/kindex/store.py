@@ -44,7 +44,9 @@ from .schema import (
     ALL_NODE_TYPES,
     CREATE_TABLES,
     RECALL_CUES_SCHEMA,
+    SUGGESTIONS_SCHEMA,
     SUGGESTION_PAIRS_SCHEMA,
+    FREEZE_SUGGESTION_PAIRS,
     LEGACY_DREAM_DOMAIN_EDGE_PROVENANCE,
     NODE_ID_SUGGESTION_SOURCES,
     EDGE_TYPES,
@@ -1021,7 +1023,16 @@ class Store:
             self._migrate_v16()
 
         if current_version < 17:
+            # Minimal historical stores can lack the table v17 indexes.
+            if not self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='suggestions'"
+            ).fetchone():
+                with self._conn as conn:
+                    conn.executescript("BEGIN IMMEDIATE;\n" + SUGGESTIONS_SCHEMA)
             self._migrate_v17()
+
+        if current_version < 18:
+            self._migrate_v18()
 
     def _migrate_v8(self) -> None:
         """Atomically upgrade a version-7 store to the state-resilience schema.
@@ -1575,6 +1586,15 @@ class Store:
             if not self.REQUIRED_COLUMNS["suggestion_pairs"] <= columns:
                 raise RuntimeError("v17 migration verification failed: suggestion pair columns")
             conn.execute("UPDATE meta SET value = '17' WHERE key = 'schema_version'")
+
+    def _migrate_v18(self) -> None:
+        """Keep existing evidence and prevent later edits from expanding it."""
+        with self._conn as conn:
+            conn.executescript(
+                "BEGIN IMMEDIATE; DROP TRIGGER IF EXISTS preserve_suggestion_pairs;\n"
+                + FREEZE_SUGGESTION_PAIRS
+            )
+            conn.execute("UPDATE meta SET value = '18' WHERE key = 'schema_version'")
 
     # Columns each table must carry for the code that queries it to work.
     # Checked by `kin doctor`, which is the only place that catches the failure
@@ -2193,7 +2213,9 @@ class Store:
                 (suggestion["id"],),
             ).fetchall()
             expected_pair = sorted((from_id, to_id))
-            if pairs and not any(list(pair) == expected_pair for pair in pairs):
+            # v17 may already have accumulated unrelated pairs. Preserve
+            # them for rejection checks, but never guess which to accept.
+            if pairs and (len(pairs) != 1 or list(pairs[0]) != expected_pair):
                 raise ValueError(f"suggestion {suggestion['id']} endpoints changed.")
         for key, expected in (("concept_a", from_id), ("concept_b", to_id)):
             value = suggestion[key]
