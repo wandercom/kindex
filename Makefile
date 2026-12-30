@@ -47,7 +47,7 @@ build-dist: ## Build source/wheel distributions
 
 verify-dist-install: build-dist ## Verify built wheel installs with MCP extra
 	@test -f "$(DIST_WHEEL)" || (echo "Missing $(DIST_WHEEL)" && exit 1)
-	@TMP_DIR=$$(mktemp -d); \
+	@set -e; TMP_DIR=$$(mktemp -d); \
 	echo "Installing $(DIST_WHEEL)[mcp] into $$TMP_DIR"; \
 	$(PYTHON) -m pip install --quiet --no-cache-dir --target "$$TMP_DIR" "$(DIST_WHEEL)[mcp]"; \
 	PYTHONPATH="$$TMP_DIR" $(PYTHON) -S -c "import kindex, kindex.mcp_server; print('verified', kindex.__version__)"
