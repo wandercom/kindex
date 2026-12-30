@@ -58,7 +58,18 @@ def test_exact_input_survives_reopen(tmp_path, text):
     check_reviewed_phrases(tmp_path, text, ["rain band model", "rain band pattern"])
 
 
-def check_reviewed_phrases(tmp_path, text, expected):
+@pytest.mark.parametrize(("text", "model_source"), [
+    ("rain\nband model. rain band pattern. rain band model", "rain\nband model"),
+    ("rain band model. rain band pattern. rain\nband model", "rain band model"),
+])
+def test_wrapped_prefix_survives_reopen(tmp_path, text, model_source):
+    check_reviewed_phrases(
+        tmp_path, text, ["rain band model", "rain band pattern"],
+        sources={"rain band model": model_source},
+    )
+
+
+def check_reviewed_phrases(tmp_path, text, expected, *, sources=None):
     result = KeywordExtractor().extract(text, existing_titles=[])
     assert sorted(concept["title"] for concept in result.concepts) == expected
     config = Config(data_dir=str(tmp_path))
@@ -79,8 +90,9 @@ def check_reviewed_phrases(tmp_path, text, expected):
         assert sorted(node["title"] for node in nodes) == expected
         for node in nodes:
             title = node["title"]
-            assert node["content"] == title
-            payload = json.dumps(["keyword", title, title]).encode()
+            source = (sources or {}).get(title, title)
+            assert node["content"] == source
+            payload = json.dumps(["keyword", title, source]).encode()
             assert node["prov_source"] == hashlib.sha256(payload).hexdigest()
             hits = store.fts_search(title)
             assert hits[0]["id"] == node["id"]
