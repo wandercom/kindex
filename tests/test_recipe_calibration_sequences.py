@@ -143,6 +143,26 @@ def test_adjacent_seconds_retry_and_interruption(collections):
     source.check()
 
 
+def test_unreadable_history_preserved_across_save_and_retry(collections):
+    source, _ = collections
+    source.clock.instant -= timedelta(seconds=1)
+    source.measure(0.50)
+    source.clock.instant += timedelta(seconds=1)
+    key = "grounding.calibration.history.synthetic:test.2025-01-01T00:00:00"
+    source.store.set_meta(key, "")
+
+    for _ in range(2):
+        source.measure(0.75)
+        source.reopen()
+        assert grounding.load_calibration(source.store, "synthetic", "test") == source.current
+        assert source.store.get_meta(key) == ""
+        rows = source.store.conn.execute(
+            "SELECT value FROM meta WHERE key LIKE ? AND key != ? ORDER BY rowid",
+            ("grounding.calibration.history.synthetic:test.%", key),
+        )
+        assert [json.loads(row[0]) for row in rows] == [r.to_dict() for r in source.history]
+
+
 def test_interrupted_history_write_keeps_previous_current(collections):
     source, _ = collections
     source.measure(0.5)

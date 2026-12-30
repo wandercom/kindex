@@ -216,6 +216,7 @@ def save_calibration(store: "Store", record: CalibrationRecord) -> None:
     if any(redact_text(key) != key for key in (current, base)):
         raise ValueError("Metadata keys must not contain recognizable credentials")
     payload = redact_serialized(json.dumps(record.to_dict(), sort_keys=True))
+    expected = json.loads(payload)
 
     # Store.set_meta commits each write. Take the SQLite writer lock with
     # the current update so history selection and publication are atomic.
@@ -226,7 +227,12 @@ def save_calibration(store: "Store", record: CalibrationRecord) -> None:
         suffix = 0
         while (previous := store.get_meta(key)) is not None:
             # Reloading a record can turn an integer percentile into a float.
-            if json.loads(previous) == json.loads(payload):
+            try:
+                existing = json.loads(previous)
+            except (ValueError, RecursionError):
+                # Preserve unreadable evidence and keep looking for a retry.
+                existing = None
+            if existing == expected:
                 return
             suffix += 1
             key = f"{base}.{suffix:06d}"
