@@ -385,12 +385,7 @@ native._worker(Path(sys.argv[2]))
 '''
 
 
-def check_missing_conversation(tmp_path, monkeypatch, slow_admission=None):
-    binary_dir = tmp_path / "fake-claude-bin"
-    receipts = tmp_path / "fake-claude-receipts"
-    binary_dir.mkdir()
-    receipts.mkdir()
-    expected_id = str(uuid4())
+def missing_conversation_source(receipts, expected_id, slow_admission=None):
     source = r'''
 import json, os, pathlib, sys, time
 if sys.argv[1:3] == ["auth", "status"]:
@@ -412,8 +407,18 @@ if admission == 1:
 print("No conversation found with session ID: " + __SESSION__, file=sys.stderr, flush=True)
 sys.exit(1)
 '''
-    source = source.replace("__ROOT__", repr(str(receipts))).replace("__SESSION__", repr(expected_id))
-    source = source.replace("__SLOW_ADMISSION__", repr(slow_admission))
+    source = source.replace("__SLOW_ADMISSION__", repr(slow_admission)).replace("__SESSION__", repr(expected_id))
+    # Insert the path last so placeholder text in directory names stays literal.
+    return source.replace("__ROOT__", repr(str(receipts)))
+
+
+def check_missing_conversation(tmp_path, monkeypatch, slow_admission=None):
+    binary_dir = tmp_path / "fake-claude-bin"
+    receipts = tmp_path / "fake-claude-receipts"
+    binary_dir.mkdir()
+    receipts.mkdir()
+    expected_id = str(uuid4())
+    source = missing_conversation_source(receipts, expected_id, slow_admission)
     worker = tmp_path / "checkpoint-worker.py"
     script = CHECKPOINT_WORKER.replace("__SOURCE__", repr(str(Path(native.__file__).resolve().parents[1])))
     worker.write_text(script.replace("__RECEIPTS__", repr(str(receipts))))

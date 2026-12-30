@@ -3,6 +3,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -111,3 +112,17 @@ def test_slow_start_preserves_each_admission(tmp_path, monkeypatch, utc_calendar
     assert len(attempts) == 3
     assert attempts[0] is None
     assert attempts[1] == attempts[2]
+
+
+@pytest.mark.parametrize("directory", ["job__SLOW_ADMISSION__42", "job42"])
+def test_receipts_path_is_literal(tmp_path, directory):
+    receipts = tmp_path / directory / "fake-claude-receipts"
+    receipts.mkdir(parents=True)
+    source = transport.missing_conversation_source(receipts, "test")
+    # Seed the first attempt so the stand-in takes its immediate resume exit.
+    calls = receipts / "calls.jsonl"
+    calls.write_text('{"argv": []}\n')
+    result = subprocess.run([sys.executable, "-c", source, "--resume", "test"], input="", text=True,
+                            capture_output=True, timeout=10)
+    assert result.returncode == 1
+    assert transport.rows(calls)[1]["argv"] == ["--resume", "test"]
