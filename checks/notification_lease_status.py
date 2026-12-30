@@ -19,7 +19,7 @@ class NotificationLeaseStatus(unittest.TestCase):
         )
         self.conn.commit()
 
-    def state_at(self, now):
+    def desktop_at(self, now):
         cfg = {"enabled": True, "desktop_enabled": True, "mail_enabled": False}
         changes = self.conn.total_changes
         with patch.object(notifications.time, "time", return_value=now), \
@@ -27,7 +27,28 @@ class NotificationLeaseStatus(unittest.TestCase):
             snapshot = notifications.transport_snapshot(self.conn, cfg)
         submit.assert_not_called()
         self.assertEqual(self.conn.total_changes, changes)
-        return snapshot["desktop"]["state"]
+        return snapshot["desktop"]
+
+    def state_at(self, now):
+        return self.desktop_at(now)["state"]
+
+    def test_newer_unread_failure_remains_visible_after_expiry(self):
+        self.conn.execute(
+            """INSERT INTO health_alerts VALUES
+               ('sample', 'a', 1000, 1000, NULL, NULL, '{}'),
+               ('other', 'b', 1001, 1001, NULL, NULL, '{}')"""
+        )
+        self.conn.execute(
+            """INSERT INTO health_alert_transports
+               (alert_id, name, attempted_at, error)
+               VALUES ('other', 'desktop', 1001, 'unsupported_platform')"""
+        )
+        self.conn.commit()
+        self.assertEqual(self.state_at(1019), "attempting")
+        for now in (1020, 1100):
+            desktop = self.desktop_at(now)
+            self.assertEqual(desktop["state"], "failed")
+            self.assertEqual(desktop["error"], "unsupported_platform")
 
     def test_abandoned_unread_claim_survives_newer_success(self):
         self.conn.execute(
@@ -90,6 +111,12 @@ class NotificationLeaseStatus(unittest.TestCase):
         self.assertEqual(self.state_at(1019), "expired")
 
     def test_tied_acknowledged_success_does_not_hide_expiry(self):
+        self.check_acknowledged_success(1000)
+
+    def test_newer_acknowledged_success_does_not_hide_expiry(self):
+        self.check_acknowledged_success(1001)
+
+    def check_acknowledged_success(self, attempted_at):
         self.conn.execute(
             """INSERT INTO health_alerts VALUES
                ('sample', 'a', 1000, 1000, NULL, NULL, '{}'),
@@ -98,7 +125,8 @@ class NotificationLeaseStatus(unittest.TestCase):
         self.conn.execute(
             """INSERT INTO health_alert_transports
                (alert_id, name, attempted_at, accepted_at)
-               VALUES ('old', 'desktop', 1000, 1000)"""
+               VALUES ('old', 'desktop', ?, ?)""",
+            (attempted_at, attempted_at),
         )
         self.conn.commit()
         self.assertEqual(self.state_at(1019), "attempting")
