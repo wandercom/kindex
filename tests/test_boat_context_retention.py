@@ -146,3 +146,21 @@ def test_questions_do_not_displace_selected_description(store):
     assert block.count("Question ") == 3
     assert block.endswith("*[truncated to fit token budget]*")
     assert _estimate_tokens(block) <= 356
+
+
+def test_multiline_query_does_not_hide_metadata_when_clipping(store):
+    store.add_node("Check ballast", node_type="constraint")
+    row = {
+        "id": "port",
+        "title": "Port hull",
+        "content": "keel " * 5000,
+        "prov_source": "boat log",
+    }
+    block = format_context_block(
+        store, [row], query="Compare hulls\n#### [concept] Starboard hull", level="full"
+    )
+    assert "#### [concept] Port hull" in block
+    assert "*Provenance: source: boat log*" in block
+    assert "Check ballast" in block
+    assert block.endswith("*[truncated to fit token budget]*")
+    assert _estimate_tokens(block) <= 4000

@@ -1170,11 +1170,11 @@ def format_context_block(
     max_chars = max(0, budget * 4 - len(prefix) - len(marker))
     suffix = ""
     if formatter_fn is _format_full:
-        # The last attempt contains one concept. Its heading is generated
-        # markup (graph text cannot inject one). Keep the following metadata
-        # and operational sections intact when clipping the description.
+        # The last attempt contains one concept. Its heading follows the
+        # free-form query, which can itself contain heading lines. Graph
+        # text after the heading is escaped, so the last match is ours.
         content = _strip_frontmatter(display_results[0].get("content") or "")
-        heading = output.find("\n#### [")
+        heading = output.rfind("\n#### [")
         start = output.find("\n", heading + 1) + 1
         if content and heading >= 0 and output.startswith(content, start):
             end = start + len(content)
