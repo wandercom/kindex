@@ -1256,6 +1256,8 @@ def _evidence_shape(payload):
         _obj(metadata, (*_META, "extra"))
         if type(metadata["title"]) is not str: _fail()
         if type(metadata["extra"]) is not dict or set(metadata["extra"])-set(_EXTRA): _fail()
+        extra = metadata["extra"]
+        if "referent_stale" in extra and type(extra["referent_stale"]) is not bool: _fail()
         if type(metadata["domains"]) is not list or any(type(tag) is not str for tag in metadata["domains"]): _fail()
         raw = source["body"].encode("utf-8")
         if _h(raw) != ref["body_sha256"] or _frame("metadata", metadata) != ref["metadata_sha256"] or ref["node_id"] in ids: _fail()
