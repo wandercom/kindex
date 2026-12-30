@@ -32,9 +32,11 @@ def extra_conversation_id(extra: dict[str, Any] | None) -> str:
         return ""
     for key in CONVERSATION_ID_KEYS:
         value = extra.get(key)
-        # Integer zero is an explicit ID, while JSON false is not.
-        if value or type(value) is int:
+        if value:
             return str(value)
+        # Normalize JSON numeric zero (including -0.0), excluding false.
+        if type(value) in (int, float) and value == 0:
+            return "0"
     return ""
 
 

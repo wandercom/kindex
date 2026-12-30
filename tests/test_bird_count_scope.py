@@ -15,15 +15,19 @@ def bird_count(row_id, thread):
     return {"id": row_id, "title": "Bird count", "extra": extra}
 
 
-@pytest.mark.parametrize("thread", [0, 1, "0"])
+@pytest.mark.parametrize("thread, owner", [(0, "0"), (0.0, "0"), (-0.0, "0"), (1, "1"), ("0", "0")])
 @pytest.mark.parametrize("own", [False, True], ids=["foreign", "own"])
-def test_explicit_thread_overrides_global(thread, own):
+def test_explicit_thread_overrides_global(thread, owner, own):
     row = bird_count(0, thread)
     before = deepcopy(row)
-    current = str(thread) if own else "ridge"
+    current = owner if own else "ridge"
     assert item_matches_conversation(row, current, include_global=not own) is own
-    assert extra_conversation_id(row["extra"]) == str(thread)
+    assert extra_conversation_id(row["extra"]) == owner
     assert row == before
+
+
+def test_false_does_not_mask_later_id():
+    assert extra_conversation_id({"chatId": False, "threadId": "ridge"}) == "ridge"
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -40,10 +44,10 @@ def test_staged_bird_counts(seed):
             if item_matches_conversation(row, chat, include_global=include)
         ]
 
-    def insert(thread):
+    def insert(thread, owner):
         row = bird_count(len(rows), thread)
         rows.append(row)
-        owners.append(None if thread is None else str(thread))
+        owners.append(owner)
         before = deepcopy(rows)
         for view in views:
             chat, include = view
@@ -57,7 +61,8 @@ def test_staged_bird_counts(seed):
             assert select(reversed(rows), *view) == expected[::-1]
         assert rows == before
 
-    insert(0)
-    insert("ridge")
-    for thread in rng.choices([0, "ridge", None, "0", 1], weights=[4, 3, 2, 1, 1], k=50):
-        insert(thread)
+    insert(0, "0")
+    insert("ridge", "ridge")
+    actions = [(0, "0"), ("ridge", "ridge"), (None, None), ("0", "0"), (1, "1"), (0.0, "0")]
+    for thread, owner in rng.choices(actions, weights=[4, 3, 2, 1, 1, 2], k=50):
+        insert(thread, owner)
