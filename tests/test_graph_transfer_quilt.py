@@ -201,3 +201,14 @@ def test_legacy_marker_neighbor(graph):
     assert {n["id"] for n in ordinary} == {"y"}
     history = hybrid_search(graph, "Binding", use_vectors=False, include_archived=True)
     assert {n["id"] for n in history} == {"x", "y"}
+
+
+@pytest.mark.parametrize("marker", [False, 0, "", None, [], {}, "0", "[]", "{}"])
+def test_vault_successor_metadata(graph, marker):
+    # Vault migration passes arbitrary frontmatter directly to add_node.
+    graph.add_node(node_id="x", title="Binding", node_type="concept",
+                   extra={"superseded_by": marker})
+    history = graph.fts_search("Binding", include_archived=True)
+    assert [node["id"] for node in history] == ["x"]
+    expected = [] if isinstance(marker, str) and marker else ["x"]
+    assert [node["id"] for node in graph.fts_search("Binding")] == expected
