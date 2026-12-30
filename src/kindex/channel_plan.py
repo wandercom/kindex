@@ -133,23 +133,21 @@ def locked(path: Path) -> Iterator[None]:
     lock = path.parent / LOCK_NAME
     flags = os.O_RDWR | os.O_NOFOLLOW
     try:
-        fd = os.open(lock, flags | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
         fd = os.open(lock, flags)
-        created = False
-    else:
-        created = True
-    try:
-        if created:
+    except FileNotFoundError:
+        # Publish only a ready lock. A competing writer may win the name,
+        # so cleanup must only ever unlink our temporary name.
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".channel-plan-lock-") as temp:
+            candidate = os.fstat(temp.fileno())
+            if stat.S_IMODE(candidate.st_mode) != 0o600:
+                os.fchmod(temp.fileno(), 0o600)
+            require(private_file(os.fstat(temp.fileno())))
             try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                # A usable lock may already have another writer. Only remove
-                # our own inode if the umask left it unusable.
-                opened = os.fstat(fd)
-                if stat.S_IMODE(opened.st_mode) != 0o600 and os.path.samestat(opened, lock.lstat()):
-                    lock.unlink()
-                raise
+                os.link(temp.name, lock)
+            except FileExistsError:
+                pass
+        fd = os.open(lock, flags)
+    try:
         require(private_file(os.fstat(fd)))
         fcntl.flock(fd, fcntl.LOCK_EX)
         opened = os.fstat(fd)

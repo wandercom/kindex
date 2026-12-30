@@ -3,11 +3,13 @@ import hashlib
 import json
 import os
 import pathlib
+import runpy
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "src/kindex/channel_plan.py"
 # Run the standalone CLI with only manifest lookups affected.
@@ -309,12 +311,41 @@ class Oracle(unittest.TestCase):
         self.umask = 0o077
         self.ok(self.create(1), "create", 2)
 
+    def test_correct_lock_mode_needs_no_fchmod(self):
+        locked = runpy.run_path(str(SCRIPT))["locked"]
+        previous = os.umask(0o077)
+        try:
+            with patch("os.fchmod", side_effect=PermissionError) as chmod:
+                with locked(self.file):
+                    chmod.assert_not_called()
+        finally:
+            os.umask(previous)
+
+    def test_competing_lock_preserved_at_publication(self):
+        locked = runpy.run_path(str(SCRIPT))["locked"]
+        lock = self.root / "channel-plan.lock"
+        link = os.link
+
+        def publish(source, destination):
+            self.assertEqual(stat.S_IMODE(os.stat(source).st_mode), 0o600)
+            with lock.open("xb") as winner:
+                winner.write(b"other writer")
+                os.fchmod(winner.fileno(), 0o600)
+            link(source, destination)
+
+        with patch("os.link", side_effect=publish) as attempt:
+            with locked(self.file):
+                attempt.assert_called_once()
+                self.assertEqual(lock.read_bytes(), b"other writer")
+                self.assertEqual(lock.stat().st_nlink, 1)
+
     def test_retry_after_lock_fchmod_failure(self):
         self.umask = 0o277
         result = self.call("init", "--workspace", "fixture-workspace", fail_fchmod=True)
         self.deny(result)
         self.assertEqual(result.returncode, 1)
         self.assertFalse(self.file.exists())
+        self.assertFalse((self.root / "channel-plan.lock").exists())
         self.umask = 0o077
         self.init()
         lock = self.root / "channel-plan.lock"
