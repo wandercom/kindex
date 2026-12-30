@@ -115,6 +115,14 @@ def _time(value):
     except ValueError: _fail()
 
 
+def _incoming_time(value):
+    # fromisoformat can carry excess offset minutes into the hour.
+    _str(value, 64)
+    if not re.search(r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\Z", value):
+        _fail()
+    return _time(value)
+
+
 def _interval(start, end):
     try: validate_interval(start, end)
     except (ValueError, TypeError): _fail()
@@ -1032,7 +1040,7 @@ def _optional(resolver, groups, request, omissions, *, incoming_later=False):
             # only the newly navigated later source must be nonhistorical.
             seed = resolver.probe(node_id)
             if seed is None: continue
-            try: earlier = _time(seed["node"].get("prov_when"))
+            try: earlier = _incoming_time(seed["node"].get("prov_when"))
             except ReferenceError: continue
             rows = resolver.store.conn.execute("SELECT DISTINCT from_id,type FROM edges WHERE to_id=? AND type IN ('relates_to','context_of') ORDER BY type,from_id LIMIT ?", (node_id, remaining_rows + 1)).fetchall()
             # Refuse the opt-in rather than silently ranking a partial tail.
@@ -1044,7 +1052,7 @@ def _optional(resolver, groups, request, omissions, *, incoming_later=False):
                 if target in base_set or target in seen_targets: continue
                 info = resolver.probe(target, current=True)
                 if info is None: continue
-                try: later = _time(info["node"].get("prov_when"))
+                try: later = _incoming_time(info["node"].get("prov_when"))
                 except ReferenceError: continue
                 if not earlier < later <= resolver.at: continue
                 seen_targets.add(target)
