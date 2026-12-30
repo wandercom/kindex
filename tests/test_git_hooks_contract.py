@@ -1,6 +1,6 @@
 """Offline contracts for generated Git hooks and commit ingestion."""
 
-import os
+import stat
 import subprocess
 from unittest.mock import Mock, patch
 
@@ -33,7 +33,8 @@ esac
 printf '%s\000' "$#" "$@" >> calls
 case "$1" in
     policy) exit "${POLICY_EXIT:-0}" ;;
-    add|status) exit 9 ;;
+    add) echo recorded >> events; exit 9 ;;
+    status) exit 9 ;;
     *) exit 1 ;;
 esac
 """)
@@ -57,7 +58,7 @@ def read_calls(path):
 
 def run_hook(repo, name, policy_exit=0, *, expected_git=()):
     hook = repo / ".git" / "hooks" / name
-    assert os.access(hook, os.X_OK)
+    assert hook.stat().st_mode & stat.S_IXUSR
     calls = repo / "calls"
     calls.write_bytes(b"")
     git_calls = repo / "git-calls"
@@ -70,35 +71,42 @@ def run_hook(repo, name, policy_exit=0, *, expected_git=()):
     return result.returncode, read_calls(calls)
 
 
-@pytest.mark.parametrize("existing", [False, True])
-def test_policy_hooks(repo, existing):
+@pytest.fixture(params=[False, True], ids=["new", "appended"])
+def policy_repo(repo, request):
+    existing = request.param
     if existing:
-        (repo / "events").touch()
         for name in ("pre-commit", "pre-push"):
-            (repo / ".git" / "hooks" / name).write_text(
-                f"#!/bin/sh\necho {name} >> events\n"
-            )
+            hook = repo / ".git" / "hooks" / name
+            hook.write_text(f"#!/bin/sh\necho {name} >> events\n")
+            hook.chmod(0o644)
     git_hooks.install_hooks(repo, Config(data_dir=str(repo.parent)))
+    return repo, existing
 
-    project_query = [["rev-parse", "--show-toplevel"]]
-    policy_exits = (0, 17, 1)
-    for attempt, policy_exit in enumerate(policy_exits, start=1):
-        code, args = run_hook(repo, "pre-commit", policy_exit, expected_git=project_query)
-        assert code == policy_exit
-        assert args == [
-            ["policy", "check", "--event", "pre-commit", "--project-path", str(repo / "reported root")]
-        ]
-        if existing:
-            assert (repo / "events").read_text() == "pre-commit\n" * attempt
 
-    code, args = run_hook(repo, "pre-push", expected_git=project_query)
+@pytest.mark.parametrize("policy_exit", [0, 17, 1])
+def test_pre_commit_propagates_policy_exit(policy_repo, policy_exit):
+    repo, existing = policy_repo
+    code, args = run_hook(
+        repo, "pre-commit", policy_exit, expected_git=[["rev-parse", "--show-toplevel"]]
+    )
+    assert code == policy_exit
+    assert args == [
+        ["policy", "check", "--event", "pre-commit", "--project-path", str(repo / "reported root")]
+    ]
     if existing:
-        assert (repo / "events").read_text() == "pre-commit\n" * len(policy_exits) + "pre-push\n"
+        assert (repo / "events").read_text() == "pre-commit\n"
+
+
+def test_pre_push_tolerates_status_failure(policy_repo):
+    repo, existing = policy_repo
+    code, args = run_hook(repo, "pre-push", expected_git=[["rev-parse", "--show-toplevel"]])
     assert code == 0
     assert args == [
         ["policy", "check", "--event", "pre-push", "--project-path", str(repo / "reported root")],
         ["status", "--trigger", "pre-push"],
     ]
+    if existing:
+        assert (repo / "events").read_text() == "pre-push\n"
 
 
 @pytest.mark.parametrize("existing", [False, True])
@@ -107,6 +115,7 @@ def test_post_commit_records_best_effort_and_preserves_user_commands(repo, exist
     original = "#!/bin/sh\necho first >> events\necho second >> events\n"
     if existing:
         hook.write_text(original)
+        hook.chmod(0o644)
     git_hooks.install_hooks(repo, Config(data_dir=str(repo.parent)))
 
     code, args = run_hook(repo, "post-commit", expected_git=[
@@ -119,7 +128,7 @@ def test_post_commit_records_best_effort_and_preserves_user_commands(repo, exist
 
     if existing:
         assert hook.read_text().startswith(original)
-        assert (repo / "events").read_text() == "first\nsecond\n"
+        assert (repo / "events").read_text() == "first\nsecond\nrecorded\n"
         # A blank line ends the appended section.
         with hook.open("a") as stream:
             stream.write("\necho after >> events\n")
@@ -128,7 +137,7 @@ def test_post_commit_records_best_effort_and_preserves_user_commands(repo, exist
             "#!/bin/sh", "echo first >> events", "echo second >> events", "echo after >> events",
         ]
         assert run_hook(repo, "post-commit") == (0, [])
-        assert (repo / "events").read_text() == "first\nsecond\nfirst\nsecond\nafter\n"
+        assert (repo / "events").read_text() == "first\nsecond\nrecorded\nfirst\nsecond\nafter\n"
 
 
 def test_refusal_precedes_git_and_store_access(tmp_path):
