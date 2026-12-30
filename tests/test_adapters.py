@@ -993,3 +993,52 @@ with patch("subprocess.run", gh), patch("urllib.request.urlopen") as fetch:
             else:
                 assert result.returncode == 0, result.stderr
                 assert "Error:" not in result.stderr
+
+
+def test_github_empty_repository_spaced_trace(store):
+    from kindex.adapters.github import adapter
+
+    empty = subprocess.CompletedProcess([], 0, "[]")
+    for body in ('{"message": "Git Repository is empty."}',
+                 '{\n  "message": "Git Repository is empty."\n}'):
+        stderr = f"< HTTP/1.1 409 Conflict\n{body}\ngh: Git Repository is empty. (HTTP 409)\n"
+        commits = subprocess.CompletedProcess([], 1, "", stderr)
+        with patch("subprocess.run", side_effect=[empty, empty, commits]):
+            result = adapter.ingest(store, repo="test/repo")
+        assert result.created == 0
+        assert not result.errors
+
+
+def test_github_non_list_response(store):
+    from kindex.adapters.github import adapter
+
+    empty = subprocess.CompletedProcess([], 0, "[]")
+    for index, step in enumerate(("issues", "pull requests", "commits")):
+        responses = [empty] * 3
+        responses[index] = subprocess.CompletedProcess([], 0, "{}")
+        with patch("subprocess.run", side_effect=responses):
+            result = adapter.ingest(store, repo="test/repo")
+        assert result.created == 0
+        assert len(result.errors) == 1
+        assert step in result.errors[0]
+
+
+def test_linear_partial_null_labels(store):
+    from kindex.adapters import linear
+    from kindex.adapters.pipeline import run_adapter
+
+    response = {
+        "data": {"issues": {"nodes": [
+            {"identifier": "T-1", "title": "Valid", "labels": {"nodes": []}},
+            {"identifier": "T-2", "title": "Incomplete", "labels": None},
+        ]}},
+        "errors": [{"message": "Unavailable", "path": ["issues", "nodes", 1, "labels"]}],
+    }
+    with patch.object(linear.adapter, "is_available", return_value=True), \
+            patch.object(linear, "_linear_query", return_value=response):
+        result = run_adapter(linear.adapter, store)
+    assert store.get_node("linear-T-1")
+    assert not store.get_node("linear-T-2")
+    assert result.created == 1
+    assert "linear: fetching issues failed" in result.errors
+    assert any("T-2" in error and "labels" in error for error in result.errors)

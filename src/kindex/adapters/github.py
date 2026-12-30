@@ -22,6 +22,13 @@ def is_gh_available() -> bool:
         return False
 
 
+def _parse_list(output: str) -> list:
+    rows = json.loads(output)
+    if not isinstance(rows, list):
+        raise ValueError("expected a JSON list")
+    return rows
+
+
 def ingest_issues(store: "Store", repo: str, since: str | None = None,
                   limit: int = 50, verbose: bool = False,
                   *, errors: list[str] | None = None) -> int:
@@ -51,7 +58,7 @@ def ingest_issues(store: "Store", repo: str, since: str | None = None,
             errors.append(f"github: fetching issues failed (gh exit {result.returncode})")
         return 0
 
-    issues = json.loads(result.stdout)
+    issues = _parse_list(result.stdout)
     count = 0
 
     for issue in issues:
@@ -110,7 +117,7 @@ def ingest_prs(store: "Store", repo: str, since: str | None = None,
             errors.append(f"github: fetching pull requests failed (gh exit {result.returncode})")
         return 0
 
-    prs = json.loads(result.stdout)
+    prs = _parse_list(result.stdout)
     count = 0
 
     for pr in prs:
@@ -155,6 +162,22 @@ def ingest_prs(store: "Store", repo: str, since: str | None = None,
     return count
 
 
+def _empty_repository(stderr: str) -> bool:
+    # Only the expected 409 and its optional JSON trace body are harmless.
+    prefixes = ("* Request to ", "* Request at ", "* Request took ", "> ", "< ")
+    lines = [line for line in map(str.strip, stderr.splitlines())
+             if line and not line.startswith(prefixes)]
+    if not lines or lines.pop() != "gh: Git Repository is empty. (HTTP 409)":
+        return False
+    if not lines:
+        return True
+    try:
+        body = json.loads("\n".join(lines))
+    except json.JSONDecodeError:
+        return False
+    return body == {"message": "Git Repository is empty."}
+
+
 def ingest_commits(store: "Store", repo: str, since: str | None = None,
                    limit: int = 50, verbose: bool = False,
                    *, errors: list[str] | None = None) -> int:
@@ -171,20 +194,13 @@ def ingest_commits(store: "Store", repo: str, since: str | None = None,
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
-        # Ignore known HTTP trace lines, but keep unprefixed errors such as EOF.
-        trace_prefixes = ("* Request to ", "* Request at ", "* Request took ", "> ", "< ")
-        messages = [
-            line for line in map(str.strip, (result.stderr or "").splitlines())
-            if line and not line.startswith(trace_prefixes)
-            and line != '{"message":"Git Repository is empty."}'
-        ]
-        if result.returncode == 1 and messages == ["gh: Git Repository is empty. (HTTP 409)"]:
+        if result.returncode == 1 and _empty_repository(result.stderr or ""):
             return 0
         if errors is not None:
             errors.append(f"github: fetching commits failed (gh exit {result.returncode})")
         return 0
 
-    commits = json.loads(result.stdout)
+    commits = _parse_list(result.stdout)
     count = 0
 
     for commit in commits:

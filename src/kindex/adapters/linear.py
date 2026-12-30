@@ -93,7 +93,13 @@ def ingest_issues(store: "Store", team: str | None = None,
 
         title = f"{issue['identifier']}: {issue['title']}"
         body = (issue.get("description") or "")[:2000]
-        labels = [l["name"] for l in issue.get("labels", {}).get("nodes", [])]
+        label_data = issue.get("labels", {})
+        nodes = label_data.get("nodes", []) if isinstance(label_data, dict) else None
+        if not isinstance(nodes, list):
+            if errors is not None:
+                errors.append(f"linear: issue {issue['identifier']} has invalid labels")
+            continue
+        labels = [label["name"] for label in nodes]
         assignee = (issue.get("assignee") or {}).get("name", "")
         state = (issue.get("state") or {}).get("name", "")
         project = (issue.get("project") or {}).get("name", "")
