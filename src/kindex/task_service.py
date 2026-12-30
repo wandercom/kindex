@@ -391,11 +391,14 @@ def _apply(store, operation: str, args: dict, scope: dict, *, source_tool: str =
     if "expected_version" in args and args["expected_version"] != int((node.get("extra") or {}).get("task_version", 0)):
         raise TaskServiceError("version_conflict", "Task changed; read it again before updating")
     if operation == "update":
+        actor = claim_holder(scope)
+        force = args.get("force") is True or _repaired_owner_matches(node, scope)
+        # The storage layer checks only status changes that end a claim.
+        tasks._refuse_foreign_claim(node.get("extra") or {}, actor, force)
         fields = {key: args[key] for key in ("title", "content", "priority", "due", "owner", "active_form", "effort", "dependencies") if key in args}
         if "status" in args:
             fields["task_status"] = args["status"]
-        result = tasks.update_task(store, task_id, actor=claim_holder(scope),
-                                   force=args.get("force") is True or _repaired_owner_matches(node, scope), **fields)
+        result = tasks.update_task(store, task_id, actor=actor, force=force, **fields)
     elif operation in ("complete", "cancel"):
         result = tasks.update_task(store, task_id, actor=claim_holder(scope),
                                    force=args.get("force") is True or _repaired_owner_matches(node, scope),
@@ -654,7 +657,10 @@ def _repaired_owner_matches(node: dict, scope: dict) -> bool:
     """
     claim = (node.get("extra") or {}).get("claim") or {}
     agent = scope.get("agent") or ""
-    return agent != "claude" and claim.get("agent") == agent
+    # A session holder can also be a valid bare agent name. Require evidence
+    # on this claim, since later claims on the same task replace the record.
+    return (claim.get("repaired_from") == "claude"
+            and agent != "claude" and claim.get("agent") == agent)
 
 
 def repair_task_owners(store, agent: str) -> list[dict]:
@@ -686,6 +692,7 @@ def repair_task_owners(store, agent: str) -> list[dict]:
                     changes.append("claim: released expired claude claim")
                 else:
                     claim["agent"] = target
+                    claim["repaired_from"] = "claude"
                     extra["claim"] = claim
                     changes.append("claim.agent: claude -> " + target)
             if not changes:
