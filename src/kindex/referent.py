@@ -64,7 +64,7 @@ def validate_referent(referent: dict) -> dict:
         )
     digest = str(referent.get("content_digest") or "").lower()
     pattern = _COMMIT_RE if scope == "repo" else _SHA256_RE
-    if not pattern.match(digest):
+    if not pattern.fullmatch(digest):
         kind = "7-64 hex (commit)" if scope == "repo" else "64-hex sha256"
         raise ReferentError(
             f"content_digest for scope '{scope}' must be {kind}"
