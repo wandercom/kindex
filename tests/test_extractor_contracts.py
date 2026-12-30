@@ -36,17 +36,19 @@ def test_unavailable_llm_returns_keyword_result():
 
 
 def test_questions_survive_legacy_round_trip_and_count_as_items():
+    expected_questions = [
+        {"question": "Where should gauges go?", "context": "Uneven terrain"},
+        {"question": "Who records the readings?"},
+    ]
     result = ExtractionResult(
         concepts=[{"title": "Rain gauges"}],
         decisions=[{"title": "Record daily totals"}],
-        questions=[
-            {"question": "Where should gauges go?", "context": "Uneven terrain"},
-            {"question": "Who records the readings?"},
-        ],
+        questions=[question.copy() for question in expected_questions],
     )
     legacy = result.to_legacy()
-    assert legacy["questions"] == result.questions
+    assert legacy["questions"] == expected_questions
     restored = ExtractionResult.from_legacy(legacy, engine=result.engine)
+    assert restored.questions == expected_questions
     assert restored == result
     assert restored.item_count == 4
 
