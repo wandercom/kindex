@@ -140,3 +140,42 @@ def test_autocommit_reader_refreshes_after_projection(stores, monkeypatch):
     else:  # Python 3.10 and 3.11
         reader.conn.isolation_level = None
     exercise(stores, monkeypatch, COMPOSED, DECOMPOSED, False, (1, 3))
+
+
+def test_interrupted_begin_releases_snapshot(stores, monkeypatch):
+    _, reader, _, scope = stores
+    conn = reader.conn
+
+    class InterruptedConnection:
+        def __getattr__(self, name):
+            return getattr(conn, name)
+
+        def execute(self, sql, *args):
+            cursor = conn.execute(sql, *args)
+            if sql == "BEGIN":
+                assert conn.in_transaction
+                raise KeyboardInterrupt("after BEGIN")
+            return cursor
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reader, "_conn", InterruptedConnection())
+        with pytest.raises(KeyboardInterrupt, match="after BEGIN"):
+            project_evidence(reader, **scope)
+    assert not conn.in_transaction
+    project_evidence(reader, **scope)
+    assert not conn.in_transaction
+
+
+def test_interrupted_inspection_preserves_borrowed_transaction(stores, monkeypatch):
+    _, _, reader, scope = stores
+    conn = reader.conn
+    conn.execute("SAVEPOINT caller")
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt("during inspection")
+
+    monkeypatch.setattr("kindex.evidence.inspect_evidence", interrupt)
+    with pytest.raises(KeyboardInterrupt, match="during inspection"):
+        project_evidence(reader, **scope)
+    assert conn.in_transaction
+    conn.execute("RELEASE caller")

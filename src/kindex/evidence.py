@@ -545,9 +545,9 @@ def project_evidence(store: Store, *, session_id: str, project_path: str, action
     # Keep the register and every source read on one SQLite revision.
     conn = store.conn
     owned = not conn.in_transaction
-    if owned:
-        conn.execute("BEGIN")
     try:
+        if owned:
+            conn.execute("BEGIN")
         inspection = inspect_evidence(store, session_id=session_id, project_path=project_path,
                                       evaluation_time=evaluation)
     finally:
