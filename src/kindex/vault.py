@@ -33,10 +33,15 @@ def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
     if not closing:
         return {}, content
 
+    header = content[opening.end():closing.start()]
     try:
-        meta = yaml.safe_load(content[opening.end():closing.start()])
+        meta = yaml.safe_load(header)
     except yaml.YAMLError:
         return {}, content
+    # Empty documents and explicit YAML null both load as None.
+    if meta is None and all(not line.strip() or line.lstrip().startswith("#")
+                            for line in header.splitlines()):
+        meta = {}
     if not isinstance(meta, dict):
         return {}, content
     # Remove only the final newline added by serialize_frontmatter.
@@ -76,14 +81,16 @@ class Vault:
 
     def load(self) -> Vault:
         """Load all topics and skills from disk, build indexes."""
-        self.topics.clear()
-        self.skills.clear()
-        self.forward.clear()
-        self.reverse.clear()
+        # Never rebuild between file replacement and edge publication.
+        with self._write_lock:
+            self.topics.clear()
+            self.skills.clear()
+            self.forward.clear()
+            self.reverse.clear()
 
-        self._load_topics()
-        self._load_skills()
-        self._build_indexes()
+            self._load_topics()
+            self._load_skills()
+            self._build_indexes()
         return self
 
     def _load_topics(self) -> None:

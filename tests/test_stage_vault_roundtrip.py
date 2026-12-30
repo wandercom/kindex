@@ -79,7 +79,7 @@ def test_split_backlink(tmp_vault, action):
         check(tmp_vault, notes, links)
 
 
-@pytest.mark.parametrize("second_action", ["edge", "edit"])
+@pytest.mark.parametrize("second_action", ["edge", "edit", "reload"])
 def test_overlapping_edge_saves(tmp_vault, monkeypatch, second_action):
     notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
     for slug, note in notes.items():
@@ -100,19 +100,26 @@ def test_overlapping_edge_saves(tmp_vault, monkeypatch, second_action):
             lock.release()
 
     def pause_first(path, content):
+        # For reload, expose the replaced file before add_edge publishes
+        # its indexes. For competing writes, pause before replacement.
+        if second_action == "reload":
+            write(path, content)
         if not saving_first.is_set():
             saving_first.set()
-            assert resume_first.wait(5), "second writer neither blocked nor finished"
-        write(path, content)
+            assert resume_first.wait(5), "second operation neither blocked nor finished"
+        if second_action != "reload":
+            write(path, content)
 
     def add_second():
-        if second_action == "edge":
+        if second_action == "reload":
+            tmp_vault.load()
+        elif second_action == "edge":
             links["a", "c"] = (0.7, "second")
             tmp_vault.add_edge("a", "c", *links["a", "c"])
         else:
             notes["a"] = Note("revised", "New page", "New")
             save(tmp_vault, "a", notes["a"])
-        # An unlocked writer finishes before the stale first write resumes.
+        # An unlocked operation finishes before the first writer resumes.
         resume_first.set()
 
     monkeypatch.setattr(tmp_vault, "_write_lock", ObservedLock())
@@ -124,6 +131,10 @@ def test_overlapping_edge_saves(tmp_vault, monkeypatch, second_action):
         first.result()
         second.result()
     check(tmp_vault, notes, links)
+    if second_action == "reload":
+        links["a", "b"] = (0.7, "retry")
+        tmp_vault.add_edge("a", "b", *links["a", "b"])
+        check(tmp_vault, notes, links)
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4, 5, 6, 7, 8, 15])
@@ -183,3 +194,12 @@ def test_non_mapping_is_plain_text(tmp_vault, value):
     page = tmp_vault.load().topics["page"]
     assert not page.has_frontmatter
     assert page.body == text
+
+
+@pytest.mark.parametrize("header", ["", "# draft\n", "  \n  # draft\n\n"])
+def test_empty_frontmatter_excludes_fences(tmp_vault, header):
+    path = tmp_vault.config.topics_dir / "page.md"
+    path.write_text(f"---\n{header}---\nBody\n", encoding="utf-8")
+    page = tmp_vault.load().topics["page"]
+    assert not page.has_frontmatter
+    assert page.body == "Body"
