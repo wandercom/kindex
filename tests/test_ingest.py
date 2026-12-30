@@ -91,6 +91,47 @@ def test_project_adapter_counts_distinct_projects(tmp_path, with_claude_md):
         store.close()
 
 
+def test_concurrent_project_ingestion_counts_one_insert(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from unittest.mock import patch
+
+    from kindex.adapters.projects import adapter
+
+    root = tmp_path / "projects"
+    project = _canonical_checkout(root / "iris")
+    (project / "README.md").write_text("# Iris\n")
+    (project / ".kin").mkdir()
+    (project / ".kin/config").write_text("name: iris\ndescription: Example iris\n")
+    cfg = Config(data_dir=str(tmp_path / "data"), project_dirs=[str(root)])
+    ready = Barrier(2, timeout=15)
+
+    def ingest():
+        store = Store(cfg)
+        add_node = store.add_node
+
+        def synchronized_add(**kwargs):
+            ready.wait()  # Both scans have already observed a missing project.
+            return add_node(**kwargs)
+
+        try:
+            with patch.object(store, "add_node", synchronized_add):
+                result = adapter.ingest(store, _config=cfg)
+            return result.created, result.updated
+        finally:
+            store.close()
+
+    reader = Store(cfg)
+    try:
+        assert not reader.all_nodes(node_type="project")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(ingest) for _ in range(2)]
+            assert sorted(request.result() for request in requests) == [(0, 1), (1, 0)]
+        assert len(reader.all_nodes(node_type="project")) == 1
+    finally:
+        reader.close()
+
+
 class TestScanProjects:
     def test_finds_claude_md_projects(self, store_with_projects):
         s, cfg, _ = store_with_projects
