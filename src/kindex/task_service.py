@@ -666,22 +666,37 @@ def _bare_claim(store, node: dict, claim: dict) -> bool:
     if claim.get("repaired_from") == "claude" or ":" not in holder:
         # Even before repair markers, a session holder always had a colon.
         return True
-    # Ordinary update_node rows say nothing about ownership. Look back to
-    # the last ownership event, excluding repairs older than this claim.
-    # Task times are local ISO strings, activity_log timestamps are UTC.
+    # Audit IDs order writes even across time zones and within one second.
     row = store.conn.execute(
-        """SELECT action, actor, details FROM activity_log
+        """SELECT id, action, actor, details FROM activity_log
            WHERE target_id=? AND (
                action IN ('claim_task','add_node') OR
                (action='repair_task_owner' AND EXISTS (
                    SELECT 1 FROM json_each(details, '$.changes')
                    WHERE value LIKE 'claim.agent: %' OR value LIKE 'claim: %'
-               ) AND datetime(timestamp, 'localtime') >= datetime(?))
+               ))
            )
-           ORDER BY id DESC LIMIT 1""", (node["id"], claim.get("claimed_at") or "1970-01-01")
+           ORDER BY id DESC LIMIT 1""", (node["id"],)
     ).fetchone()
-    return bool(row and row["action"] == "repair_task_owner" and row["actor"] == holder
-                and "claim.agent: claude -> " + holder in json.loads(row["details"]).get("changes", []))
+    if not (row and row["action"] == "repair_task_owner" and row["actor"] == holder
+            and "claim.agent: claude -> " + holder in json.loads(row["details"]).get("changes", [])):
+        return False
+
+    # Before claim_task events, both edits and releases logged update_node.
+    # Match later versions to saved service results. An absent or different
+    # holder ends the repair, even if a new session reuses the same string.
+    interrupted = store.conn.execute(
+        """SELECT 1 FROM meta
+           WHERE key GLOB 'task.operation.*'
+             AND json_extract(value, '$.result.task.id') = ?
+             AND json_extract(value, '$.result.task.claim.agent') IS NOT ?
+             AND json_extract(value, '$.result.task.version') IN (
+                 SELECT json_extract(details, '$.task_version') FROM activity_log
+                 WHERE target_id=? AND id>? AND action='update_node' AND json_valid(details)
+             )
+           LIMIT 1""", (node["id"], holder, node["id"], row["id"])
+    ).fetchone()
+    return interrupted is None
 
 
 def repair_task_owners(store, agent: str) -> list[dict]:

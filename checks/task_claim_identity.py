@@ -1,7 +1,10 @@
 """Run with PYTHONPATH=src python -B checks/task_claim_identity.py."""
 
+import os
+import time
 import unittest
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from kindex import tasks
 from kindex.config import Config
@@ -82,6 +85,40 @@ class ClaimIdentityTests(unittest.TestCase):
                          self.other, source_tool="kindex.task_execute")
         self.assertFalse(result["ok"], result)
         self.assertTrue(self.operate("release", self.owner)["ok"])
+
+    def test_pre_upgrade_same_second_replacement(self):
+        with patch.object(tasks, "_now", return_value=tasks._now()):
+            self.repair(self.other, historical=True)
+            self.assertTrue(self.operate("release", self.other)["ok"])
+            self.assertTrue(self.operate("claim", self.owner)["ok"])
+        # Pre-upgrade service writes had operation results but no claim event.
+        with tasks.transaction(self.store):
+            self.store.conn.execute(
+                "DELETE FROM activity_log WHERE target_id=? AND action='claim_task'",
+                (self.task_id,))
+        before = tasks.get_task(self.store, self.task_id)
+        for operation in ("release", "update", "complete", "cancel"):
+            with self.subTest(operation=operation):
+                args = {"id": self.task_id, "operation_id": "fresh-" + operation}
+                if operation == "update":
+                    args["title"] = "Changed"
+                result = execute(self.store, operation, args, self.other,
+                                 source_tool="kindex.task_execute")
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(tasks.get_task(self.store, self.task_id), before)
+        self.assertTrue(self.operate("release", self.owner)["ok"])
+
+    def test_pre_upgrade_release_across_time_zones(self):
+        self.addCleanup(time.tzset)
+        with patch.dict(os.environ, TZ="UTC"):
+            time.tzset()
+            self.repair(self.other, historical=True)
+            os.environ["TZ"] = "America/Chicago"
+            time.tzset()
+            result = self.operate("release", self.other)
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(self.operate("release", self.other)["replayed"])
+            self.assertNotIn("claim", tasks.get_task(self.store, self.task_id)["extra"])
 
     def test_repaired_claim(self):
         self.repair(self.other)
