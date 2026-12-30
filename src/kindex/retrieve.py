@@ -62,8 +62,11 @@ def _node_age_days(node: dict) -> int | None:
     if not ts:
         return None
     try:
+        # Python 3.10's fromisoformat needs an explicit offset for UTC.
+        if isinstance(ts, str) and ts.endswith("Z"):
+            ts = ts[:-1] + "+00:00"
         dt = datetime.fromisoformat(ts)
-        return max(0, (datetime.now() - dt).days)
+        return max(0, (datetime.now(dt.tzinfo) - dt).days)
     except (ValueError, TypeError):
         return None
 

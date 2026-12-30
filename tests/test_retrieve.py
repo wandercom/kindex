@@ -1,5 +1,7 @@
 """Tests for hybrid retrieval."""
 
+from datetime import datetime, timezone
+
 import pytest
 
 from kindex.config import Config
@@ -26,6 +28,32 @@ def populated_store(tmp_path):
 
     yield s
     s.close()
+
+
+@pytest.mark.parametrize("level", ["full", "abridged"])
+def test_document_age_and_warning(populated_store, monkeypatch, level):
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = cls(2026, 3, 31, 12, tzinfo=timezone.utc)
+            return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+    monkeypatch.setattr("kindex.retrieve.datetime", FrozenDateTime)
+
+    def render(timestamp):
+        doc = {"id": "doc", "type": "document", "updated_at": timestamp}
+        return format_context_block(populated_store, [doc], level=level)
+
+    warning = "[verify: may be outdated]"
+    for timestamp in ("2026-03-01T12:00:00", "2026-03-01T12:00:00Z",
+                      "2026-03-01T07:00:00-05:00", "2026-03-01T17:00:00+05:00"):
+        block = render(timestamp)
+        assert "30d ago" in block
+        assert warning in block
+
+    recent = render("2026-03-30T07:00:00-05:00")
+    assert "yesterday" in recent
+    assert warning not in recent
 
 
 class TestHybridSearch:
