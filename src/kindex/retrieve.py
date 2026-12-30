@@ -1767,7 +1767,7 @@ def _project_names(cwd: str) -> list[str]:
         if remote.returncode == 0 and remote.stdout.strip():
             repo = remote.stdout.strip().rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
             names.append(repo[:-4] if repo.endswith(".git") else repo)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         pass
     if root.name:
         names.insert(0, root.name)

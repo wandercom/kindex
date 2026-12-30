@@ -191,10 +191,18 @@ def parser() -> Parser:
     return p
 
 
+def require_absent(path: Path) -> None:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return
+    raise Refusal("invalid draft request")
+
+
 def mutate(path: Path, args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "init":
         require(ident(args.workspace))
-        require(not os.path.lexists(path))
+        require_absent(path)
     else:
         require(version(args.expected_generation) and ident(args.scope_id) and ident(args.id))
         if args.command != "archive":
@@ -207,7 +215,7 @@ def mutate(path: Path, args: argparse.Namespace) -> dict[str, Any]:
         read(path)
     with locked(path):
         if args.command == "init":
-            require(not os.path.lexists(path))
+            require_absent(path)
             manifest = {
                 "schema": "kindex-channel-plan/1", "status": "draft",
                 "workspace": args.workspace, "generation": 1, "records": [],
