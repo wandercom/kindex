@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -106,9 +107,10 @@ class TestAskSpeed(unittest.TestCase):
 
         def inspect_store(cmd, **kwargs):
             if cmd[1:3] != ["-c", bench.MCP_DRIVER]:
-                return run(cmd, **kwargs)
+                # Keep CLI project discovery outside the invoking Git worktree.
+                return run(cmd, cwd=self.root, **kwargs)
             inspected.add(Path(cmd[3]).name)
-            with sqlite3.connect(Path(cmd[3]) / "kindex.db") as db:
+            with closing(sqlite3.connect(Path(cmd[3]) / "kindex.db")) as db:
                 rows = db.execute("SELECT extra FROM nodes")
                 ids = {json.loads(row[0]).get("conversation_id") for row in rows}
             ids.discard(None)
@@ -120,6 +122,7 @@ class TestAskSpeed(unittest.TestCase):
             patch.object(sys, "argv", argv),
             patch.object(sys, "stdout", new_callable=io.StringIO) as output,
             patch.object(bench, "revision", return_value="test"),
+            patch.object(tempfile, "tempdir", str(self.root)),
             patch.object(subprocess, "run", side_effect=inspect_store),
         ):
             bench.main()
