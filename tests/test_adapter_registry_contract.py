@@ -45,6 +45,15 @@ def test_sessions_builtin_takes_precedence(entry_points, monkeypatch):
     duplicate.load.assert_not_called()
 
 
+def test_first_plugin_wins_without_loading_duplicate(entry_points):
+    first = fake_adapter("same")
+    duplicate = entry("same", fake_adapter("same"))
+    entry_points.return_value = [entry("same", first), duplicate]
+
+    assert registry.discover()["same"] is first
+    duplicate.load.assert_not_called()
+
+
 def test_grouped_discovery_loads_direct_and_wrapped_plugins(entry_points):
     direct = fake_adapter("direct")
     wrapped = fake_adapter("wrapped")
