@@ -4,6 +4,7 @@ import hashlib
 import json
 import random
 from contextlib import closing
+from time import process_time
 
 import pytest
 
@@ -28,6 +29,19 @@ from kindex.store import Store
 ])
 def test_noun_phrase_titles(text, expected):
     assert [item["title"] for item in keyword_extract(text)["concepts"]] == expected
+
+
+@pytest.mark.parametrize("wrap", ["", "\n"])
+def test_long_inbox_spacing_is_scanned_once(wrap):
+    padding = " " * 40_000
+    text = f"rain{padding}{wrap}band model"
+    start = process_time()
+    concepts = keyword_extract(text)["concepts"]
+    elapsed = process_time() - start
+    assert [item["title"] for item in concepts] == ["rain band model" if wrap else text]
+    assert concepts[0]["context"] == text
+    # CPU time excludes scheduling delays on shared CI runners.
+    assert elapsed < 2
 
 
 def test_quoted_noun_regexes_preserve_significant_spaces():

@@ -185,7 +185,9 @@ def keyword_extract(text: str, existing_titles: list[str] | None = None) -> dict
             # Flatten wrapped prose for storage, preserving literal whitespace
             # in quoted terms such as regular expressions.
             if key not in literals:
-                phrase = re.sub(r" *[\t\r\n\f\v]+\s*", " ", phrase)
+                # Only try the start of each space run. Retrying every suffix
+                # costs quadratic time when no line break or tab follows.
+                phrase = re.sub(r"(?<! ) *[\t\r\n\f\v]\s*", " ", phrase)
                 key = phrase.lower()
             if len(literals) < 2:
                 key = normalized
