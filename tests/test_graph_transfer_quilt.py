@@ -9,6 +9,7 @@ import pytest
 
 from kindex.config import Config
 from kindex.graph_transfer import import_records
+from kindex.retrieve import hybrid_search
 from kindex.store import Store
 
 
@@ -39,6 +40,28 @@ def test_retired_binding(graph, tmp_path, explicit):
     assert [node["id"] for node in history] == ["x"]
     assert history[0]["extra"]["superseded_by"] == "y"
     assert graph.fts_search("Binding") == []
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["marker", "explicit"])
+def test_retired_binding_neighbor(graph, explicit):
+    retired = {
+        "id": "x", "type": "decision", "title": "Earlier ruling",
+        "extra": {"superseded_by": "y"},
+    }
+    if explicit:
+        retired["status"] = "superseded"
+    successor = {
+        "id": "y", "type": "decision", "title": "Binding",
+        "edges": [{"to": "x", "type": "relates_to"}],
+    }
+    import_records(graph, [retired, successor])
+
+    # Only graph expansion can bring the earlier ruling into the results.
+    assert {n["id"] for n in graph.fts_search("Binding", include_archived=True)} == {"y"}
+    history = hybrid_search(graph, "Binding", use_vectors=False, include_archived=True)
+    assert {n["id"] for n in history} == {"x", "y"}
+    ordinary = hybrid_search(graph, "Binding", use_vectors=False)
+    assert {n["id"] for n in ordinary} == {"y"}
 
 
 @pytest.mark.parametrize("seed", range(10))
