@@ -177,32 +177,22 @@ def keyword_extract(text: str, existing_titles: list[str] | None = None) -> dict
 
     # 2. Noun phrases: adjective+noun or noun+noun patterns (lowercase)
     noun_phrases = re.findall(
-        r'\b([a-z]+(?:\s+[a-z]+){1,3})\s+(?:system|pattern|architecture|model|framework|'
+        r'\b([a-z]+(?:\s+[a-z]+){1,3})\s+(system|pattern|architecture|model|framework|'
         r'algorithm|method|approach|technique|protocol|strategy|mechanism|process|structure|'
         r'design|concept|principle|theory|analysis)\b',
         text, re.IGNORECASE,
     )
-    for np_match in noun_phrases:
-        # Reconstruct the full noun phrase with the head noun
-        full_start = text.lower().find(np_match.lower())
-        if full_start >= 0:
-            # Find the head noun that follows
-            after = text[full_start + len(np_match):].strip()
-            head_match = re.match(
-                r'(system|pattern|architecture|model|framework|algorithm|method|approach|'
-                r'technique|protocol|strategy|mechanism|process|structure|design|concept|'
-                r'principle|theory|analysis)\b', after, re.IGNORECASE)
-            if head_match:
-                full_phrase = f"{np_match} {head_match.group(1)}".strip()
-                lower = full_phrase.lower()
-                if lower not in seen and len(full_phrase) > 5:
-                    seen.add(lower)
-                    concepts.append({
-                        "title": full_phrase,
-                        "content": "",
-                        "domains": [],
-                        "type": "concept",
-                    })
+    for prefix, head in noun_phrases:
+        full_phrase = f"{prefix} {head}"
+        lower = full_phrase.lower()
+        if lower not in seen and len(full_phrase) > 5:
+            seen.add(lower)
+            concepts.append({
+                "title": full_phrase,
+                "content": "",
+                "domains": [],
+                "type": "concept",
+            })
 
     # 3. Quoted terms
     quoted = re.findall(r'"([^"]{3,50})"', text)

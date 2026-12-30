@@ -1,0 +1,66 @@
+"""Offline noun phrases retain the head noun from each occurrence."""
+
+import hashlib
+import json
+import random
+from contextlib import closing
+
+import pytest
+
+from kindex.config import Config
+from kindex.extract import keyword_extract
+from kindex.extractors import KeywordExtractor, stage_candidates
+from kindex.store import Store
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("rain band model. rain band pattern", ["rain band model", "rain band pattern"]),
+    ("rain band pattern. rain band model", ["rain band pattern", "rain band model"]),
+    ("rain band model", ["rain band model"]),
+    ("rain band pattern", ["rain band pattern"]),
+    ("rain band model. rain band model", ["rain band model"]),
+    ("rain band model. wind speed pattern", ["rain band model", "wind speed pattern"]),
+    ("rain band data. rain band  model", ["rain band model"]),
+    ("", []),
+])
+def test_noun_phrase_titles(text, expected):
+    assert [item["title"] for item in keyword_extract(text)["concepts"]] == expected
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_reviewed_phrases_survive_reopen(tmp_path, seed):
+    clauses = ["rain band model", "rain band pattern", "rain band model", "wind speed theory"]
+    random.Random(seed).shuffle(clauses)
+    expected = ["rain band model", "rain band pattern", "wind speed theory"]
+    result = KeywordExtractor().extract(". ".join(clauses), existing_titles=[])
+    # Keyword concepts have empty content. Cite the matching clause for review.
+    for concept in result.concepts:
+        assert concept["title"] in clauses
+        concept["content"] = concept["title"]
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        accepted = []
+        for candidate in stage_candidates(store, result):
+            receipt = store.accept_capture_candidate(
+                candidate,
+                review_token=store.candidate_review_token(candidate),
+                reviewed_by="fixture reviewer",
+                prov_method="phrase comparison",
+            )
+            assert receipt["status"] == "accepted"
+            accepted.append(receipt["created_node_id"])
+
+    with closing(Store(config)) as store:
+        nodes = [store.get_node(node_id) for node_id in accepted]
+        assert sorted(node["title"] for node in nodes) == expected
+        for node in nodes:
+            title = node["title"]
+            payload = json.dumps(["keyword", title, title]).encode()
+            assert node["prov_source"] == hashlib.sha256(payload).hexdigest()
+            hits = store.fts_search(title)
+            assert hits[0]["id"] == node["id"]
+            assert sorted(hit["title"] for hit in hits) == [
+                other for other in expected if set(title.split()).intersection(other.split())
+            ]
+            head = title.split()[-1]
+            assert [hit["id"] for hit in store.fts_search(head)] == [node["id"]]
