@@ -99,7 +99,31 @@ class BufferedPipe(TextIOWrapper):
         return self.buffer.getvalue().decode("utf-8")
 
 
-@pytest.mark.parametrize("backend", [StringIO, TextIOWrapper, Pipe, BufferedPipe])
+def test_text_wrapper_keeps_fragments_buffered_until_flush():
+    raw = BytesIO()
+    with TextIOWrapper(raw, encoding="utf-8") as buffer:
+        stream = TimestampedStream(buffer, fixed_clock)
+        stream.write("p")
+        stream.write("q")
+        assert raw.getvalue() == b""
+        stream.flush()
+        assert raw.getvalue().decode() == single_batch("pq")
+
+
+class NonseekableBuffer(BytesIO):
+    def seekable(self):
+        return False
+
+    def tell(self):
+        raise OSError("not seekable")
+
+
+class RedirectedText(TextIOWrapper):
+    def __init__(self):
+        super().__init__(NonseekableBuffer(), encoding="utf-8")
+
+
+@pytest.mark.parametrize("backend", [StringIO, TextIOWrapper, Pipe, BufferedPipe, RedirectedText])
 def test_writer_can_continue_line_before_first_write_returns(backend):
     accepted = Event()
     release = Event()
@@ -129,6 +153,9 @@ def test_writer_can_continue_line_before_first_write_returns(backend):
     if backend is TextIOWrapper:
         buffer.seek(0)
         assert buffer.read() == single_batch("pq\nr")
+    elif backend is RedirectedText:
+        stream.flush()
+        assert buffer.buffer.getvalue().decode() == single_batch("pq\nr")
     else:
         assert buffer.getvalue() == single_batch("pq\nr")
 
