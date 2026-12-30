@@ -171,10 +171,11 @@ def ingest_commits(store: "Store", repo: str, since: str | None = None,
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
-        # gh may interleave request diagnostics with the actual error.
+        # HTTP debug output includes headers and response bodies. Only gh's
+        # own error lines identify the failure, and a second error must surface.
         messages = [
             line.strip() for line in (result.stderr or "").splitlines()
-            if line.strip() and not line.lstrip().startswith("* ")
+            if line.lstrip().startswith("gh:")
         ]
         if messages == ["gh: Git Repository is empty. (HTTP 409)"]:
             return 0
