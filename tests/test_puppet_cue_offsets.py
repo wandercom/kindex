@@ -62,8 +62,12 @@ def test_javascript_cue_order(store, stamp, order):
 @pytest.mark.parametrize(("stamp", "order"), [
     ("2024-05-01 09:00:00 GMT+02:00", ["blue", "gold"]),
     ("2024-05-01 09:00:00 GMT-01:30", ["gold", "blue"]),
+    ("2024-05-01 09:00:00 UTC+02:00", ["blue", "gold"]),
+    ("2024-05-01 09:00:00 GMT+2", ["blue", "gold"]),
+    ("2024-05-01 09:00:00 UTC-2", ["gold", "blue"]),
+    ("2024-05-01 09:00:00 GMT-02", ["gold", "blue"]),
 ])
-def test_colon_gmt_cue_order(store, stamp, order):
+def test_prefixed_offset_cue_order(store, stamp, order):
     cues = {"gold": ("2024-05-01T10:00:00Z", "curtain gold"), "blue": (stamp, "curtain blue")}
     for key, (when, content) in cues.items():
         store.add_node(content, node_id=key, content=content, prov_when=when)
