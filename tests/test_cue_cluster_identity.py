@@ -222,7 +222,12 @@ def test_summary_retry_preserves_independent_notes(tmp_path, monkeypatch, interr
                       if e["type"] == "context_of") == ["cue", "light", "moon", "rope"]
 
 
-def test_late_note_survives_routine_merge(tmp_path, monkeypatch):
+@pytest.mark.parametrize("modes,copy_title", [
+    (("deep", "lightweight", "deep"), "e182c5b0 · Final beat!"),
+    (("lightweight", "deep"), "e182c5b0 · Final beat!"),
+    (("lightweight", "deep"), None),
+])
+def test_late_note_survives_routine_merge(tmp_path, monkeypatch, modes, copy_title):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     config = Config(data_dir=str(tmp_path))
     monkeypatch.setattr(
@@ -237,10 +242,13 @@ def test_late_note_survives_routine_merge(tmp_path, monkeypatch):
         assert dream.dream_cycle(config, store, mode="deep")["cluster_summaries"] == 1
         summary, = [n for n in store.all_nodes()
                     if n["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE]
-        store.add_node("e182c5b0 · Final beat!", "Lift moon", node_id="copy")
+        # A user can copy the displayed title regardless of its qualifier.
+        if copy_title is None:
+            copy_title = summary["title"] + "!"
+        store.add_node(copy_title, "Lift moon", node_id="copy")
 
     with closing(Store(config)) as store:
-        for mode in ("deep", "lightweight", "deep"):
+        for mode in modes:
             result = dream.dream_cycle(config, store, mode=mode)
             assert "skipped" not in result
             assert not result.get("merges_skipped_unprotected")
