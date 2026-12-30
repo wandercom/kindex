@@ -69,6 +69,12 @@ def test_verification_and_staleness_denials(store, changes, reason):
     assert node_trust_decision(store, node, at=AT) == TrustDecision(False, reason)
 
 
+def test_missing_provenance_method_is_unverified(store):
+    node = verified_node(store, "claim")
+    del node["prov_method"]
+    assert node_trust_decision(store, node, at=AT) == TrustDecision(False, "unverified")
+
+
 @pytest.mark.parametrize(
     ("field", "reason"),
     [("valid_at", "not_yet_valid"), ("invalid_at", "invalidated")],
