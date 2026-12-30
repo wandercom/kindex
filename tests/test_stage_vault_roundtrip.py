@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from kindex.models import TopicNode
+from kindex.models import SkillNode, TopicNode
 from kindex.vault import Vault
 
 
@@ -203,3 +203,24 @@ def test_empty_frontmatter_excludes_fences(tmp_vault, header):
     page = tmp_vault.load().topics["page"]
     assert not page.has_frontmatter
     assert page.body == "Body"
+
+
+def test_interrupted_update_keeps_zero_weight(tmp_vault):
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    links = {("a", "b"): (0.0, "split")}
+    tmp_vault.add_edge("a", "b", *links["a", "b"])
+    check(tmp_vault, notes, links)
+    interrupted_link(tmp_vault, "a", "b")
+    check(tmp_vault, notes, links)
+
+
+def test_zero_weight_skill_link(tmp_vault):
+    save(tmp_vault, "a", Note("page", "First", "First"))
+    tmp_vault.skills["b"] = SkillNode(slug="b", skill="drawing")
+    tmp_vault.add_edge("b", "a", 0.0, "practice")
+    for view in (tmp_vault, Vault(tmp_vault.config).load()):
+        edge, = view.edges_from("b")
+        assert (edge.target, edge.weight, edge.reason) == ("a", 0.0, "practice")
+        assert view.edges_to("a") == [("b", edge)]

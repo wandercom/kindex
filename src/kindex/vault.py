@@ -55,6 +55,15 @@ def serialize_frontmatter(meta: dict, body: str) -> str:
     return f"---\n{yaml_str}---\n{body}\n"
 
 
+def _serialize_node(node: TopicNode | SkillNode) -> str:
+    meta = node.frontmatter_dict()
+    # Both models omit falsy edge fields, but a missing weight reloads as 0.5.
+    for record, edge in zip(meta.get("connects_to", []), node.connects_to):
+        if edge.weight == 0:
+            record["weight"] = edge.weight
+    return serialize_frontmatter(meta, node.body)
+
+
 class Vault:
     """A Conv knowledge graph backed by the filesystem.
 
@@ -168,14 +177,14 @@ class Vault:
         with self._write_lock:
             if node.path is None:
                 node.path = self.config.topics_dir / f"{node.slug}.md"
-            content = serialize_frontmatter(node.frontmatter_dict(), node.body)
+            content = _serialize_node(node)
             self._atomic_write(node.path, content)
 
     def save_skill(self, node: SkillNode) -> None:
         with self._write_lock:
             if node.path is None:
                 node.path = self.config.skills_dir / f"{node.slug}.md"
-            content = serialize_frontmatter(node.frontmatter_dict(), node.body)
+            content = _serialize_node(node)
             self._atomic_write(node.path, content)
 
     def add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
