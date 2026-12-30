@@ -220,7 +220,10 @@ def save_calibration(store: "Store", record: CalibrationRecord) -> None:
 
     # Store.set_meta commits each write. Take the SQLite writer lock with
     # the current update so history selection and publication are atomic.
-    with store.conn as conn:
+    # A caller may already have pending writes on this connection.
+    conn = store.conn
+    conn.execute("SAVEPOINT save_calibration")
+    try:
         conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                      (current, payload))
         key = base
@@ -230,6 +233,7 @@ def save_calibration(store: "Store", record: CalibrationRecord) -> None:
                 raise ValueError("Metadata keys must not contain recognizable credentials")
             row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
             if row is None:
+                conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (key, payload))
                 break
             # A NULL value still occupies the key.
             previous = row[0]
@@ -240,10 +244,16 @@ def save_calibration(store: "Store", record: CalibrationRecord) -> None:
                 # Preserve unreadable evidence and keep looking for a retry.
                 existing = None
             if existing == expected:
-                return
+                break
             suffix += 1
             key = f"{base}.{suffix:06d}"
-        conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (key, payload))
+        conn.execute("RELEASE save_calibration")
+    except BaseException:
+        # SQLite can end the transaction itself on a fatal error.
+        if conn.in_transaction:
+            conn.execute("ROLLBACK TO save_calibration")
+            conn.execute("RELEASE save_calibration")
+        raise
 
 
 def calibration_is_stale(store: "Store", record: CalibrationRecord,

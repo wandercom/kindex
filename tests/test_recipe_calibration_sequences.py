@@ -224,7 +224,8 @@ def test_concurrent_saves_share_history(collections):
     assert current.to_dict() == history[-1]
 
 
-def test_interrupted_history_write_keeps_previous_current(collections):
+@pytest.mark.parametrize("pending", [False, True])
+def test_interrupted_history_write_keeps_previous_current(collections, pending):
     source, _ = collections
     source.measure(0.5)
     source.store.conn.execute("""
@@ -232,11 +233,19 @@ def test_interrupted_history_write_keeps_previous_current(collections):
         WHEN NEW.key LIKE 'grounding.calibration.history.%'
         BEGIN SELECT RAISE(ABORT, 'history interrupted'); END
     """)
+    if pending:
+        source.store.conn.execute("INSERT INTO meta (key, value) VALUES ('unrelated', 'keep')")
     with pytest.raises(sqlite3.IntegrityError, match="history interrupted"):
         source.measure(0.75)
     source.check()
+    if pending:
+        source.store.conn.commit()
+        source.store.conn.execute("DROP TRIGGER interrupt_history")
+        source.measure(0.75)
     source.reopen()
     source.check()
+    if pending:
+        assert source.store.get_meta("unrelated") == "keep"
 
 
 @pytest.mark.parametrize("seed", range(10))
