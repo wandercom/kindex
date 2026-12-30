@@ -3,7 +3,7 @@
 import random
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 from threading import Event
 
 import pytest
@@ -46,11 +46,12 @@ def test_successful_first_write():
     assert single_batch("p") == "2040-03-04T05:06:07+00:00 p"
 
 
-def test_writer_can_continue_line_before_first_write_returns():
+@pytest.mark.parametrize("backend", [StringIO, TextIOWrapper])
+def test_writer_can_continue_line_before_first_write_returns(backend):
     accepted = Event()
     release = Event()
 
-    class PausingBuffer(StringIO):
+    class PausingBuffer(backend):
         def write(self, text):
             count = super().write(text)
             if text.endswith("p"):
@@ -58,7 +59,10 @@ def test_writer_can_continue_line_before_first_write_returns():
                 assert release.wait(timeout=5)
             return count
 
-    buffer = PausingBuffer()
+    if backend is TextIOWrapper:
+        buffer = PausingBuffer(BytesIO(), encoding="utf-8")
+    else:
+        buffer = PausingBuffer()
     stream = TimestampedStream(buffer, fixed_clock)
     with ThreadPoolExecutor(max_workers=1) as pool:
         first = pool.submit(stream.write, "p")
@@ -69,7 +73,11 @@ def test_writer_can_continue_line_before_first_write_returns():
             release.set()
         assert first.result() == 1
     assert stream.write("r") == 1
-    assert buffer.getvalue() == single_batch("pq\nr")
+    if backend is TextIOWrapper:
+        buffer.seek(0)
+        assert buffer.read() == single_batch("pq\nr")
+    else:
+        assert buffer.getvalue() == single_batch("pq\nr")
 
 
 @pytest.mark.parametrize("rejected", ["p\n", "p"])

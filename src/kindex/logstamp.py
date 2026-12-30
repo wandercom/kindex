@@ -45,39 +45,45 @@ class TimestampedStream:
         self._clock = clock
         self._state_lock = RLock()
         self._at_line_start = True
-        self._pending = 0
-        self._generation = 0
+        self._pending: dict[object, bool] = {}
 
     def write(self, text: str) -> int:
         if not text:
             return 0
         with self._state_lock:
-            generation = self._generation
             at_line_start = self._at_line_start
-            # An in-memory write can be visible before its caller returns.
-            # During overlap, use accepted text instead of guessing whether
-            # the pending write will succeed.
-            if self._pending and isinstance(self._stream, StringIO):
-                pos = self._stream.tell()
-                if pos:
-                    at_line_start = self._stream.getvalue()[pos - 1:pos] == "\n"
+            if self._pending:
+                # A write may already be visible before it returns. StringIO
+                # exposes the accepted text, even if a pending write will fail.
+                # Otherwise follow write order without seeking or flushing.
+                if isinstance(self._stream, StringIO):
+                    pos = self._stream.tell()
+                    if pos:
+                        at_line_start = self._stream.getvalue()[pos - 1:pos] == "\n"
+                else:
+                    at_line_start = next(reversed(self._pending.values()))
             out = []
             for line in text.splitlines(keepends=True):
                 if at_line_start:
                     out.append(self._clock().isoformat(timespec="seconds") + " ")
                 out.append(line)
                 at_line_start = line.endswith("\n")
-            self._pending += 1
+            token = object()
+            self._pending[token] = at_line_start
+        succeeded = False
         try:
             self._stream.write("".join(out))
-            with self._state_lock:
-                # A writer that continued our line already advanced the state.
-                if self._generation == generation:
-                    self._at_line_start = at_line_start
-                    self._generation += 1
+            succeeded = True
         finally:
             with self._state_lock:
-                self._pending -= 1
+                if succeeded and token in self._pending:
+                    # This success supersedes all earlier writes, even those
+                    # whose callers are still waiting for them to return.
+                    self._at_line_start = at_line_start
+                    while token in self._pending:
+                        del self._pending[next(iter(self._pending))]
+                else:
+                    self._pending.pop(token, None)
         return len(text)
 
     def writelines(self, lines) -> None:
