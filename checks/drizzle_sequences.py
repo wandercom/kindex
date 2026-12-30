@@ -21,6 +21,26 @@ DATES = (
 )
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("limit", [None, 1])
+@pytest.mark.parametrize("wind_due", ["2040-06-02T00:15:00+01:00", "2040-06-01T23:15:00+00:00"])
+def test_earlier_deadline_first(tmp_path, monkeypatch, reverse, limit, wind_due):
+    config = Config(data_dir=str(tmp_path))
+    # Isolate the due-date tie breaker from clock-dependent urgency bonuses.
+    monkeypatch.setattr(tasks, "compute_task_weight", lambda priority, due=None: 0.5)
+    pair = [("Log wind", wind_due), ("Read gauge", "2040-06-01T23:45:00+00:00")]
+    with closing(Store(config)) as store:
+        for title, due in reversed(pair) if reverse else pair:
+            tasks.create_task(store, title, priority=3, due=due)
+
+    with closing(Store(config)) as store:
+        both = tasks.list_tasks(store, limit=None)
+        assert len(both) == 2
+        assert both[0]["weight"] == both[1]["weight"]
+        rows = both if limit is None else tasks.list_tasks(store, limit=limit)
+        assert [row["title"] for row in rows] == ["Log wind", "Read gauge"][:limit]
+
+
 @dataclass
 class Expected:
     project: str
