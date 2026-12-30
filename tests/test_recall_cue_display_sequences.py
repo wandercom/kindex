@@ -96,6 +96,36 @@ def test_correct_passage_then_rebuild(store):
     check_state(store, sources, sources, control)
 
 
+def test_rebuild_repairs_existing_duplicate_without_source_edit(store):
+    sources = pair()
+    sources["first"] = sources["first"].model_copy(update={"content": "Lift curtain"})
+    prepare(store, sources)
+    control = control_snapshot(store)
+
+    # Recreate the old sidecar while keeping the current source fingerprint.
+    raw, = store.conn.execute(
+        "SELECT cues_json FROM recall_cue_sets WHERE source_id = 'first'"
+    ).fetchone()
+    legacy = json.loads(raw)
+    legacy.append({
+        "kind": "context", "origin": "generated", "text": "Context: Lift curtain",
+        "support_field": "content", "support_start": 0, "support_end": len("Lift curtain"),
+    })
+    with store.conn:
+        store.conn.execute(
+            "UPDATE recall_cue_sets SET cues_json = ? WHERE source_id = 'first'",
+            (json.dumps(legacy, ensure_ascii=False, sort_keys=True, separators=(",", ":")),),
+        )
+        store.conn.execute(
+            "UPDATE recall_cues_fts SET text = ? WHERE source_id = 'first'",
+            ("Context: Lift curtain\nDécor\nLift curtain",),
+        )
+
+    assert build_cues(store, node_ids=["first"])["built"] == 1
+    check_state(store, sources, sources, control)
+    assert build_cues(store, node_ids=["first"])["unchanged"] == 1
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_display_sequences(store, seed):
     rng = random.Random(seed)
