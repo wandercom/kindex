@@ -125,6 +125,24 @@ def test_refusal_precedes_git_and_store_access(tmp_path):
     assert store.mock_calls == []
 
 
+def assert_git_log(run, tmp_path, limit):
+    run.assert_called_once()
+    assert run.call_args.args[0] == [
+        "git", "-C", str(tmp_path.resolve()), "log", f"--max-count={limit}",
+        "--pretty=format:%H|%s|%an|%aI",
+    ]
+
+
+@pytest.mark.parametrize("limit", [1, 20])
+def test_git_log_uses_requested_limit(tmp_path, limit):
+    store = Mock(config=Config(data_dir=str(tmp_path)))
+    result = subprocess.CompletedProcess(["git"], 0, stdout="")
+    with patch("kindex.project_store.content_indexing_refusal", return_value=None):
+        with patch.object(git_hooks.subprocess, "run", return_value=result) as run:
+            git_hooks.ingest_recent_commits(store, tmp_path, limit=limit)
+    assert_git_log(run, tmp_path, limit)
+
+
 def test_commit_limit_and_title_boundary(tmp_path):
     store = Mock(config=Config(data_dir=str(tmp_path)))
     store.get_node.return_value = None
@@ -137,10 +155,6 @@ def test_commit_limit_and_title_boundary(tmp_path):
     with patch("kindex.project_store.content_indexing_refusal", return_value=None):
         with patch.object(git_hooks.subprocess, "run", return_value=result) as run:
             assert git_hooks.ingest_recent_commits(store, tmp_path, limit=3) == 3
-    run.assert_called_once()
-    assert run.call_args.args[0] == [
-        "git", "-C", str(tmp_path.resolve()), "log", "--max-count=3",
-        "--pretty=format:%H|%s|%an|%aI",
-    ]
+    assert_git_log(run, tmp_path, 3)
     titles = [call.kwargs["title"] for call in store.add_node.call_args_list]
     assert titles == [subjects[0], subjects[1], "c" * 80]
