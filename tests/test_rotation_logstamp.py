@@ -105,7 +105,19 @@ def test_writer_can_continue_line_before_first_write_returns(backend):
         assert buffer.getvalue() == single_batch("pq\nr")
 
 
-@pytest.mark.parametrize("backend", [StringIO, TextIOWrapper])
+class BufferedPipe(TextIOWrapper):
+    def __init__(self):
+        super().__init__(BytesIO(), encoding="utf-8")
+
+    def seekable(self):
+        return False
+
+    def getvalue(self):
+        self.flush()
+        return self.buffer.getvalue().decode("utf-8")
+
+
+@pytest.mark.parametrize("backend", [StringIO, TextIOWrapper, Pipe, BufferedPipe])
 @pytest.mark.parametrize("rejected", ["p\n", "p"])
 def test_rejection_preserves_intervening_successful_write(backend, rejected):
     pending = Event()
