@@ -2095,6 +2095,36 @@ class Store:
             self.conn.commit()
         return count
 
+    def accept_suggestion(self, suggestion_id: int, from_id: str, to_id: str) -> None:
+        """Recheck resolved endpoints under the same write lock as the edge."""
+        conn = self.conn
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            suggestion = conn.execute(
+                "SELECT reason FROM suggestions WHERE id = ? AND status = 'pending'",
+                (suggestion_id,),
+            ).fetchone()
+            if suggestion is None:
+                raise ValueError(f"suggestion {suggestion_id} is no longer pending.")
+            for node_id in (from_id, to_id):
+                row = conn.execute(
+                    "SELECT status FROM nodes WHERE id = ?", (node_id,)
+                ).fetchone()
+                if row is None:
+                    raise ValueError(f"node {node_id} not found.")
+                if row["status"] != "active":
+                    raise ValueError(f"node {node_id} is {row['status']}.")
+            self._insert_edge(
+                from_id, to_id, "relates_to", 0.5, f"suggestion: {suggestion['reason']}", True
+            )
+            conn.execute(
+                "UPDATE suggestions SET status = 'accepted' WHERE id = ?", (suggestion_id,)
+            )
+            self._log_in_transaction(conn, "add_edge", f"{from_id}->{to_id}",
+                                     details={"type": "relates_to", "weight": 0.5})
+            self._log_in_transaction(conn, "update_suggestion", str(suggestion_id),
+                                     details={"status": "accepted"})
+
     def update_suggestion(self, suggestion_id: int, status: str) -> None:
         """Update suggestion status (accepted/rejected)."""
         self.conn.execute(
@@ -3839,6 +3869,14 @@ class Store:
                  weight: float = 0.5, provenance: str = "",
                  bidirectional: bool = True) -> None:
         """Add an edge. Bidirectional by default (enforces graph invariant)."""
+        self._insert_edge(from_id, to_id, edge_type, weight, provenance, bidirectional)
+        self.conn.commit()
+        self._log("add_edge", f"{from_id}->{to_id}", "",
+                  details={"type": edge_type, "weight": weight})
+
+    def _insert_edge(self, from_id: str, to_id: str, edge_type: str,
+                     weight: float, provenance: str, bidirectional: bool) -> None:
+        """Write both directions without committing the caller's transaction."""
         provenance = redact_text(provenance)
         now = _utc_now()
         self.conn.execute(
@@ -3854,9 +3892,6 @@ class Store:
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (to_id, from_id, edge_type, weight * 0.8, provenance, now),
             )
-        self.conn.commit()
-        self._log("add_edge", f"{from_id}->{to_id}", "",
-                  details={"type": edge_type, "weight": weight})
 
     def expand_multihop(
         self,

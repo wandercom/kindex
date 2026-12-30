@@ -38,19 +38,16 @@ def twins(store):
     return first, second
 
 
-def test_a_title_naming_two_live_nodes_is_refused_for_writes(store):
+def test_a_title_naming_two_live_nodes_is_refused_for_writes(store, monkeypatch):
     from kindex import mcp_server
     from kindex.store import AmbiguousTitleError
 
     twins(store)
     with pytest.raises(AmbiguousTitleError, match="twin-a, twin-b|twin-b, twin-a"):
         store.resolve_node_for_write(TITLE)
-    mcp_server._store = store
-    mcp_server._config = store.config
-    try:
-        result = mcp_server.verify(TITLE, "me", "manual-review")
-    finally:
-        mcp_server._store = None
+    monkeypatch.setattr(mcp_server, "_store", store)
+    monkeypatch.setattr(mcp_server, "_config", store.config)
+    result = mcp_server.verify(TITLE, "me", "manual-review")
     assert str(result).startswith("Error: title_collision:")
     assert store.get_node("twin-a").get("verified_by") in (None, "")
 
@@ -181,6 +178,53 @@ def test_accept_refuses_endpoint_superseded_after_cron_proposal(store, tmp_path,
         ).fetchone()
     finally:
         reopened.close()
+
+
+def test_accept_rechecks_first_endpoint_after_concurrent_supersession(store):
+    from kindex import daemon
+
+    twins(store)
+    assert daemon._suggest_links(store) == 1
+    (proposal,) = store.pending_suggestions()
+    kind = proposal["identity_kind"]
+    first = store.resolve_suggestion_node(proposal["concept_a"], kind)
+    writer = Store(store.config)
+    try:
+        writer.supersede_node(first["id"], TITLE)
+    finally:
+        writer.close()
+    second = store.resolve_suggestion_node(proposal["concept_b"], kind)
+    assert first["status"] == second["status"] == "active"
+
+    with pytest.raises(ValueError, match=f"node {first['id']} is superseded"):
+        store.accept_suggestion(proposal["id"], first["id"], second["id"])
+    assert not store.conn.in_transaction
+    assert [s["id"] for s in store.pending_suggestions()] == [proposal["id"]]
+    assert not store.conn.execute(
+        "SELECT 1 FROM edges WHERE type = 'relates_to'"
+    ).fetchone()
+
+
+def test_accept_rolls_back_both_edges_if_status_write_fails(store):
+    import sqlite3
+
+    from kindex import daemon
+
+    twins(store)
+    assert daemon._suggest_links(store) == 1
+    (proposal,) = store.pending_suggestions()
+    store.conn.execute("""
+        CREATE TEMP TRIGGER refuse_accept BEFORE UPDATE OF status ON suggestions
+        WHEN NEW.status = 'accepted'
+        BEGIN SELECT RAISE(ABORT, 'status write failed'); END
+    """)
+    with pytest.raises(sqlite3.IntegrityError, match="status write failed"):
+        store.accept_suggestion(proposal["id"], proposal["concept_a"], proposal["concept_b"])
+    assert not store.conn.in_transaction
+    assert [s["id"] for s in store.pending_suggestions()] == [proposal["id"]]
+    assert not store.conn.execute(
+        "SELECT 1 FROM edges WHERE type = 'relates_to'"
+    ).fetchone()
 
 
 def test_cron_does_not_re_raise_a_pair_answered_by_title(store):
@@ -338,17 +382,14 @@ def test_dream_applies_a_same_titled_cron_suggestion(store):
     assert store.pending_suggestions() == []
 
 
-def test_mcp_lists_a_node_id_suggestion_by_title(store):
+def test_mcp_lists_a_node_id_suggestion_by_title(store, monkeypatch):
     from kindex import daemon, mcp_server
 
     twins(store)
     assert daemon._suggest_links(store) == 1
-    mcp_server._store = store
-    mcp_server._config = store.config
-    try:
-        listed = mcp_server.suggest()
-    finally:
-        mcp_server._store = None
+    monkeypatch.setattr(mcp_server, "_store", store)
+    monkeypatch.setattr(mcp_server, "_config", store.config)
+    listed = mcp_server.suggest()
     assert f"{TITLE} (twin-a)" in listed
     assert f"{TITLE} (twin-b)" in listed
 

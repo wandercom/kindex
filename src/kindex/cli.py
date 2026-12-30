@@ -2978,22 +2978,12 @@ def cmd_suggest(args):
             return
 
         if node_a and node_b:
-            # Like dream, check both endpoints again at acceptance. A stored
-            # ID still resolves after supersession, but now names history.
-            for node in (node_a, node_b):
-                if node["status"] != "active":
-                    print(
-                        f"Cannot accept: node {node['id']} is {node['status']}.",
-                        file=sys.stderr,
-                    )
-                    store.close()
-                    raise SystemExit(1)
-            store.add_edge(
-                node_a["id"], node_b["id"],
-                edge_type="relates_to",
-                provenance=f"suggestion: {suggestion.get('reason', '')}",
-            )
-            store.update_suggestion(accept_id, "accepted")
+            try:
+                store.accept_suggestion(accept_id, node_a["id"], node_b["id"])
+            except ValueError as exc:
+                print(f"Cannot accept: {exc}", file=sys.stderr)
+                store.close()
+                raise SystemExit(1) from exc
             print(f"Accepted: {suggestion['concept_a']} <-> {suggestion['concept_b']}")
             print(f"  Edge created: {node_a['title']} -> {node_b['title']}")
         else:
