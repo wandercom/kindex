@@ -213,7 +213,7 @@ def save_calibration(store: "Store", record: CalibrationRecord) -> None:
 
     current = f"{CALIBRATION_META_PREFIX}{record.key}"
     base = f"{CALIBRATION_META_PREFIX}history.{record.key}.{record.calibrated_at}"
-    if any(redact_text(key) != key for key in (current, base)):
+    if redact_text(current) != current:
         raise ValueError("Metadata keys must not contain recognizable credentials")
     payload = redact_serialized(json.dumps(record.to_dict(), sort_keys=True))
     expected = json.loads(payload)
@@ -225,10 +225,17 @@ def save_calibration(store: "Store", record: CalibrationRecord) -> None:
                      (current, payload))
         key = base
         suffix = 0
-        while (previous := store.get_meta(key)) is not None:
+        while True:
+            if redact_text(key) != key:
+                raise ValueError("Metadata keys must not contain recognizable credentials")
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+            if row is None:
+                break
+            # A NULL value still occupies the key.
+            previous = row[0]
             # Reloading a record can turn an integer percentile into a float.
             try:
-                existing = json.loads(previous)
+                existing = json.loads(previous) if previous is not None else None
             except (ValueError, RecursionError):
                 # Preserve unreadable evidence and keep looking for a retry.
                 existing = None

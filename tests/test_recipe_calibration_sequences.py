@@ -3,8 +3,11 @@
 import json
 import random
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta
 from math import sqrt
+from threading import Barrier
 
 import pytest
 
@@ -161,6 +164,64 @@ def test_unreadable_history_preserved_across_save_and_retry(collections):
             ("grounding.calibration.history.synthetic:test.%", key),
         )
         assert [json.loads(row[0]) for row in rows] == [r.to_dict() for r in source.history]
+
+
+def test_null_history_is_occupied(collections):
+    source, _ = collections
+    key = "grounding.calibration.history.synthetic:test.2025-01-01T00:00:00"
+    with source.store.conn as conn:
+        conn.execute("INSERT INTO meta (key, value) VALUES (?, NULL)", (key,))
+    source.measure(0.5)
+    source.measure(0.5)
+    source.reopen()
+    rows = source.store.conn.execute(
+        "SELECT key, value FROM meta WHERE key LIKE ? ORDER BY rowid", (key + "%",)
+    ).fetchall()
+    assert len(rows) == 2
+    assert tuple(rows[0]) == (key, None)
+    assert json.loads(rows[1][1]) == source.current.to_dict()
+    assert grounding.load_calibration(source.store, "synthetic", "test") == source.current
+
+
+def test_secret_in_generated_suffix_rolls_back(collections, monkeypatch):
+    from kindex import privacy
+
+    source, _ = collections
+    source.measure(0.5)
+    monkeypatch.setattr(privacy, "mask_known_secrets",
+                        lambda text: text.replace("00:00:00.000001", "$SAMPLE"))
+    with pytest.raises(ValueError, match="Metadata keys"):
+        source.measure(0.75)
+    source.reopen()
+    source.check()
+
+
+def test_concurrent_saves_share_history(collections):
+    source, target = collections
+    source.measure(0.5)
+    records = [source.current, replace(source.current, floor=0.75)]
+    ready = Barrier(2, timeout=10)
+
+    def save(record):
+        store = Store(target.config)
+        try:
+            ready.wait()
+            grounding.save_calibration(store, record)
+        finally:
+            store.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(save, records))
+    target.reopen()
+    rows = target.store.conn.execute(
+        "SELECT value FROM meta WHERE key LIKE ? ORDER BY rowid",
+        ("grounding.calibration.history.synthetic:test.%",),
+    )
+    history = [json.loads(row[0]) for row in rows]
+    expected = [record.to_dict() for record in records]
+    assert history in (expected, expected[::-1])
+    current = grounding.load_calibration(target.store, "synthetic", "test")
+    assert current.to_dict() == history[-1]
 
 
 def test_interrupted_history_write_keeps_previous_current(collections):
