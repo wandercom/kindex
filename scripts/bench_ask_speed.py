@@ -270,7 +270,7 @@ def main() -> None:
                                            "first_text_seconds": summary(firsts[name], 2) if firsts[name] else None,
                                            "answered": len(times[name]), "failed": failed[name],
                                            "model": tokens,
-                                           "per_question": {k: round(v / len(questions)) for k, v in tokens.items()}}
+                                           "per_question": {k: v / len(questions) for k, v in tokens.items()}}
     text = json.dumps(report, indent=2)
     print(text)
     if a.out:
