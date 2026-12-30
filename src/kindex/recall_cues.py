@@ -31,10 +31,13 @@ _SOURCE_DEFAULTS = {
 }
 _JSON_FIELDS = {"aka", "domains", "prov_who", "extra", "referent"}
 _RETIRED = {"archived", "superseded"}
-# FTS5 unicode61 includes private-use characters (Co) in words and
-# keeps combining accents attached to their base character.
+# FTS5 unicode61 includes private-use characters (Co) in words.
 _WORD_CHAR = r"\w\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd"
-_QUERY_WORD = re.compile(rf"[{_WORD_CHAR}][{_WORD_CHAR}\u0300-\u036f]*")
+# Only these combining marks are ignored within a unicode61 token.
+# Others (e.g. U+0338) separate independent OR terms.
+_DIACRITICS = (r"\u0300-\u0304\u0306-\u030c\u030f\u0311\u031b"
+               r"\u0323-\u0328\u032d\u032e\u0330\u0331")
+_QUERY_WORD = re.compile(rf"[{_WORD_CHAR}][{_WORD_CHAR}{_DIACRITICS}]*")
 
 
 class RecallCue(BaseModel):

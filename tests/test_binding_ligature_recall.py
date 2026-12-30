@@ -161,3 +161,12 @@ def test_exact_phrase_survives_short_plain_competitor(store, phrase):
     assert ids(store, phrase) == ["competitor"]
     build_cues(store, node_ids=["leaf"])
     assert ids(store, phrase) == ["leaf", "competitor"]
+
+
+@pytest.mark.parametrize("query", ["pump\u0338valve", "ﬁnishing\u0338valve"])
+def test_combining_separator_preserves_or_recall(store, query):
+    left, right = query.split("\u0338")
+    store.add_node("Binding", content=left, node_id="left")
+    store.add_node("Binding", content=right, node_id="right")
+    build_cues(store)
+    assert set(ids(store, query)) == {"left", "right"}
