@@ -110,6 +110,7 @@ def test_reciprocal_contradictions_report_one_conflict(store):
 def test_no_omissions_preserves_order_and_all_denial_counts(store, ids):
     nodes = [verified_node(store, node_id) for node_id in ids]
     survivors, omissions = filter_trusted_nodes(store, nodes, at=AT)
+    assert tuple(node["id"] for node in survivors) == ids
     assert survivors == nodes
     assert omissions == {
         "inactive": 0,
