@@ -42,6 +42,8 @@ def _guard_action_credentials(extra):
 from .config import Config
 from .schema import (
     ALL_NODE_TYPES,
+    BIND_SUGGESTION_PAIRS,
+    BIND_SUGGESTION_TRIGGER,
     CREATE_TABLES,
     RECALL_CUES_SCHEMA,
     SUGGESTIONS_SCHEMA,
@@ -1034,6 +1036,9 @@ class Store:
         if current_version < 18:
             self._migrate_v18()
 
+        if current_version < 19:
+            self._migrate_v19()
+
     def _migrate_v8(self) -> None:
         """Atomically upgrade a version-7 store to the state-resilience schema.
 
@@ -1595,6 +1600,13 @@ class Store:
                 + FREEZE_SUGGESTION_PAIRS
             )
             conn.execute("UPDATE meta SET value = '18' WHERE key = 'schema_version'")
+
+    def _migrate_v19(self) -> None:
+        """Bind existing and future legacy cron proposals to their candidate IDs."""
+        with self._conn as conn:
+            conn.executescript("BEGIN IMMEDIATE;\n" + BIND_SUGGESTION_TRIGGER)
+            conn.execute(BIND_SUGGESTION_PAIRS)
+            conn.execute("UPDATE meta SET value = '19' WHERE key = 'schema_version'")
 
     # Columns each table must carry for the code that queries it to work.
     # Checked by `kin doctor`, which is the only place that catches the failure

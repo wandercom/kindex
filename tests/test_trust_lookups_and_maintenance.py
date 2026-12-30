@@ -549,6 +549,7 @@ def test_v16_legacy_rejection_after_both_titles_change(store):
     first, second = twins(store)
     legacy = store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
     store.conn.executescript("""
+        DROP TRIGGER bind_suggestion_pairs;
         DROP TRIGGER preserve_suggestion_pairs;
         DROP TABLE suggestion_pairs;
         DROP INDEX idx_suggestions_title_pair;
@@ -557,7 +558,7 @@ def test_v16_legacy_rejection_after_both_titles_change(store):
     store.close()
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "18"
+        assert upgraded.get_meta("schema_version") == "19"
         upgraded.update_node(first, title=TITLE + " v2")
         upgraded.update_node(second, title=TITLE + " v3")
         upgraded.update_suggestion(legacy, "rejected")
@@ -619,10 +620,75 @@ def test_repeated_peer_edits_cannot_redirect_legacy_suggestion(store, tmp_path, 
     )] == [(original, peer)]
 
 
+@pytest.mark.parametrize("consumer", ["cli", "dream"])
+@pytest.mark.parametrize("change", ["delete", "supersede"])
+@pytest.mark.parametrize("endpoint", [0, 1])
+def test_legacy_endpoint_replacement(store, tmp_path, consumer, change, endpoint):
+    import os
+    import sys
+
+    from kindex import dream
+
+    titles = ("Ledger schedule", "Ledger schedule notes")
+    ids = [store.add_node(title) for title in titles]
+    legacy = store.add_suggestion(*titles, source="cron-auto-suggest")
+    if change == "delete":
+        store.delete_node(ids[endpoint])
+        store.add_node(titles[endpoint])
+    else:
+        store.supersede_node(ids[endpoint], titles[endpoint])
+    store.close()
+
+    reopened = Store(store.config)
+    try:
+        if consumer == "cli":
+            result = subprocess.run(
+                [sys.executable, "-m", "kindex.cli", "suggest", "--accept", str(legacy),
+                 "--data-dir", str(tmp_path / "kindex")],
+                capture_output=True, text=True, timeout=60,
+                env=dict(os.environ, HOME=str(tmp_path / "home")),
+            )
+            assert result.returncode == 1, result.stdout
+            assert "endpoints changed" in result.stderr
+        else:
+            with pytest.raises(ValueError, match="endpoints changed"):
+                dream.auto_apply_suggestions(reopened)
+        assert [s["id"] for s in reopened.pending_suggestions()] == [legacy]
+        assert not reopened.conn.execute(
+            "SELECT 1 FROM edges WHERE type = 'relates_to'"
+        ).fetchone()
+    finally:
+        reopened.close()
+
+
+def test_v18_pending_suggestion_bound_before_title_reuse(store):
+    store.conn.executescript("""
+        DROP TRIGGER bind_suggestion_pairs;
+        UPDATE meta SET value = '18' WHERE key = 'schema_version';
+    """)
+    original = store.add_node("Schedule")
+    peer = store.add_node("Schedule notes")
+    legacy = store.add_suggestion("Schedule", "Schedule notes", source="cron-auto-suggest")
+    assert not store.conn.execute("SELECT 1 FROM suggestion_pairs").fetchone()
+    store.close()
+
+    upgraded = Store(store.config)
+    try:
+        assert upgraded.get_meta("schema_version") == "19"
+        upgraded.delete_node(original)
+        replacement = upgraded.add_node("Schedule")
+        with pytest.raises(ValueError, match="endpoints changed"):
+            upgraded.accept_suggestion(legacy, replacement, peer)
+        assert not upgraded.edges_from(replacement)
+    finally:
+        upgraded.close()
+
+
 def test_v17_accumulated_pairs_cannot_authorize_acceptance(store):
     from kindex.schema import SUGGESTION_PAIRS_SCHEMA
 
     store.conn.executescript(
+        "DROP TRIGGER bind_suggestion_pairs;"
         "DROP TRIGGER preserve_suggestion_pairs;"
         "UPDATE meta SET value = '17' WHERE key = 'schema_version';"
         + SUGGESTION_PAIRS_SCHEMA
@@ -639,7 +705,7 @@ def test_v17_accumulated_pairs_cannot_authorize_acceptance(store):
 
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "18"
+        assert upgraded.get_meta("schema_version") == "19"
         with pytest.raises(ValueError, match="endpoints changed"):
             upgraded.accept_suggestion(legacy, newcomer, peer)
         assert not upgraded.edges_from(newcomer)

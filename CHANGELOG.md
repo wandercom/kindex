@@ -18,8 +18,13 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   If v17 already recorded multiple pairs, acceptance refuses the ambiguity
   and rejection still covers every recorded pair. Older stores missing the
   suggestions table now create it before applying v17 indexes.
-  Edits predating the upgrade cannot
-  be reconstructed from titles alone. Suggestion acceptance refuses self-links.
+  Schema v19 records active candidate IDs when cron proposes a title pair.
+  Deleting a node and reusing its title, or superseding it with a same-title
+  successor, no longer redirects an outstanding proposal. New proposals can
+  still name the successor. Upgrade preserves recorded pairs and captures
+  all matching candidates for unbound legacy rows. If a title changed hands
+  before upgrade and no evidence remains, its original owner cannot be
+  reconstructed from the title alone. Suggestion acceptance refuses self-links.
   Cron rechecks both nodes and prior decisions under the insertion lock.
   Cron retires the title suggestion and inserts its replacement in one
   transaction. Rejecting the pending title suggestion first blocks replacement.

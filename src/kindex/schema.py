@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 STANDINGS = ("unruled", "present", "prevalent", "exemplary", "enforced", "ratified", "authoritative")
 
@@ -444,3 +444,26 @@ BEGIN
 END;
 """
 CREATE_TABLES += FREEZE_SUGGESTION_PAIRS
+
+# Bind legacy cron proposals before either title can change hands. The same
+# query seeds older rows at upgrade without expanding v17/v18 evidence.
+BIND_SUGGESTION_PAIRS = f"""
+INSERT OR IGNORE INTO suggestion_pairs (suggestion_id, node_a, node_b)
+SELECT s.id, min(a.id, b.id), max(a.id, b.id)
+FROM suggestions s
+JOIN nodes a ON a.title = s.concept_a COLLATE NOCASE
+JOIN nodes b ON b.title = s.concept_b COLLATE NOCASE AND b.id != a.id
+WHERE s.kind = 'bridge' AND s.identity_kind = 'title'
+  AND s.source = '{CROSS_COMPONENT_SUGGESTION_SOURCE}' AND s.status != 'stale'
+  AND NOT EXISTS (SELECT 1 FROM suggestion_pairs p WHERE p.suggestion_id = s.id)
+"""
+BIND_SUGGESTION_TRIGGER = f"""
+CREATE TRIGGER IF NOT EXISTS bind_suggestion_pairs AFTER INSERT ON suggestions
+WHEN NEW.kind = 'bridge' AND NEW.identity_kind = 'title'
+  AND NEW.source = '{CROSS_COMPONENT_SUGGESTION_SOURCE}'
+BEGIN
+    {BIND_SUGGESTION_PAIRS} AND s.id = NEW.id
+      AND a.status = 'active' AND b.status = 'active';
+END;
+"""
+CREATE_TABLES += BIND_SUGGESTION_TRIGGER
