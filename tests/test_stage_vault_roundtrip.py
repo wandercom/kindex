@@ -244,7 +244,8 @@ def test_zero_weight_skill_link(tmp_vault):
 
 @pytest.mark.parametrize("committed", [False, True])
 @pytest.mark.parametrize("update", [False, True])
-def test_keyboard_interrupt_at_replace(tmp_vault, committed, update):
+@pytest.mark.parametrize("error", [KeyboardInterrupt, TimeoutError])
+def test_interrupt_at_replace(tmp_vault, committed, update, error):
     notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
     for slug, note in notes.items():
         save(tmp_vault, slug, note)
@@ -259,9 +260,9 @@ def test_keyboard_interrupt_at_replace(tmp_vault, committed, update):
     def interrupt(src, dst):
         if committed:
             replace(src, dst)
-        raise KeyboardInterrupt
+        raise error
 
-    with patch("kindex.vault.os.replace", interrupt), pytest.raises(KeyboardInterrupt):
+    with patch("kindex.vault.os.replace", interrupt), pytest.raises(error):
         tmp_vault.add_edge("a", "b", 0.6, "split")
     if committed:
         links["a", "b"] = (0.6, "split")
