@@ -166,26 +166,38 @@ def keyword_extract(text: str, existing_titles: list[str] | None = None) -> dict
         r'design|concept|principle|theory|analysis)\b',
         re.IGNORECASE,
     )
+    quoted = {m.span(1): m[1] for m in re.finditer(r'"([^"]{3,50})"', text)}
+    # A single quoted spelling can overlap prose. Multiple literal spellings
+    # must remain distinguishable even when they match the noun grammar.
+    spellings = {}
+    for literal in quoted.values():
+        key = " ".join(literal.lower().split())
+        spellings.setdefault(key, set()).add(literal.lower())
+
     by_phrase = {}
 
-    def add_concept(phrase: str, content: str = "") -> None:
+    def add_concept(phrase: str, content: str = "", *, context: str = "") -> None:
         # Compare complete phrases before truncating learned titles for display.
         key = phrase.lower()
-        # Spaces can be significant in quoted literals such as regular expressions.
         if noun_phrase.fullmatch(phrase):
-            key = " ".join(key.split())
-        if key in by_phrase:
-            if content and not by_phrase[key]["content"]:
-                by_phrase[key]["content"] = content
-            return
-        concept = {
-            "title": phrase[:60] if content else phrase,
-            "content": content,
-            "domains": [],
-            "type": "concept",
-        }
-        by_phrase[key] = concept
-        concepts.append(concept)
+            normalized = " ".join(key.split())
+            if len(spellings.get(normalized, ())) < 2:
+                key = normalized
+        if key not in by_phrase:
+            concept = {
+                "title": phrase[:60] if content else phrase,
+                "content": content,
+                "domains": [],
+                "type": "concept",
+            }
+            by_phrase[key] = concept
+            concepts.append(concept)
+        concept = by_phrase[key]
+        if content and not concept["content"]:
+            concept["content"] = content
+        # Candidate staging uses source context when there is no learned summary.
+        if context:
+            concept.setdefault("context", context)
 
     # 1. Capitalized multi-word phrases (proper nouns / concepts)
     phrases = re.findall(r'\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\b', text)
@@ -194,14 +206,13 @@ def keyword_extract(text: str, existing_titles: list[str] | None = None) -> dict
             add_concept(phrase)
 
     # 2. Noun phrases: adjective+noun or noun+noun patterns (lowercase)
-    for prefix, head in noun_phrase.findall(text):
-        full_phrase = f"{prefix} {head}"
+    for match in noun_phrase.finditer(text):
+        full_phrase = quoted.get(match.span(), f"{match[1]} {match[2]}")
         if len(full_phrase) > 5:
-            add_concept(full_phrase)
+            add_concept(full_phrase, context=match[0])
 
     # 3. Quoted terms
-    quoted = re.findall(r'"([^"]{3,50})"', text)
-    for q in quoted:
+    for q in quoted.values():
         add_concept(q)
 
     # 4. "learned that ..." patterns

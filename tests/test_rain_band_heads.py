@@ -30,6 +30,13 @@ def test_noun_phrase_titles(text, expected):
     assert [item["title"] for item in keyword_extract(text)["concepts"]] == expected
 
 
+def test_quoted_noun_regexes_preserve_significant_spaces():
+    result = keyword_extract('Compare regexes "rain band model" and "rain band  model".')
+    assert [item["title"] for item in result["concepts"]] == [
+        "rain band model", "rain band  model",
+    ]
+
+
 def test_quoted_regexes_preserve_significant_spaces():
     result = keyword_extract('Compare regexes "^a b$" and "^a  b$".')
     assert [item["title"] for item in result["concepts"]] == ["^a b$", "^a  b$"]
@@ -40,11 +47,20 @@ def test_reviewed_phrases_survive_reopen(tmp_path, seed):
     clauses = ["rain band model", "rain band pattern", "rain band model", "wind speed theory"]
     random.Random(seed).shuffle(clauses)
     expected = ["rain band model", "rain band pattern", "wind speed theory"]
-    result = KeywordExtractor().extract(". ".join(clauses), existing_titles=[])
-    # Keyword concepts have empty content. Cite the matching clause for review.
-    for concept in result.concepts:
-        assert concept["title"] in clauses
-        concept["content"] = concept["title"]
+    check_reviewed_phrases(tmp_path, ". ".join(clauses), expected)
+
+
+@pytest.mark.parametrize("text", [
+    "rain band model. rain band pattern",
+    "rain band pattern. rain band model",
+])
+def test_exact_input_survives_reopen(tmp_path, text):
+    check_reviewed_phrases(tmp_path, text, ["rain band model", "rain band pattern"])
+
+
+def check_reviewed_phrases(tmp_path, text, expected):
+    result = KeywordExtractor().extract(text, existing_titles=[])
+    assert sorted(concept["title"] for concept in result.concepts) == expected
     config = Config(data_dir=str(tmp_path))
     with closing(Store(config)) as store:
         accepted = []
@@ -63,6 +79,7 @@ def test_reviewed_phrases_survive_reopen(tmp_path, seed):
         assert sorted(node["title"] for node in nodes) == expected
         for node in nodes:
             title = node["title"]
+            assert node["content"] == title
             payload = json.dumps(["keyword", title, title]).encode()
             assert node["prov_source"] == hashlib.sha256(payload).hexdigest()
             hits = store.fts_search(title)
