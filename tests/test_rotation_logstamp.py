@@ -84,6 +84,47 @@ def test_write_only_callback_before_rejection():
     assert "".join(chunks) == single_batch("diagnosticq")
 
 
+def test_buffered_line_before_rejected_callback_write():
+    class CallbackBuffer(TextIOWrapper):
+        def write(self, text):
+            if text.endswith("p"):
+                assert stream.write("q") == 1
+                raise OSError("write rejected")
+            return super().write(text)
+
+    with CallbackBuffer(BytesIO(), encoding="utf-8") as buffer:
+        stream = TimestampedStream(buffer, fixed_clock)
+        stream.write("a\n")
+        assert buffer.buffer.getvalue() == b""
+        with pytest.raises(OSError, match="write rejected"):
+            stream.write("p")
+        stream.write("r")
+        buffer.seek(0)
+        assert buffer.read() == single_batch("a\nqr")
+
+
+def test_failed_diagnostic_preserves_original_rejection():
+    original = OSError("write rejected")
+    attempts = []
+
+    class WriteOnly:
+        def write(self, text):
+            attempts.append(text)
+            if len(attempts) == 1:
+                stream.write("diagnostic")
+                raise original
+            if len(attempts) == 2:
+                raise OSError("diagnostic rejected")
+            return len(text)
+
+    stream = TimestampedStream(WriteOnly(), fixed_clock)
+    with pytest.raises(OSError) as caught:
+        stream.write("p")
+    assert caught.value is original
+    assert stream.write("p") == 1
+    assert attempts == [single_batch(s) for s in ("p", "diagnostic", "p")]
+
+
 def test_write_after_text_wrapper_iteration():
     with TextIOWrapper(BytesIO(b"previous\n"), encoding="utf-8") as buffer:
         assert next(buffer) == "previous\n"

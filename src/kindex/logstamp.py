@@ -118,13 +118,30 @@ class TimestampedStream:
     def write(self, text: str) -> int:
         if not text:
             return 0
-        # A write-only sink can call back either before rejecting or
-        # after accepting. Defer same-thread fragments until we know
-        # which line state to use, without blocking other writers.
+        # Even a seekable sink can have earlier text buffered. A callback
+        # probing tell() could flush that text and mistake it for acceptance
+        # of this write. Wait for its outcome before stamping callbacks.
         deferred = getattr(self._callbacks, "deferred", None)
         if deferred is not None:
             deferred.append(text)
             return len(text)
+        deferred = self._callbacks.deferred = []
+        try:
+            try:
+                self._write(text)
+            finally:
+                del self._callbacks.deferred
+        except Exception:
+            try:
+                self.writelines(deferred)
+            except Exception:
+                # A failed diagnostic must not replace the original error.
+                pass
+            raise
+        self.writelines(deferred)
+        return len(text)
+
+    def _write(self, text: str) -> None:
         with self._state_lock:
             at_line_start = self._at_line_start
             position = self._position(observe_overlap=bool(self._pending))
@@ -147,8 +164,6 @@ class TimestampedStream:
             rendered = "".join(out)
             token = next(self._sequence)
             self._pending[token] = (position, at_line_start)
-        if position is None:
-            deferred = self._callbacks.deferred = []
         succeeded = False
         try:
             self._stream.write(rendered)
@@ -178,10 +193,6 @@ class TimestampedStream:
                             self._pending[earlier] = (cursor, line_end)
                         else:
                             del self._pending[earlier]
-            if deferred is not None:
-                del self._callbacks.deferred
-                self.writelines(deferred)
-        return len(text)
 
     def writelines(self, lines) -> None:
         for line in lines:
