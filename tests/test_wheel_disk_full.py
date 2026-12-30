@@ -13,7 +13,7 @@ MAKEFILE = Path(__file__).resolve().parents[1] / "Makefile"
 
 class WheelVerificationTests(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
+        scratch = tempfile.TemporaryDirectory(prefix="verified-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         (self.root / "dummy.whl").touch()
@@ -43,7 +43,7 @@ if Path("disk-full").exists():
         (self.root / "disk-full").touch()
         result = self.verify()
         self.assertIn("[Errno 28]", result.stdout)
-        self.assertNotIn("verified", result.stdout)
+        self.assertNotRegex(result.stdout, r"(?m)^verified\b")
         self.assertNotEqual(result.returncode, 0, result.stdout)
 
     def test_mktemp_failure_stops_before_install(self):
@@ -58,4 +58,4 @@ if Path("disk-full").exists():
     def test_successful_install(self):
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("verified fixture", result.stdout)
+        self.assertIn("verified fixture", result.stdout.splitlines())
