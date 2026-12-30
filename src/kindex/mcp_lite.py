@@ -137,7 +137,7 @@ class _RepoScope:
         # These paths are not used by the allowlist. Keep even accidental
         # future consumers away from ambient host history directories.
         for field in ("claude_dir", "codex_dir", "gemini_dir", "antigravity_dir",
-                      "antigravity_cli_dir", "opencode_dir", "cursor_dir"):
+                      "antigravity_cli_dir", "opencode_dir", "cursor_dir", "grok_dir"):
             setattr(config, field, str(self.data_path / "disabled-host-history"))
         return config
 

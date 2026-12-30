@@ -130,7 +130,12 @@ class Vault:
         self.config.tmp_dir.mkdir(parents=True, exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(dir=self.config.tmp_dir, suffix=".md")
         try:
-            os.write(fd, content.encode("utf-8"))
+            remaining = memoryview(content.encode("utf-8"))
+            while remaining:
+                written = os.write(fd, remaining)
+                if not written:
+                    raise OSError("Vault write made no progress")
+                remaining = remaining[written:]
             os.close(fd)
             os.replace(tmp_path, path)
         except Exception:

@@ -151,6 +151,38 @@ def test_a_same_titled_cron_suggestion_can_be_accepted(store, tmp_path):
         reopened.close()
 
 
+@pytest.mark.parametrize("endpoint", ["concept_a", "concept_b"])
+def test_accept_refuses_endpoint_superseded_after_cron_proposal(store, tmp_path, endpoint):
+    import os
+    import sys
+
+    from kindex import daemon
+
+    twins(store)
+    assert daemon._suggest_links(store) == 1
+    (proposal,) = store.pending_suggestions()
+    predecessor = proposal[endpoint]
+    store.supersede_node(predecessor, TITLE)
+    store.close()
+
+    result = subprocess.run(
+        [sys.executable, "-m", "kindex.cli", "suggest", "--accept", str(proposal["id"]),
+         "--data-dir", str(tmp_path / "kindex")],
+        capture_output=True, text=True, timeout=60,
+        env=dict(os.environ, HOME=str(tmp_path / "home")),
+    )
+    assert result.returncode == 1
+    assert f"node {predecessor} is superseded" in result.stderr
+    reopened = Store(Config(data_dir=str(tmp_path / "kindex")))
+    try:
+        assert [s["id"] for s in reopened.pending_suggestions()] == [proposal["id"]]
+        assert not reopened.conn.execute(
+            "SELECT 1 FROM edges WHERE type = 'relates_to'"
+        ).fetchone()
+    finally:
+        reopened.close()
+
+
 def test_cron_does_not_re_raise_a_pair_answered_by_title(store):
     """A pair suggested before cron kept node ids is keyed by its titles;
     rejecting it there still answers it."""

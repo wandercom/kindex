@@ -73,6 +73,11 @@ kin setup-muse-mcp
 # Cursor
 kin setup-cursor-mcp
 kin setup-cursor-rules --install
+
+# Grok Build
+kin setup-grok-mcp
+kin setup-grok-hooks
+kin setup-grok-rules --install
 ```
 
 After setup, start a fresh agent session and confirm the `kindex` MCP tools are
@@ -441,8 +446,8 @@ own schedule, so due reminders fire even when a maintenance run is slow or
 stalled. Within `kin cron` itself, reminders are checked before any ingest,
 LLM, or embedding work.
 
-Wake reminders can start headless Codex, Claude, Antigravity, Cursor, OpenCode
-or Muse follow-up turns when the checker runs:
+Wake reminders can start headless Codex, Claude, Antigravity, Cursor, OpenCode,
+Muse or Grok Build follow-up turns when the checker runs:
 
 ```bash
 kin remind create "Continue rollout check" --at "in 10 minutes" \

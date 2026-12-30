@@ -865,7 +865,10 @@ class _Resolver:
                     if old is None: path_states[key] = [state, identities]
                     else:
                         old[1].update(identities)
-                        if state == "unresolved": old[0] = state
+                        # A future-only successor contributes a fallback tier.
+                        # Keep effective corrections unless the claim is unresolved.
+                        if state == "unresolved" or (state == "resolved_chain" and old[0] != "unresolved"):
+                            old[0] = state
                     bodies.extend(selected)
                     if not bad: finals.extend(end)
                     unresolved = unresolved or bad

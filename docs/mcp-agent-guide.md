@@ -232,6 +232,9 @@ Use `task_claim` before taking shared work from a task list, and `task_release`
 when handing it back. Claims expire, so abandoned agent work does not become a
 permanent lock.
 
+Use `task_copy` to keep a labelled copy of a task that another tool plans. Kindex
+shows whose task it is and refuses to claim, change or finish it; ask that tool.
+
 Use `coord_start`, `coord_post`, `coord_read`, and `coord_end` for short-lived
 agent coordination. Coordination messages are operational state; promote only
 durable discoveries, decisions, or tasks into the graph with normal capture
@@ -277,7 +280,7 @@ Use `watch_resolve` once the risk is fixed or irrelevant.
 ### Use Reminders
 
 Use `remind_create` for time-based follow-up. `wake` accepts `codex`, `claude`,
-`antigravity`, `cursor`, `opencode`, or `muse`; `wake_session` preserves an explicit
+`antigravity`, `cursor`, `opencode`, `muse`, or `grok`; `wake_session` preserves an explicit
 session, and `wake_cwd` pins the working directory at creation. `wake_agent` is
 OpenCode-only. `destination` selects an independent notification sink: `/dev/null`
 (the default), an absolute file/device path, `fd:N`, or an HTTP(S) JSON POST URL.
@@ -426,6 +429,24 @@ Or hand-edit `~/.cursor/mcp.json`:
 { "mcpServers": { "kindex": { "type": "stdio", "command": "kin-mcp" } } }
 ```
 
+### Grok Build
+
+```bash
+kin setup-grok-mcp
+kin setup-grok-hooks
+kin setup-grok-rules --install
+```
+
+The rules file lands at `~/.grok/rules/kindex.md`, which Grok Build loads into
+every session. It lists MCP tools as `kindex__search`, `kindex__add` and so on, and
+the agent reaches them through its own `search_tool` and `use_tool`.
+Or hand-edit `~/.grok/config.toml`:
+
+```toml
+[mcp_servers.kindex]
+command = "kin-mcp"
+```
+
 ## Agent-Specific Tuning
 
 Root config is the global/project default. Client and instance overrides live
@@ -446,7 +467,7 @@ before `kin config set` or `kin agent-config set` runs.
 1. Install kindex (`pip install 'kindex[mcp]'` / `uv tool install 'kindex[mcp]'` / source).
 2. Run `kin init` to initialize the knowledge graph.
 3. Install the MCP server for your agent (see Client Setup above).
-4. Install the agent instruction file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, or Cursor `.mdc`).
+4. Install the agent instruction file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor `.mdc`, or Grok Build `rules/kindex.md`).
 5. Run `kin setup-cron` for periodic maintenance.
 6. Backfill saved sessions with `kin ingest codex-sessions` or `kin ingest sessions`.
 

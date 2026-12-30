@@ -274,7 +274,7 @@ def _scope(store, supplied: dict) -> dict:
 def task_record(node: dict) -> dict:
     """Stable host-neutral task representation; status uses Kindex vocabulary."""
     extra = node.get("extra") or {}
-    return redact({
+    record = {
         "id": node["id"], "title": node.get("title", ""),
         "content": node.get("content", ""), "status": extra.get("task_status", "open"),
         "version": int(extra.get("task_version", 0)), "priority": extra.get("priority", 3),
@@ -284,7 +284,11 @@ def task_record(node: dict) -> dict:
         "session_id": extra.get("conversation_id"), "scope": extra.get("scope", "contextual"),
         "external_id": extra.get("external_id", ""),
         "active_form": extra.get("active_form", ""),
-    })
+    }
+    if extra.get("copy_of"):
+        # Only on a copy: a new key on every record would read as a change to each task.
+        record["copy_of"] = extra["copy_of"]
+    return redact(record)
 
 
 def _in_scope(node: dict, scope: dict, store=None) -> bool:

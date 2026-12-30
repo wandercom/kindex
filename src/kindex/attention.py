@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent_adapters import (
+    SHELL_TOOLS,
     adapter_scoped_out,
     extract_shell_command,
     extract_tool_call,
@@ -469,7 +470,7 @@ def is_background_action(
         if fnmatch.fnmatchcase(tool_name, pattern):
             return True
 
-    if tool_name in {"Bash", "run_command"}:
+    if tool_name in SHELL_TOOLS:
         command = extract_shell_command(payload)
         if not command.strip():
             return True
@@ -560,9 +561,18 @@ def parse_hook_payload(raw: str) -> dict[str, Any]:
         return {}
     try:
         data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
     except json.JSONDecodeError:
         return {"prompt": raw}
+    if not isinstance(data, dict):
+        return {}
+    # Grok Build names its protocol log; the conversation is the file beside it.
+    for key in ("transcript_path", "transcriptPath"):
+        path = data.get(key)
+        if isinstance(path, str) and os.path.basename(path) == "updates.jsonl":
+            history = os.path.join(os.path.dirname(path), "chat_history.jsonl")
+            if os.path.isfile(history):
+                data[key] = history
+    return data
 
 
 def read_hook_payload() -> dict[str, Any]:

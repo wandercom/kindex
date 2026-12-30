@@ -2,7 +2,7 @@
 
 Kindex can periodically review ongoing work against the user's goal, recent actions,
 outstanding tasks, constraints, and validation evidence. The shared supervisor is
-used by Claude, Codex, OpenCode, Antigravity, and Cursor. Reviews are advisory; they do not
+used by Claude, Codex, OpenCode, Antigravity, Cursor, and Grok Build. Reviews are advisory; they do not
 authorize actions or certify completion.
 
 ## Configure the supervisor
@@ -86,6 +86,7 @@ kin setup-codex-hooks
 kin setup-opencode-hooks
 kin setup-antigravity-hooks
 kin setup-cursor-hooks
+kin setup-grok-hooks
 ```
 
 Antigravity must supply a workspace. For an unregistered directory, launch
@@ -101,6 +102,9 @@ Cursor observes prompt/response events and delivers through supported
 Cancelled/error stops and subsequent automatic loop turns do not consume advice.
 An observational `afterMCPExecution` hook records Kindex use only when the native
 event identifies the Kindex server; a generic `MCP:search` name is insufficient.
+
+Grok Build passes on hook advice only from tool events, so its adapter reads the
+goal when a prompt is sent and delivers advice with the next tool result.
 
 OpenCode supplies the advisory as a marked, synthetic text part on the current
 primary user message. Its auxiliary title requests cannot consume the sole copy.

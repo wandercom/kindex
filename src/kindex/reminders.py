@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 
 _VALID_PRIORITIES = ("low", "normal", "high", "urgent")
-_VALID_WAKE_CLIENTS = ("codex", "claude", "antigravity", "cursor", "opencode", "muse")
+_VALID_WAKE_CLIENTS = ("codex", "claude", "antigravity", "cursor", "opencode", "muse", "grok")
 
 #: A session id, model or agent name as it may appear in an agent's argv: it
 #: cannot start with "-" (it would be read as an option) or hold whitespace.

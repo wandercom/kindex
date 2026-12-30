@@ -13,7 +13,9 @@ import uuid
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 if TYPE_CHECKING:
     from .store import Store
@@ -32,12 +34,22 @@ def _now() -> str:
 
 
 def _now_dt() -> datetime.datetime:
-    return datetime.datetime.now()
+    # Claim TTLs measure elapsed minutes even when local clocks change.
+    return datetime.datetime.now(datetime.timezone.utc)
 
 
 def _claim_expires_at(ttl_minutes: int | None) -> str:
     ttl = 120 if ttl_minutes is None else ttl_minutes
-    return (_now_dt() + datetime.timedelta(minutes=ttl)).isoformat(timespec="seconds")
+    now = _now_dt()
+    duration = datetime.timedelta(minutes=ttl)
+    try:
+        expiry = now + duration
+    except OverflowError:
+        # Local years 1 and 9999 can extend past the UTC datetime range.
+        # Shift toward the representable range without changing the instant.
+        offset = datetime.timezone.max if ttl < 0 else datetime.timezone.min
+        expiry = now.astimezone(offset) + duration
+    return expiry.isoformat()
 
 
 def _claim_expired(claim: dict | None) -> bool:
@@ -272,6 +284,21 @@ class TaskClaimedError(ValueError):
     code = "task_claimed"
 
 
+class TaskCopyError(TaskClaimedError):
+    """The task is planned elsewhere, and this graph only holds a copy to read."""
+
+    code = "task_copy"
+
+
+def _refuse_copy(extra: dict) -> None:
+    """Not even ``force`` decides here: the owner would never hear of it."""
+    copy = extra.get("copy_of")
+    if copy:
+        raise TaskCopyError(
+            f"This is a copy of {copy['source']} task {copy['id']}, read at {copy['as_of']}; "
+            f"ask {copy['source']} to claim, change or finish it")
+
+
 def _refuse_foreign_claim(extra: dict, actor: str | None, force: bool) -> None:
     claim = extra.get("claim")
     if not claim or force or _claim_expired(claim):
@@ -297,6 +324,7 @@ def update_task(store: Store, task_id: str, *, actor: str | None = None,
             return None
         before = json.dumps(node, sort_keys=True)
         extra = node.get("extra") or {}
+        _refuse_copy(extra)
         expected = fields.get("expected_version")
         if expected is not None and expected != int(extra.get("task_version", 0)):
             raise ValueError("Task version conflict")
@@ -357,6 +385,7 @@ def claim_task(
         if not node:
             return None
         extra = node.get("extra") or {}
+        _refuse_copy(extra)
         if extra.get("task_status") in ("done", "cancelled"):
             raise ValueError("Cannot claim a completed or cancelled task; reopen it first")
         existing = extra.get("claim")
@@ -384,6 +413,7 @@ def release_task_claim(store: Store, task_id: str, *, agent: str = "", force: bo
         if not node:
             return None
         extra = node.get("extra") or {}
+        _refuse_copy(extra)
         claim = extra.get("claim")
         if not claim:
             return node
@@ -395,6 +425,92 @@ def release_task_claim(store: Store, task_id: str, *, agent: str = "", force: bo
             extra["task_status"] = "open"
 
         node["extra"] = extra
+        return _write_task(store, node)
+
+
+Words = Annotated[str, Field(pattern=r"\S")]
+
+
+class TaskCopy(BaseModel):
+    """Whose task a copy is, and what its planner last said about it."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    source: Words
+    id: Words
+    version: int = Field(ge=0)
+    as_of: str
+    repo: Words
+    held_by: str | None
+
+    @field_validator("as_of")
+    @classmethod
+    def _moment(cls, value: str) -> str:
+        # Python 3.10 can't read the "Z" that other tools write for UTC.
+        value = value[:-1] + "+00:00" if value.endswith("Z") else value
+        try:
+            when = datetime.datetime.fromisoformat(value)
+        except ValueError:
+            when = None
+        if when is None or when.tzinfo is None:
+            raise ValueError("must be a time with an offset")
+        return value
+
+    @field_validator("source", "id")
+    @classmethod
+    def _keepable(cls, value: str) -> str:
+        from .privacy import redact_text
+        if redact_text(value) != value:
+            raise ValueError("would be redacted, so a repeat could not be recognised")
+        return value
+
+    def age(self) -> tuple[int, datetime.datetime]:
+        """The planner counts its changes; its clock only orders two reads of one version."""
+        return self.version, datetime.datetime.fromisoformat(self.as_of)
+
+
+class PlannedTask(TaskCopy):
+    """One ``planned-task/1`` message from the tool that plans the task."""
+
+    message_schema: Literal["planned-task/1"] = Field(alias="schema")
+    title: Words
+    state: Literal["open", "in_progress", "done"]
+
+
+def keep_copy(store: Store, message: dict, *, project_path: str | None = None) -> dict:
+    """Keep what the tool that plans a task last said about it, for reading.
+
+    The highest version wins whichever message arrives last, so a message that
+    arrives twice, or late, changes nothing. Each project keeps its own copy."""
+    try:
+        said = PlannedTask.model_validate(message)
+    except ValidationError as error:
+        # Names the field and the rule, and never repeats what was sent.
+        raise ValueError("Unsupported task copy: " + "; ".join(
+            f"{'.'.join(map(str, e['loc'])) or 'message'}: {e['msg']}"
+            for e in error.errors())) from None
+    copy = said.model_dump(include=set(TaskCopy.model_fields))
+    project = str(Path(project_path).resolve()) if project_path else None
+    with transaction(store):
+        for node in list_tasks(store, status="all", limit=None):
+            extra = node.get("extra") or {}
+            if not extra.get("copy_of") or extra.get("project_path") != project:
+                continue
+            known = TaskCopy.model_validate(extra["copy_of"])
+            if (known.source, known.id) == (said.source, said.id):
+                if said.age() <= known.age():
+                    return node
+                break
+        else:
+            # A priority here would be a rank beside the owner's, so it stays at normal.
+            node = get_task(store, create_task(store, said.title, project_path=project))
+        extra = node["extra"]
+        extra.update(copy_of=copy, task_status=said.state)
+        if said.state == "done":
+            extra.setdefault("completed_at", _now())
+        else:
+            extra.pop("completed_at", None)
+        node["title"], node["extra"] = said.title, extra
         return _write_task(store, node)
 
 
@@ -608,6 +724,10 @@ def format_task(task: dict) -> str:
         lines.append(
             f"    Claimed by: {claim.get('agent', '?')} until {claim.get('expires_at', '?')}"
         )
+    copy = extra.get("copy_of")
+    if copy:
+        lines.append(f"    Copy of {copy['source']} task {copy['id']}, version {copy['version']}, "
+                     f"as of {copy['as_of']}  |  Held by: {copy['held_by'] or 'nobody'}")
     if task.get("content"):
         lines.append(f"    Notes: {task['content'][:120]}")
     return "\n".join(lines)
@@ -629,6 +749,11 @@ def format_task_list(tasks: list[dict]) -> str:
         scope_tag = " [global]" if scope == "global" else ""
         claim = extra.get("claim") or {}
         claim_str = f" claimed:{claim.get('agent')}" if claim else ""
+        copy = extra.get("copy_of")
+        if copy:
+            claim_str = f" copy of {copy['source']} as of {copy['as_of']}"
+            if copy["held_by"]:
+                claim_str += f" held:{copy['held_by']}"
         proximity = t.get("proximity")
         prox_str = f" prox={proximity:.2f}" if proximity is not None else ""
 

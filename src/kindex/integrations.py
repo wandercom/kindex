@@ -142,10 +142,14 @@ def _host_scope(scope: dict) -> dict:
     return {key: scope[key] for key in ("project_path", "session_id", "agent")}
 
 
+def _within_path_boundary(path: str) -> bool:
+    return len(path) <= 4096 and "\x00" not in path
+
+
 def project_scope(scope: dict) -> dict:
     if not isinstance(scope, dict) or not isinstance(scope.get("project_path"), str):
         raise IntegrationError("invalid_scope", "Explicit project_path is required")
-    if len(scope["project_path"]) > 4096 or "\x00" in scope["project_path"]:
+    if not _within_path_boundary(scope["project_path"]):
         raise IntegrationError("invalid_scope", "project_path exceeds the supported path boundary")
     for name, value in (("session_id", scope.get("session_id")), ("agent", scope.get("agent", "claude"))):
         if not isinstance(value, str) or not re.fullmatch(HOST_IDENTIFIER_PATTERN, value):
@@ -220,6 +224,12 @@ def _signet(command: str, payload: dict, *, timeout: float = 5) -> dict | None:
     value = json.loads(result.stdout)
     if not isinstance(value, dict):
         raise IntegrationError("invalid_protocol", "Invalid signet-eval integration reply")
+    if command == "record-result" and isinstance(value.get("status"), str):
+        # Check only top-level statuses, keeping the original decoded reply. The built-in
+        # tuple preserves pairs without adding Python frames at the nesting limit.
+        pairs = json.loads(result.stdout, object_pairs_hook=tuple)
+        if any(key == "status" and status != value["status"] for key, status in pairs):
+            raise IntegrationError("invalid_protocol", "Conflicting record-result statuses")
     return value
 
 
@@ -315,7 +325,14 @@ def reconcile_outcomes(scope: dict, max_attempts: int = 16) -> dict:
                 item = json.loads(row["value"])
                 if not isinstance(item, dict) or not isinstance(item.get("scope"), dict) or type(item.get("acknowledged")) is not bool:
                     raise ValueError("Invalid outcome")
-                if item["acknowledged"] or item["scope"].get("project_path") != scoped["project_path"]:
+                if item["acknowledged"]:
+                    continue
+                project_path = item["scope"].get("project_path")
+                if (not isinstance(project_path, str)
+                        or not _within_path_boundary(project_path)
+                        or not Path(project_path).is_absolute()):
+                    raise ValueError("Invalid outcome")
+                if project_path != scoped["project_path"]:
                     continue
                 if (not isinstance(item.get("operation_id"), str) or not isinstance(item.get("authorization_receipt"), dict)
                         or not isinstance(item.get("result"), dict)):

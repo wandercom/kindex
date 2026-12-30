@@ -4,6 +4,31 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.56.0] - 2026-12-29
+
+### Added
+- Grok Build (xAI's `grok` CLI) is a supported client: `kin setup-grok-mcp`,
+  `kin setup-grok-hooks` and `kin setup-grok-rules --install`. The graph context
+  arrives with the session's first tool call, because Grok Build discards hook
+  output at session start. Grok Build also runs the hooks it finds in the Claude
+  and Cursor settings; once its own are installed, Kindex's hooks for those
+  clients stay silent there. Reminders can wake it (`--wake grok`), supervision
+  health reads its receipts, and `kin attach` reports it as a sixth harness.
+- `kin attach` reports, for each agent client on the machine, whether Kindex is
+  connected and used, and `kin attach --plan` lists the steps that would connect
+  it. Neither writes anything.
+- `kin task copy` keeps what the tool that plans a task last said about it, read
+  as `planned-task/1` messages from standard input (`task_copy` over MCP). The copy shows whose task it
+  is, who has it and when that was read. Claiming, changing, releasing or
+  finishing it here is refused (`task_copy`), with or without force, because the
+  planner would never hear of it. The highest version wins, whichever arrives last.
+  Tasks that start in Kindex work as before.
+
+### Changed
+- The [function-hooks guide](docs/claude-function-hooks.md) no longer installs
+  signet-eval. It installs only Kindex's hooks, says how the two work together
+  where signet-eval is already there, and covers taking it off a machine.
+
 ### Fixed
 - Cross-component link suggestions from the cron cycle name their nodes by
   id, so a pair of nodes that share a title can be accepted (before, the title
@@ -14,6 +39,12 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   pair whose titles are at least 0.7 similar, the dream cycle may now apply a
   same-titled pair on its own. Raising, resolving and listing suggestions no
   longer refresh a node's `last_accessed`. (#127)
+- `kin kinbase sync`, `kinbase_explain` and `kinbase_status` ask Kinbase what
+  stands as of the newest signed snapshot it has verified. Left to its default,
+  current Kinbase answers as of the clock it recorded when the machine was set
+  up, so sync archived facts signed since. A Kinbase too old for that word is
+  asked without it, and sync leaves alone any key it answered as of an instant
+  before one of that key's facts took effect, listing it as `answered_too_early`.
 - Dream marks a pending suggestion `stale` once an endpoint has left the graph
   (deleted, archived, moved to another graph or retitled), when that endpoint
   must once have existed: a `node_id` endpoint, or a title the cross-component

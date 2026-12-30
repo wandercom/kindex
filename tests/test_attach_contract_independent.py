@@ -20,7 +20,7 @@ from kindex.config import Config
 
 NOW = "2026-12-28T10:00:00"
 UTC = NOW + "+00:00"
-NAMES = ("claude", "codex", "cursor", "antigravity", "muse")
+NAMES = ("claude", "codex", "cursor", "antigravity", "muse", "grok")
 PARTS = ("mcp", "hooks", "instructions")
 COMMANDS = {
     "claude": ("claude mcp add --scope user --transport stdio kindex -- kin-mcp",
@@ -32,6 +32,7 @@ COMMANDS = {
     "antigravity": ("kin setup-antigravity-mcp", "kin setup-antigravity-hooks",
                     "kin setup-antigravity-md --install"),
     "muse": ("kin setup-muse-mcp", None, "kin setup-agents-md --install --global"),
+    "grok": ("kin setup-grok-mcp", "kin setup-grok-hooks", "kin setup-grok-rules --install"),
 }
 
 
@@ -51,6 +52,8 @@ def paths(c):
         "antigravity": ([c.antigravity_path / agy, c.antigravity_cli_path / agy],
                         [c.antigravity_path / hooks], [c.gemini_path / "GEMINI.md"]),
         "muse": ([c.muse_path / settings], [], [agents, claude]),
+        "grok": ([c.grok_path / ("config" + ".toml")], [c.grok_path / "hooks" / ("kindex" + ".json")],
+                 [c.grok_path / "rules/kindex.md"]),
     }
 
 
@@ -219,7 +222,7 @@ def test_empty_home_plans_every_supported_part_without_creating_anything(home):
     data = compare({})
     registry(data, "absent", False)
     assert data["window_days"] == 7
-    assert data["summary"] == {"harnesses": 5, "attached": 0, "used": 0}
+    assert data["summary"] == {"harnesses": 6, "attached": 0, "used": 0}
     assert report("check", "--json", now="2026-12-28T12:00:00+02:00") == data
     assert report("plan", "--json", "--days", "30", now=NOW) == report("plan")
 
@@ -234,16 +237,17 @@ def test_installed_parts_and_receipts_survive_both_modes_without_reinstallation(
     for install in (setup.install_claude_hooks, setup.install_codex_mcp,
                     setup.install_codex_hooks, setup.install_cursor_mcp,
                     setup.install_cursor_hooks, setup.install_antigravity_mcp,
-                    setup.install_antigravity_hooks, setup.install_muse_mcp):
+                    setup.install_antigravity_hooks, setup.install_muse_mcp,
+                    setup.install_grok_mcp, setup.install_grok_hooks):
         install(config)
     receipt("codex", "live", "use", tool="search", outcome="success")
-    installed = {(name, part): PRESENT for name in ("codex", "cursor", "antigravity")
+    installed = {(name, part): PRESENT for name in ("codex", "cursor", "antigravity", "grok")
                  for part in ("mcp", "hooks")}
     installed.update({("claude", "hooks"): PRESENT, ("claude", "mcp"): EMPTY,
                       ("muse", "mcp"): PRESENT})
     data = compare(installed)
     registry(data, "present", False)
-    assert data["summary"] == {"harnesses": 5, "attached": 4, "used": 1}
+    assert data["summary"] == {"harnesses": 6, "attached": 5, "used": 1}
 
 
 @pytest.mark.parametrize("key", ["kindex@kindex", "kindex-modern@skills-dir"])
@@ -404,6 +408,7 @@ def test_window_counts_only_attributable_use_and_distinct_counted_sessions(home)
     receipt("antigravity", "auto", "use", outcome="success", initiator="automatic", tool="add")
     receipt("antigravity", "other", "activity", outcome="success", tool="search")
     receipt("muse", "unnamed", "use", outcome="success", tool="ask")
+    receipt("grok-build", "build", "use", outcome="success", tool="search")
     receipt("unknown", "unnamed", "hook")
     receipt("unknown", "another", "hook")
     receipt("unknown", "ignored", "use", outcome="failed")
@@ -418,7 +423,7 @@ def test_window_counts_only_attributable_use_and_distinct_counted_sessions(home)
     data = report("check", "--days", "1")
     registry(data, "present", True)
     assert data["window_days"] == 1
-    assert data["summary"] == {"harnesses": 5, "attached": 0, "used": 2}
+    assert data["summary"] == {"harnesses": 6, "attached": 0, "used": 3}
     assert data["unattributed"] == {"sessions": 2, "tool_calls": 1}
     assert {r["harness"]: r["use"] for r in data["harnesses"]} == {
         "claude": use("used", sessions=2, calls=2, captures=1, last=UTC),
@@ -427,6 +432,7 @@ def test_window_counts_only_attributable_use_and_distinct_counted_sessions(home)
         "cursor": use("hooks-only", sessions=1, hooks=2),
         "antigravity": use("idle"),
         "muse": use(why="not-attributed"),
+        "grok": use("used", sessions=1, calls=1, searches=1, last=UTC),
     }
     # Moving the lower edge includes the old call but never the future hook.
     wide = report("check", "--days", "30")
