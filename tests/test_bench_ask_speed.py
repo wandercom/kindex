@@ -63,6 +63,12 @@ class TestAskSpeed(unittest.TestCase):
         self.assertEqual(digest, hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest())
 
     def test_fractional_model_usage_per_question(self):
+        self.check_fractional_usage({"calls": 0, "tokens_in": 0, "tokens_out": 0})
+
+    def test_fractional_model_usage_after_digest(self):
+        self.check_fractional_usage({"calls": 2, "tokens_in": 11, "tokens_out": 5})
+
+    def check_fractional_usage(self, digest):
         self.write_input("red")
 
         def run_kin(src, args, env):
@@ -77,19 +83,21 @@ class TestAskSpeed(unittest.TestCase):
         argv = ["bench", "--old-src", ".", "--new-src", ".", "--locomo", str(self.locomo)]
         timings = json.dumps({"seconds": [0.1, 0.2], "chars": [10, 20]})
         totals = {"calls": 1, "tokens_in": 7, "tokens_out": 3}
-        digest = dict.fromkeys(totals, 0)
+        new_ledger = {k: totals[k] + digest[k] for k in totals}
         with (
             patch.object(sys, "argv", argv),
             patch.object(sys, "stdout", new_callable=io.StringIO) as output,
             patch.object(bench, "revision", return_value="test"),
             patch.object(bench, "kin", side_effect=run_kin),
             patch.object(bench, "kin_tty", side_effect=ask),
-            patch.object(bench, "ledger_tokens", side_effect=[digest, totals, totals]),
+            patch.object(bench, "ledger_tokens", side_effect=[digest, totals, new_ledger]),
             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, timings)),
         ):
             bench.main()
 
-        results = json.loads(output.getvalue())["kin_ask"]
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["digest_new"]["model"], digest)
+        results = report["kin_ask"]
         for tree in ("old", "new"):
             with self.subTest(tree=tree):
                 result = results[tree]
