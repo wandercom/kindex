@@ -213,7 +213,8 @@ def cue_candidates(store, query: str, *, limit: int = 20,
                    node_filter: Callable[[dict], bool] | None = None) -> list[tuple[str, float]]:
     """Rank unique current sources, with bounded refill after source admission."""
     _limit(limit, 100)
-    tokens = list(dict.fromkeys(re.findall(r"\w+", query.casefold())))[:32]
+    # FTS5 retains ligatures in indexed support. Full case folding expands them.
+    tokens = list(dict.fromkeys(re.findall(r"\w+", query.lower())))[:32]
     if not tokens:
         return []
     expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
