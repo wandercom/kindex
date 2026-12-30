@@ -21,7 +21,15 @@ class ReconcileOutcomeStatus(unittest.TestCase):
         env = patch.dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / "config"))
         env.start()
         self.addCleanup(env.stop)
+        # A parent Git hook can redirect both git init and project store discovery.
+        for name in list(os.environ):
+            if name.startswith("GIT_"):
+                del os.environ[name]
         subprocess.run(["git", "init", "-q", self.project], check=True)
+        root = subprocess.check_output(
+            ["git", "-C", self.project, "rev-parse", "--show-toplevel"], text=True
+        )
+        self.assertEqual(Path(root.strip()).resolve(), self.project)
         self.scope = {"project_path": str(self.project), "session_id": "demo", "agent": "human"}
 
     def check_outcome(self, scope, *, invalid):
