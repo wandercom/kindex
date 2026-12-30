@@ -141,7 +141,15 @@ def locked(path: Path) -> Iterator[None]:
         created = True
     try:
         if created:
-            os.fchmod(fd, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                # A usable lock may already have another writer. Only remove
+                # our own inode if the umask left it unusable.
+                opened = os.fstat(fd)
+                if stat.S_IMODE(opened.st_mode) != 0o600 and os.path.samestat(opened, lock.lstat()):
+                    lock.unlink()
+                raise
         require(private_file(os.fstat(fd)))
         fcntl.flock(fd, fcntl.LOCK_EX)
         opened = os.fstat(fd)
