@@ -32,7 +32,10 @@ def test_unavailable_llm_returns_keyword_result():
 
     llm.assert_called_once_with(text, titles, sentinel.config, sentinel.ledger)
     keyword.assert_called_once_with(text, existing_titles=titles)
-    assert result == ExtractionResult(engine=KEYWORD, concepts=concepts)
+    assert result == ExtractionResult(
+        engine=KEYWORD,
+        concepts=[{"title": "Rain gauges", "content": text}],
+    )
 
 
 def test_questions_survive_legacy_round_trip_and_count_as_items():
