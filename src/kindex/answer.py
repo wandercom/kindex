@@ -322,6 +322,9 @@ def answer_clock(store: Store, as_of=None) -> datetime | None:
 def _parse_date(raw: str, *, utc: bool = False) -> datetime | None:
     from dateutil import parser
 
+    # JavaScript Date.toString() uses east-positive GMT+HHMM. dateutil
+    # reverses the sign after GMT, so give it just the numeric offset.
+    raw = re.sub(r"\bGMT([+-]\d{4})(?:\s*\([^()]*\))?\s*$", r"\1", raw)
     try:
         parsed = parser.parse(raw, fuzzy=True)
         # Compare instants in UTC but keep local calendar dates for annotations.

@@ -17,9 +17,10 @@ def store(tmp_path):
     db.close()
 
 
-def check_cues(store, expected):
+def check_cues(store, expected, ordered=None):
     rows = [store.get_node(key) for key in expected]
-    ordered = sorted(expected, key=lambda key: datetime.fromisoformat(expected[key][0]))
+    if ordered is None:
+        ordered = sorted(expected, key=lambda key: datetime.fromisoformat(expected[key][0]))
     terms = {"curtain"}
     evidence = assemble(rows, [], 10000, terms=terms)
     assert [row["id"] for row in evidence.chosen] == ordered
@@ -45,6 +46,26 @@ def test_curtain_order(store, cues):
     for key, (stamp, content) in cues.items():
         store.add_node(content, node_id=key, content=content, prov_when=stamp)
     check_cues(store, cues)
+
+
+@pytest.mark.parametrize(("stamp", "order"), [
+    ("Wed May 01 2024 09:00:00 GMT+0200 (Central European Summer Time)", ["blue", "gold"]),
+    ("Wed May 01 2024 09:00:00 GMT-0400 (Eastern Daylight Time)", ["gold", "blue"]),
+])
+def test_javascript_cue_order(store, stamp, order):
+    cues = {"gold": GOLD, "blue": (stamp, "curtain blue")}
+    for key, (when, content) in cues.items():
+        store.add_node(content, node_id=key, content=content, prov_when=when)
+    check_cues(store, cues, order)
+
+
+def test_conversation_dates_use_local_day(store):
+    stamp = "2024-05-02T00:30:00+02:00"  # May 1 in UTC
+    store.add_node("curtain", node_id="cue", content="user: I raised the curtain yesterday.",
+                   prov_activity="conversation-ingest", prov_when=stamp)
+    evidence = assemble([store.get_node("cue")], [], 10000, terms={"curtain"})
+    assert "yesterday [= 2024-05-01]" in evidence.text
+    assert stamp in evidence.text
 
 
 @pytest.mark.parametrize("seed", range(10))
