@@ -88,7 +88,7 @@ def test_final_question_without_trailing_newline():
 
 
 def test_first_five_questions_in_order():
-    questions = [f"Where is plot {i}?" for i in range(1, 7)]
+    questions = [f"Where is plot {i}?" for i in (4, 2, 6, 1, 5, 3)]
     result = extract.keyword_extract("\n".join(questions) + "\n")
     assert [q["question"] for q in result["questions"]] == questions[:5]
 
@@ -99,6 +99,13 @@ def test_distinct_paragraphs_produce_a_bridge():
     assert ("Amber Orchard", "Silver Meadow") in [
         (b["concept_a"], b["concept_b"]) for b in bridges
     ]
+
+
+@pytest.mark.parametrize("separator", [" ", "\n"], ids=["same-line", "single-newline"])
+def test_one_paragraph_produces_no_bridge(separator):
+    result = extract.keyword_extract(f"Amber Orchard.{separator}Silver Meadow.")
+    assert {"Amber Orchard", "Silver Meadow"} <= {c["title"] for c in result["concepts"]}
+    assert result["bridge_opportunities"] == []
 
 
 def test_keyword_fallback_links_only_mentioned_existing_titles(config, get_client):
