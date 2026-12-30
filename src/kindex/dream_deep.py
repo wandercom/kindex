@@ -30,6 +30,26 @@ DEFAULT_CLUSTER_OVERLAP_THRESHOLD = 0.6
 CLUSTER_SUMMARY_SOURCE = "dream-deep-cluster-summary"
 
 
+class _DeepDreamStore:
+    """Keep generated summaries out of the full cycle's fuzzy duplicate scan.
+
+    Summary identity depends on cluster membership. Delegate all other
+    operations to the original store, including snapshots and writes.
+    """
+
+    def __init__(self, store: Store):
+        self._store = store
+
+    def __getattr__(self, name: str):
+        return getattr(self._store, name)
+
+    def all_nodes(self, *args, **kwargs) -> list[dict]:
+        return [
+            node for node in self._store.all_nodes(*args, **kwargs)
+            if node.get("prov_source") != CLUSTER_SUMMARY_SOURCE
+        ]
+
+
 def dream_deep(
     config: Config,
     store: Store,
@@ -42,7 +62,9 @@ def dream_deep(
 
     Uses claude -p for semantic analysis. Only invoked via --deep flag.
     """
-    results = dream_full(config, store, verbose=verbose, dry_run=dry_run)
+    results = dream_full(
+        config, _DeepDreamStore(store), verbose=verbose, dry_run=dry_run
+    )
 
     # Find dense clusters for summarisation
     clusters = _find_clusters(store, min_size=4, max_hops=2)
