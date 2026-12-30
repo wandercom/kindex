@@ -552,6 +552,17 @@ def cleanup_expired_claims(store: Store) -> int:
 # ── Queries ───────────────────────────────────────────────────────────
 
 
+def task_sort_key(task: dict) -> tuple:
+    """Order by descending weight, then chronological due date, undated last."""
+    extra = task.get("extra") or {}
+    due = extra.get("due")
+    try:
+        instant = _due_instant(due) if due else None
+    except (TypeError, ValueError):
+        instant = None  # Treat unreadable legacy dates as undated.
+    return (-task.get("weight", 0), instant is None, instant)
+
+
 def list_tasks(
     store: Store,
     *,
@@ -611,17 +622,7 @@ def list_tasks(
 
         result.append(t)
 
-    # Sort: weight DESC, then due date ASC (None last)
-    def sort_key(t):
-        extra = t.get("extra") or {}
-        due = extra.get("due")
-        try:
-            instant = _due_instant(due) if due else None
-        except (TypeError, ValueError):
-            instant = None  # Treat unreadable legacy dates as undated.
-        return (-t.get("weight", 0), instant is None, instant)
-
-    result.sort(key=sort_key)
+    result.sort(key=task_sort_key)
     return result if limit is None else result[:limit]
 
 
