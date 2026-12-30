@@ -74,6 +74,40 @@ def test_retry_clear_leaves_replacement(seating, reopen):
     _check(store, room, {second: "review row B\nwindow | aisle"}, "retry")
 
 
+@pytest.mark.parametrize("remaining", [[], [1]])
+def test_retry_pre_upgrade_clear(seating, remaining):
+    store, room, restart = seating
+    # Base stored only surviving messages after clearing the highest ID.
+    retired = len(remaining) + 1
+
+    def seed(extra):
+        extra.pop("last_inject_id", None)
+        extra["inject_messages"] = [
+            {"id": n, "text": "earlier", "set_by": "reviewer"} for n in remaining
+        ]
+
+    store.atomic_extra_update(room, seed)
+    store = restart()
+    replacement = _set(store, room, "replacement")
+    assert _clear(store, room, retired) == 0
+    ledger = dict.fromkeys(remaining, "earlier")
+    ledger[replacement] = "replacement"
+    _check(store, room, ledger, "upgrade")
+
+
+def test_clear_all_legacy_null_id(seating):
+    store, room, restart = seating
+
+    def seed(extra):
+        extra.pop("last_inject_id", None)
+        extra["inject_messages"] = [{"id": None, "text": "old", "set_by": "reviewer"}]
+
+    store.atomic_extra_update(room, seed)
+    assert len(list_inject_messages(store, room)) == 1
+    assert _clear(store, room, None) == 1
+    _check(restart(), room, {}, "cleared")
+
+
 def test_clear_before_first_allocation_on_legacy_store(seating):
     store, room, restart = seating
     # Existing conversations have no counter when their first operation is a clear.

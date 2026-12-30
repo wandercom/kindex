@@ -151,6 +151,7 @@ def create_conversation(
         "members": [_member_entry(created_by)] if created_by else [],
         "resources": [],
         "inject_messages": [],
+        "last_inject_id": 0,
     }
     # One live conversation per name: a second one with the same name took
     # over every name-addressed post, read, inject and end, while members
@@ -498,11 +499,24 @@ def attach_resource(store: Store, conversation: str, node_id: str) -> list:
     return result["resources"]
 
 
+# Legacy conversations lost all evidence of cleared IDs. Reserve a range
+# beyond plausible legacy counts, with room to grow within JSON-safe integers.
+_LEGACY_INJECT_ID_FLOOR = 1 << 48
+
+
+def _inject_id(message: dict) -> int | None:
+    try:
+        return int(message["id"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        # Unnumbered legacy entries can still be cleared by owner or in bulk.
+        return None
+
+
 def _last_inject_id(extra: dict, msgs: list[dict]) -> int:
-    # Include legacy entries before a clear or expiry pruning can discard them.
+    # Include surviving entries before a clear or expiry pruning discards them.
     return max(
-        int(extra.get("last_inject_id", 0)),
-        max((int(m.get("id", 0)) for m in msgs), default=0),
+        int(extra.get("last_inject_id", _LEGACY_INJECT_ID_FLOOR)),
+        max((_inject_id(m) or 0 for m in msgs), default=0),
     )
 
 
@@ -586,13 +600,14 @@ def clear_inject_messages(
             if not creator or creator != actor.strip():
                 mine = actor.strip()
         if message_id is not None:
-            target = [m for m in msgs if int(m.get("id", 0)) == int(message_id)]
+            mid = int(message_id)
+            target = [m for m in msgs if _inject_id(m) == mid]
             if mine is not None and any(
                     (m.get("set_by") or "").strip() != mine for m in target):
                 raise ValueError(
                     f"Standing message #{message_id} was set by another agent; "
                     "only it or the conversation's creator may clear it")
-            kept = [m for m in msgs if int(m.get("id", 0)) != int(message_id)]
+            kept = [m for m in msgs if _inject_id(m) != mid]
         elif mine is not None:
             kept = [m for m in msgs if (m.get("set_by") or "").strip() != mine]
         else:
