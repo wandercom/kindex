@@ -156,6 +156,7 @@ class ModePrimer:
                 "questions": self.fingerprint.questions,
                 "constraints": self.fingerprint.constraints,
                 "watches": self.fingerprint.watches,
+                "style_observations": self.fingerprint.style_observations,
             },
             "version": self.version,
         }, indent=2)
