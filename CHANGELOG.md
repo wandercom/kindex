@@ -11,9 +11,10 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   that can never resolve is retired in its favour. A pair already answered
   under its titles is not raised again. Cron excludes superseded nodes.
   Cron rechecks both nodes and prior decisions under the insertion lock.
-  Rejecting a retired title suggestion before replacement blocks the new
-  proposal. If the matching replacement already exists, the CLI asks the
-  user to list suggestions again. CLI acceptance and Dream auto-apply
+  Cron retires the title suggestion and inserts its replacement in one
+  transaction. Rejecting the pending title suggestion first blocks replacement.
+  The CLI refuses rejection of a retired cron title suggestion and asks the
+  user to list suggestions again, even after a rename. CLI acceptance and Dream auto-apply
   refuse inactive endpoints and verify that the proposed pair still matches
   the pending row, even if a legacy title now names another active node. A concurrent
   supersession during auto-apply stops that Dream pass with an error.

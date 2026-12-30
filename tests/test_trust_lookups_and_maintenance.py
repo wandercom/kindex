@@ -465,6 +465,55 @@ def test_cli_rejection_during_legacy_replacement(store, tmp_path, monkeypatch, r
         assert replacement["identity_kind"] == "node_id"
 
 
+@pytest.mark.parametrize("endpoint", ["concept_a", "concept_b"])
+def test_cli_rejection_after_replacement_and_rename(store, tmp_path, endpoint):
+    import os
+    import sys
+
+    from kindex import daemon, dream
+
+    twins(store)
+    legacy = store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
+    assert daemon._suggest_links(store) == 1
+    (replacement,) = store.pending_suggestions()
+    store.update_node(replacement[endpoint], title=TITLE + " v2")
+
+    def reject(sid):
+        return subprocess.run(
+            [sys.executable, "-m", "kindex.cli", "suggest", "--reject", str(sid),
+             "--data-dir", str(tmp_path / "kindex")],
+            capture_output=True, text=True, timeout=60,
+            env=dict(os.environ, HOME=str(tmp_path / "home")),
+        )
+
+    outdated = reject(legacy)
+    assert outdated.returncode == 1, outdated.stdout
+    assert "List suggestions again" in outdated.stderr
+    assert store.pending_suggestions() == [replacement]
+    current = reject(replacement["id"])
+    assert current.returncode == 0, current.stderr
+    assert store.pending_suggestions() == []
+    assert dream.auto_apply_suggestions(store) == 0
+    assert not store.conn.execute("SELECT 1 FROM edges WHERE type = 'relates_to'").fetchone()
+
+
+def test_failed_replacement_keeps_legacy_suggestion_pending(store):
+    import sqlite3
+
+    first, second = twins(store)
+    legacy = store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
+    store.conn.execute("""
+        CREATE TEMP TRIGGER fail_replacement BEFORE INSERT ON suggestions
+        WHEN (SELECT status FROM suggestions WHERE identity_kind = 'title') = 'stale'
+        BEGIN SELECT RAISE(ABORT, 'replacement failed'); END
+    """)
+    with pytest.raises(sqlite3.IntegrityError, match="replacement failed"):
+        store.add_suggestion(first, second, source="cron-auto-suggest",
+                             identity_kind="node_id", scanned_titles=(TITLE, TITLE))
+    assert not store.conn.in_transaction
+    assert [row["id"] for row in store.pending_suggestions()] == [legacy]
+
+
 def test_a_rejected_title_row_still_answers_the_pair(store):
     """The user's decision stands even when its titles were ambiguous."""
     from kindex import daemon

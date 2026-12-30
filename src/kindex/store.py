@@ -1880,8 +1880,11 @@ class Store:
                 titles = self._require_active_endpoints(concept_a, concept_b)
                 if scanned_titles is not None and titles != scanned_titles:
                     raise ValueError("Suggestion titles changed since the scan.")
-                # A legacy rejection can commit after cron retires the row.
-                # Serialize both identity checks with the replacement write.
+                # Keep the old ID pending until the replacement commits. A
+                # rejection that won the lock first survives retirement and
+                # blocks insertion in the title check below.
+                if scanned_titles is not None:
+                    self._retire_unresolvable_title_suggestions(*titles, source=source)
                 if (
                     self.suggestion_exists(*titles, status=None, identity_kind="title")
                     or self.suggestion_exists(concept_a, concept_b, status=None, identity_kind="node_id")
@@ -2100,6 +2103,12 @@ class Store:
         Only pending rows of ``source`` are touched: a decision the user
         already made (accepted or rejected) stands. Returns the count retired.
         """
+        with self.conn:
+            return self._retire_unresolvable_title_suggestions(title_a, title_b, source=source)
+
+    def _retire_unresolvable_title_suggestions(
+        self, title_a: str, title_b: str, *, source: str,
+    ) -> int:
         rows = self.conn.execute(
             "SELECT id, concept_a, concept_b FROM suggestions "
             "WHERE status = 'pending' AND kind = 'bridge' AND identity_kind = 'title' "
@@ -2123,8 +2132,6 @@ class Store:
                 "WHERE id = ? AND status = 'pending'",
                 (sid,),
             ).rowcount
-        if retired:
-            self.conn.commit()
         return count
 
     def _require_active_endpoints(self, from_id: str, to_id: str) -> tuple[str, str]:
@@ -2188,26 +2195,17 @@ class Store:
         conn = self.conn
         with conn:
             if status == "rejected":
-                # If replacement won the lock, rejecting the retired ID would
-                # falsely report success while leaving the new row actionable.
+                # A retired title cannot reliably identify its replacement:
+                # either endpoint may have been renamed since insertion.
                 conn.execute("BEGIN IMMEDIATE")
-                replacement = conn.execute(
-                    """SELECT new.id FROM suggestions old
-                       JOIN suggestions new ON new.source = old.source
-                       JOIN nodes a ON a.id = new.concept_a
-                       JOIN nodes b ON b.id = new.concept_b
-                       WHERE old.id = ? AND old.status = 'stale'
-                         AND old.source = ? AND old.identity_kind = 'title'
-                         AND new.identity_kind = 'node_id' AND new.kind = 'bridge'
-                         AND new.status != 'stale'
-                         AND ((a.title = old.concept_a AND b.title = old.concept_b)
-                           OR (a.title = old.concept_b AND b.title = old.concept_a))
-                       LIMIT 1""",
+                retired = conn.execute(
+                    "SELECT 1 FROM suggestions WHERE id = ? AND status = 'stale' "
+                    "AND source = ? AND identity_kind = 'title' AND kind = 'bridge'",
                     (suggestion_id, CROSS_COMPONENT_SUGGESTION_SOURCE),
                 ).fetchone()
-                if replacement:
+                if retired:
                     raise ValueError(
-                        f"suggestion {suggestion_id} was replaced. List suggestions again."
+                        f"suggestion {suggestion_id} is retired. List suggestions again."
                     )
             if status == "accepted":
                 conn.execute("BEGIN IMMEDIATE")

@@ -764,16 +764,11 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
                 if any(nodes.get(i, {}).get("status") == "superseded"
                        for i in (id_a, id_b)):
                     continue
-                store.retire_unresolvable_title_suggestions(
-                    s["concept_a"], s["concept_b"],
-                    source=CROSS_COMPONENT_SUGGESTION_SOURCE)
-            if store.suggestion_exists(s["concept_a"], s["concept_b"], status=None,
-                                       identity_kind="title"):
-                continue
-            if by_id and store.suggestion_exists(id_a, id_b, status=None,
-                                                 identity_kind="node_id"):
-                continue
-            if by_id:
+                if store.suggestion_exists(id_a, id_b, status=None, identity_kind="node_id"):
+                    store.retire_unresolvable_title_suggestions(
+                        s["concept_a"], s["concept_b"],
+                        source=CROSS_COMPONENT_SUGGESTION_SOURCE)
+                    continue
                 # Two nodes can share a title (titles are cut from the first
                 # 60 characters of text), and a title-keyed suggestion between
                 # them can never be accepted. Node ids always resolve.
@@ -790,6 +785,9 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
                     # Endpoints or decisions changed since the scan.
                     continue
             else:
+                if store.suggestion_exists(s["concept_a"], s["concept_b"], status=None,
+                                           identity_kind="title"):
+                    continue
                 store.add_suggestion(
                     concept_a=s["concept_a"],
                     concept_b=s["concept_b"],
