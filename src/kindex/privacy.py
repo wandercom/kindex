@@ -62,10 +62,11 @@ _EMPTY_COOKIE = (
     r"(?=(?:[^\S\r\n]*\r?\n){2,}"
     r"(?![ \t]+\S+[ \t]*(?:[\r\n]|\Z))[ \t]*"
     r"""(?:(?![^\s=]+[ \t]*=)[^\s"']"""
-    # Prose can continue inside or after the quotes. Require another word
-    # before any assignment, and keep quoted cookie names and pairs sensitive.
+    # Require a second word before any "=" so a leading cookie pair stays
+    # sensitive. Later prose may contain measurements such as "angle = 30".
+    # A quoted name followed by "=" is still a cookie assignment.
     r"|(?=[^\s=]+[ \t][^\w=\r\n]*\w)"
-    r"""(?:'[^'=\r\n]+'|"[^"=\r\n]+")(?![ \t]*=)))"""
+    r"""(?:'[^'\r\n]+'|"[^"\r\n]+")(?![ \t]*=)))"""
 )
 _HEADER = re.compile(
     _EMPTY_COOKIE + r"|"
