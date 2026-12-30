@@ -34,6 +34,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
+from pydantic import BaseModel
+
 if TYPE_CHECKING:
     from .budget import BudgetLedger
     from .config import Config
@@ -191,10 +193,25 @@ def get_extractor(engine: str, config: "Config" | None = None,
 # ── The quarantine boundary ───────────────────────────────────────────
 
 
-def _digest(engine: str, title: str, content: str) -> str:
-    return hashlib.sha256(
-        json.dumps([engine, title, content], sort_keys=True).encode("utf-8")
-    ).hexdigest()
+class ExtractorOrigin(BaseModel):
+    engine: str
+    engine_version: str
+
+    def source_digest(self, title: str, content: str) -> str:
+        source = [self.engine, self.engine_version, title, content]
+        return hashlib.sha256(json.dumps(source).encode("utf-8")).hexdigest()
+
+
+_ORIGIN_PREFIX = "extractor_origin:"
+
+
+def get_extractor_origin(store: "Store", source_digest: str) -> ExtractorOrigin | None:
+    """Resolve a candidate's source_digest or an accepted node's prov_source.
+
+    Older captures and sources outside this staging path may have no record.
+    """
+    value = store.get_meta(_ORIGIN_PREFIX + source_digest)
+    return ExtractorOrigin.model_validate_json(value) if value is not None else None
 
 
 def stage_candidates(store: "Store", result: ExtractionResult, *,
@@ -206,10 +223,11 @@ def stage_candidates(store: "Store", result: ExtractionResult, *,
     engine and version that proposed it, so promotion can stamp provenance and
     an accepted candidate never passes for a human assertion.
 
-    A duplicate payload is skipped rather than raising: re-running an extractor
-    over the same text should be idempotent, not an error.
+    Live duplicates return the existing id and retain the first proposal's
+    source digest. Use get_extractor_origin to resolve it before or after review.
     """
     staged: list[str] = []
+    origin = ExtractorOrigin(engine=result.engine, engine_version=result.engine_version)
     typed = (
         [(c, c.get("type") or "concept") for c in result.concepts]
         + [(d, "decision") for d in result.decisions]
@@ -223,12 +241,18 @@ def stage_candidates(store: "Store", result: ExtractionResult, *,
         if not title:
             continue
         try:
+            digest = origin.source_digest(title, content)
+            # Publish the lookup before the candidate can be reviewed. A failed
+            # insert can leave an unused mapping, but never staged display text.
+            key = _ORIGIN_PREFIX + digest
+            if store.get_meta(key) is None:
+                store.set_meta(key, origin.model_dump_json())
             cid = store.add_capture_candidate(
                 title=title,
                 content=content,
                 node_type=node_type,
                 domains=list(item.get("domains") or []),
-                source_digest=_digest(result.engine, title, content),
+                source_digest=digest,
                 ttl_days=ttl_days,
             )
             staged.append(cid)
