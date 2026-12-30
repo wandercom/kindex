@@ -121,7 +121,7 @@ def test_ligature_case_variants_share_one_token_slot(store, word):
     assert ids(store, f"{word} {variant} {terms} extra needle") == []
 
 
-@pytest.mark.parametrize("word", ["ﬁance\u0301e", "ﬁnishing Straße"])
+@pytest.mark.parametrize("word", ["ﬁance\u0301e", "ﬁnishing Straße", "ﬁni\ue000shing"])
 def test_intact_ligature_support_before_folded_competitor(store, word):
     store.add_node("Binding", content=word, node_id="leaf")
     store.add_node("Binding", content=word.casefold(), node_id="competitor")
@@ -148,10 +148,13 @@ def test_mixed_query_deduplicates_equivalent_terms(store):
     assert ids(store, f"ﬁnishing µm μm {terms} needle") == ["last"]
 
 
-def test_exact_phrase_survives_short_plain_competitor(store):
-    phrase = "ﬁnishing work"
+@pytest.mark.parametrize("phrase", [
+    "ﬁnishing work",
+    " ".join(["ﬁnishing", *(f"a{i}" for i in range(31)), "a0"]),
+])
+def test_exact_phrase_survives_short_plain_competitor(store, phrase):
     store.add_node("Binding " * 29, content=phrase, node_id="leaf")
-    store.add_node("Binding", content="finishing work", node_id="competitor")
+    store.add_node("Binding", content=phrase.casefold(), node_id="competitor")
     build_cues(store)
     assert ids(store, phrase, limit=1) == ["leaf"]
     store.update_node("leaf", title="Revised " * 29)

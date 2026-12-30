@@ -31,8 +31,10 @@ _SOURCE_DEFAULTS = {
 }
 _JSON_FIELDS = {"aka", "domains", "prov_who", "extra", "referent"}
 _RETIRED = {"archived", "superseded"}
-# Python's \w splits decomposed accents that FTS5 keeps within a word.
-_QUERY_WORD = re.compile(r"\w[\w\u0300-\u036f]*")
+# FTS5 unicode61 includes private-use characters (Co) in words and
+# keeps combining accents attached to their base character.
+_WORD_CHAR = r"\w\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd"
+_QUERY_WORD = re.compile(rf"[{_WORD_CHAR}][{_WORD_CHAR}\u0300-\u036f]*")
 
 
 class RecallCue(BaseModel):
@@ -228,10 +230,17 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     primary = query if has_ligature else query.casefold()
     # Send the first spelling to FTS5 unchanged.
     distinct: dict[str, str] = {}
+    whole_phrase = bool(has_ligature and len(query) <= 240 and "\x00" not in query)
     for match in _QUERY_WORD.finditer(primary):
         word = match[0]
-        distinct.setdefault(_term_key(word) if has_ligature else word, word)
+        key = _term_key(word) if has_ligature else word
+        if key in distinct:
+            continue
         if len(distinct) == 32:
+            whole_phrase = False
+            break
+        distinct[key] = word
+        if len(distinct) == 32 and not whole_phrase:
             break
     tokens = list(distinct.values())
     if not tokens:
@@ -241,10 +250,8 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     # span under BM25. Try the quoted span first when it fits the cue and
     # token bounds, then retain OR recall and the folded fallback.
     searches = []
-    if has_ligature and len(tokens) > 1 and len(query) <= 240:
-        words = _QUERY_WORD.findall(query)
-        if len(words) <= 32:
-            searches.append([" ".join(words)])
+    if whole_phrase and tokens != [query]:
+        searches.append([query])
     searches.append(tokens)
     if has_ligature:
         normalized = _QUERY_WORD.findall(" ".join(tokens).casefold())
