@@ -4,7 +4,7 @@
 # runs the release this plugin was published with (scripts/sync-version.sh keeps
 # the pin equal to pyproject's version). stdout is the MCP channel: nothing else
 # may write to it.
-if [ -f "$HOME/.profile" ]; then
+if [ -f "$HOME/.profile" ] && [ -r "$HOME/.profile" ]; then
     . "$HOME/.profile" >/dev/null 2>&1
 fi
 if command -v kin-mcp >/dev/null 2>&1; then
