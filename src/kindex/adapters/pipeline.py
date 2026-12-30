@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from ..privacy import redacting_print as print
 
+import csv
 import sys
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .base import IngestResult
 
@@ -32,6 +33,32 @@ class IngestConfig:
     dry_run: bool = False
     verbose: bool = False
     domain_overrides: list[str] | None = None
+
+
+class _CSVProgress:
+    """Record completed CSV rows when parsing stops before ingest returns.
+
+    The CSV adapter skips each successful duplicate lookup and writes each
+    new row once. Other adapters may use lookups for unrelated purposes.
+    """
+
+    def __init__(self, store: Store):
+        self._store = store
+        self.result = IngestResult()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+    def get_node(self, *args: Any, **kwargs: Any) -> Any:
+        node = self._store.get_node(*args, **kwargs)
+        if node:
+            self.result.skipped += 1
+        return node
+
+    def add_node(self, *args: Any, **kwargs: Any) -> Any:
+        value = self._store.add_node(*args, **kwargs)
+        self.result.created += 1
+        return value
 
 
 def run_adapter(
@@ -81,7 +108,7 @@ def run_adapter(
     if config.verbose:
         print(f"Ingesting from {name}...")
 
-    # Run the adapter
+    progress = _CSVProgress(store) if name == "csv" else None
     try:
         ingest_kwargs: dict[str, Any] = dict(
             since=config.since,
@@ -91,11 +118,15 @@ def run_adapter(
         if config.limit is not None:
             # 0 (or negative) means unlimited; adapters always receive an int.
             ingest_kwargs["limit"] = config.limit if config.limit > 0 else sys.maxsize
-        result = adapter.ingest(store, **ingest_kwargs)
+        target = cast("Store", progress) if progress is not None else store
+        result = adapter.ingest(target, **ingest_kwargs)
     except Exception as e:
         msg = f"{name}: {type(e).__name__}: {e}"
         if config.verbose:
             print(f"  Error: {msg}", file=sys.stderr)
+        if progress is not None and isinstance(e, csv.Error):
+            progress.result.errors.append(msg)
+            return progress.result
         return IngestResult(errors=[msg])
 
     if config.verbose:
