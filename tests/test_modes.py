@@ -6,6 +6,7 @@ from sqlite3 import IntegrityError
 from tempfile import TemporaryDirectory
 from threading import Barrier, BrokenBarrierError
 from unittest import TestCase
+from unittest.mock import patch
 
 from kindex.config import Config
 from kindex.modes import activate_mode, import_mode
@@ -29,6 +30,14 @@ class TestModeImport(TestCase):
             for name in ("雪", "mode:雪"):
                 self.assertIn(primer, activate_mode(store, name).splitlines())
 
+    def test_only_the_leading_prefix_is_structural(self):
+        with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:
+            mode_id = import_mode(store, {"name": "mode:a:mode:b", "primer": "first"})
+            for name in ("a:mode:b", "a:mode:b", "mode:a:mode:b"):
+                self.assertEqual(import_mode(store, {"name": name, "primer": "next"}), mode_id)
+                self.assertEqual([n["title"] for n in store.all_nodes()], ["mode:a:mode:b"])
+                self.assertIn("next", activate_mode(store, name).splitlines())
+
     def test_failed_reimport_preserves_primer_and_description(self):
         with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:
             mode_id = import_mode(store, {"name": "mode:雪", "primer": "old", "description": "old"})
@@ -38,7 +47,10 @@ class TestModeImport(TestCase):
             node = store.get_node(mode_id)
             self.assertEqual((node["content"], node["extra"]["primer"]), ("old", "old"))
 
-            retry = import_mode(store, {"name": "mode:雪", "primer": "new", "description": "new"})
+            with patch.object(store, "atomic_extra_update", wraps=store.atomic_extra_update) as update:
+                retry = import_mode(store, {"name": "mode:雪", "primer": "new", "description": "new"})
+            update.assert_called_once()
+            self.assertEqual(update.call_args.args[0], mode_id)
             self.assertEqual(retry, mode_id)
             node = store.get_node(mode_id)
             self.assertEqual((node["content"], node["extra"]["primer"]), ("new", "new"))

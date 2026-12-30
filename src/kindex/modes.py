@@ -322,12 +322,9 @@ def import_mode(store: Store, artifact: dict) -> str:
 
         mode_id = existing["id"]
         if "description" in artifact:
-            # Keep the writer lock through the combined UPDATE so a rejected
-            # description cannot leave the new primer committed.
-            extra = existing.get("extra") or {}
-            apply_fields(extra)
-            store.update_node(mode_id, extra=extra, content=artifact["description"])
-            return mode_id
+            # Reject invalid content before changing the primer. Never write
+            # the metadata snapshot from the lookup back to the store.
+            store.update_node(mode_id, content=artifact["description"])
 
     # atomic_extra_update starts its own transaction and reads fresh metadata.
     store.atomic_extra_update(mode_id, apply_fields)
