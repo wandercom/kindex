@@ -434,13 +434,30 @@ def _diagnostics(entries, component, counts):
 
 
 def _covered(entry, packed):
-    for old in packed:
-        if "source" not in old or old["source"] != entry["source"]:
-            continue
-        spans = old["group"]["spans"]
-        if all(any(a["start_byte"] <= s["start_byte"] and a["end_byte"] >= s["end_byte"] and a["text"].encode()[s["start_byte"]-a["start_byte"]:s["end_byte"]-a["start_byte"]] == s["text"].encode() for a in spans) for s in entry["group"]["spans"]):
-            return True
-    return False
+    spans = sorted(
+        (span for old in packed if old.get("source") == entry["source"]
+         for span in old["group"]["spans"]),
+        key=lambda span: span["start_byte"],
+    )
+    for target in entry["group"]["spans"]:
+        start, end = target["start_byte"], target["end_byte"]
+        raw = target["text"].encode()
+        cursor = start
+        for span in spans:
+            left = span["start_byte"]
+            if left > cursor:
+                break
+            stop = min(end, span["end_byte"])
+            if stop <= cursor:
+                continue
+            if span["text"].encode()[cursor-left:stop-left] != raw[cursor-start:stop-start]:
+                continue
+            cursor = stop
+            if cursor == end:
+                break
+        if cursor != end:
+            return False
+    return True
 
 
 def _source_duplicate(entry, packed):
