@@ -94,6 +94,17 @@ class TestAskSpeed(unittest.TestCase):
             digests.append(workload["sha256"])
         self.assertNotEqual(*digests)
 
+    def test_whitespace_only_final_session_is_excluded_from_workload(self):
+        conv = {f"session_{n}": [{"speaker": "A", "text": "green"}] for n in range(1, 102, 2)}
+        conv["session_101"][0]["text"] = "   "
+        self.locomo.write_text(json.dumps([{"conversation": conv, "qa": [{"question": "Last color?"}]}]))
+        out = self.root / "sessions"
+        _, digest = bench.conversation_files(self.locomo, 0, out)
+        records = [json.loads(p.read_text()) for p in sorted(out.iterdir())]
+        self.assertEqual(len(records), 50)
+        self.assertEqual([r["id"] for r in records], [f"session_{n}" for n in range(1, 100, 2)])
+        self.assertEqual(digest, hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest())
+
     def test_all_sparse_sessions_reach_both_benchmark_stores(self):
         conv = {f"session_{n}": [{"speaker": "A", "text": f"Color {n}"}] for n in range(1, 102, 2)}
         qa = [{"question": "Last color?"}]

@@ -88,6 +88,9 @@ def conversation_files(locomo: Path, index: int, out: Path) -> tuple[list[dict],
         record = {"id": f"session_{n}", "date": conv.get(f"session_{n}_date_time"),
                   "messages": [{"role": "user", "name": turn["speaker"], "content": turn["text"]}
                                for turn in conv[f"session_{n}"]]}
+        # Ingestion stores no chunks when every message is blank.
+        if not any(str(message["content"] or "").strip() for message in record["messages"]):
+            continue
         suffix = str(position) if use_positions else n
         (out / f"session_{suffix.zfill(width)}.json").write_text(json.dumps(record))
         written.append(record)
