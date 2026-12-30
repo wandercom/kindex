@@ -34,9 +34,23 @@ def test_rollback_keeps_foreign_edit_blocked(tmp_path, monkeypatch):
     _check_tile_lock(tmp_path, monkeypatch, 11, 1, [1, 60, 599], 70 * 60)
 
 
-def _check_tile_lock(tmp_path, monkeypatch, month, day, probes, release_at, *, microsecond=0):
+def test_longer_refresh_preserves_rollback_deadline(tmp_path, monkeypatch):
+    # From the first 01:59, 61 elapsed minutes lands at 02:00, outside
+    # the repeated hour. The legacy refreshed deadline is 03:00.
+    _check_tile_lock(tmp_path, monkeypatch, 11, 1, [61 * 60, 121 * 60 - 1],
+                     121 * 60, ttl=60, refresh=61)
+
+
+@pytest.mark.parametrize("ttl", [-1, 0])
+def test_nonpositive_ttl_in_second_hour(tmp_path, monkeypatch, ttl):
+    # One minute after the first 01:59 is the second 01:00.
+    _check_tile_lock(tmp_path, monkeypatch, 11, 1, [], 0, ttl=ttl, offset=60)
+
+
+def _check_tile_lock(tmp_path, monkeypatch, month, day, probes, release_at, *,
+                     microsecond=0, ttl=10, refresh=None, offset=0):
     zone = ZoneInfo("America/Chicago")
-    start = datetime(2026, month, day, 1, 59, microsecond=microsecond, tzinfo=zone).timestamp()
+    start = datetime(2026, month, day, 1, 59, microsecond=microsecond, tzinfo=zone).timestamp() + offset
     elapsed = 0
 
     class Clock(datetime):
@@ -56,7 +70,9 @@ def _check_tile_lock(tmp_path, monkeypatch, month, day, probes, release_at, *, m
     monkeypatch.setattr(store, "datetime", Clock)
     with closing(store.Store(Config(data_dir=str(tmp_path)))) as notebook:
         tile = notebook.add_node("Tile observation", content="matte")
-        locks.lock_node(notebook, tile, "kiln", ttl_minutes=10)
+        locks.lock_node(notebook, tile, "kiln", ttl_minutes=ttl)
+        if refresh is not None:
+            locks.lock_node(notebook, tile, "kiln", ttl_minutes=refresh)
 
         def check_observation(expected, absent):
             assert notebook.get_node(tile)["content"] == expected
