@@ -442,6 +442,13 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
                 if not replace and any(existing.get(k) not in (None, "", [], {}) for k in fields if k != "extra"):
                     raise ValueError(f"Import conflict for {node_id}; inspect evidence before using --mode replace")
 
+            # Only changes to imported evidence can advance its clock.
+            # Repairing a legacy status from an unchanged marker cannot.
+            if existing and fields and node_id not in declared_updates and not (
+                successor and node_id in supplied_clocks
+            ):
+                fields.setdefault("updated_at", _now())
+
             # Apply the derived status after merge checks so adding a marker
             # to an active node is an additive update.
             if successor and (not existing or existing["status"] != "superseded"):
@@ -454,8 +461,6 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
                 store._check_lock(existing, actor=None, force=False, remedy="release the lock before importing")
                 # Even replacement cannot inherit the old claim's local verification.
                 fields.update({k: None for k in VERIFICATION_FIELDS})
-                if node_id not in declared_updates and not (successor and node_id in supplied_clocks):
-                    fields.setdefault("updated_at", _now())
                 counts["updated"] += 1
             else:
                 fields.setdefault("title", "")

@@ -262,3 +262,22 @@ def test_title_only_marker_replay(graph, stamp):
     with pytest.raises(ValueError, match="cannot reactivate"):
         import_records(graph, [declaration, {"title": "Other", "extra": {"superseded_by": "z"}}])
     assert graph.fts_search("Other", include_archived=True) == []
+
+
+def test_legacy_marker_repair_preserves_dated_snapshot(graph):
+    snapshot = {"id": "x", "type": "decision", "title": "Binding",
+                "updated_at": "2025-01-02T00:00:00Z", "extra": {"superseded_by": "y"}}
+    import_records(graph, [snapshot])
+    # Earlier importers kept the default active status despite the marker.
+    graph.conn.execute("UPDATE nodes SET status = 'active' WHERE id = 'x'")
+    graph.conn.commit()
+
+    assert import_records(graph, [{"id": "x", "extra": {"superseded_by": "y"}}])["updated"] == 1
+    assert graph.fts_search("Binding") == []
+    history = graph.fts_search("Binding", include_archived=True)
+    assert [(n["id"], n["status"], n["updated_at"]) for n in history] == [
+        ("x", "superseded", snapshot["updated_at"])
+    ]
+    before = graph.conn.total_changes
+    assert import_records(graph, [snapshot])["skipped"] == 1
+    assert graph.conn.total_changes == before
