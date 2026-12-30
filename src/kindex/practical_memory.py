@@ -802,7 +802,7 @@ def audit(store, request):
         owner = _scope(store, request["scope"])
         _register(owner["extra"], request["scope"])
         counts = Counter()
-        ids = request["constraint_ids"] or [r[0] for r in store.conn.execute("SELECT id FROM nodes WHERE type IN ('constraint','directive','checkpoint') ORDER BY id")]
+        ids = sorted(request["constraint_ids"]) or [r[0] for r in store.conn.execute("SELECT id FROM nodes WHERE type IN ('constraint','directive','checkpoint') ORDER BY id")]
         entries = []
         for node_id in ids:
             node, reason = _admit(store, node_id, request["scope"], at)
