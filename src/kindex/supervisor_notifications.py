@@ -294,6 +294,7 @@ def inbox_snapshot(conn):
 
 def transport_snapshot(conn, cfg):
     result = {}
+    lease_now = time.time()
     for name in TRANSPORTS:
         row = conn.execute("SELECT * FROM health_alert_transports WHERE name=? AND attempted_at IS NOT NULL ORDER BY attempted_at DESC LIMIT 1", (name,)).fetchone()
         record = _record(TransportRecord, row) if row else None
@@ -303,7 +304,9 @@ def transport_snapshot(conn, cfg):
                         "accepted_at": _iso(record.accepted_at) if record else None,
                         "error": record.error if record else None,
                         "state": "disabled" if not enabled else "not_attempted" if not record else
-                                 "failed" if record.error else "submitted" if record.accepted_at else "attempting"}
+                                 "failed" if record.error else "submitted" if record.accepted_at is not None else
+                                 "attempting" if record.claim_until is not None and record.claim_until > lease_now
+                                 else "expired"}
     return result
 
 
