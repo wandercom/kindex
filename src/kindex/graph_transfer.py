@@ -381,6 +381,10 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
                        if "id" in item and fields.get("extra", {}).get("superseded_by")}
         declared_types = {item["id"]: fields["type"] for item, fields in prepared
                           if item.get("id") in retired_ids and "type" in fields}
+        # A split declaration and marker describe one snapshot. Keep its
+        # supplied clock in either order so replay sees the original evidence.
+        declared_updates = {item["id"]: fields["updated_at"] for item, fields in prepared
+                            if item.get("id") in retired_ids and "updated_at" in fields}
         for item, fields in prepared:
             node_id = item.get("id")
             successor = fields.get("extra", {}).get("superseded_by")
@@ -397,6 +401,8 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
             existing = _resolve(store, node_id) if node_id else _resolve(store, title, by_title=True)
             if not existing and node_id in declared_types:
                 fields.setdefault("type", declared_types[node_id])
+            if not existing and node_id in declared_updates:
+                fields.setdefault("updated_at", declared_updates[node_id])
             validate_storage_node_type(fields.get("type", (existing or {}).get("type", "concept")))
             node_id = existing["id"] if existing else node_id or _uuid()
             bindings.append((node_id, item.get("edges", [])))
@@ -434,7 +440,8 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
                 store._check_lock(existing, actor=None, force=False, remedy="release the lock before importing")
                 # Even replacement cannot inherit the old claim's local verification.
                 fields.update({k: None for k in VERIFICATION_FIELDS})
-                fields.setdefault("updated_at", _now())
+                if node_id not in declared_updates:
+                    fields.setdefault("updated_at", _now())
                 counts["updated"] += 1
             else:
                 fields.setdefault("title", "")

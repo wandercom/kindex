@@ -899,7 +899,7 @@ def build_fence_note(
     parts = []
     fenced = len(fenced_nodes)
     if not include_archived and fenced:
-        statuses = {n.get("status", "archived") for n in fenced_nodes}
+        statuses = {canonical_status(n) for n in fenced_nodes}
         cats = "/".join(sorted(statuses))
         parts.append(f"{fenced} {cats} results fenced; use "
                      f"--include-archived / include_archived=True to see them")

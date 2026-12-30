@@ -9,7 +9,7 @@ import pytest
 
 from kindex.config import Config
 from kindex.graph_transfer import import_records
-from kindex.retrieve import hybrid_search
+from kindex.retrieve import build_fence_note, hybrid_search
 from kindex.store import Store
 
 
@@ -212,3 +212,30 @@ def test_vault_successor_metadata(graph, marker):
     assert [node["id"] for node in history] == ["x"]
     expected = [] if isinstance(marker, str) and marker else ["x"]
     assert [node["id"] for node in graph.fts_search("Binding")] == expected
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_dated_split_marker_replay(graph, reverse):
+    stamp = "2025-01-02T00:00:00Z"
+    records = [
+        {"id": "x", "type": "decision", "title": "Binding", "updated_at": stamp},
+        {"id": "x", "extra": {"superseded_by": "y"}},
+    ]
+    if reverse:
+        records.reverse()
+    import_records(graph, records)
+    assert graph.fts_search("Binding") == []
+    assert graph.get_node("x")["updated_at"] == stamp
+    assert import_records(graph, records)["skipped"] == 2
+    history = graph.fts_search("Binding", include_archived=True)
+    assert [(n["id"], n["updated_at"]) for n in history] == [("x", stamp)]
+
+
+def test_legacy_marker_fence_note(graph):
+    graph.add_node(node_id="x", title="Binding", node_type="decision",
+                   extra={"superseded_by": "y"})
+    stats = {}
+    results = hybrid_search(graph, "Binding", use_vectors=False, fence_stats=stats)
+    assert results == []
+    note = build_fence_note(results, stats["fenced_nodes"], 10, False)
+    assert "1 superseded results fenced" in note
