@@ -1,6 +1,6 @@
 """Admission and omission contracts for trusted recall."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 
 import pytest
 
@@ -35,8 +35,14 @@ def verified_node(store, node_id):
     return store.get_node(node_id)
 
 
-def test_naive_datetime_rejected_for_normalization_and_evaluation(store):
-    naive = AT.replace(tzinfo=None)
+class NoOffset(tzinfo):
+    def utcoffset(self, dt):
+        return None
+
+
+@pytest.mark.parametrize("zone", [None, NoOffset()], ids=["no-tzinfo", "no-offset"])
+def test_naive_datetime_rejected_for_normalization_and_evaluation(store, zone):
+    naive = AT.replace(tzinfo=zone)
     node = verified_node(store, "claim")
     with pytest.raises(InvalidIntervalError):
         normalize_rfc3339(naive, field="valid_at")
