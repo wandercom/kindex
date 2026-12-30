@@ -18,6 +18,7 @@ import logging
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from contextvars import ContextVar
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -71,9 +72,18 @@ def _node_age_days(node: dict) -> int | None:
         return None
 
 
+# MCP search requests the label and caveat separately. Hand off one reading
+# within the current task without adding display state to the result dict.
+_pending_age: ContextVar[tuple[dict, str | None, int | None] | None] = ContextVar(
+    "pending_age", default=None
+)
+
+
 def _node_age_str(node: dict) -> str:
     """Human-readable age string for a node."""
-    return _format_age(_node_age_days(node))
+    days = _node_age_days(node)
+    _pending_age.set((node, node.get("updated_at") or node.get("created_at"), days))
+    return _format_age(days)
 
 
 def _format_age(days: int | None) -> str:
@@ -112,6 +122,12 @@ def _age_and_caveat(node: dict) -> tuple[str, str]:
 
 
 def _staleness_caveat(node: dict) -> str:
+    pending = _pending_age.get()
+    if pending is not None:
+        _pending_age.set(None)
+        previous, timestamp, days = pending
+        if previous is node and timestamp == (node.get("updated_at") or node.get("created_at")):
+            return _caveat_for_age(node, days)
     return _caveat_for_age(node, _node_age_days(node))
 
 

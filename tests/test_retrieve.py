@@ -56,8 +56,10 @@ def test_document_age_and_warning(populated_store, monkeypatch, level):
     assert warning not in recent
 
 
-@pytest.mark.parametrize("level", ["full", "abridged"])
+@pytest.mark.parametrize("level", ["full", "abridged", "mcp"])
 def test_document_age_and_warning_share_clock_read(populated_store, monkeypatch, level):
+    from kindex.retrieve import _node_age_str, _staleness_caveat
+
     boundary = datetime(2026, 3, 31, 12, tzinfo=timezone.utc)
     ticks = iter([boundary - timedelta(microseconds=1), boundary])
 
@@ -69,11 +71,18 @@ def test_document_age_and_warning_share_clock_read(populated_store, monkeypatch,
 
     monkeypatch.setattr("kindex.retrieve.datetime", AdvancingDateTime)
     doc = {"id": "doc", "type": "document", "updated_at": "2026-03-29T07:00:00-05:00"}
-    before = format_context_block(populated_store, [doc], level=level)
+
+    def render():
+        if level == "mcp":
+            # MCP search formats these fields in two consecutive calls.
+            return _node_age_str(doc) + _staleness_caveat(doc)
+        return format_context_block(populated_store, [doc], level=level)
+
+    before = render()
     assert "yesterday" in before
     assert "[verify: may be outdated]" not in before
 
-    after = format_context_block(populated_store, [doc], level=level)
+    after = render()
     assert "2d ago" in after
     assert "[verify: may be outdated]" in after
 
