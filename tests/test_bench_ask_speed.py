@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -64,6 +65,8 @@ class TestAskSpeed(unittest.TestCase):
 
     def test_report_includes_session_after_gap(self):
         def ingest(src, args, env):
+            self.assertIn("--limit", args)
+            self.assertEqual(args[args.index("--limit") + 1], "0")
             directory = Path(args[args.index("--directory") + 1])
             files = sorted(directory.iterdir())
             self.assertEqual([p.name for p in files], ["session_001.json", "session_003.json"])
@@ -89,3 +92,36 @@ class TestAskSpeed(unittest.TestCase):
             self.assertEqual(workload["questions"], 2)
             digests.append(workload["sha256"])
         self.assertNotEqual(*digests)
+
+    def test_all_sparse_sessions_reach_both_benchmark_stores(self):
+        conv = {f"session_{n}": [{"speaker": "A", "text": f"Color {n}"}] for n in range(1, 102, 2)}
+        qa = [{"question": "Last color?"}]
+        self.locomo.write_text(json.dumps([{"conversation": conv, "qa": qa}]))
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        argv = ["bench", "--old-src", src, "--new-src", src, "--locomo", str(self.locomo), "--no-llm"]
+
+        # Inspect each copy where the MCP timing driver would open it, after real CLI ingestion.
+        run = subprocess.run
+        inspected = set()
+
+        def inspect_store(cmd, **kwargs):
+            if cmd[1:3] != ["-c", bench.MCP_DRIVER]:
+                return run(cmd, **kwargs)
+            inspected.add(Path(cmd[3]).name)
+            with sqlite3.connect(Path(cmd[3]) / "kindex.db") as db:
+                rows = db.execute("SELECT extra FROM nodes")
+                ids = {json.loads(row[0]).get("conversation_id") for row in rows}
+            ids.discard(None)
+            self.assertIn("session_101", ids)
+            self.assertEqual(ids, set(conv))
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"seconds": [0.1], "chars": [10]}))
+
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(sys, "stdout", new_callable=io.StringIO) as output,
+            patch.object(bench, "revision", return_value="test"),
+            patch.object(subprocess, "run", side_effect=inspect_store),
+        ):
+            bench.main()
+        self.assertEqual(inspected, {"store-old", "store-new"})
+        self.assertEqual(json.loads(output.getvalue())["workload"]["sessions"], len(conv))

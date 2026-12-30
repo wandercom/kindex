@@ -217,7 +217,8 @@ def main() -> None:
         env["XDG_CONFIG_HOME"] = str(root / "home" / ".config")
 
         store = root / "store"
-        seconds, done = kin(new, ["ingest", "conversations", "--directory", str(root / "conversations"),
+        seconds, done = kin(new, ["ingest", "conversations", "--limit", "0",
+                                  "--directory", str(root / "conversations"),
                                   "--data-dir", str(store), "--config", str(config)], env)
         if done.returncode:
             raise SystemExit(f"ingest failed: {done.stderr[-2000:]}")
