@@ -46,18 +46,20 @@ class Departure(NamedTuple):
         return rank, instant
 
 
-def sequences(seed):
+def sequences(seed, model):
     rng = random.Random(seed)
     yield [("loop", LATER, 3), ("loop", EARLIER, 3), ("spur", None, 3)]
     yield [(0, None), (0, None), (0, EARLIER)]
     yield [(1, "done"), (2, LATER)]
-    for _ in range(47):
+    yield [("spur", None, 2)]
+    yield [(3, LATER), (3, "done")]
+    for _ in range(45):
         changes = []
         for _ in range(rng.randint(1, 4)):
             if rng.random() < 0.25:
                 changes.append((rng.choice(DOMAINS), rng.choice(DATES), rng.choice((2, 3))))
             else:
-                changes.append((rng.randrange(3), rng.choice((*DATES, "done", "open"))))
+                changes.append((rng.randrange(len(model)), rng.choice((*DATES, "done", "open"))))
         yield changes
 
 
@@ -84,6 +86,10 @@ def apply(store, model, change):
 def check(store, model, where, errors):
     rows = tasks.list_tasks(store, status="all", limit=None)
     assert {row["id"] for row in rows} == set(model), where
+    observed = [model[row["id"]].order() for row in rows]
+    expected = sorted(item.order() for item in model.values())
+    if observed != expected:
+        errors.append((where, "all statuses", None, observed, expected))
     for row in rows:
         extra = row["extra"]
         assert Departure(
@@ -126,7 +132,7 @@ def test_departure_sequences(tmp_path, seed):
     for mode in ("individual", "batch"):
         config = Config(data_dir=str(tmp_path / mode))
         model = {}
-        for step, changes in enumerate(sequences(seed)):
+        for step, changes in enumerate(sequences(seed, model)):
             rollback = step % 10 == 7
             # Check every commit separately. Interrupted groups roll back as a unit.
             batch = mode == "batch" or rollback
@@ -142,7 +148,7 @@ def test_departure_sequences(tmp_path, seed):
                             if rollback:
                                 raise Interrupted
                     if not rollback:
-                        model = pending
+                        model.update(pending)
                     check(store, model, (*where, "live"), errors)
                 with closing(Store(config)) as reopened:
                     check(reopened, model, (*where, "reopened"), errors)
