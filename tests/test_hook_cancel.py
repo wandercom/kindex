@@ -53,6 +53,12 @@ class HookCancelTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
 
     def test_cancel_releases_pipes_with_input_still_open(self):
+        self.assert_cancel_releases_pipes(signal.SIGTERM)
+
+    def test_group_sigint_releases_pipes_with_input_still_open(self):
+        self.assert_cancel_releases_pipes(signal.SIGINT)
+
+    def assert_cancel_releases_pipes(self, sig):
         with subprocess.Popen(
             [WRAPPER, "prompt-check"],
             env={"PATH": "/bin"},
@@ -65,11 +71,14 @@ class HookCancelTests(unittest.TestCase):
                 hook.stdin.write(b'{"prompt":"unfinished')
                 time.sleep(0.5)
                 self.assertIsNone(hook.poll())
-                hook.terminate()
+                if sig == signal.SIGINT:
+                    os.killpg(hook.pid, sig)
+                else:
+                    hook.terminate()
                 ready, _, _ = select.select([hook.stderr], [], [], 1)
-                self.assertTrue(ready, "stderr stayed open after SIGTERM")
+                self.assertTrue(ready, f"stderr stayed open after {sig.name}")
                 self.assertEqual(hook.stderr.read(1), b"")
-                self.assertEqual(hook.wait(timeout=1), -signal.SIGTERM)
+                self.assertEqual(hook.wait(timeout=1), -sig)
                 with self.assertRaises(BrokenPipeError):
                     hook.stdin.write(b'x')
             finally:

@@ -13,20 +13,21 @@ if ! true 2>/dev/null 3<&0; then
     exit 0
 fi
 
-# A trapped TERM interrupts wait. Reap the reader before restoring the
-# caller-visible signal status, even if TERM arrived just after launch.
+# Either trap interrupts wait. Background jobs can ignore INT, so always
+# terminate the reader with TERM before re-raising the original signal.
 cancel() {
-    trap '' TERM
+    trap '' TERM INT
     if [ -n "$!" ]; then
         kill -TERM "$!" 2>/dev/null
         # dash reports "Terminated" when reaping the cancelled reader.
         wait "$!" 2>/dev/null
     fi
-    trap - TERM
-    kill -TERM "$$"
+    trap - "$1"
+    kill -"$1" "$$"
 }
 
-trap cancel TERM
+trap 'cancel TERM' TERM
+trap 'cancel INT' INT
 # Save stdin before dash redirects background jobs' stdin to /dev/null.
 {
     cat <&3 3<&- >/dev/null &
