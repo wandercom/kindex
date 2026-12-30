@@ -9,12 +9,13 @@ from unittest.mock import Mock, patch
 from kindex import reinforce
 from kindex.attention import _load_state
 from kindex.config import AttentionConfig, Config
+from kindex.llm import calculate_cost
 from kindex.store import Store
 
 
 CONVERSATION = "budget-test"
 TRACE = "The agent sorted the sample rows."
-LIMIT = 0.05
+LIMIT = 0.03125
 
 
 class TestReinforceBudgetBoundaries(unittest.TestCase):
@@ -54,6 +55,10 @@ class TestReinforceBudgetBoundaries(unittest.TestCase):
     def assert_graded_once(self):
         self.client.messages.create.assert_called_once()
         self.ledger.record.assert_called_once()
+        usage = self.client.messages.create.return_value.usage
+        amount = calculate_cost(self.config.llm.model, usage)["amount"]
+        self.assertGreater(amount, 0)
+        self.assertEqual(self.ledger.record.call_args.args[0], amount)
         self.assertEqual(self.ledger.record.call_args.kwargs["conversation_id"], CONVERSATION)
         self.assertTrue(_load_state(self.store, CONVERSATION)["reinforced_at"])
 
@@ -80,10 +85,23 @@ class TestReinforceBudgetBoundaries(unittest.TestCase):
         self.assert_ungraded()
 
     def test_global_budget_defers_queued_job_until_spending_resumes(self):
+        self.check_deferred_job(prior_attempts=0)
+
+    def test_global_budget_preserves_prior_oversized_attempt(self):
+        self.check_deferred_job(prior_attempts=1)
+
+    def check_deferred_job(self, prior_attempts):
         def drain():
             return reinforce.drain_reinforce_queue(self.store, self.config, client=self.client)
 
         self.assertTrue(reinforce.enqueue_reinforce(self.store, CONVERSATION, trace=TRACE))
+        if prior_attempts:
+            self.estimate.return_value = math.nextafter(LIMIT, math.inf)
+            self.assertEqual(drain()["pending"], 1)
+            self.assert_ungraded()
+            job, = reinforce._read_queue(self.store.conn)
+            self.assertEqual(job["attempts"], prior_attempts)
+            self.estimate.return_value = math.nextafter(LIMIT, 0.0)
         self.ledger.can_spend.return_value = False
         blocked = drain()
         self.assertEqual(blocked["status"], "ok")
@@ -94,7 +112,7 @@ class TestReinforceBudgetBoundaries(unittest.TestCase):
         self.assertEqual(job["conversation_id"], CONVERSATION)
         self.assertNotIn("lease", job)
         self.assertNotIn("leased_at", job)
-        self.assertEqual(job.get("attempts", 0), 0)
+        self.assertEqual(job.get("attempts", 0), prior_attempts)
 
         self.ledger.can_spend.return_value = True
         resumed = drain()
