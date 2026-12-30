@@ -2,16 +2,16 @@
 
 import json
 import random
-from typing import NamedTuple
 
 import pytest
+from pydantic import BaseModel
 
 from kindex.config import Config
 from kindex.recall_cues import build_cues, cue_candidates
 from kindex.store import Store
 
 
-class Source(NamedTuple):
+class Source(BaseModel, frozen=True):
     title: str
     content: str
     intent: str
@@ -78,8 +78,8 @@ def check_state(store, sources, built, control):
 
 def pair():
     return {
-        "first": Source("D\u00e9cor", "Lift curtain slowly", "Opening"),
-        "control": Source("De\u0301cor", "Lift curtain slowly.", "Rehearsal"),
+        "first": Source(title="D\u00e9cor", content="Lift curtain slowly", intent="Opening"),
+        "control": Source(title="De\u0301cor", content="Lift curtain slowly.", intent="Rehearsal"),
     }
 
 
@@ -89,7 +89,7 @@ def test_correct_passage_then_rebuild(store):
     built = sources.copy()
     control = control_snapshot(store)
     check_state(store, sources, built, control)
-    sources["first"] = sources["first"]._replace(content="Lift curtain")
+    sources["first"] = sources["first"].model_copy(update={"content": "Lift curtain"})
     store.update_node("first", content="Lift curtain")
     check_state(store, sources, built, control)
     assert build_cues(store, node_ids=["first"])["built"] == 1
@@ -100,7 +100,9 @@ def test_correct_passage_then_rebuild(store):
 def test_display_sequences(store, seed):
     rng = random.Random(seed)
     sources = pair()
-    sources["plain"] = Source("Decor", "Lift curtain", "Closing", "Stage directions")
+    sources["plain"] = Source(
+        title="Decor", content="Lift curtain", intent="Closing", alias="Stage directions"
+    )
     prepare(store, sources)
     built = sources.copy()
     control = control_snapshot(store)
@@ -110,11 +112,11 @@ def test_display_sequences(store, seed):
         if action == "edit":
             passage = rng.choice(["Lift curtain", "Lift curtain slowly", "Lower curtain."])
             store.update_node(key, content=passage)
-            sources[key] = sources[key]._replace(content=passage)
+            sources[key] = sources[key].model_copy(update={"content": passage})
         elif action == "alias":
             alias = rng.choice(["Context: Lift curtain", "Stage directions"])
             store.update_node(key, aka=[alias])
-            sources[key] = sources[key]._replace(alias=alias)
+            sources[key] = sources[key].model_copy(update={"alias": alias})
         else:
             selected = [key] if action == "bounded" else [key, other]
             counts = build_cues(store, node_ids=[key, key, other], limit=len(selected))
