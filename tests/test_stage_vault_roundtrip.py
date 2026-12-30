@@ -1,5 +1,6 @@
 """Offline notebook edits checked against independent note and link records."""
 
+import os
 import random
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -239,3 +240,32 @@ def test_zero_weight_skill_link(tmp_vault):
         edge, = view.edges_from("b")
         assert (edge.target, edge.weight, edge.reason) == ("a", 0.0, "practice")
         assert view.edges_to("a") == [("b", edge)]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("update", [False, True])
+def test_keyboard_interrupt_at_replace(tmp_vault, committed, update):
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    links = {}
+    if update:
+        links["a", "b"] = (0.3, "original")
+        tmp_vault.add_edge("a", "b", *links["a", "b"])
+    check(tmp_vault, notes, links)
+    source = tmp_vault.topics["a"]
+    replace = os.replace
+
+    def interrupt(src, dst):
+        if committed:
+            replace(src, dst)
+        raise KeyboardInterrupt
+
+    with patch("kindex.vault.os.replace", interrupt), pytest.raises(KeyboardInterrupt):
+        tmp_vault.add_edge("a", "b", 0.6, "split")
+    if committed:
+        links["a", "b"] = (0.6, "split")
+    check(tmp_vault, notes, links)
+    assert not list(tmp_vault.config.tmp_dir.glob("*.md"))
+    tmp_vault.save_topic(source)
+    check(tmp_vault, notes, links)

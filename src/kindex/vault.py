@@ -165,21 +165,18 @@ class Vault:
         self.config.tmp_dir.mkdir(parents=True, exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(dir=self.config.tmp_dir, suffix=".md")
         try:
-            remaining = memoryview(content.encode("utf-8"))
-            while remaining:
-                written = os.write(fd, remaining)
-                if not written:
-                    raise OSError("Vault write made no progress")
-                remaining = remaining[written:]
-            os.close(fd)
-            os.replace(tmp_path, path)
-        except Exception:
             try:
+                remaining = memoryview(content.encode("utf-8"))
+                while remaining:
+                    written = os.write(fd, remaining)
+                    if not written:
+                        raise OSError("Vault write made no progress")
+                    remaining = remaining[written:]
+            finally:
                 os.close(fd)
-            except OSError:
-                pass
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
+            os.replace(tmp_path, path)
+        except (Exception, KeyboardInterrupt):
+            Path(tmp_path).unlink(missing_ok=True)
             raise
 
     def save_topic(self, node: TopicNode) -> None:
@@ -215,16 +212,28 @@ class Vault:
         if existing is None:
             edges.append(edge)
         pending = node.model_copy(update={"connects_to": edges})
-        if isinstance(pending, TopicNode):
-            self.save_topic(pending)
-        else:
-            self.save_skill(pending)
+        try:
+            if isinstance(pending, TopicNode):
+                self.save_topic(pending)
+            else:
+                self.save_skill(pending)
 
-        node.path = pending.path
-        if existing is not None:
-            existing.weight = edge.weight
-            existing.reason = edge.reason
-        else:
-            node.connects_to.append(edge)
-            self.forward[source].append(edge)
-            self.reverse[target].append((source, edge))
+            node.path = pending.path
+            if existing is not None:
+                existing.weight = edge.weight
+                existing.reason = edge.reason
+            else:
+                node.connects_to.append(edge)
+                self.forward[source].append(edge)
+                self.reverse[target].append((source, edge))
+        except KeyboardInterrupt:
+            # SIGINT can arrive after replacement, even midway through updating
+            # the indexes. Keep the caller's node and recover only its links.
+            if pending.path is not None and pending.path.exists():
+                meta, _ = parse_frontmatter(pending.path)
+                node.path = pending.path
+                node.connects_to[:] = type(node).model_validate(meta).connects_to
+                self.forward.clear()
+                self.reverse.clear()
+                self._build_indexes()
+            raise
