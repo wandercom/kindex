@@ -1,4 +1,4 @@
-"""Run with PYTHONPATH=src python checks/lock_sweep_race.py."""
+"""Regression tests for concurrent changes during expired lock sweeps."""
 
 import sqlite3
 import unittest
