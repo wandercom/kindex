@@ -1,0 +1,184 @@
+"""Offline calibration sequences checked against a ledger of intended saves."""
+
+import json
+import random
+import sqlite3
+from datetime import datetime, timedelta
+from math import sqrt
+
+import pytest
+
+from kindex import grounding, vectors
+from kindex.config import Config
+from kindex.store import Store
+
+
+class Clock:
+    instant = datetime(2025, 1, 1)
+
+    def now(self):
+        return self.instant
+
+
+class Collection:
+    def __init__(self, path, clock):
+        self.config = Config(data_dir=str(path))
+        self.clock = clock
+        self.history = []
+        self.current = None
+        self.store = Store(self.config)
+        self.store.conn.execute("CREATE TABLE node_vector_meta (node_id TEXT)")
+        self.store.conn.execute("INSERT INTO node_vector_meta VALUES ('sample')")
+        self.store.conn.commit()
+
+    def reopen(self):
+        self.store.close()
+        self.store = Store(self.config)
+
+    def remember(self, expected):
+        if expected not in self.history:
+            self.history.append(expected)
+        self.current = expected
+
+    def measure(self, score):
+        self.score = score
+        record = grounding.calibrate(
+            self.store, self.config, queries=("sample",), percentile=100
+        )
+        expected = grounding.CalibrationRecord(
+            provider="synthetic", model="test", floor=score, percentile=100,
+            sample_size=1, corpus_node_count=0, embedding_count=1,
+            calibrated_at=self.clock.now().isoformat(),
+        )
+        assert record == expected
+        self.remember(expected)
+
+    def copy_from(self, source):
+        record = grounding.load_calibration(source.store, "synthetic", "test")
+        assert record == source.current
+        if record is not None:
+            grounding.save_calibration(self.store, record)
+            self.remember(source.current)
+
+    def check(self):
+        rows = []
+        while True:
+            page = self.store.conn.execute(
+                "SELECT value FROM meta WHERE key LIKE ? ORDER BY rowid LIMIT 2 OFFSET ?",
+                ("grounding.calibration.history.synthetic:test.%", len(rows)),
+            ).fetchall()
+            if not page:
+                break
+            rows.extend(json.loads(row[0]) for row in page)
+        assert rows == [record.to_dict() for record in self.history]
+        assert grounding.load_calibration(self.store, "synthetic", "test") == self.current
+        verdict = grounding.evaluate(
+            self.store, self.config, [("sample", 0.625)], provider="synthetic", model="test"
+        )
+        if self.current is None:
+            assert verdict.verdict == grounding.UNCALIBRATED
+            assert "uncalibrated" in verdict.note()
+            return
+        assert verdict.best_similarity == 0.625
+        assert verdict.floor == self.current.floor
+        if self.current.floor > 0.625:
+            assert verdict.verdict == grounding.UNGROUNDED
+            assert "best similarity 0.625" in verdict.note()
+            assert f"floor {self.current.floor:.3f}" in verdict.note()
+        else:
+            assert verdict.is_grounded
+            assert not verdict.reason
+
+
+@pytest.fixture
+def collections(tmp_path, monkeypatch):
+    clock = Clock()
+    pair = [Collection(tmp_path / name, clock) for name in ("first", "second")]
+
+    def search(store, query, top_k):
+        score = next(c.score for c in pair if c.store is store)
+        if score is None:
+            raise InterruptedError("measurement interrupted")
+        return [{"vec_distance": sqrt(2 * (1 - score))}]
+
+    monkeypatch.setattr(grounding, "datetime", clock)
+    monkeypatch.setattr(vectors, "_resolve_embedding_config",
+                        lambda config: ("synthetic", "test", None, None))
+    monkeypatch.setattr(vectors, "vector_search", search)
+    yield pair
+    for collection in pair:
+        collection.store.close()
+
+
+@pytest.mark.parametrize("scores", [(0.50, 0.75), (0.75, 0.50)])
+def test_same_second(collections, scores):
+    source, target = collections
+    source.check()
+    for score in scores:
+        source.measure(score)
+        source.check()
+        target.copy_from(source)
+    source.reopen()
+    source.check()
+    target.reopen()
+    target.check()
+    source.measure(scores[0])
+    source.check()
+    target.check()
+
+
+def test_adjacent_seconds_retry_and_interruption(collections):
+    source, _ = collections
+    source.measure(0.5)
+    source.measure(0.5)
+    source.check()
+    source.clock.instant += timedelta(seconds=1)
+    source.measure(0.5)
+    source.check()
+    with pytest.raises(InterruptedError):
+        source.measure(None)
+    source.reopen()
+    source.check()
+    source.measure(0.75)
+    source.check()
+
+
+def test_interrupted_history_write_keeps_previous_current(collections):
+    source, _ = collections
+    source.measure(0.5)
+    source.store.conn.execute("""
+        CREATE TEMP TRIGGER interrupt_history BEFORE INSERT ON meta
+        WHEN NEW.key LIKE 'grounding.calibration.history.%'
+        BEGIN SELECT RAISE(ABORT, 'history interrupted'); END
+    """)
+    with pytest.raises(sqlite3.IntegrityError, match="history interrupted"):
+        source.measure(0.75)
+    source.check()
+    source.reopen()
+    source.check()
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_calibration_sequence(collections, seed):
+    rng = random.Random(seed)
+    actions = rng.choices(
+        ["measure", "tick", "copy", "retry", "interrupt", "reopen"],
+        weights=[40, 15, 15, 10, 10, 10], k=50,
+    )
+    for action in actions:
+        source, target = rng.sample(collections, 2)
+        if action == "measure":
+            source.measure(rng.choice([0.25, 0.5, 0.75, 0.875]))
+        elif action == "tick":
+            source.clock.instant += timedelta(seconds=1)
+        elif action == "copy":
+            target.copy_from(source)
+        elif action == "retry":
+            source.copy_from(source)
+        elif action == "interrupt":
+            with pytest.raises(InterruptedError):
+                source.measure(None)
+        else:
+            source.reopen()
+        for collection in collections:
+            collection.check()

@@ -209,12 +209,28 @@ def save_calibration(store: "Store", record: CalibrationRecord) -> None:
     """
     import json
 
-    payload = json.dumps(record.to_dict(), sort_keys=True)
-    store.set_meta(f"{CALIBRATION_META_PREFIX}{record.key}", payload)
-    store.set_meta(
-        f"{CALIBRATION_META_PREFIX}history.{record.key}.{record.calibrated_at}",
-        payload,
-    )
+    from .privacy import redact_serialized, redact_text
+
+    current = f"{CALIBRATION_META_PREFIX}{record.key}"
+    base = f"{CALIBRATION_META_PREFIX}history.{record.key}.{record.calibrated_at}"
+    if any(redact_text(key) != key for key in (current, base)):
+        raise ValueError("Metadata keys must not contain recognizable credentials")
+    payload = redact_serialized(json.dumps(record.to_dict(), sort_keys=True))
+
+    # Store.set_meta commits each write. Take the SQLite writer lock with
+    # the current update so history selection and publication are atomic.
+    with store.conn as conn:
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                     (current, payload))
+        key = base
+        suffix = 0
+        while (previous := store.get_meta(key)) is not None:
+            # Reloading a record can turn an integer percentile into a float.
+            if json.loads(previous) == json.loads(payload):
+                return
+            suffix += 1
+            key = f"{base}.{suffix:06d}"
+        conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (key, payload))
 
 
 def calibration_is_stale(store: "Store", record: CalibrationRecord,
