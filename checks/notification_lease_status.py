@@ -88,3 +88,18 @@ class NotificationLeaseStatus(unittest.TestCase):
         self.conn.commit()
         self.assertEqual(self.state_at(1101), "attempting")
         self.assertEqual(self.state_at(1120), "expired")
+
+    def test_completed_retry_wins_over_tied_abandoned_claim(self):
+        self.conn.execute(
+            """INSERT INTO health_alert_transports
+               (alert_id, name, attempted_at, error, claim_until, claim_token)
+               VALUES ('retry', 'desktop', 1000, 'timeout', 1120, 'replacement')"""
+        )
+        self.conn.commit()
+        self.assertEqual(self.state_at(1101), "attempting")
+        self.conn.execute(
+            """UPDATE health_alert_transports SET accepted_at=1000, error=NULL,
+               claim_until=NULL, claim_token=NULL WHERE alert_id='retry'"""
+        )
+        self.conn.commit()
+        self.assertEqual(self.state_at(1102), "submitted")
