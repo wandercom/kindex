@@ -10,10 +10,13 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
+import runpy
 import time
+from pathlib import Path
 
 import pytest
 
@@ -27,6 +30,24 @@ def store(tmp_path):
     graph = Store(Config(data_dir=str(tmp_path / "kindex")))
     yield graph
     graph.close()
+
+
+def test_csv_limit_stops_before_parsing_an_oversized_row(store, tmp_path):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    adapter = runpy.run_path(str(template / "kindex_adapter_csv.py"))["adapter"]
+    path = tmp_path / "notes.csv"
+    oversized = "x" * (csv.field_size_limit() + 1)
+    path.write_text(f"title,content\nNote,first\nNext,{oversized}\n", encoding="utf-8")
+
+    first = adapter.ingest(store, path=str(path), limit=1)
+    assert (first.created, first.skipped) == (1, 0)
+    assert store.get_node("csv-note")["content"] == "first"
+
+    repeat = adapter.ingest(store, path=str(path), limit=1)
+    assert (repeat.created, repeat.skipped) == (0, 1)
+
+    with pytest.raises(csv.Error, match="field larger than field limit"):
+        adapter.ingest(store, path=str(path), limit=2)
 
 
 def conversation(uuid: str, messages: int, name: str = "Design chat") -> dict:
