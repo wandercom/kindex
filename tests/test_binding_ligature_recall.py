@@ -121,8 +121,8 @@ def test_ligature_case_variants_share_one_token_slot(store, word):
     assert ids(store, f"{word} {variant} {terms} extra needle") == []
 
 
-def test_decomposed_accent_in_ligature_word(store):
-    word = "ﬁance\u0301e"
+@pytest.mark.parametrize("word", ["ﬁance\u0301e", "ﬁnishing Straße"])
+def test_intact_ligature_support_before_folded_competitor(store, word):
     store.add_node("Binding", content=word, node_id="leaf")
     store.add_node("Binding", content=word.casefold(), node_id="competitor")
     store.add_node("Binding", content="e", node_id="fragment")

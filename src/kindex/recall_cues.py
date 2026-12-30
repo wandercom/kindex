@@ -215,20 +215,15 @@ def cue_candidates(store, query: str, *, limit: int = 20,
                    node_filter: Callable[[dict], bool] | None = None) -> list[tuple[str, float]]:
     """Rank unique current sources, with bounded refill after source admission."""
     _limit(limit, 100)
-    # Let FTS5 fold the whole ligature-bearing word. Partial folding can
-    # produce a spelling absent from both sources (e.g. ﬂuß becomes ﬂuss).
-    def fold_word(match: re.Match[str]) -> str:
-        word = match[0]
-        # Unicode case folding expands these Armenian and Latin ligatures.
-        if re.search(r"[\u0587\ufb00-\ufb06\ufb13-\ufb17]", word):
-            return word
-        return word.casefold()
-
-    folded = _QUERY_WORD.sub(fold_word, query)
+    # Preserve the entire query when case folding would expand a Latin or
+    # Armenian ligature. Folding even a neighboring word (ﬁnishing Straße)
+    # can give a normalized competitor an equal match in the OR search.
+    has_ligature = re.search(r"[\u0587\ufb00-\ufb06\ufb13-\ufb17]", query)
+    primary = query if has_ligature else query.casefold()
     # Lowercase keys keep ligatures intact while case variants share a slot.
     # Send the first spelling to FTS5 unchanged.
     distinct: dict[str, str] = {}
-    for match in _QUERY_WORD.finditer(folded):
+    for match in _QUERY_WORD.finditer(primary):
         word = match[0]
         distinct.setdefault(word.lower(), word)
         if len(distinct) == 32:
@@ -240,9 +235,9 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     # Search intact words first so a folded match cannot take the last slot.
     # Both passes share the same row budget and source admission checks.
     fallback = []
-    if folded != query.casefold():
+    if has_ligature:
         normalized = _QUERY_WORD.findall(" ".join(tokens).casefold())
-        fallback = [term for term in dict.fromkeys(normalized) if term not in tokens][:32]
+        fallback = [term for term in dict.fromkeys(normalized) if term.lower() not in distinct][:32]
 
     def matching_rows(tokens: list[str], budget: int):
         expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
