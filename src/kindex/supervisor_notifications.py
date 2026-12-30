@@ -296,15 +296,17 @@ def transport_snapshot(conn, cfg):
     result = {}
     lease_now = time.time()
     for name in TRANSPORTS:
-        # For tied diagnostic times, prefer live work, then completed outcomes.
+        # At tied times, prefer live work, then unread alerts over alert history.
         row = conn.execute(
-            """SELECT * FROM health_alert_transports
+            """SELECT t.* FROM health_alert_transports AS t
+               LEFT JOIN health_alerts AS a ON a.id = t.alert_id
                WHERE name=? AND attempted_at IS NOT NULL
                ORDER BY attempted_at DESC,
-                        CASE WHEN claim_until > ? THEN 0
-                             WHEN claim_until IS NULL AND
-                                  (accepted_at IS NOT NULL OR error <> '') THEN 1
-                             ELSE 2 END,
+                        CASE WHEN claim_until > ? THEN 0 ELSE 1 END,
+                        (a.acknowledged_at IS NOT NULL OR a.resolved_at IS NOT NULL),
+                        CASE WHEN claim_until IS NULL AND
+                                  (accepted_at IS NOT NULL OR error <> '') THEN 0
+                             ELSE 1 END,
                         claim_until DESC, alert_id LIMIT 1""",
             (name, lease_now),
         ).fetchone()

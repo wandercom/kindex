@@ -1,4 +1,4 @@
-"""Run with PYTHONPATH=src python -m unittest checks.notification_lease_status."""
+"""Regression checks for desktop notification lease status."""
 import sqlite3
 import unittest
 from unittest.mock import patch
@@ -72,6 +72,22 @@ class NotificationLeaseStatus(unittest.TestCase):
     def test_missing_lease(self):
         self.conn.execute("UPDATE health_alert_transports SET claim_until=NULL, claim_token=NULL")
         self.assertEqual(self.state_at(1019), "expired")
+
+    def test_tied_acknowledged_success_does_not_hide_expiry(self):
+        self.conn.execute(
+            """INSERT INTO health_alerts VALUES
+               ('sample', 'a', 1000, 1000, NULL, NULL, '{}'),
+               ('old', 'b', 1000, 1002, 1002, NULL, '{}')"""
+        )
+        self.conn.execute(
+            """INSERT INTO health_alert_transports
+               (alert_id, name, attempted_at, accepted_at)
+               VALUES ('old', 'desktop', 1000, 1000)"""
+        )
+        self.conn.commit()
+        self.assertEqual(self.state_at(1019), "attempting")
+        self.assertEqual(self.state_at(1020), "expired")
+        self.assertEqual(self.state_at(1100), "expired")
 
     def test_live_replacement_wins_tied_diagnostic_time(self):
         # The acknowledged alert still has its abandoned transport row.
