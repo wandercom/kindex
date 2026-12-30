@@ -66,11 +66,12 @@ def test_one_byte_decision(sketchbook, replace):
 def test_revision_history(sketchbook, seed):
     store, scope, original = sketchbook
     rng = random.Random(seed)
-    note = store.add_node("Notebook", content="swatch draft", tags=["swatch"],
+    note_tokens = ["draftinit"]
+    note = store.add_node("Notebook", content="swatch draftinit", tags=["swatch"],
                           queue_embedding=False)
     chain = [original]
     texts = {original: "A swatch"}
-    texts[note] = "swatch draft"
+    texts[note] = "swatch draftinit"
     captures = {}
     # Leave room for a separate capture action after each replacement.
     replacements = {rng.randrange(start, start + 12) for start in (2, 18, 34)}
@@ -84,7 +85,8 @@ def test_revision_history(sketchbook, seed):
             captures[chain[-1]] = capture(store, scope, chain[-1], "ABCD"[len(chain) - 1])
         else:
             color = rng.choice(("red", "blue", "green"))
-            texts[note] = f"swatch {color} draft {step}"
+            note_tokens.append(f"draft{step:02d}")
+            texts[note] = f"swatch {color} {note_tokens[-1]}"
             store.update_node(note, content=texts[note])
 
         for historical, expected in ((False, [chain[-1]]), (True, chain)):
@@ -92,6 +94,16 @@ def test_revision_history(sketchbook, seed):
             assert {hit["id"]: hit["content"] for hit in hits} == {
                 node: texts[node] for node in [note, *expected]
             }, step
+            for letter, node in zip("ABCD", chain):
+                hits = store.fts_search(letter, include_archived=historical)
+                assert [hit["id"] for hit in hits] == (
+                    [node] if node in expected else []
+                ), (step, letter, historical)
+
+        # In-place edits retire the old terms without creating archived nodes.
+        assert [hit["id"] for hit in store.fts_search(note_tokens[-1])] == [note], step
+        for token in note_tokens[:-1]:
+            assert not store.fts_search(token), (step, token)
 
         entries = inspect_evidence(store, **scope)["entries"]
         assert len(entries) == len(captures), step
