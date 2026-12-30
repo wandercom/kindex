@@ -226,30 +226,45 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     tokens = list(dict.fromkeys(re.findall(r"\w+", folded)))[:32]
     if not tokens:
         return []
-    expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
-    try:
-        rows = store.conn.execute(
+
+    # Search intact words first so a folded match cannot take the last slot.
+    # Both passes share the same row budget and source admission checks.
+    fallback = []
+    if folded != query.casefold():
+        normalized = re.findall(r"\w+", " ".join(tokens).casefold())
+        fallback = [term for term in dict.fromkeys(normalized) if term not in tokens][:32]
+
+    def matching_rows(tokens: list[str], budget: int):
+        expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
+        return store.conn.execute(
             "SELECT f.source_id, s.source_hash, s.generator_version, bm25(recall_cues_fts) AS score "
             "FROM recall_cues_fts AS f JOIN recall_cue_sets AS s ON s.source_id=f.source_id "
-            "WHERE recall_cues_fts MATCH ? ORDER BY score, f.source_id LIMIT 4096",
-            (expression,))
+            "WHERE recall_cues_fts MATCH ? ORDER BY score, f.source_id LIMIT ?",
+            (expression, budget))
+
+    try:
         found: list[tuple[str, float]] = []
         seen: set[str] = set()
-        for row in rows:
-            source_id = row["source_id"]
-            if source_id in seen:
-                continue
-            seen.add(source_id)
-            source = store.peek_node(source_id)
-            if (source is None or source.get("status") in _RETIRED
-                    or row["generator_version"] != GENERATOR_VERSION
-                    or source_fingerprint(source) != row["source_hash"]
-                    or (node_filter is not None and not node_filter(source))):
-                continue
-            # BM25 is used for order; reciprocal accepted rank is finite and positive.
-            found.append((source_id, 1.0 / (len(found) + 1)))
-            if len(found) >= limit:
+        budget = 4096
+        for terms in (tokens, fallback):
+            if not terms or not budget:
                 break
+            for row in matching_rows(terms, budget):
+                budget -= 1
+                source_id = row["source_id"]
+                if source_id in seen:
+                    continue
+                seen.add(source_id)
+                source = store.peek_node(source_id)
+                if (source is None or source.get("status") in _RETIRED
+                        or row["generator_version"] != GENERATOR_VERSION
+                        or source_fingerprint(source) != row["source_hash"]
+                        or (node_filter is not None and not node_filter(source))):
+                    continue
+                # BM25 is used for order; reciprocal accepted rank is finite and positive.
+                found.append((source_id, 1.0 / (len(found) + 1)))
+                if len(found) >= limit:
+                    return found
         return found
     except (sqlite3.Error, ValueError, TypeError, KeyError):
         _log.warning("Recall cue retrieval unavailable; ordinary retrieval retained")
