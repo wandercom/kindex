@@ -200,16 +200,6 @@ def open_project_store(scope: dict, *, migrate: bool = True):
     return Store(config, migrate=migrate)
 
 
-class _RecordReply(dict):
-    """Keep status conflicts local to each JSON object until we see the root."""
-
-    def __init__(self, pairs):
-        super().__init__(pairs)
-        self.conflicting_status = any(
-            key == "status" and value != self["status"] for key, value in pairs
-        )
-
-
 def _signet(command: str, payload: dict, *, timeout: float = 5) -> dict | None:
     pinned = os.environ.get("KIN_SIGNET_EXECUTABLE")
     if pinned is not None:
@@ -227,14 +217,15 @@ def _signet(command: str, payload: dict, *, timeout: float = 5) -> dict | None:
         if command == "describe" and any(word in result.stderr.lower() for word in ("unrecognized", "unexpected", "unknown")):
             raise IntegrationError("unsupported_owner", "Installed signet-eval lacks this integration protocol; upgrade signet-eval or use kin setup-hooks --mode legacy")
         raise RuntimeError("signet-eval integration failed; inspect its policy and installation before retrying")
-    if command == "record-result":
-        value = json.loads(result.stdout, object_pairs_hook=_RecordReply)
-        if isinstance(value, _RecordReply) and value.conflicting_status:
-            raise IntegrationError("invalid_protocol", "Conflicting record-result statuses")
-    else:
-        value = json.loads(result.stdout)
+    value = json.loads(result.stdout)
     if not isinstance(value, dict):
         raise IntegrationError("invalid_protocol", "Invalid signet-eval integration reply")
+    if command == "record-result" and isinstance(value.get("status"), str):
+        # Check only top-level statuses, keeping the original decoded reply. The built-in
+        # tuple preserves pairs without adding Python frames at the nesting limit.
+        pairs = json.loads(result.stdout, object_pairs_hook=tuple)
+        if any(key == "status" and status != value["status"] for key, status in pairs):
+            raise IntegrationError("invalid_protocol", "Conflicting record-result statuses")
     return value
 
 

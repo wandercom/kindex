@@ -72,3 +72,31 @@ def test_only_conflicting_delivery_statuses_are_rejected(monkeypatch, command, r
     result = Mock(returncode=0, stdout=reply)
     monkeypatch.setattr(integrations.subprocess, "run", Mock(return_value=result))
     assert integrations._signet(command, {})["status"] == "recorded"
+
+
+def test_recorded_reply_preserves_decoder_depth(monkeypatch):
+    monkeypatch.delenv("KIN_SIGNET_EXECUTABLE", raising=False)
+    monkeypatch.setattr(integrations.shutil, "which", lambda name: name)
+    result = Mock(returncode=0)
+    monkeypatch.setattr(integrations.subprocess, "run", Mock(return_value=result))
+    envelope = json.dumps({"protocol_version": 1, "owner": "signet-eval",
+                           "operation_id": "op1", "outcome_digest": integrations._digest({"ok": True}),
+                           "status": "recorded"})
+
+    # Python versions and call stacks have different JSON nesting limits.
+    def reply(depth):
+        return envelope[:-1] + ',"details":' + '{"x":' * depth + '0' + '}' * (depth + 1)
+
+    low, high = 0, 10000
+    while low < high:
+        depth = (low + high + 1) // 2
+        result.stdout = reply(depth)
+        try:
+            integrations._signet("describe", {})
+        except RecursionError:
+            high = depth - 1
+        else:
+            low = depth
+
+    result.stdout = reply(low)
+    assert integrations._signet("record-result", {})["status"] == "recorded"
