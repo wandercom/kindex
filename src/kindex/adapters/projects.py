@@ -3,9 +3,23 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from contextvars import ContextVar
 from uuid import uuid4
 
 from .base import AdapterMeta, IngestResult
+
+
+# SQLite cannot drop a temp table or unregister a function while a caller
+# has a partially consumed cursor. Register one stateless function per
+# connection and keep the actual counts scoped to the current scan.
+_RECORDER = f"record_project_{uuid4().hex}"
+_writes: ContextVar[dict[str, bool] | None] = ContextVar("project_writes", default=None)
+
+
+def _record_project(node_id, created):
+    writes = _writes.get()
+    if writes is not None:
+        writes[node_id] = bool(created) or writes.get(node_id, False)
 
 
 class ProjectsAdapter:
@@ -27,37 +41,30 @@ class ProjectsAdapter:
         # Store.add_node is an upsert. Only SQLite knows which concurrent
         # writer inserted the row. Observe this connection for both scans.
         conn = store.conn
-        # Use only internally generated identifiers on the caller's connection.
-        writes = f"project_writes_{uuid4().hex}"
+        if not conn.execute(
+            "SELECT 1 FROM pragma_function_list WHERE name = ?", (_RECORDER,)
+        ).fetchone():
+            conn.create_function(_RECORDER, 2, _record_project)
+
+        writes = {}
         with ExitStack() as cleanup:
-            conn.execute(f"CREATE TEMP TABLE {writes} (id TEXT PRIMARY KEY, created INTEGER)")
-            cleanup.callback(conn.execute, f"DROP TABLE temp.{writes}")
-            conn.execute(f"""
-                CREATE TEMP TRIGGER {writes}_insert AFTER INSERT ON main.nodes
-                WHEN NEW.type = 'project'
-                BEGIN
-                    INSERT INTO {writes} VALUES (NEW.id, 1)
-                    ON CONFLICT(id) DO UPDATE SET created = 1;
-                END
-            """)
-            cleanup.callback(conn.execute, f"DROP TRIGGER temp.{writes}_insert")
-            # Ignore last_accessed bookkeeping and keep the first write per ID
-            # when .kin/config enriches a project discovered by scan_projects.
-            conn.execute(f"""
-                CREATE TEMP TRIGGER {writes}_update AFTER UPDATE OF updated_at ON main.nodes
-                WHEN NEW.type = 'project'
-                BEGIN
-                    INSERT INTO {writes} VALUES (NEW.id, 0)
-                    ON CONFLICT(id) DO NOTHING;
-                END
-            """)
-            cleanup.callback(conn.execute, f"DROP TRIGGER temp.{writes}_update")
+            cleanup.callback(_writes.reset, _writes.set(writes))
+            # Ignore last_accessed bookkeeping. An insert takes precedence
+            # when .kin/config enriches a project discovered in the first scan.
+            for event, created in (("INSERT", 1), ("UPDATE OF updated_at", 0)):
+                trigger = f"project_write_{uuid4().hex}"
+                conn.execute(f"""
+                    CREATE TEMP TRIGGER {trigger} AFTER {event} ON main.nodes
+                    WHEN NEW.type = 'project'
+                    BEGIN
+                        SELECT {_RECORDER}(NEW.id, {created});
+                    END
+                """)
+                cleanup.callback(conn.execute, f"DROP TRIGGER temp.{trigger}")
             scan_projects(cfg, store, verbose=verbose)
             scan_kin_files(cfg, store, verbose=verbose)
-            total, created = conn.execute(
-                f"SELECT count(*), coalesce(sum(created), 0) FROM temp.{writes}"
-            ).fetchone()
-            return IngestResult(created=created, updated=total - created)
+            created = sum(writes.values())
+            return IngestResult(created=created, updated=len(writes) - created)
 
 
 adapter = ProjectsAdapter()

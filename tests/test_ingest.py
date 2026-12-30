@@ -91,6 +91,35 @@ def test_project_adapter_counts_distinct_projects(tmp_path, with_claude_md):
         store.close()
 
 
+def test_project_adapter_with_active_reader(tmp_path):
+    from kindex.adapters.projects import adapter
+
+    root = tmp_path / "projects"
+    project = _canonical_checkout(root / "iris")
+    (project / "README.md").write_text("# Iris\n")
+    (project / ".kin").mkdir()
+    (project / ".kin/config").write_text("name: iris\ndescription: Example iris\n")
+    cfg = Config(data_dir=str(tmp_path / "data"), project_dirs=[str(root)])
+    store = Store(cfg)
+    observer = Store(cfg)
+    try:
+        conn = store.conn
+        schema = "SELECT type, name FROM sqlite_temp_master ORDER BY type, name"
+        before = conn.execute(schema).fetchall()
+        reader = conn.execute("SELECT name FROM sqlite_master ORDER BY name")
+        assert reader.fetchone() is not None
+        for expected in [(1, 0), (0, 1)]:
+            result = adapter.ingest(store, _config=cfg)
+            assert len(observer.all_nodes(node_type="project")) == 1
+            assert (result.created, result.updated) == expected
+            assert not result.errors
+            assert conn.execute(schema).fetchall() == before
+        assert reader.fetchall()
+    finally:
+        observer.close()
+        store.close()
+
+
 def test_project_adapter_preserves_caller_trigger(store_with_projects):
     from kindex.adapters.projects import adapter
 
