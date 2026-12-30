@@ -21,7 +21,7 @@ import sys
 from datetime import datetime
 from io import BytesIO, StringIO, TextIOWrapper
 from itertools import count
-from threading import RLock
+from threading import RLock, local
 from typing import Callable, TextIO
 
 ENV_VAR = "KIN_LOG_TIMESTAMPS"
@@ -48,6 +48,8 @@ class TimestampedStream:
         self._at_line_start = True
         self._sequence = count()
         self._pending: dict[int, tuple[int | None, bool]] = {}
+        self._accepted_chars = 0
+        self._callbacks = local()
 
     def _position(self, *, observe_overlap: bool = False) -> int | None:
         stream = self._stream
@@ -68,6 +70,10 @@ class TimestampedStream:
         # underlying byte buffer hasn't received it yet.
         snapshot = getattr(stream, "getvalue", None)
         if callable(snapshot):
+            # A snapshot may flush the wrapper. For an append-only text
+            # sink, count accepted characters until a writer overlaps.
+            if not observe_overlap:
+                return self._accepted_chars
             try:
                 value = snapshot()
             except (OSError, ValueError):
@@ -112,6 +118,13 @@ class TimestampedStream:
     def write(self, text: str) -> int:
         if not text:
             return 0
+        # A write-only sink can call back either before rejecting or
+        # after accepting. Defer same-thread fragments until we know
+        # which line state to use, without blocking other writers.
+        deferred = getattr(self._callbacks, "deferred", None)
+        if deferred is not None:
+            deferred.append(text)
+            return len(text)
         with self._state_lock:
             at_line_start = self._at_line_start
             position = self._position(observe_overlap=bool(self._pending))
@@ -134,12 +147,16 @@ class TimestampedStream:
             rendered = "".join(out)
             token = next(self._sequence)
             self._pending[token] = (position, at_line_start)
+        if position is None:
+            deferred = self._callbacks.deferred = []
         succeeded = False
         try:
             self._stream.write(rendered)
             succeeded = True
         finally:
             with self._state_lock:
+                if succeeded:
+                    self._accepted_chars += len(rendered)
                 pending = self._pending.pop(token, None)
                 if succeeded and pending is not None:
                     start, _ = pending
@@ -161,6 +178,9 @@ class TimestampedStream:
                             self._pending[earlier] = (cursor, line_end)
                         else:
                             del self._pending[earlier]
+            if deferred is not None:
+                del self._callbacks.deferred
+                self.writelines(deferred)
         return len(text)
 
     def writelines(self, lines) -> None:

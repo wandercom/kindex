@@ -62,6 +62,28 @@ def test_write_only_callback_continues_accepted_line():
     assert "".join(chunks) == single_batch("pq\nr")
 
 
+def test_write_only_callback_before_rejection():
+    chunks = []
+
+    class WriteOnly:
+        rejecting = True
+
+        def write(self, text):
+            if self.rejecting:
+                self.rejecting = False
+                assert stream.write("diagnostic") == 10
+                raise OSError("write rejected")
+            chunks.append(text)
+            return len(text)
+
+    stream = TimestampedStream(WriteOnly(), fixed_clock)
+    with pytest.raises(OSError, match="write rejected"):
+        stream.write("p")
+    assert "".join(chunks) == single_batch("diagnostic")
+    stream.write("q")
+    assert "".join(chunks) == single_batch("diagnosticq")
+
+
 def test_write_after_text_wrapper_iteration():
     with TextIOWrapper(BytesIO(b"previous\n"), encoding="utf-8") as buffer:
         assert next(buffer) == "previous\n"
@@ -97,6 +119,16 @@ class BufferedPipe(TextIOWrapper):
     def getvalue(self):
         self.flush()
         return self.buffer.getvalue().decode("utf-8")
+
+
+def test_nonseekable_wrapper_keeps_fragments_buffered_until_flush():
+    with BufferedPipe() as buffer:
+        stream = TimestampedStream(buffer, fixed_clock)
+        stream.write("p")
+        stream.write("q")
+        assert buffer.buffer.getvalue() == b""
+        stream.flush()
+        assert buffer.buffer.getvalue().decode() == single_batch("pq")
 
 
 def test_text_wrapper_keeps_fragments_buffered_until_flush():
