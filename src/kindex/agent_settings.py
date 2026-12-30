@@ -114,6 +114,16 @@ def _assign_model_path(config: Any, key: str, value: Any) -> None:
     setattr(current, parts[-1], value)
 
 
+def _applicable_instance_override(agents: Any, client: str, instance_key: str | None) -> Any:
+    if not agents or not instance_key:
+        return None
+    override = (getattr(agents, "instances", {}) or {}).get(instance_key)
+    declared_client = getattr(override, "client", "")
+    if declared_client and normalize_agent_client(declared_client) != client:
+        return None
+    return override
+
+
 def _agent_overrides(config: Any, client: str, instance_key: str | None) -> list[dict[str, Any]]:
     agents = getattr(config, "agents", None)
     if not agents:
@@ -125,13 +135,9 @@ def _agent_overrides(config: Any, client: str, instance_key: str | None) -> list
     if client_override:
         overrides.append(flatten_agent_override(client_override))
 
-    if instance_key:
-        instances = getattr(agents, "instances", {}) or {}
-        instance_override = instances.get(instance_key)
-        if instance_override:
-            declared_client = getattr(instance_override, "client", "") or ""
-            if not declared_client or normalize_agent_client(declared_client) == client:
-                overrides.append(flatten_agent_override(instance_override))
+    instance_override = _applicable_instance_override(agents, client, instance_key)
+    if instance_override:
+        overrides.append(flatten_agent_override(instance_override))
     return overrides
 
 
@@ -214,10 +220,7 @@ def agent_settings_summary(
     canonical = normalize_agent_client(client)
     agents = getattr(config, "agents", None)
     client_override = (getattr(agents, "clients", {}) or {}).get(canonical) if agents else None
-    instance_override = (
-        (getattr(agents, "instances", {}) or {}).get(instance_key)
-        if agents and instance_key else None
-    )
+    instance_override = _applicable_instance_override(agents, canonical, instance_key)
     effective = apply_agent_overrides(config, client=canonical, instance_key=instance_key)
     return {
         "client": canonical,
