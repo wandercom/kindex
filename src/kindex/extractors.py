@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
@@ -41,7 +42,7 @@ if TYPE_CHECKING:
     from .config import Config
     from .store import Store
 
-from .privacy import protect_logger
+from .privacy import protect_logger, redact_serialized
 
 log = protect_logger(logging.getLogger(__name__))
 
@@ -208,17 +209,53 @@ _ORIGIN_PREFIX = "extractor_origin:"
 def get_extractor_origin(store: "Store", source_digest: str) -> ExtractorOrigin | None:
     """Resolve a candidate's source_digest or an accepted node's prov_source.
 
-    Older captures and sources outside this staging path may have no record.
+    The lookup is local to the staging store. Older captures, imported nodes
+    and sources outside this staging path may have no record.
     """
     value = store.get_meta(_ORIGIN_PREFIX + source_digest)
     return ExtractorOrigin.model_validate_json(value) if value is not None else None
+
+
+@contextmanager
+def _stage_origin(store: "Store", digest: str, origin: ExtractorOrigin):
+    """Include the origin in Store's own candidate insert transaction.
+
+    A live duplicate never fires the insert trigger. A rollback also rolls
+    back the metadata. Keep the trigger local to this connection and call.
+    """
+    from .store import Store
+
+    if not isinstance(store, Store):
+        # Lightweight candidate sinks only implement add_capture_candidate.
+        yield
+        return
+
+    conn = store.conn
+    # SQLite trigger definitions cannot bind parameters. Let SQLite quote
+    # the redacted JSON literal. The digest is generated locally as hex.
+    value = conn.execute(
+        "SELECT quote(?)", (redact_serialized(origin.model_dump_json()),)
+    ).fetchone()[0]
+    conn.execute(f"""
+        CREATE TEMP TRIGGER stage_extractor_origin
+        AFTER INSERT ON main.capture_candidates
+        WHEN NEW.source_digest = '{digest}'
+        BEGIN
+            INSERT OR IGNORE INTO meta(key, value)
+            VALUES ('{_ORIGIN_PREFIX}{digest}', {value});
+        END
+    """)
+    try:
+        yield
+    finally:
+        conn.execute("DROP TRIGGER temp.stage_extractor_origin")
 
 
 def stage_candidates(store: "Store", result: ExtractionResult, *,
                      source: str = "", ttl_days: int | None = 30) -> list[str]:
     """Write an ExtractionResult into `capture_candidates`. Returns their ids.
 
-    This is the ONLY sanctioned path from an extractor into storage, and it
+    This library helper is separate from automatic Compact Hook capture. It
     deliberately cannot reach `nodes` or `edges`. Every candidate carries the
     engine and version that proposed it, so promotion can stamp provenance and
     an accepted candidate never passes for a human assertion.
@@ -242,19 +279,15 @@ def stage_candidates(store: "Store", result: ExtractionResult, *,
             continue
         try:
             digest = origin.source_digest(title, content)
-            # Publish the lookup before the candidate can be reviewed. A failed
-            # insert can leave an unused mapping, but never staged display text.
-            key = _ORIGIN_PREFIX + digest
-            if store.get_meta(key) is None:
-                store.set_meta(key, origin.model_dump_json())
-            cid = store.add_capture_candidate(
-                title=title,
-                content=content,
-                node_type=node_type,
-                domains=list(item.get("domains") or []),
-                source_digest=digest,
-                ttl_days=ttl_days,
-            )
+            with _stage_origin(store, digest, origin):
+                cid = store.add_capture_candidate(
+                    title=title,
+                    content=content,
+                    node_type=node_type,
+                    domains=list(item.get("domains") or []),
+                    source_digest=digest,
+                    ttl_days=ttl_days,
+                )
             staged.append(cid)
         except Exception as exc:
             # A rejected candidate (duplicate digest, bad type, oversize) must
