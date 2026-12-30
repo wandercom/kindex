@@ -50,6 +50,22 @@ class _DeepDreamStore:
         ]
 
 
+def _summary_title(store: Store, title: str, signature: str) -> str:
+    """Qualify even the first summary, since a matching note can arrive later.
+
+    Put the member key first so routine dream's prefix-based fuzzy scan
+    separates summaries with the same generated wording. Check aliases too,
+    since a new exact title takes precedence over an alias during writes.
+    """
+    base = f"{signature[:8]} · {title}"
+    candidate = base
+    number = 2
+    while store.get_node_by_title(candidate) or store.get_node(candidate):
+        candidate = f"{number} · {base}"
+        number += 1
+    return candidate
+
+
 def dream_deep(
     config: Config,
     store: Store,
@@ -108,8 +124,9 @@ def dream_deep(
         if not summary:
             continue
 
+        title = _summary_title(store, summary["title"], signature)
         nid = store.add_node(
-            title=summary["title"],
+            title=title,
             content=summary["content"],
             node_type="concept",
             prov_activity="dream-cycle",
@@ -131,7 +148,7 @@ def dream_deep(
         existing_signatures.add(signature)
         existing_member_sets.append(member_ids)
         if verbose:
-            print(f"  Cluster summary: {summary['title']} ({len(cluster)} members)")
+            print(f"  Cluster summary: {title} ({len(cluster)} members)")
 
     results["cluster_summaries"] = summaries_created
     return results

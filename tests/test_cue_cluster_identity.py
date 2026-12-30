@@ -1,11 +1,11 @@
 """Cluster identity must survive unrelated display-title collisions."""
 
-import random
+import hashlib
 from contextlib import closing
 
 import pytest
 
-from kindex import dream_deep
+from kindex import dream, dream_deep
 from kindex.config import Config
 from kindex.store import Store
 
@@ -18,7 +18,7 @@ def local_summary(monkeypatch):
     monkeypatch.setattr(dream_deep, "_llm_summarise_cluster", summarise)
 
 
-def _evidence(store, curtain_title, curtain_content):
+def _evidence(store, cue_id, curtain_title, curtain_content):
     curtain = store.get_node("curtain")
     assert curtain["status"] == "active"
     assert curtain["title"] == curtain_title
@@ -37,24 +37,29 @@ def _evidence(store, curtain_title, curtain_content):
     assert len(summaries) == 1
     summary = summaries[0]
     assert summary["status"] == "active"
-    assert summary["title"] == "Final beat"
+    signature = hashlib.sha256(f"{cue_id}\nlight\nmoon\nrope".encode()).hexdigest()
+    assert summary["title"] == f"{signature[:8]} · Final beat"
+    assert store.resolve_node_for_write(curtain_title)["id"] == "curtain"
     assert summary["id"] != "curtain"
     members = sorted(
         edge["to_id"] for edge in store.edges_from(summary["id"])
         if edge["type"] == "context_of"
     )
-    assert members == ["cue", "light", "moon", "rope"]
+    assert members == [cue_id, "light", "moon", "rope"]
     return summary["id"], (len(supports), len(summaries), len(members))
 
 
-def _organize(path, seed, curtain_title, curtain_content, staged):
+def _organize(path, reverse, seed, curtain_title, curtain_content, staged):
     config = Config(data_dir=str(path))
     with closing(Store(config)) as store:
-        store.add_node("Cue sheet", node_id="cue", domains=["stage"])
+        # Vary the member signature independently of support insertion order.
+        cue_id = f"cue-{seed}"
+        store.add_node("Cue sheet", node_id=cue_id, domains=["stage"])
         store.add_node("Lift the moon", node_id="moon", domains=["stage"])
-        store.add_edge("cue", "moon")
+        store.add_edge(cue_id, "moon")
         notes = [("rope", "Check rigging"), ("light", "Spotlight ready")]
-        random.Random(seed).shuffle(notes)
+        if reverse:
+            notes.reverse()
         for key, title in notes:
             store.add_node(title, node_id=key, domains=["stage"])
             store.add_edge(key, "moon", edge_type="supports")
@@ -63,23 +68,29 @@ def _organize(path, seed, curtain_title, curtain_content, staged):
         store.add_node(curtain_title, curtain_content, node_id="curtain")
         if not staged:
             dream_deep.dream_deep(config, store)
-        first = _evidence(store, curtain_title, curtain_content)
+        first = _evidence(store, cue_id, curtain_title, curtain_content)
 
     with closing(Store(config)) as store:
         assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
-        assert _evidence(store, curtain_title, curtain_content) == first
+        for cycle in (dream.dream_lightweight, dream.dream_full):
+            cycle(config, store)
+            assert _evidence(store, cue_id, curtain_title, curtain_content) == first
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        assert _evidence(store, cue_id, curtain_title, curtain_content) == first
     return first[1]
 
 
+@pytest.mark.parametrize("reverse", [False, True], ids=["rope-first", "light-first"])
 @pytest.mark.parametrize("seed", range(10))
 @pytest.mark.parametrize("curtain_title", ["Final beat", "Curtain call"])
 @pytest.mark.parametrize("curtain_content", [
     "Close the velvet curtain.",
     "Lift the curtain on the last cue.",
 ])
-def test_cluster_identity(tmp_path, local_summary, seed, curtain_title, curtain_content):
-    staged = _organize(tmp_path / "staged", seed, curtain_title, curtain_content, staged=True)
-    batch = _organize(tmp_path / "batch", seed, curtain_title, curtain_content, staged=False)
+def test_cluster_identity(tmp_path, local_summary, reverse, seed, curtain_title, curtain_content):
+    args = reverse, seed, curtain_title, curtain_content
+    staged = _organize(tmp_path / "staged", *args, staged=True)
+    batch = _organize(tmp_path / "batch", *args, staged=False)
     assert staged == batch == (2, 1, 4)
 
 
@@ -109,4 +120,26 @@ def test_disjoint_clusters_keep_identical_summaries(tmp_path, local_summary):
 
     with closing(Store(config)) as store:
         assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        for cycle in (dream.dream_lightweight, dream.dream_full):
+            cycle(config, store)
+            assert memberships(store) == first
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
         assert memberships(store) == first
+
+
+def test_summary_does_not_shadow_alias(tmp_path, local_summary):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        signature = hashlib.sha256(b"cue\nlight\nmoon\nrope").hexdigest()
+        qualified = f"{signature[:8]} · Final beat"
+        store.add_node("Curtain call", node_id="curtain", aka=["FINAL BEAT", qualified])
+        store.add_node("Moon", node_id="moon", domains=["stage"])
+        for key in ("rope", "light", "cue"):
+            store.add_node(key, node_id=key, domains=["stage"])
+            store.add_edge(key, "moon")
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 1
+        assert store.resolve_node_for_write("Final beat")["id"] == "curtain"
+        assert store.resolve_node_for_write(qualified)["id"] == "curtain"
+        assert store.resolve_node_for_write(f"2 · {qualified}")["prov_source"] == (
+            dream_deep.CLUSTER_SUMMARY_SOURCE
+        )
