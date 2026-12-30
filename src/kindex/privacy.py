@@ -54,7 +54,13 @@ _AUTH = re.compile(
     r"(?P<prefix>\b(?:Authorization|Proxy-Authorization)[\"']?\s*[:=]\s*"
     r"[\"']?(?:Bearer|Basic|Token)\s+)(?P<value>[A-Za-z0-9._~+/=-]+)", re.I,
 )
-_HEADER = re.compile(r"^(?P<prefix>\s*(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie):\s*)[^\r\n]+", re.I | re.M)
+# Neither header nor assignment matching should take a Cookie value from
+# the next paragraph. Keep matching values continued on the very next line.
+_NOT_EMPTY_COOKIE = r"(?!Cookie:[^\S\r\n]*\r?\n[^\S\r\n]*\r?\n)"
+_HEADER = re.compile(
+    rf"^(?P<prefix>\s*{_NOT_EMPTY_COOKIE}(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie):\s*)[^\r\n]+",
+    re.I | re.M,
+)
 _KEY_DECLARATION = re.compile(
     r"(?P<prefix>\bAPI[ _-]?(?:key|token)\s+is\s+)"
     r"(?P<value>[^\s,;]+)", re.I,
@@ -62,6 +68,7 @@ _KEY_DECLARATION = re.compile(
 # Explicit assignments in prose, shell, JSON, YAML and URL query strings.
 # Environment key prefixes are recognized; *_env names are deliberately not.
 _ASSIGNMENT = re.compile(
+    _NOT_EMPTY_COOKIE +
     r"(?P<prefix>(?<![A-Za-z0-9_])(?:[A-Za-z][A-Za-z0-9_]*[_-])?"
     r"(?:api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|"
     r"client[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|"

@@ -1,0 +1,70 @@
+"""Folded figure notes must survive credential filtering."""
+
+import random
+from contextlib import ExitStack, closing
+
+import pytest
+
+from kindex.config import Config
+from kindex.graph_transfer import export_record
+from kindex.privacy import REDACTED, redact_text
+from kindex.store import Store
+
+
+@pytest.fixture
+def notebooks(tmp_path):
+    with ExitStack() as stack:
+        books = []
+        for name in ("first", "second"):
+            store = stack.enter_context(closing(Store(Config(data_dir=str(tmp_path / name)))))
+            notes = {label: f"{name} {label} folded inward" for label in ("disk", "rosette")}
+            ids = {label: store.add_node(label, note) for label, note in notes.items()}
+            books.append((store, ids, notes))
+        yield books
+
+
+def check_books(books):
+    for store, ids, notes in books:
+        for label, node_id in ids.items():
+            assert store.get_node(node_id)["content"] == notes[label]
+        for word in ("outward", "inward", "clockwise"):
+            expected = {ids[label] for label, note in notes.items() if word in note}
+            assert {row["id"] for row in store.fts_search(word)} == expected
+        visible = set(ids.values())
+        records = [
+            export_record(node, store.edges_from(node["id"]), visible, public=False)
+            for node in store.all_nodes()
+        ]
+        assert {row["title"]: row["content"] for row in records} == notes
+
+
+@pytest.mark.parametrize("label,note", [
+    ("disk", "Cookie:\n\ndisk pleated outward"),
+    ("disk", "Cookie.\n\ndisk pleated outward"),
+    ("rosette", "Cookie:\r\n\r\nrosette twisted clockwise"),
+])
+def test_one_edit(notebooks, label, note):
+    store, ids, notes = notebooks[0]
+    store.update_node(ids[label], content=note)
+    notes[label] = note
+    check_books(notebooks)
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_repeated_edits(notebooks, seed):
+    rng = random.Random(seed)
+    for _ in range(50):
+        store, ids, notes = rng.choice(notebooks)
+        label = rng.choice(list(ids))
+        heading = rng.choice(("Cookie:", "Cookie.", "Cookie: session=sample; other=value"))
+        direction = rng.choice(("outward", "inward", "clockwise"))
+        paragraph = f"\n\n{label} pleated {direction}"
+        store.update_node(ids[label], content=heading + paragraph)
+        notes[label] = (f"Cookie: {REDACTED}" if "=" in heading else heading) + paragraph
+        check_books(notebooks)
+
+
+@pytest.mark.parametrize("header", ["Cookie", "Set-Cookie", "Authorization", "Proxy-Authorization"])
+def test_header_value_is_still_redacted(header):
+    text = f"{header}: sample=value; other=example\n\ndisk pleated outward"
+    assert redact_text(text) == f"{header}: {REDACTED}\n\ndisk pleated outward"
