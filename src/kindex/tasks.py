@@ -40,7 +40,7 @@ def _now_dt() -> datetime.datetime:
 
 def _claim_expires_at(ttl_minutes: int | None) -> str:
     ttl = 120 if ttl_minutes is None else ttl_minutes
-    return (_now_dt() + datetime.timedelta(minutes=ttl)).isoformat(timespec="seconds")
+    return (_now_dt() + datetime.timedelta(minutes=ttl)).isoformat()
 
 
 def _claim_expired(claim: dict | None) -> bool:

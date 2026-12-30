@@ -41,6 +41,14 @@ class ClaimExpiryClock(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already claimed by A"):
             tasks.claim_task(self.store, self.task, "B")
 
+    def test_fractional_second_expiry(self):
+        self.start = self.start.replace(microsecond=900000)
+        tasks.claim_task(self.store, self.task, "A", ttl_minutes=20)
+        self.elapsed = 19.99  # 19 minutes and 59.4 seconds
+        self.assertEqual(tasks.cleanup_expired_claims(self.store), 0)
+        self.elapsed = 20
+        self.assertEqual(tasks.cleanup_expired_claims(self.store), 1)
+
     def test_reclaim_at_expiry(self):
         self.elapsed = 20
         task = tasks.claim_task(self.store, self.task, "B")
