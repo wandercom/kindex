@@ -42,6 +42,7 @@ def check_books(books):
     ("disk", "Cookie:\n\ndisk pleated outward"),
     ("disk", 'Cookie:\n\n"disk" pleated outward'),
     ("disk", 'Cookie:\n\n"disk": pleated outward'),
+    ("disk", 'Cookie:\n\n"disk" — pleated outward'),
     ("disk", "Cookie:\n\n  disk pleated outward"),
     ("disk", "Cookie:\n\n  • disk pleated outward"),
     ("disk", "Cookie:\n\n  disk pleated outward at angle = 30 degrees"),
