@@ -10,7 +10,7 @@ from __future__ import annotations
 import datetime
 import re
 import sqlite3
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from .privacy import redact
 
@@ -337,7 +337,7 @@ def post_message(
     if snapshot.get("coord_status") != "active":
         raise ValueError(f"Conversation is not active: {conversation}")
     if _is_expired(snapshot.get("expires_at")):
-        _archive_conversation(store, node, summary="Expired before post", expired_only=True)
+        _archive_conversation(store, node, summary="Expired before post", source="post")
         raise ValueError(f"Conversation expired: {conversation}")
 
     posted: dict = {}
@@ -707,13 +707,15 @@ def end_conversation(store: Store, conversation: str, *, summary: str = "",
     if (node.get("extra") or {}).get("coord_status") == "ended":
         return node
 
-    _archive_conversation(store, node, summary=summary, actor=actor, expired_only=False)
+    _archive_conversation(store, node, summary=summary, actor=actor, source="explicit")
     return store.peek_node(node["id"])
 
 
 def _archive_conversation(store: Store, node: dict, *, summary: str,
-                          actor: str | None = None, expired_only: bool) -> bool:
+                          source: Literal["explicit", "post", "sweep"],
+                          actor: str | None = None) -> bool:
     """Return whether this writer ended the conversation."""
+    expired_only = source != "explicit"
     ended = False
     content = summary or node.get("content") or "Ended coordination conversation."
 
@@ -732,8 +734,11 @@ def _archive_conversation(store: Store, node: dict, *, summary: str,
             # commit before the message cleanup, exposing a partial archive.
             result = store.conn.execute(
                 "UPDATE nodes SET status = 'archived', content = ? "
-                "WHERE id = ? AND status = 'active' AND type = 'coordination'",
-                (redact(content), node["id"]),
+                "WHERE id = ? AND type = 'coordination' "
+                "AND (status = 'active' OR (? AND status = 'archived'))",
+                # Posting by ID can reach a generically archived node whose
+                # conversation still needs cleanup. Sweeps only count active rows.
+                (redact(content), node["id"], source == "post"),
             )
             if result.rowcount != 1:
                 return
@@ -766,7 +771,7 @@ def cleanup_expired_conversations(store: Store) -> int:
         extra = node.get("extra") or {}
         if _is_expired(extra.get("expires_at")):
             if _archive_conversation(
-                store, node, summary="Expired coordination conversation.", expired_only=True
+                store, node, summary="Expired coordination conversation.", source="sweep"
             ):
                 count += 1
     return count

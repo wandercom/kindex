@@ -65,6 +65,21 @@ class ConversationExpiry(unittest.TestCase):
         self.assertEqual(room["extra"]["messages"], [message])
         self.assertEqual(room["extra"]["expires_at"], "2030-01-01T11:00:01")
 
+    def test_expired_post_cleans_up_already_archived_node_once(self):
+        coord.post_message(self.writer, self.room, "alice", "hello")
+        self.now = self.deadline
+        self.writer.update_node(self.room, status="archived")
+
+        for error in ("Conversation expired", "Conversation is not active"):
+            with self.assertRaisesRegex(ValueError, error):
+                coord.post_message(self.writer, self.room, "bob", "late")
+            self.assertEqual(coord.cleanup_expired_conversations(self.sweeper), 0)
+            room = self.sweeper.peek_node(self.room)
+            self.assertEqual(room["status"], "archived")
+            self.assertEqual(room["extra"]["coord_status"], "ended")
+            self.assertEqual(room["extra"]["message_count"], 1)
+            self.assertEqual(room["extra"]["messages"], [])
+
     def test_only_winning_sweeper_counts_expiry(self):
         coord.post_message(self.writer, self.room, "alice", "hello")
         self.now = self.deadline + timedelta(seconds=1)
