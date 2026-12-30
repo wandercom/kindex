@@ -327,6 +327,65 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
 
 def test_claude_missing_native_conversation_preserves_checkpoint_without_new_identity_fallback(tmp_path, monkeypatch, utc_calendar):
     """Native init can precede provider persistence; failed resumes stay exact."""
+    check_missing_conversation(tmp_path, monkeypatch)
+
+
+# The worker runs in a separate interpreter. Advance only its process clock
+# once the real init handler has committed the checkpoint. Keep the real
+# selector, process cleanup, worker status mapping and tmux dispatch.
+CHECKPOINT_WORKER = r'''
+import os, signal, sys
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, __SOURCE__)
+from kindex import subscription_review as native
+
+receipts = Path(__RECEIPTS__)
+register = native._register_native
+bounded = native._bounded_process
+
+def expired():
+    (receipts / "checkpoint").touch()
+    return float("inf")
+
+def register_init(backend, line, workspace):
+    register(backend, line, workspace)
+    if (workspace / "observed-native.json").exists():
+        native.time = SimpleNamespace(monotonic=expired)
+
+def run_process(argv, prompt, env, workspace, timeout, backend=None):
+    if not backend:
+        return bounded(argv, prompt, env, workspace, timeout)
+    if "--resume" not in argv:
+        native._register_native = register_init
+    try:
+        result = bounded(argv, prompt, env, workspace, timeout, backend)
+        with (receipts / "exit-codes").open("a") as log:
+            print(result[0], file=log)
+        return result
+    finally:
+        pid_file = receipts / "provider.pid"
+        if pid_file.exists() and "--resume" not in argv:
+            pid = int(pid_file.read_text())
+            try:
+                waited, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                (receipts / "reaped").touch()
+            else:
+                if not waited:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    os.waitpid(pid, 0)
+
+native._bounded_process = run_process
+native._worker(Path(sys.argv[2]))
+'''
+
+
+def check_missing_conversation(tmp_path, monkeypatch, slow_admission=None):
     binary_dir = tmp_path / "fake-claude-bin"
     receipts = tmp_path / "fake-claude-receipts"
     binary_dir.mkdir()
@@ -338,10 +397,15 @@ if sys.argv[1:3] == ["auth", "status"]:
     print(json.dumps({"authMethod": "claude.ai", "subscriptionType": "max"}))
     sys.exit(0)
 root = pathlib.Path(__ROOT__)
-with (root / "calls.jsonl").open("a") as log:
+calls = root / "calls.jsonl"
+admission = 1 + (len(calls.read_text().splitlines()) if calls.exists() else 0)
+if admission == __SLOW_ADMISSION__:
+    time.sleep(5.5)
+    (root / "delayed").write_text(str(admission))
+with calls.open("a") as log:
     log.write(json.dumps({"argv": sys.argv[1:], "env_names": sorted(os.environ)}) + "\n")
 sys.stdin.read()
-if len((root / "calls.jsonl").read_text().splitlines()) == 1:
+if admission == 1:
     (root / "provider.pid").write_text(str(os.getpid()))
     print(json.dumps({"type": "system", "subtype": "init", "session_id": __SESSION__}), flush=True)
     time.sleep(120)
@@ -349,12 +413,17 @@ print("No conversation found with session ID: " + __SESSION__, file=sys.stderr, 
 sys.exit(1)
 '''
     source = source.replace("__ROOT__", repr(str(receipts))).replace("__SESSION__", repr(expected_id))
+    source = source.replace("__SLOW_ADMISSION__", repr(slow_admission))
+    worker = tmp_path / "checkpoint-worker.py"
+    script = CHECKPOINT_WORKER.replace("__SOURCE__", repr(str(Path(native.__file__).resolve().parents[1])))
+    worker.write_text(script.replace("__RECEIPTS__", repr(str(receipts))))
+    monkeypatch.setattr(native, "__file__", str(worker))
     executable = binary_dir / "claude"
     executable.write_text("#!" + sys.executable + "\n" + source)
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(binary_dir) + os.pathsep + os.environ.get("PATH", ""))
     cfg = Config(data_dir=str(tmp_path / "data"), sim={
-        "enabled": True, "backend": "claude", "agent_timeout": 5,
+        "enabled": True, "backend": "claude", "agent_timeout": 60,
         "max_conversation_reviews": 5, "max_daily_reviews": 10,
     })
     try:
@@ -363,12 +432,10 @@ sys.exit(1)
         assert first.get("status") == "subscription_timeout", first
         assert (receipts / "provider.pid").exists(), "Fixture must emit init and enter the timeout path"
         assert len(rows(receipts / "calls.jsonl")) == 1
-        # Only the first call should time out. On resumes, wait for the fake's
-        # nonzero exit even if Python startup takes longer than a second.
-        resumed_config = cfg.model_dump()
-        resumed_config["sim"]["agent_timeout"] = 60
+        assert (receipts / "checkpoint").exists(), "Timeout must follow durable init"
+        assert (receipts / "reaped").exists(), "Worker must reap the interrupted provider"
         for admission in (2, 3):
-            result = native.run_review(Config(**resumed_config), "claude-init-before-flush",
+            result = native.run_review(Config(**cfg.model_dump()), "claude-init-before-flush",
                                        f"Fresh admission {admission} with explicit known identity")
             assert result.get("status") != "ok", result
             assert result.get("status") == "subscription_provider_failed", result
