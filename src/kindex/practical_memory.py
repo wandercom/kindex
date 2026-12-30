@@ -270,10 +270,15 @@ def _scope(store, scope):
     return owner
 
 
+def _source_id(value):
+    # Native IDs are opaque. Projection budgets account for their UTF-8 bytes.
+    return _string(value, minimum=1)
+
+
 def _source(node, scope):
     metadata = {key: node.get(key) for key in _META}
     metadata["extra"] = {key: node["extra"][key] for key in _EXTRA if key in node["extra"]}
-    return {"node_id": node["id"], "graph_id": scope["graph_id"], "profile": scope["profile"],
+    return {"node_id": _source_id(node["id"]), "graph_id": scope["graph_id"], "profile": scope["profile"],
             "project_path": scope["project_path"], "source_sha256": _sha(node["content"].encode("utf-8")),
             "metadata_sha256": _d("metadata", metadata), "metadata": metadata}
 
@@ -507,7 +512,7 @@ def _payload(request):
 
 def _source_shape(source, scope):
     _obj(source, ("node_id", "graph_id", "profile", "project_path", "source_sha256", "metadata_sha256", "metadata"))
-    _string(source["node_id"], minimum=1, maximum=256)
+    _source_id(source["node_id"])
     for key in ("graph_id", "profile", "project_path"):
         if source[key] != scope[key]:
             _fail()
