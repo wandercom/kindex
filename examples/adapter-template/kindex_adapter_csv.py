@@ -22,9 +22,15 @@ if TYPE_CHECKING:
     from kindex.store import Store
 
 
-def _import_id(store: Store, title: str) -> str | None:
+def _slug(title: str) -> str:
+    return title.lower().replace(" ", "-")
+
+
+def _import_id(
+    store: Store, title: str, source: str, legacy_titles: dict[str, str]
+) -> str | None:
     """Return a free ID, or None for a previously imported title."""
-    slug = title.lower().replace(" ", "-")
+    slug = _slug(title)
     legacy_id = f"csv-{slug[:40]}"
     full_id = f"{legacy_id}-{hashlib.sha256(title.encode()).hexdigest()}"
     if store.peek_node(full_id):
@@ -38,7 +44,17 @@ def _import_id(store: Store, title: str) -> str | None:
             "AND action = 'add_node' ORDER BY id DESC LIMIT 1",
             (legacy_id,),
         ).fetchone()
-        if (original[0] if original else existing["title"]) == title:
+        owner = original[0] if original else existing["title"]
+        if (
+            not original
+            and _slug(owner)[:40] != slug[:40]
+            and existing["prov_activity"] == "csv-ingest"
+            and existing["prov_source"] == source
+        ):
+            # A rename and log pruning erased the original title. On replay
+            # the old importer kept the first row for this ID in this file.
+            owner = legacy_titles.setdefault(legacy_id, title)
+        if owner == title:
             return None
 
     # At the truncation boundary another writer can independently see a
@@ -80,6 +96,7 @@ class CSVAdapter:
 
         created = 0
         skipped = 0
+        legacy_titles: dict[str, str] = {}
 
         with open(path, newline="", encoding="utf-8") as f:
             # Check the range first so DictReader never parses a row past the limit.
@@ -88,7 +105,7 @@ class CSVAdapter:
                 content = row.get("content", "")
                 node_type = row.get("type", "concept")
 
-                node_id = _import_id(store, title)
+                node_id = _import_id(store, title, str(path), legacy_titles)
                 if node_id is None:
                     skipped += 1
                     continue

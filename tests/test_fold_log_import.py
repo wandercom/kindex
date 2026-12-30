@@ -211,3 +211,38 @@ def test_simultaneous_colliding_imports(tmp_path):
 
     with closing(Store(config)) as store:
         assert {node["title"]: node["content"] for node in store.all_nodes()} == ledger
+
+
+@pytest.mark.parametrize("title", ["Reading log", "A" * 40 + "1"])
+def test_legacy_replay_after_activity_pruning(tmp_path, title):
+    config = Config(data_dir=str(tmp_path))
+    adapter = runpy.run_path(str(ADAPTER))["adapter"]
+    path = tmp_path / "log.csv"
+    path.write_text(f"title,content\n{title},blue\n", encoding="utf-8")
+    legacy_id = "csv-" + title.lower().replace(" ", "-")[:40]
+    with closing(Store(config)) as store:
+        store.add_node(title, "blue", node_id=legacy_id,
+                       prov_activity="csv-ingest", prov_source=str(path))
+        store.update_node(legacy_id, title="Corrected", content="Edited")
+        store.conn.execute("UPDATE activity_log SET timestamp = '2000-01-01 00:00:00'")
+        assert store.prune_activity() > 0
+
+    with closing(Store(config)) as store:
+        replay = adapter.ingest(store, path=str(path))
+        assert not replay.errors
+        assert (replay.created, replay.skipped) == (0, 1)
+        survivor, = store.all_nodes()
+        assert (survivor["id"], survivor["title"], survivor["content"]) == (
+            legacy_id, "Corrected", "Edited"
+        )
+
+    if len(title) > 40:
+        other = "A" * 40 + "2"
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(f"{other},gold\n")
+        for expected in [(1, 1), (0, 2)]:
+            with closing(Store(config)) as store:
+                result = adapter.ingest(store, path=str(path))
+                assert not result.errors
+                assert (result.created, result.skipped) == expected
+                assert store.get_node_by_title(other)["content"] == "gold"
