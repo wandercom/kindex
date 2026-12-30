@@ -159,3 +159,14 @@ def test_register_and_reset_refresh_discovery(entry_points, populated):
     entry_points.return_value = []
     registry.reset()
     assert registry.discover() == {"builtin": builtin}
+
+
+def test_reset_discovers_new_plugin_after_empty_result(entry_points):
+    assert registry.discover() == {}
+    plugin = fake_adapter("new")
+    entry_points.return_value = [entry("new", plugin)]
+
+    registry.reset()
+
+    assert registry.discover() == {"new": plugin}
+    assert entry_points.call_args_list == [call(group="kindex.adapters")] * 2
