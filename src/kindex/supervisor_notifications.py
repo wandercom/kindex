@@ -296,13 +296,16 @@ def transport_snapshot(conn, cfg):
     result = {}
     lease_now = time.time()
     for name in TRANSPORTS:
-        # Diagnostic timestamps can move backwards. Live ownership comes first.
-        # Within one checker run, surface unfinished unread work before successes.
+        # Live ownership comes first. An expired unread claim still needs
+        # attention even if another alert was submitted more recently.
         row = conn.execute(
             """SELECT t.* FROM health_alert_transports AS t
                LEFT JOIN health_alerts AS a ON a.id = t.alert_id
                WHERE name=? AND attempted_at IS NOT NULL
-               ORDER BY CASE WHEN claim_until > ? THEN 0 ELSE 1 END,
+               ORDER BY CASE WHEN claim_until > ? THEN 0
+                             WHEN claim_until IS NOT NULL AND a.id IS NOT NULL
+                                  AND a.acknowledged_at IS NULL AND a.resolved_at IS NULL THEN 1
+                             ELSE 2 END,
                         attempted_at DESC,
                         (a.acknowledged_at IS NOT NULL OR a.resolved_at IS NOT NULL),
                         (a.id IS NOT NULL AND claim_until IS NOT NULL) DESC,

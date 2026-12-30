@@ -29,6 +29,22 @@ class NotificationLeaseStatus(unittest.TestCase):
         self.assertEqual(self.conn.total_changes, changes)
         return snapshot["desktop"]["state"]
 
+    def test_abandoned_unread_claim_survives_newer_success(self):
+        self.conn.execute(
+            """INSERT INTO health_alerts VALUES
+               ('sample', 'a', 1000, 1000, NULL, NULL, '{}'),
+               ('other', 'b', 1001, 1001, NULL, NULL, '{}')"""
+        )
+        self.conn.execute(
+            """INSERT INTO health_alert_transports
+               (alert_id, name, attempted_at, accepted_at)
+               VALUES ('other', 'desktop', 1001, 1001)"""
+        )
+        self.conn.commit()
+        self.assertEqual(self.state_at(1020), "expired")
+        self.assertEqual(self.state_at(1019), "attempting")
+        self.assertEqual(self.state_at(1100), "expired")
+
     def test_live_claim(self):
         self.assertEqual(self.state_at(1019), "attempting")
 
