@@ -30,7 +30,7 @@ import functools
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from .config import Config
 from .llm import calculate_cost, get_client, response_text
@@ -322,7 +322,14 @@ def answer_clock(store: Store, as_of=None) -> datetime | None:
 def _parse_date(raw: str, *, utc: bool = False) -> datetime | None:
     try:
         try:
-            parsed = datetime.fromisoformat(raw.strip())
+            stamp = raw.strip()
+            parsed = datetime.fromisoformat(stamp)
+            # fromisoformat can collapse offsets smaller than one second to UTC.
+            if utc and parsed.tzinfo is timezone.utc:
+                fraction = re.search(r"([+-])00:00:00[.,](\d{1,6})\d*$", stamp)
+                if fraction:
+                    micros = int(fraction[1] + fraction[2].ljust(6, "0"))
+                    parsed = parsed.replace(tzinfo=timezone(timedelta(microseconds=micros)))
         except ValueError:
             from dateutil import parser
 

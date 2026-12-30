@@ -89,6 +89,20 @@ def test_prefixed_offset_cue_order(store, stamp, order):
     check_cues(store, cues, order)
 
 
+@pytest.mark.parametrize(("offset_ms", "order"), [
+    (500, ["blue", "gold"]),
+    (-500, ["gold", "blue"]),
+])
+def test_subsecond_offset_cue_order(store, offset_ms, order):
+    zone = timezone(timedelta(milliseconds=offset_ms))
+    local = datetime(2024, 5, 1, 10, tzinfo=zone) + timedelta(milliseconds=offset_ms // 2)
+    cues = {"gold": GOLD, "blue": (local.isoformat(), "curtain blue")}
+    for key, (stamp, content) in cues.items():
+        store.add_node(content, node_id=key, content=content, prov_when=stamp)
+    # Use explicit UTC order because fromisoformat can discard the offset.
+    check_cues(store, cues, order)
+
+
 def test_conversation_dates_use_local_day(store):
     stamp = "2024-05-02T00:30:00+02:00"  # May 1 in UTC
     store.add_node("curtain", node_id="cue", content="user: I raised the curtain yesterday.",
