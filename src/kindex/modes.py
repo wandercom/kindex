@@ -312,7 +312,7 @@ def import_mode(store: Store, artifact: dict) -> str:
         return existing["id"]
 
     return create_mode(
-        store, name,
+        store, name.removeprefix("mode:"),
         primer=artifact.get("primer", ""),
         boundary=artifact.get("boundary", ""),
         permissions=artifact.get("permissions", ""),
