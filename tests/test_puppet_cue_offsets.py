@@ -48,6 +48,17 @@ def test_curtain_order(store, cues):
     check_cues(store, cues)
 
 
+@pytest.mark.parametrize(("gold", "blue"), [
+    ("0001-01-01T00:00:00Z", "0001-01-01T00:00:00+01:00"),
+    ("9999-12-31T23:59:59-01:00", "9999-12-31T23:59:59Z"),
+])
+def test_cue_order_beyond_utc_datetime_range(store, gold, blue):
+    cues = {"gold": (gold, "curtain gold"), "blue": (blue, "curtain blue")}
+    for key, (stamp, content) in cues.items():
+        store.add_node(content, node_id=key, content=content, prov_when=stamp)
+    check_cues(store, cues, ["blue", "gold"])
+
+
 @pytest.mark.parametrize("stamp", [
     "2024-05-01T11:59:00+02:00:00",
     "2024-05-01T12:00:15+02:00:30",

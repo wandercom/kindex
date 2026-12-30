@@ -319,13 +319,13 @@ def answer_clock(store: Store, as_of=None) -> datetime | None:
 
 
 @functools.lru_cache(maxsize=4096)
-def _parse_date(raw: str, *, utc: bool = False) -> datetime | None:
+def _parse_date(raw: str, *, aware: bool = False) -> datetime | None:
     try:
         try:
             stamp = raw.strip()
             parsed = datetime.fromisoformat(stamp)
             # fromisoformat can collapse offsets smaller than one second to UTC.
-            if utc and parsed.tzinfo is timezone.utc:
+            if aware and parsed.tzinfo is timezone.utc:
                 fraction = re.search(r"([+-])(?:00:00:00|000000)[.,](\d{1,6})\d*$", stamp)
                 if fraction:
                     micros = int(fraction[1] + fraction[2].ljust(6, "0"))
@@ -341,37 +341,39 @@ def _parse_date(raw: str, *, utc: bool = False) -> datetime | None:
                 r"\1", raw, flags=re.IGNORECASE,
             )
             parsed = parser.parse(raw, fuzzy=True)
-        # Compare instants in UTC but keep local calendar dates for annotations.
-        if utc and parsed.tzinfo is not None:
-            parsed = parsed.astimezone(timezone.utc)
+        # Treat naive recordings as UTC. Annotations use the local calendar day.
+        if aware:
+            return parsed if parsed.utcoffset() is not None else parsed.replace(tzinfo=timezone.utc)
         return parsed.replace(tzinfo=None)
     except (ValueError, OverflowError):
         return None
 
 
-def _recording(node: dict, *, utc: bool) -> tuple[datetime | None, str]:
+def _recording(node: dict, *, aware: bool) -> tuple[datetime | None, str]:
     for key in ("prov_when", "created_at"):
         raw = node.get(key)
         if raw:
-            parsed = _parse_date(str(raw), utc=utc)
+            parsed = _parse_date(str(raw), aware=aware)
             if parsed is not None:
                 return parsed, str(raw)
     return None, ""
 
 
-def node_date(node: dict, *, utc: bool = False) -> datetime | None:
+def node_date(node: dict) -> datetime | None:
     """When a node's content was recorded: its provenance time, else its creation."""
-    return _recording(node, utc=utc)[0]
+    return _recording(node, aware=False)[0]
 
 
-def _recording_key(node: dict) -> tuple[datetime, str] | None:
-    recorded, raw = _recording(node, utc=True)
+def _recording_key(node: dict) -> tuple[timedelta, str] | None:
+    recorded, raw = _recording(node, aware=True)
     if recorded is None:
         return None
     # datetime truncates fractional seconds at six digits. Compare the remaining
     # decimal places lexically, treating trailing zeroes as equal precision.
     fraction = re.search(r"[Tt\s]\d{2}:?\d{2}:?\d{2}[.,]\d{6}(\d+)", raw)
-    return recorded, fraction[1].rstrip("0") if fraction else ""
+    # Subtraction accounts for the offset even when the UTC year would be 0 or 10000.
+    elapsed = recorded - datetime.min.replace(tzinfo=timezone.utc)
+    return elapsed, fraction[1].rstrip("0") if fraction else ""
 
 
 def node_text(node: dict) -> str:
@@ -979,7 +981,7 @@ def assemble(results: list[dict], directives: list[dict], budget_tokens: int,
         return Assembly(text, estimate_tokens(text), chosen, omitted, truncated, lines)
 
     def source_key(node):
-        recorded = _recording_key(node) or (datetime.max, "")
+        recorded = _recording_key(node) or (timedelta.max, "")
         if not history_coverage and not source_order:
             return (recorded, node.get("created_at") or "", order[node["id"]])
         extra = node.get("extra") or {}
