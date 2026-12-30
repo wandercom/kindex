@@ -13,6 +13,7 @@ Then:
 from __future__ import annotations
 
 import csv
+import hashlib
 from typing import TYPE_CHECKING, Any
 
 from kindex.adapters.base import AdapterMeta, AdapterOption, IngestResult
@@ -63,9 +64,15 @@ class CSVAdapter:
                 content = row.get("content", "")
                 node_type = row.get("type", "concept")
 
-                # Check for duplicates
+                # Recognize existing imports, including legacy truncated IDs.
                 node_id = f"csv-{title.lower().replace(' ', '-')[:40]}"
-                if store.get_node(node_id):
+                existing = store.get_node(node_id)
+                if existing and existing["title"] != title:
+                    # A shared slug is not a duplicate. Keep the ID stable
+                    # across files and content edits, even on later imports.
+                    node_id = f"{node_id}-{hashlib.sha256(title.encode()).hexdigest()}"
+                    existing = store.get_node(node_id)
+                if existing:
                     skipped += 1
                     continue
 
