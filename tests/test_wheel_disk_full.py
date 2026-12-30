@@ -1,0 +1,61 @@
+"""Exercise wheel verification offline with a scratch pip module."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+MAKEFILE = Path(__file__).resolve().parents[1] / "Makefile"
+
+
+class WheelVerificationTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        (self.root / "dummy.whl").touch()
+        (self.root / "pip.py").write_text("""import sys
+from pathlib import Path
+
+Path("installer-called").touch()
+package = Path(sys.argv[sys.argv.index("--target") + 1]) / "kindex"
+package.mkdir()
+(package / "__init__.py").write_text("__version__ = 'fixture'")
+(package / "mcp_server.py").touch()
+if Path("disk-full").exists():
+    raise OSError(28, "No space left on device")
+""")
+
+    def verify(self):
+        return subprocess.run(
+            ["make", "-f", str(MAKEFILE), "-o", "build-dist", "verify-dist-install",
+             "DIST_WHEEL=dummy.whl", f"PYTHON={sys.executable} -S"],
+            cwd=self.root,
+            env={"PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}",
+                 "TMPDIR": str(self.root), "PYTHONDONTWRITEBYTECODE": "1"},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+
+    def test_disk_full_after_modules_written(self):
+        (self.root / "disk-full").touch()
+        result = self.verify()
+        self.assertIn("[Errno 28]", result.stdout)
+        self.assertNotIn("verified", result.stdout)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_mktemp_failure_stops_before_install(self):
+        mktemp = self.root / "mktemp"
+        mktemp.write_text("#!/bin/sh\necho mktemp-failed >&2\nexit 1\n")
+        mktemp.chmod(0o700)
+        result = self.verify()
+        self.assertIn("mktemp-failed", result.stdout)
+        self.assertFalse((self.root / "installer-called").exists(), result.stdout)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_successful_install(self):
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("verified fixture", result.stdout)
