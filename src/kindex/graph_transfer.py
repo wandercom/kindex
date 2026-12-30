@@ -376,6 +376,7 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
     try:
         for item in items:
             fields = _fields(item)
+            successor = fields.get("extra", {}).get("superseded_by")
             node_id = item.get("id")
             title = fields.get("title", "")
             if not node_id and not title.strip():
@@ -403,6 +404,13 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
                 fields = {k: v for k, v in fields.items() if v != existing.get(k)}
                 if not replace and any(existing.get(k) not in (None, "", [], {}) for k in fields if k != "extra"):
                     raise ValueError(f"Import conflict for {node_id}; inspect evidence before using --mode replace")
+
+            # A marker can arrive as an additive update. Derive the search
+            # status after checking explicit conflicts, before skipping replays.
+            if successor and (not existing or existing["status"] != "superseded"):
+                fields["status"] = "superseded"
+
+            if existing:
                 if not fields:
                     counts["skipped"] += 1
                     continue
