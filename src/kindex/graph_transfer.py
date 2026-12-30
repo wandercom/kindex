@@ -400,6 +400,10 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
                     raise ValueError(f"Import conflict for {node_id}: lifecycle metadata")
                 if incoming_extra:
                     fields["extra"] = {**old_extra, **incoming_extra}
+                # Partial replacements retain omitted lifecycle metadata.
+                # Check reactivation above before deriving the stored status.
+                if replace and old_extra.get("superseded_by"):
+                    fields["status"] = "superseded"
                 if not replace:
                     # Weight is this graph's own attention state, and it decays
                     # here: a merge keeps it rather than calling every node

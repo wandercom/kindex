@@ -79,6 +79,22 @@ def test_retired_binding_replay(graph, status, replace):
         assert counts[outcome] == 1
 
 
+@pytest.mark.parametrize("status", ["deprecated", "pending"])
+def test_partial_replace_retains_retirement(graph, status):
+    import_records(graph, [{
+        "id": "x", "type": "decision", "title": "Binding",
+        "extra": {"superseded_by": "y"}, "prov_source": "minutes-1",
+    }])
+    import_records(graph, [{"id": "x", "status": status}], replace=True)
+
+    history = graph.fts_search("Binding", include_archived=True)
+    assert [node["id"] for node in history] == ["x"]
+    assert history[0]["extra"]["superseded_by"] == "y"
+    assert history[0]["prov_source"] == "minutes-1"
+    assert graph.fts_search("Binding") == []
+    assert history[0]["status"] == "superseded"
+
+
 @pytest.mark.parametrize("seed", range(10))
 @pytest.mark.parametrize("staged", [True, False], ids=["staged", "batch"])
 def test_binding_revisions(graph, seed, staged):
