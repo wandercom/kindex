@@ -357,6 +357,10 @@ def _window_end(body, start):
     return end
 
 
+def _window_score(literal, query_tokens):
+    return len(query_tokens & set(_TOKENS.findall(literal.casefold())))
+
+
 def _windows(text, query_tokens):
     cursor = 0
     byte_cursor = 0
@@ -393,10 +397,14 @@ def _windows(text, query_tokens):
                     and word.group().casefold() in query_tokens
                     and len(word.group().encode("utf-8")) <= _WINDOW_BYTES
                 ):
-                    if end == fixed_end:
-                        fixed_end = _window_end(body, end)
-                    literal = literal[:word.start() - char_start]
-                    end = start + len(literal.encode("utf-8"))
+                    next_end = _window_end(body, end) if end == fixed_end else fixed_end
+                    # Extending a matching window backward can push it over
+                    # budget. Keep the cutoff if the next window already matches.
+                    following = body[end:next_end].decode("utf-8")
+                    if not _window_score(following, query_tokens):
+                        fixed_end = next_end
+                        literal = literal[:word.start() - char_start]
+                        end = start + len(literal.encode("utf-8"))
             char_start += len(literal)
             if literal.strip():
                 yield offset + start, offset + end, literal
@@ -481,7 +489,7 @@ def _baseline(store, request, graph, evaluation, scope):
             continue
         ranked = []
         for start, end, literal in _windows(node["content"], tokens):
-            score = len(tokens & set(_TOKENS.findall(literal.casefold())))
+            score = _window_score(literal, tokens)
             if score > 0:
                 ranked.append((-score, start, end, literal))
         ranked.sort(key=lambda value: (value[0], value[1]))
