@@ -49,6 +49,8 @@ def check_manifest(path):
         if actual != expected:
             raise ValueError(f'Frozen fixture mismatch: {name}')
         result[name] = actual
+    if not result:
+        raise ValueError(f'Empty freeze manifest: {path.name}')
     return result
 
 
