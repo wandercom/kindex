@@ -52,7 +52,11 @@ class ConversationExpiry(unittest.TestCase):
             def resume_post(selected, archive):
                 self.assertEqual(selected, node_id)
                 post_update(node_id, mutate)
-                return sweep_update(selected, archive)
+                before = self.sweeper.conn.total_changes
+                try:
+                    return sweep_update(selected, archive)
+                finally:
+                    self.assertEqual(self.sweeper.conn.total_changes, before)
 
             with patch.object(self.sweeper, "atomic_extra_update", resume_post):
                 attempt_archive()
@@ -79,6 +83,24 @@ class ConversationExpiry(unittest.TestCase):
             self.assertEqual(room["extra"]["coord_status"], "ended")
             self.assertEqual(room["extra"]["message_count"], 1)
             self.assertEqual(room["extra"]["messages"], [])
+
+    def test_generic_archive_after_selection_clears_messages_without_counting(self):
+        coord.post_message(self.writer, self.room, "alice", "hello")
+        self.now = self.deadline
+        update = self.sweeper.atomic_extra_update
+
+        def archive_first(node_id, mutate):
+            self.writer.update_node(node_id, status="archived", content="Prior summary")
+            return update(node_id, mutate)
+
+        with patch.object(self.sweeper, "atomic_extra_update", archive_first):
+            self.assertEqual(coord.cleanup_expired_conversations(self.sweeper), 0)
+        room = self.writer.peek_node(self.room)
+        self.assertEqual(room["status"], "archived")
+        self.assertEqual(room["content"], "Prior summary")
+        self.assertEqual(room["extra"]["coord_status"], "ended")
+        self.assertEqual(room["extra"]["message_count"], 1)
+        self.assertEqual(room["extra"]["messages"], [])
 
     def test_only_winning_sweeper_counts_expiry(self):
         coord.post_message(self.writer, self.room, "alice", "hello")

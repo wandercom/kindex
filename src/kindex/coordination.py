@@ -10,9 +10,8 @@ from __future__ import annotations
 import datetime
 import re
 import sqlite3
-from typing import TYPE_CHECKING, Literal
-
-from .privacy import redact
+from copy import copy
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .store import Store
@@ -337,7 +336,7 @@ def post_message(
     if snapshot.get("coord_status") != "active":
         raise ValueError(f"Conversation is not active: {conversation}")
     if _is_expired(snapshot.get("expires_at")):
-        _archive_conversation(store, node, summary="Expired before post", source="post")
+        _archive_conversation(store, node, summary="Expired before post", expired_only=True)
         raise ValueError(f"Conversation expired: {conversation}")
 
     posted: dict = {}
@@ -707,51 +706,70 @@ def end_conversation(store: Store, conversation: str, *, summary: str = "",
     if (node.get("extra") or {}).get("coord_status") == "ended":
         return node
 
-    _archive_conversation(store, node, summary=summary, actor=actor, source="explicit")
+    _archive_conversation(store, node, summary=summary, actor=actor)
     return store.peek_node(node["id"])
 
 
+class _SkipExpiry(Exception):
+    """Roll back atomic_extra_update without touching updated_at."""
+
+
+class _ArchiveTransaction:
+    """Let update_node execute inside the enclosing atomic_extra_update."""
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.execute = connection.execute
+
+    def commit(self) -> None:
+        """Only the outer transaction commits, after message cleanup."""
+
+
 def _archive_conversation(store: Store, node: dict, *, summary: str,
-                          source: Literal["explicit", "post", "sweep"],
+                          expired_only: bool = False,
                           actor: str | None = None) -> bool:
-    """Return whether this writer ended the conversation."""
-    expired_only = source != "explicit"
+    """Return whether this writer archived an active conversation."""
     ended = False
     content = summary or node.get("content") or "Ended coordination conversation."
 
     def _mutate(extra: dict) -> None:
         nonlocal ended
-        if extra.get("coord_status") == "ended":
-            return
-        # A post can renew the room after the caller checked its snapshot.
-        if expired_only and (extra.get("coord_status") != "active"
-                             or not _is_expired(extra.get("expires_at"))):
-            return
-        if actor is not None and _is_live({"extra": extra}):
-            _require_participant(extra, actor, "end")
         if expired_only:
-            # Share atomic_extra_update's transaction. update_node would
-            # commit before the message cleanup, exposing a partial archive.
-            result = store.conn.execute(
-                "UPDATE nodes SET status = 'archived', content = ? "
-                "WHERE id = ? AND type = 'coordination' "
-                "AND (status = 'active' OR (? AND status = 'archived'))",
-                # Posting by ID can reach a generically archived node whose
-                # conversation still needs cleanup. Sweeps only count active rows.
-                (redact(content), node["id"], source == "post"),
-            )
-            if result.rowcount != 1:
+            # A post or another sweeper may have won since selection.
+            if (extra.get("coord_status") != "active"
+                    or not _is_expired(extra.get("expires_at"))):
+                raise _SkipExpiry
+            current = store.peek_node(node["id"])
+            if not current or current["type"] != "coordination":
+                raise _SkipExpiry
+            if current["status"] == "active":
+                # Use a private view so the original Store retains ownership
+                # of the transaction and logs only after a successful commit.
+                archive = copy(store)
+                archive._conn = _ArchiveTransaction(store.conn)
+                archive.update_node(node["id"], _log_activity=False,
+                                    status="archived", content=content)
+                ended = True
+            elif current["status"] != "archived":
+                raise _SkipExpiry
+            # Generic archival leaves messages behind. Finish cleanup without
+            # replacing its summary or counting a second archive.
+        else:
+            if extra.get("coord_status") == "ended":
                 return
+            if actor is not None and _is_live({"extra": extra}):
+                _require_participant(extra, actor, "end")
+            ended = True
         extra["coord_status"] = "ended"
         extra["ended_at"] = _now()
         if actor:
             extra["ended_by"] = actor.strip()
         extra["message_count"] = len(extra.get("messages") or [])
         extra["messages"] = []
-        ended = True
 
     try:
         store.atomic_extra_update(node["id"], _mutate)
+    except _SkipExpiry:
+        return False
     except KeyError:
         # Another writer may have deleted the room after selection.
         if expired_only and store.peek_node(node["id"]) is None:
@@ -771,7 +789,7 @@ def cleanup_expired_conversations(store: Store) -> int:
         extra = node.get("extra") or {}
         if _is_expired(extra.get("expires_at")):
             if _archive_conversation(
-                store, node, summary="Expired coordination conversation.", source="sweep"
+                store, node, summary="Expired coordination conversation.", expired_only=True
             ):
                 count += 1
     return count
