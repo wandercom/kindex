@@ -116,3 +116,34 @@ def test_fold_log_across_csv_files(tmp_path):
                 assert (node["content"], node["prov_source"]) == expected
                 assert node["prov_activity"] == "csv-ingest"
             assert (result.created, result.skipped) == (1, 0)
+
+
+def test_replay_after_deleting_first_colliding_log(tmp_path):
+    config = Config(data_dir=str(tmp_path))
+    adapter = runpy.run_path(str(ADAPTER))["adapter"]
+    prefix = "A" * 40
+    blue = tmp_path / "blue.csv"
+    gold = tmp_path / "gold.csv"
+    blue.write_text(f"title,content\n{prefix}1,Fold flat. Blue.\n", encoding="utf-8")
+    gold.write_text(f"title,content\n{prefix}2,Fold flat. Gold.\n", encoding="utf-8")
+
+    with closing(Store(config)) as store:
+        for path in (blue, gold):
+            result = adapter.ingest(store, path=str(path))
+            assert not result.errors
+            assert (result.created, result.skipped) == (1, 0)
+        gold_id = store.get_node_by_title(prefix + "2")["id"]
+        store.delete_node(store.get_node_by_title(prefix + "1")["id"])
+
+    with closing(Store(config)) as store:
+        replay = adapter.ingest(store, path=str(gold))
+        assert not replay.errors
+        assert (replay.created, replay.updated, replay.skipped) == (0, 0, 1)
+
+    with closing(Store(config)) as store:
+        survivor, = store.all_nodes()
+        assert survivor["id"] == gold_id
+        assert survivor["title"] == prefix + "2"
+        assert survivor["content"] == "Fold flat. Gold."
+        assert survivor["prov_source"] == str(gold)
+        assert survivor["prov_activity"] == "csv-ingest"
