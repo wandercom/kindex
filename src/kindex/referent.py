@@ -66,9 +66,14 @@ def validate_referent(referent: dict) -> dict:
     pattern = _COMMIT_RE if scope == "repo" else _SHA256_RE
     if not pattern.fullmatch(digest):
         kind = "7-64 hex (commit)" if scope == "repo" else "64-hex sha256"
-        raise ReferentError(
-            f"content_digest for scope '{scope}' must be {kind}"
-        )
+        message = f"content_digest for scope '{scope}' must be {kind}"
+        if digest.endswith("\n") and pattern.fullmatch(digest[:-1]):
+            message += (
+                ". Found a trailing newline. For legacy imports, verify the digest, "
+                "remove only the final newline from content_digest in a copy of "
+                "the export, then retry the import."
+            )
+        raise ReferentError(message)
     clean: dict = {"content_digest": digest, "digest_scope": scope}
     if path:
         clean["path"] = str(path)
