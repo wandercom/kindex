@@ -95,6 +95,22 @@ def test_uninstall_removes_recorded_command_only(config, populated):
     assert (populated / "old.txt").read_bytes() == b"previous plugin"
 
 
+def test_uninstall_releases_recorded_command_for_user_reuse(config, populated):
+    base = config.claude_path
+    settings = base / "settings.json"
+    original = settings.read_bytes()
+    adapter.install(config, uninstall=True)
+    record = json.loads((base / "kindex-adapter.json").read_text())
+    assert record["mode"] == "disabled"
+    assert record["commands"] == []
+
+    # The user reinstates the same wrapper independently of the adapter.
+    settings.write_bytes(original)
+    actions = adapter.install(config, uninstall=True)
+    assert actions[0].startswith("Removed 0 exact")
+    assert settings.read_bytes() == original
+
+
 def test_uninstall_backs_up_original_bytes(config, populated):
     base = config.claude_path
     original = (base / "settings.json").read_bytes()
