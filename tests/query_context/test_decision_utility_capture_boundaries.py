@@ -24,6 +24,13 @@ def test_query_accepts_exactly_4096_utf8_bytes(env):
     assert request(env, query=query).query == query
 
 
+def test_query_rejects_exactly_4097_utf8_bytes(env):
+    query = "é" * 2048 + "a"
+    assert len(query.encode("utf-8")) == 4097
+    with pytest.raises(ValueError, match="nonempty bounded UTF-8 query"):
+        request(env, query=query)
+
+
 @pytest.mark.parametrize("skew", [-5, 5])
 def test_capture_accepts_five_seconds_of_skew(env, capture_clock, skew):
     capture_clock(skew)
@@ -35,19 +42,27 @@ def test_capture_accepts_five_seconds_of_skew(env, capture_clock, skew):
 
 
 @pytest.mark.parametrize("wall_elapsed", [0, 30])
-def test_monotonic_limit_within_wall_clock_window(env, capture_clock, monkeypatch, wall_elapsed):
+@pytest.mark.parametrize("duration", [30, 30.001])
+def test_monotonic_limit_within_wall_clock_window(
+    env, capture_clock, monkeypatch, wall_elapsed, duration,
+):
     # Replace only the capture module's clock, leaving process-wide time intact.
     clock = Mock()
+    clock.monotonic.return_value = 100
     monkeypatch.setattr(module, "time", clock)
-    req = request(env)
-    capture_clock(0, wall_elapsed)
-    clock.monotonic.side_effect = [100, 130]
-    assert capture(env, req)["status"] == "empty"
+    search = module.hybrid_search
 
+    def timed_search(*args, **kwargs):
+        clock.monotonic.return_value += duration
+        return search(*args, **kwargs)
+
+    monkeypatch.setattr(module, "hybrid_search", timed_search)
     capture_clock(0, wall_elapsed)
-    clock.monotonic.side_effect = [200, 230.001]
-    with pytest.raises(ValueError, match="Decision utility capture unavailable"):
-        capture(env, req)
+    if duration == 30:
+        assert capture(env)["status"] == "empty"
+    else:
+        with pytest.raises(ValueError, match="Decision utility capture unavailable"):
+            capture(env)
 
 
 @pytest.fixture
