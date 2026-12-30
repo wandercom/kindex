@@ -80,3 +80,37 @@ def test_dense_description_respects_default_budget(store):
     assert expected[0]["content"][:601] in block
     assert block.endswith("*[truncated to fit token budget]*")
     assert records == expected
+
+
+def test_long_description_keeps_provenance_and_constraints(store):
+    store.add_node("Check ballast", node_type="constraint")
+    row = {"id": "port", "title": "Port hull", "content": "keel " * 50000,
+           "prov_source": "boat log"}
+    block = format_context_block(store, [row], level="full")
+    assert "keel " * 121 in block
+    assert "*Provenance: source: boat log*" in block
+    assert "### Active constraints" in block
+    assert "Check ballast" in block
+    assert block.endswith("*[truncated to fit token budget]*")
+    assert _estimate_tokens(block) <= 4000
+
+
+def test_oversized_candidates_are_bounded_before_rendering(store, monkeypatch):
+    from kindex import retrieve
+
+    original = retrieve.graph_text
+    sizes = []
+
+    def observe(value, *args, **kwargs):
+        if isinstance(value, str) and value.startswith("keel "):
+            sizes.append(len(value))
+        return original(value, *args, **kwargs)
+
+    monkeypatch.setattr(retrieve, "graph_text", observe)
+    rows = [{"id": str(i), "title": f"Hull {i}", "content": "keel " * 50000}
+            for i in range(10)]
+    block = format_context_block(store, rows, level="full")
+    assert "Hull 0" in block
+    assert "Hull 1" not in block
+    assert sum(sizes) <= 4000 * 4 + 4
+    assert _estimate_tokens(block) <= 4000
