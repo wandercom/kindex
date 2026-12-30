@@ -18,6 +18,7 @@ def repo(tmp_path, monkeypatch):
     commands.mkdir()
     git = commands / "git"
     git.write_text("""#!/bin/sh
+printf '%s\\000' "$#" "$@" >> git-calls
 case "$*" in
     "rev-parse --show-toplevel") pwd ;;
     "log -1 --pretty=%B") printf 'Sample subject\\n\\nSample body\\n' ;;
@@ -41,23 +42,30 @@ esac
     return root
 
 
-def run_hook(repo, name, policy_exit=0):
-    hook = repo / ".git" / "hooks" / name
-    assert os.access(hook, os.X_OK)
-    calls = repo / "calls"
-    calls.write_bytes(b"")
-    result = subprocess.run(
-        [str(hook)], cwd=repo, timeout=5,
-        env={"PATH": str(repo.parent / "bin"), "POLICY_EXIT": str(policy_exit)},
-    )
+def read_calls(path):
     # Each call starts with its argument count so empty arguments survive.
-    fields = calls.read_bytes().decode().split("\0")
+    fields = path.read_bytes().decode().split("\0")
     assert fields.pop() == ""
     tokens = iter(fields)
     invocations = []
     for count in tokens:
         invocations.append([next(tokens) for _ in range(int(count))])
-    return result.returncode, invocations
+    return invocations
+
+
+def run_hook(repo, name, policy_exit=0, *, expected_git=()):
+    hook = repo / ".git" / "hooks" / name
+    assert os.access(hook, os.X_OK)
+    calls = repo / "calls"
+    calls.write_bytes(b"")
+    git_calls = repo / "git-calls"
+    git_calls.write_bytes(b"")
+    result = subprocess.run(
+        [str(hook)], cwd=repo, timeout=5,
+        env={"PATH": str(repo.parent / "bin"), "POLICY_EXIT": str(policy_exit)},
+    )
+    assert read_calls(git_calls) == list(expected_git)
+    return result.returncode, read_calls(calls)
 
 
 def test_recorder_preserves_empty_argument(repo):
@@ -70,17 +78,26 @@ def test_recorder_preserves_empty_argument(repo):
 @pytest.mark.parametrize("existing", [False, True])
 def test_policy_hooks(repo, existing):
     if existing:
+        (repo / "events").touch()
         for name in ("pre-commit", "pre-push"):
-            (repo / ".git" / "hooks" / name).write_text("#!/bin/sh\necho original\n")
+            (repo / ".git" / "hooks" / name).write_text(
+                f"#!/bin/sh\necho {name} >> events\n"
+            )
     git_hooks.install_hooks(repo, Config(data_dir=str(repo.parent)))
 
-    code, args = run_hook(repo, "pre-commit", policy_exit=17)
-    assert code == 17
-    assert args == [
-        ["policy", "check", "--event", "pre-commit", "--project-path", str(repo)]
-    ]
+    project_query = [["rev-parse", "--show-toplevel"]]
+    for attempt, policy_exit in enumerate((0, 17), start=1):
+        code, args = run_hook(repo, "pre-commit", policy_exit, expected_git=project_query)
+        assert code == policy_exit
+        assert args == [
+            ["policy", "check", "--event", "pre-commit", "--project-path", str(repo)]
+        ]
+        if existing:
+            assert (repo / "events").read_text() == "pre-commit\n" * attempt
 
-    code, args = run_hook(repo, "pre-push")
+    code, args = run_hook(repo, "pre-push", expected_git=project_query)
+    if existing:
+        assert (repo / "events").read_text() == "pre-commit\npre-commit\npre-push\n"
     assert code == 0
     assert args == [
         ["policy", "check", "--event", "pre-push", "--project-path", str(repo)],
@@ -96,7 +113,11 @@ def test_post_commit_records_best_effort_and_preserves_user_commands(repo, exist
         hook.write_text(original)
     git_hooks.install_hooks(repo, Config(data_dir=str(repo.parent)))
 
-    code, args = run_hook(repo, "post-commit")
+    code, args = run_hook(repo, "post-commit", expected_git=[
+        ["log", "-1", "--pretty=%B"],
+        ["log", "-1", "--pretty=%H"],
+        ["log", "-1", "--pretty=%an"],
+    ])
     assert code == 0
     assert args == [["add", "Sample subject\n\nSample body", "--type", "session"]]
 
