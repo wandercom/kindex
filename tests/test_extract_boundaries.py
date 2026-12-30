@@ -45,15 +45,20 @@ def test_summary_redacts_request_and_strips_and_redacts_reply(config, get_client
     create.assert_called_once()
     prompt = create.call_args.kwargs["messages"][0]["content"]
     assert "Check password=[REDACTED]" in prompt
-    assert "synthetic-input" not in prompt
+    assert "synthetic-input" not in repr(create.call_args)
     assert summary == "Updated password=[REDACTED]"
 
 
-def test_extraction_timeout_records_input_cost_and_completion_estimate(config, get_client):
+class ProviderTimeoutError(Exception):
+    """A provider timeout independent of the built-in TimeoutError."""
+
+
+@pytest.mark.parametrize("error", [TimeoutError, ProviderTimeoutError])
+def test_extraction_timeout_records_input_cost_and_completion_estimate(config, get_client, error):
     ledger = Mock()
     ledger.can_spend.return_value = True
     create = get_client.return_value.messages.create
-    create.side_effect = TimeoutError()
+    create.side_effect = error()
 
     assert extract.llm_extract("Review notes", [], config, ledger) is None
 
@@ -61,11 +66,14 @@ def test_extraction_timeout_records_input_cost_and_completion_estimate(config, g
     request = create.call_args.kwargs
     tokens_in = len(request["messages"][0]["content"]) // 4
     model = config.llm.model
+    input_cost = estimate_cost(model, tokens_in, 0)
+    estimate = estimate_cost(model, tokens_in, request["max_tokens"])
+    assert 0 < input_cost < estimate
     ledger.record.assert_called_once_with(
-        estimate_cost(model, tokens_in, 0),
+        input_cost,
         model=model,
         purpose="extract",
-        estimate=estimate_cost(model, tokens_in, request["max_tokens"]),
+        estimate=estimate,
     )
 
 
@@ -81,7 +89,7 @@ def test_final_question_without_trailing_newline():
 
 def test_first_five_questions_in_order():
     questions = [f"Where is plot {i}?" for i in range(1, 7)]
-    result = extract.keyword_extract("\n".join(questions))
+    result = extract.keyword_extract("\n".join(questions) + "\n")
     assert [q["question"] for q in result["questions"]] == questions[:5]
 
 
@@ -105,6 +113,7 @@ def test_keyword_fallback_links_only_mentioned_existing_titles(config, get_clien
     )
 
     get_client.assert_not_called()
+    assert "Amber Orchard" in [c["title"] for c in result["concepts"]]
     assert {(b["concept_a"], b["concept_b"]) for b in result["bridge_opportunities"]} == {
         ("Amber Orchard", "Cedar Grove")
     }
