@@ -139,3 +139,22 @@ def test_intact_ligature_support_before_folded_competitor(store, word):
         store.conn.execute("DELETE FROM recall_cue_sets")
     build_cues(store)
     assert ids(store, word) == ["leaf", "competitor"]
+
+
+def test_mixed_query_deduplicates_equivalent_terms(store):
+    store.add_node("Binding", content="needle", node_id="last")
+    build_cues(store)
+    terms = " ".join(f"unused{i}" for i in range(29))
+    assert ids(store, f"ﬁnishing µm μm {terms} needle") == ["last"]
+
+
+def test_exact_phrase_survives_short_plain_competitor(store):
+    phrase = "ﬁnishing work"
+    store.add_node("Binding " * 29, content=phrase, node_id="leaf")
+    store.add_node("Binding", content="finishing work", node_id="competitor")
+    build_cues(store)
+    assert ids(store, phrase, limit=1) == ["leaf"]
+    store.update_node("leaf", title="Revised " * 29)
+    assert ids(store, phrase) == ["competitor"]
+    build_cues(store, node_ids=["leaf"])
+    assert ids(store, phrase) == ["leaf", "competitor"]

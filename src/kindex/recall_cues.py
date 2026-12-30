@@ -211,6 +211,12 @@ def build_cues(store, *, node_ids: list[str] | None = None, limit: int = 100) ->
     return counts
 
 
+def _term_key(word: str) -> str:
+    """Merge simple case equivalents (µ and μ) without expanding ﬁ or ß."""
+    return "".join(folded if len(folded := char.casefold()) == 1 else char.lower()
+                   for char in word)
+
+
 def cue_candidates(store, query: str, *, limit: int = 20,
                    node_filter: Callable[[dict], bool] | None = None) -> list[tuple[str, float]]:
     """Rank unique current sources, with bounded refill after source admission."""
@@ -220,24 +226,31 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     # can give a normalized competitor an equal match in the OR search.
     has_ligature = re.search(r"[\u0587\ufb00-\ufb06\ufb13-\ufb17]", query)
     primary = query if has_ligature else query.casefold()
-    # Lowercase keys keep ligatures intact while case variants share a slot.
     # Send the first spelling to FTS5 unchanged.
     distinct: dict[str, str] = {}
     for match in _QUERY_WORD.finditer(primary):
         word = match[0]
-        distinct.setdefault(word.lower(), word)
+        distinct.setdefault(_term_key(word) if has_ligature else word, word)
         if len(distinct) == 32:
             break
     tokens = list(distinct.values())
     if not tokens:
         return []
 
-    # Search intact words first so a folded match cannot take the last slot.
-    # Both passes share the same row budget and source admission checks.
-    fallback = []
+    # A short document matching only a shared word can outrank the complete
+    # span under BM25. Try the quoted span first when it fits the cue and
+    # token bounds, then retain OR recall and the folded fallback.
+    searches = []
+    if has_ligature and len(tokens) > 1 and len(query) <= 240:
+        words = _QUERY_WORD.findall(query)
+        if len(words) <= 32:
+            searches.append([" ".join(words)])
+    searches.append(tokens)
     if has_ligature:
         normalized = _QUERY_WORD.findall(" ".join(tokens).casefold())
-        fallback = [term for term in dict.fromkeys(normalized) if term.lower() not in distinct][:32]
+        fallback = [term for term in dict.fromkeys(normalized) if _term_key(term) not in distinct][:32]
+        if fallback:
+            searches.append(fallback)
 
     def matching_rows(tokens: list[str], budget: int):
         expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
@@ -251,8 +264,8 @@ def cue_candidates(store, query: str, *, limit: int = 20,
         found: list[tuple[str, float]] = []
         seen: set[str] = set()
         budget = 4096
-        for terms in (tokens, fallback):
-            if not terms or not budget:
+        for terms in searches:
+            if not budget:
                 break
             for row in matching_rows(terms, budget):
                 budget -= 1
