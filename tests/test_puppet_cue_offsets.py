@@ -66,6 +66,8 @@ def test_javascript_cue_order(store, stamp, order):
     ("2024-05-01 09:00:00 GMT+2", ["blue", "gold"]),
     ("2024-05-01 09:00:00 UTC-2", ["gold", "blue"]),
     ("2024-05-01 09:00:00 GMT-02", ["gold", "blue"]),
+    ("2024-05-01 09:00:00GMT-02:00", ["gold", "blue"]),
+    ("2024-05-01 09:00:00UTC+02:00", ["blue", "gold"]),
 ])
 def test_prefixed_offset_cue_order(store, stamp, order):
     cues = {"gold": ("2024-05-01T10:00:00Z", "curtain gold"), "blue": (stamp, "curtain blue")}

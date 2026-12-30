@@ -324,7 +324,7 @@ def _parse_date(raw: str, *, utc: bool = False) -> datetime | None:
 
     # dateutil reverses the sign after GMT or UTC. Pass the signed offset
     # alone, dropping any trailing JavaScript time zone description.
-    raw = re.sub(r"\b(?:GMT|UTC)([+-](?:\d{4}|\d{1,2}(?::\d{2})?))(?:\s*\([^()]*\))?\s*$",
+    raw = re.sub(r"(?<![a-z])(?:GMT|UTC)([+-](?:\d{4}|\d{1,2}(?::\d{2})?))(?:\s*\([^()]*\))?\s*$",
                  r"\1", raw, flags=re.IGNORECASE)
     try:
         parsed = parser.parse(raw, fuzzy=True)
