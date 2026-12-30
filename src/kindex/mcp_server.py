@@ -3959,6 +3959,29 @@ def task_release(id: str, agent: str = "", force: bool = False) -> str:
 
 
 @_tool()
+def task_copy(messages: list[dict], project_path: str = "") -> dict:
+    """Keep labelled copies of tasks that another tool plans, to read only.
+
+    The planner alone claims, changes and finishes these tasks, so Kindex refuses
+    to do so on a copy. The highest version wins and a repeat changes nothing.
+
+    Args:
+        messages: planned-task/1 messages, as the planner wrote them.
+        project_path: Repository the copies belong to. Defaults to the selected project.
+    """
+    from .privacy import safe_error
+    from .task_service import task_record
+    from .tasks import keep_copy
+    store, config = _get_store()
+    project = project_path or str(config._project_path or "") or None
+    try:
+        kept = [keep_copy(store, message, project_path=project) for message in messages]
+    except ValueError as exc:
+        return {"ok": False, "error": {"code": "invalid_argument", "message": safe_error(exc)}}
+    return {"ok": True, "tasks": [task_record(node) for node in kept]}
+
+
+@_tool()
 def task_get(id: str) -> dict:
     """Get a complete structured durable task by its exact graph ID."""
     from .tasks import get_task
@@ -4529,7 +4552,7 @@ def remind_create(text: str, when: str, priority: str = "normal",
         conversation_id: Optional chat/session id for scoped hook injection.
         scope: Reminder visibility for hook injection: chat or global.
         destination: Notification output: /dev/null, absolute file/device path, fd:N, or HTTP(S) URL.
-        wake: Headless agent: codex, claude, antigravity, cursor, opencode, or muse.
+        wake: Headless agent: codex, claude, antigravity, cursor, opencode, muse, or grok.
             Resume is not active-session injection; only Codex has an active-writer queue fallback.
         wake_session: Optional host session id to resume; 'last' is resolved to the
             current (or newest Codex) session now, not when the reminder fires.

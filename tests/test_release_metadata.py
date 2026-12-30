@@ -93,7 +93,7 @@ def test_public_command_counts_match_registered_surfaces():
 
     assert f"{tool_count} MCP Tools" in docs
     assert f"full MCP server exposes {tool_count} tools" in (ROOT / "README.md").read_text()
-    assert tool_count == 87
+    assert tool_count == 88
     assert "candidate_replay" in card_tools
     assert "context_evidence_manifest" in card_tools
     assert len(card_tools) == len(set(card_tools)), "Server card lists duplicate MCP tools"

@@ -126,7 +126,7 @@ def execute_action(
             result = _run_claude(reminder, fields, config, store, timeout=timeout)
         elif mode == "codex":
             result = _run_codex(reminder, fields, store, timeout=timeout)
-        elif mode in ("antigravity", "cursor", "muse"):
+        elif mode in ("antigravity", "cursor", "muse", "grok"):
             result = _run_targeted_agent(mode, reminder, fields, store, timeout=timeout)
         elif mode == "opencode":
             result = _run_opencode(reminder, fields, store, timeout=timeout)
@@ -648,6 +648,7 @@ def _run_targeted_agent(client: str, reminder: dict, fields: dict, store: Store,
         "antigravity": (("agy",), ["-p"], "--conversation"),
         "cursor": (("cursor-agent", "agent"), ["-p"], "--resume"),
         "muse": (("muse",), ["exec"], "--session-id"),
+        "grok": (("grok",), ["-p"], "--resume"),
     }[client]
     cli = next(filter(None, map(_resolve_cli, executables)), None)
     if cli is None:

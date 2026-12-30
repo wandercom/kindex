@@ -1,7 +1,7 @@
 """`kin attach`: is Kindex on every harness, and is it used.
 
 One read-only report (`--check`) and one plan (`--plan`). Nothing is attached and
-nothing is enforced. The five harnesses, their files, hook events and installer
+nothing is enforced. The six harnesses, their files, hook events and installer
 commands are stated once in ``HARNESSES``; the report judges each part from that
 table and the plan is made from the same judged parts.
 
@@ -276,6 +276,21 @@ HARNESSES: tuple[HarnessSpec, ...] = (
             kind="text", any_path=True, why_present="shared-rules", write_paths=1,
             paths=(("codex", "AGENTS.md"), ("home_claude", "CLAUDE.md")),
             command=("kin", "setup-agents-md", "--install", "--global"), reads_user_config=True)),
+    HarnessSpec(
+        name="grok",
+        mcp=PartSpec(
+            kind="toml-entry", paths=(("grok", "config" + _TOML),),
+            command=("kin", "setup-grok-mcp")),
+        hooks=PartSpec(
+            kind="hooks", paths=(("grok", "hooks/kindex" + _JSON),), root="hooks",
+            inspect_events="none",
+            events=(("UserPromptSubmit", "supervisor-hook"), ("PreToolUse", "agent-prime-hook"),
+                    ("PostToolUse", "attention-hook"), ("PreCompact", "compact-hook"),
+                    ("Stop", "agent-stop-hook")),
+            command=("kin", "setup-grok-hooks")),
+        instructions=PartSpec(
+            kind="exists", paths=(("grok", "rules/kindex.md"),),
+            command=("kin", "setup-grok-rules", "--install"))),
 )
 
 HARNESS_NAMES = tuple(spec.name for spec in HARNESSES)
@@ -350,6 +365,7 @@ class Dirs(BaseModel):
     antigravity_cli: Path
     gemini: Path
     muse: Path
+    grok: Path
 
     @classmethod
     def from_config(cls, cfg, home: Path) -> "Dirs":
@@ -366,7 +382,8 @@ class Dirs(BaseModel):
         return cls(home=home, home_claude=home / ".claude", claude=directory("claude"),
                    codex=directory("codex"), cursor=directory("cursor"),
                    antigravity=directory("antigravity"), antigravity_cli=directory("antigravity_cli"),
-                   gemini=directory("gemini"), muse=directory("muse"))
+                   gemini=directory("gemini"), muse=directory("muse"),
+                   grok=directory("grok"))
 
     def path(self, ref: tuple[str, str]) -> Path:
         return getattr(self, ref[0]) / ref[1]
