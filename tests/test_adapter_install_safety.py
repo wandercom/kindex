@@ -167,11 +167,18 @@ def test_uninstall_after_kin_moves_uses_persisted_commands(config, tmp_path, mon
     settings = base / "settings.json"
     foreign = {"matcher": "startup", "hooks": [{"type": "command", "command": "user-hook"}]}
     settings.write_text(json.dumps({"hooks": {"SessionStart": [foreign]}}))
+    original_kin = str(tmp_path / "team's folder" / "kin")
+    monkeypatch.setattr(setup, "_find_kin_path", lambda: original_kin)
     adapter.install(config, mode="legacy")
     record = base / "kindex-adapter.json"
     commands = json.loads(record.read_text())["commands"]
     assert commands
-    assert all(str(tmp_path / "kin") in command for command in commands)
+    assert commands == [
+        handler["command"]
+        for entries in adapter.legacy_manifest(config, original_kin).values()
+        for entry in entries
+        for handler in entry["hooks"]
+    ]
 
     monkeypatch.setattr(setup, "_find_kin_path", lambda: str(tmp_path / "new" / "kin"))
     actions = adapter.install(config, uninstall=True)
