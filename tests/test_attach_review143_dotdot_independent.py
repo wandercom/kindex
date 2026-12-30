@@ -15,6 +15,7 @@ from test_attach_review143_helpers_independent import assert_config_plan, dotdot
     (".claude", parts("claude") | {SHARED}),
     (".codex", parts("codex") | {SHARED}),
     (".cursor", parts("cursor")),
+    (".grok", parts("grok")),
     (".gemini", parts("antigravity")),
     (".gemini/config", {("antigravity", "mcp"), ("antigravity", "hooks")}),
     (".gemini/antigravity-cli", {("antigravity", "mcp")}),

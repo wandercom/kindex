@@ -727,7 +727,8 @@ D is the first 12 hex digits of the SHA-256 of the file's bytes at plan time.
 All other steps have an empty list. Directories are omitted.
 
 An explicit `--config` and its expanded absolute path are appended to each
-`kin` command. The Claude MCP command stays unchanged. Graph selectors
+`kin` command. When an in-process caller binds a root, both the config reader
+and the plan expand `~` under that root. The Claude MCP command stays unchanged. Graph selectors
 `--profile` and `--data-dir` are omitted because these installers write no graph.
 
 #### `config-link-loop`: a step whose installer could not read the user configuration

@@ -929,6 +929,10 @@ def _followed(paths: list[str], resolved: dict[str, str]) -> list[str]:
 def plan(cfg, home: Path, now: float, markers: tuple[str, ...],
          config_path: str | None = None) -> PlanReport:
     """The plan, from the parts the report judges. It runs nothing."""
+    from .config import _resolve_path
+
+    # Use the same HOME and root binding as read_config for every installer.
+    explicit_config = _resolve_path(config_path) if config_path else None
     dirs = Dirs.from_config(cfg, home)
     named_dirs = dirs.named(cfg)
     # Without --config an installer loads the user configuration itself, and on Python 3.12 and
@@ -964,8 +968,8 @@ def plan(cfg, home: Path, now: float, markers: tuple[str, ...],
                 resolved = {given: landings[path].target for given, path in zip(names, named)
                             if landings[path].target != given and not (path in backup and os.path.exists(path))}
                 links = [ThroughLink(path=path, resolves_to=target) for path, target in resolved.items()]
-                if command[0] == "kin" and config_path:
-                    command.extend(["--config", str(Path(config_path).expanduser().resolve())])
+                if command[0] == "kin" and explicit_config is not None:
+                    command.extend(["--config", str(explicit_config)])
                 writes, also_writes = names[:len(writes)], names[len(writes):]
                 steps.append(Step(harness=spec.name, part=name, command=command,
                                   writes=_followed(writes, resolved), also_writes=_followed(also_writes, resolved),

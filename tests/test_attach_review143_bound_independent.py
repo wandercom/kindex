@@ -14,7 +14,7 @@ import os
 import sys
 from pathlib import Path
 
-from kindex.attach import read_config
+from kindex.attach import plan, read_config
 from kindex.config import bound_root
 
 home = Path.home()
@@ -34,7 +34,11 @@ with bound_root(bound):
     except ValueError as exc:
         print(json.dumps({"error": str(exc)}))
     else:
-        print(json.dumps({"cursor_dir": str(config.cursor_dir)}))
+        report = plan(config, bound, 0, (), "~/" + name)
+        print(json.dumps({
+            "cursor_dir": str(config.cursor_dir),
+            "configs": [step.command[-2:] for step in report.steps if step.command[0] == "kin"],
+        }))
 """
 
 
@@ -51,4 +55,7 @@ def test_bound_config(tmp_path, case):
     if case == "bound-loop":
         assert json.loads(result.stdout) == {"error": "Kindex config file not found: ~/ring.yaml"}
     else:
-        assert json.loads(result.stdout) == {"cursor_dir": str(box.root / "bound/custom")}
+        data = json.loads(result.stdout)
+        assert data["cursor_dir"] == str(box.root / "bound/custom")
+        assert data["configs"]
+        assert all(args == ["--config", str(box.root / "bound/cfg.yaml")] for args in data["configs"])

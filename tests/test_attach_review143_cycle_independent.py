@@ -13,6 +13,7 @@ from test_attach_review143_helpers_independent import cycle, location
 @pytest.mark.parametrize("directory,affected", [
     (".claude", parts("claude") | {SHARED}),
     (".gemini", parts("antigravity")),
+    (".grok", parts("grok")),
     ("configured", parts("cursor")),
     (".", set(ORDER) - {MUSE_HOOKS}),
 ])
