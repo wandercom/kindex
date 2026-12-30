@@ -233,7 +233,6 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     primary = query if has_ligature else query.casefold()
     # Send the first spelling to FTS5 unchanged.
     distinct: dict[str, str] = {}
-    whole_phrase = bool(has_ligature and len(query) <= 240 and "\x00" not in query)
     for match in _QUERY_WORD.finditer(primary):
         word = match[0]
         key = _term_key(word) if has_ligature else word
@@ -248,8 +247,9 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     # span under BM25. The cue length bounds the single quoted phrase.
     # Only the OR searches need the 32-term cap.
     searches = []
-    if whole_phrase and tokens != [query]:
-        searches.append([query])
+    if has_ligature and len(query) <= 240 and tokens != [query]:
+        # NUL separates indexed words but terminates the FTS5 MATCH expression.
+        searches.append([query.replace("\x00", " ")])
     searches.append(tokens)
     if has_ligature:
         normalized = _QUERY_WORD.findall(" ".join(tokens).casefold())

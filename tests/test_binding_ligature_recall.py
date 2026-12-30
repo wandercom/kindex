@@ -150,6 +150,7 @@ def test_mixed_query_deduplicates_equivalent_terms(store):
 
 @pytest.mark.parametrize("phrase", [
     "ﬁnishing work",
+    "ﬁnishing\x00 work",
     " ".join(["ﬁnishing", *(f"a{i}" for i in range(31)), "a0"]),
     " ".join(["ﬁnishing", *(f"a{i}" for i in range(32))]),
     " ".join([*(f"a{i}" for i in range(32)), "ﬂatten"]),
