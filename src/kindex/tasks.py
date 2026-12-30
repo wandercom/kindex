@@ -75,7 +75,17 @@ def _parse_priority(val: int | str) -> int:
 def _due_instant(due: str) -> datetime.datetime:
     """Interpret offset-free dates and times in the local zone on the due date."""
     when = datetime.datetime.fromisoformat(due)
-    return when.astimezone() if when.tzinfo is None else when
+    if when.tzinfo is not None:
+        return when
+    try:
+        return when.astimezone()
+    except (ValueError, OverflowError):
+        # Local conversion can probe year 0 or 10000 at the datetime limits.
+        # Borrow the local offset two days inward, keeping the original wall time.
+        if when.year not in (datetime.MINYEAR, datetime.MAXYEAR):
+            raise
+        nearby = when + datetime.timedelta(days=2 if when.year == datetime.MINYEAR else -2)
+        return when.replace(tzinfo=nearby.astimezone().tzinfo)
 
 
 def compute_task_weight(priority: int, due: str | None = None) -> float:

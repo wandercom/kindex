@@ -33,6 +33,20 @@ def test_first_departure_after_reopen(tmp_path, dates):
         assert [(row["id"], row["extra"]["due"]) for row in first] == [(ids[EARLIER], EARLIER)]
 
 
+def test_earliest_local_date_keeps_overdue_weight_and_order(tmp_path):
+    config = Config(data_dir=str(tmp_path))
+    dates = ["0001-01-01", "0001-01-02", None]
+    with closing(Store(config)) as store:
+        for due in reversed(dates):
+            key = tasks.create_task(store, "Check departure", priority=3, due=due)
+            tasks.complete_task(store, key)
+
+    with closing(Store(config)) as store:
+        rows = tasks.list_tasks(store, status="done")
+        assert [row["extra"].get("due") for row in rows] == dates
+    assert tasks.compute_task_weight(3, dates[0]) == 0.7
+
+
 def test_local_due_dates_among_utc_instants(tmp_path, monkeypatch):
     # In May, local midnight and 09:00 fall at 07:00 and 16:00 UTC.
     expected = [
