@@ -55,6 +55,58 @@ class ClaimIdentityTests(unittest.TestCase):
                     "UPDATE nodes SET extra=json_remove(extra,'$.claim.repaired_from') WHERE id=?",
                     (self.task_id,))
 
+    def before_upgrade(self):
+        with tasks.transaction(self.store):
+            self.store.conn.execute(
+                "UPDATE nodes SET extra=json_remove(extra,'$.claim.session_id') WHERE id=?",
+                (self.task_id,))
+            self.store.conn.execute(
+                "UPDATE meta SET value=json_remove(value,'$.operation','$.result.task.claim.session_id') "
+                "WHERE key GLOB 'task.operation.*'")
+
+    def test_unmarked_service_claim_without_repair(self):
+        self.assertTrue(self.operate("claim", self.owner)["ok"])
+        self.before_upgrade()
+        self.assertFalse(self.operate("release", self.other)["ok"])
+        self.assertTrue(self.operate("release", self.owner)["ok"])
+
+    def test_direct_colon_holder(self):
+        tasks.claim_task(self.store, self.task_id, self.other["agent"])
+        self.assertFalse(self.operate("release", self.owner)["ok"])
+        self.assertTrue(self.operate("release", self.other)["ok"])
+
+    def test_global_repair_after_edit_in_another_session(self):
+        tasks.update_task(self.store, self.task_id, scope="global")
+        self.repair(self.other, historical=True)
+        self.assertTrue(self.operate("update", self.other, priority=1)["ok"])
+        later = dict(self.other, session_id="later", include_global=True,
+                     project_path=os.path.join(self.owner["project_path"], "second"))
+        self.assertTrue(self.operate("release", later)["ok"])
+
+    def test_reconcile_cannot_cancel_repaired_claim(self):
+        created = execute(self.store, "reconcile", {
+            "operation_id": "initial", "items": [{"title": "Item", "external_id": "item"}]
+        }, self.owner, source_tool="kindex.task_execute")
+        self.task_id = created["tasks"][0]["id"]
+        self.repair(self.other)
+        before = tasks.get_task(self.store, self.task_id)
+        result = execute(self.store, "reconcile", {
+            "operation_id": "remove", "items": [], "cancel_missing": True
+        }, self.owner, source_tool="kindex.task_execute")
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(tasks.get_task(self.store, self.task_id), before)
+
+    def test_expired_global_claim_can_be_taken_over(self):
+        self.task_id = tasks.create_task(self.store, "Shared", scope="global")
+        self.owner["include_global"] = True
+        self.refresh_before_upgrade()
+        other = dict(self.other, include_global=True,
+                     project_path=os.path.join(self.owner["project_path"], "second"))
+        with patch.object(tasks, "_claim_expired", return_value=True):
+            result = self.operate("claim", other)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["task"]["claim"]["agent"], "alice%3As1:s2")
+
     def test_pre_marker_owner(self):
         self.repair(self.owner, historical=True)
         result = self.operate("release", self.owner)
@@ -91,11 +143,8 @@ class ClaimIdentityTests(unittest.TestCase):
             self.repair(self.other, historical=True)
             self.assertTrue(self.operate("release", self.other)["ok"])
             self.assertTrue(self.operate("claim", self.owner)["ok"])
-        # Pre-upgrade service writes had operation results but no claim event.
-        with tasks.transaction(self.store):
-            self.store.conn.execute(
-                "DELETE FROM activity_log WHERE target_id=? AND action='claim_task'",
-                (self.task_id,))
+        # Old receipts and claims lacked explicit provenance.
+        self.before_upgrade()
         before = tasks.get_task(self.store, self.task_id)
         for operation in ("release", "update", "complete", "cancel"):
             with self.subTest(operation=operation):
@@ -116,11 +165,19 @@ class ClaimIdentityTests(unittest.TestCase):
                 "ttl_minutes": 60, "force": True,
             }, self.owner, source_tool="kindex.task_execute")
             self.assertTrue(result["ok"], result)
-        # The old service retained the receipt but wrote no claim event.
-        with tasks.transaction(self.store):
-            self.store.conn.execute(
-                "DELETE FROM activity_log WHERE target_id=? AND action='claim_task'",
-                (self.task_id,))
+        # Retain the original request digest and result fields.
+        self.before_upgrade()
+
+    def test_pre_upgrade_priority_edit_keeps_repaired_owner(self):
+        self.repair(self.other, historical=True)
+        claim = tasks.get_task(self.store, self.task_id)["extra"]["claim"]
+        with patch("kindex.task_service._bare_claim", return_value=False):
+            result = self.operate("update", self.owner, priority=1)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["task"]["claim"], claim)
+        self.before_upgrade()
+        self.assertFalse(self.operate("release", self.owner)["ok"])
+        self.assertTrue(self.operate("release", self.other)["ok"])
 
     def test_pre_upgrade_title_edit_keeps_repaired_owner(self):
         self.repair(self.other, historical=True)
@@ -129,6 +186,7 @@ class ClaimIdentityTests(unittest.TestCase):
             result = self.operate("update", self.owner, title="Edited")
         self.assertTrue(result["ok"], result)
         before = tasks.get_task(self.store, self.task_id)
+        self.before_upgrade()
         self.assertEqual(before["title"], "Edited")
         self.assertFalse(self.operate("release", self.owner)["ok"])
         self.assertEqual(tasks.get_task(self.store, self.task_id), before)
@@ -172,16 +230,25 @@ class ClaimIdentityTests(unittest.TestCase):
         self.assertNotIn("claim", tasks.get_task(self.store, self.task_id)["extra"])
 
     def test_pre_upgrade_release_across_time_zones(self):
+        if not hasattr(time, "tzset"):
+            # Simulate the clock shift on platforms without POSIX TZ support.
+            self.repair(self.other, historical=True)
+            with patch.object(tasks, "_now", return_value="2000-01-01T00:00:00"):
+                self.check_release_replay()
+            return
         self.addCleanup(time.tzset)
         with patch.dict(os.environ, TZ="UTC"):
             time.tzset()
             self.repair(self.other, historical=True)
             os.environ["TZ"] = "America/Chicago"
             time.tzset()
-            result = self.operate("release", self.other)
-            self.assertTrue(result["ok"], result)
-            self.assertTrue(self.operate("release", self.other)["replayed"])
-            self.assertNotIn("claim", tasks.get_task(self.store, self.task_id)["extra"])
+            self.check_release_replay()
+
+    def check_release_replay(self):
+        result = self.operate("release", self.other)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(self.operate("release", self.other)["replayed"])
+        self.assertNotIn("claim", tasks.get_task(self.store, self.task_id)["extra"])
 
     def test_repaired_claim(self):
         self.repair(self.other)
