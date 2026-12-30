@@ -39,15 +39,18 @@ def test_first_matching_window_is_768_bytes(api, env):
     assert entry["text"].encode("utf-8") == body.encode("utf-8")[:768]
 
 
-def test_window_keeps_multibyte_character_crossing_byte_768_intact(api):
+def test_window_keeps_multibyte_character_crossing_byte_768_intact(api, env):
     prefix = "frostrelay ".ljust(767, "x")
-    suffix = "雪 falls"
-    body = prefix + suffix
-
-    assert list(api._windows(body)) == [
-        (0, 767, prefix),
-        (767, len(body.encode("utf-8")), suffix),
-    ]
+    suffix = "雪 falls at frostrelay."
+    # Match both adjacent windows and force excerpts with an unrelated paragraph.
+    env.source(prefix + suffix + "\n\n" + "silver " * 3000)
+    retrieval = prepare(api, env, retrieval_max_bytes=16384)["retrieval"]
+    first, second = json.loads(retrieval["text"])["entries"]
+    assert first["text"] == prefix
+    assert first["span"]["start_byte"] == 0
+    assert first["span"]["end_byte"] == second["span"]["start_byte"] == 767
+    assert second["text"] == suffix
+    assert second["span"]["end_byte"] == len((prefix + suffix).encode("utf-8"))
 
 
 def test_whole_source_at_exact_envelope_capacity(api, env):
