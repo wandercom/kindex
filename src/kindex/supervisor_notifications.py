@@ -296,7 +296,14 @@ def transport_snapshot(conn, cfg):
     result = {}
     lease_now = time.time()
     for name in TRANSPORTS:
-        row = conn.execute("SELECT * FROM health_alert_transports WHERE name=? AND attempted_at IS NOT NULL ORDER BY attempted_at DESC LIMIT 1", (name,)).fetchone()
+        # Diagnostic timestamps can tie. Prefer a live lease over abandoned
+        # claims without changing which diagnostic time is reported.
+        row = conn.execute(
+            """SELECT * FROM health_alert_transports
+               WHERE name=? AND attempted_at IS NOT NULL
+               ORDER BY attempted_at DESC, claim_until DESC, alert_id LIMIT 1""",
+            (name,),
+        ).fetchone()
         record = _record(TransportRecord, row) if row else None
         enabled = cfg["enabled"] and cfg[name + "_enabled"]
         if not enabled:

@@ -72,3 +72,19 @@ class NotificationLeaseStatus(unittest.TestCase):
     def test_missing_lease(self):
         self.conn.execute("UPDATE health_alert_transports SET claim_until=NULL, claim_token=NULL")
         self.assertEqual(self.state_at(1019), "expired")
+
+    def test_live_replacement_wins_tied_diagnostic_time(self):
+        # The acknowledged alert still has its abandoned transport row.
+        self.conn.execute(
+            """INSERT INTO health_alerts VALUES
+               ('sample', 'a', 1000, 1002, 1002, NULL, '{}'),
+               ('other', 'b', 1000, 1000, NULL, NULL, '{}')"""
+        )
+        self.conn.execute(
+            """INSERT INTO health_alert_transports
+               (alert_id, name, attempted_at, claim_until, claim_token)
+               VALUES ('other', 'desktop', 1000, 1120, 'replacement')"""
+        )
+        self.conn.commit()
+        self.assertEqual(self.state_at(1101), "attempting")
+        self.assertEqual(self.state_at(1120), "expired")
