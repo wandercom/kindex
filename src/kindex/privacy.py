@@ -54,6 +54,7 @@ _AUTH = re.compile(
     r"(?P<prefix>\b(?:Authorization|Proxy-Authorization)[\"']?\s*[:=]\s*"
     r"[\"']?(?:Bearer|Basic|Token)\s+)(?P<value>[A-Za-z0-9._~+/=-]+)", re.I,
 )
+_QUOTED_LABEL = r"""(?:'[^'=\\\r\n]+'|"[^"=\\\r\n]+")"""
 # Match a standalone empty heading first in both passes. Leave the following
 # paragraph available for independent credential checks. A leading cookie
 # pair, indented scalar or quoted scalar still belongs to the header.
@@ -62,9 +63,9 @@ _EMPTY_COOKIE = (
     r"(?=(?:[^\S\r\n]*\r?\n){2,}"
     r"(?![ \t]+\S+[ \t]*(?:[\r\n]|\Z))[ \t]*"
     r"""(?:(?![^\s=]+[ \t]*=)[^\s"']"""
-    # A symbol or punctuation can join a quoted label to the next word.
+    # Punctuation can join a quoted label to a word or another quoted label.
     # Require it outside the quotes and exclude assignment and escape syntax.
-    r"""|(?:'[^'=\\\r\n]+'|"[^"=\\\r\n]+")[^\w\s='"\\]+\w"""
+    rf"""|{_QUOTED_LABEL}[^\w\s='"\\]+(?:\w|{_QUOTED_LABEL}(?![ \t]*=))"""
     # Require a second word before any "=" so a leading cookie pair stays
     # sensitive. Later prose may contain measurements such as "angle = 30".
     # A quoted name followed by "=" is still a cookie assignment.
