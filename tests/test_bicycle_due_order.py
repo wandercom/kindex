@@ -90,6 +90,8 @@ def test_order_after_task_changes(tmp_path, seed):
         open_tasks["rims"][ids["Polish"]] = due
         check_listings(store, "rims", open_tasks["rims"], "rescheduled", errors)
 
+    with closing(Store(config)) as store:
+        check_listings(store, "rims", open_tasks["rims"], "reopened after reschedule", errors)
         complete_task(store, ids["Polish"])
         del open_tasks["rims"][ids["Polish"]]
         check_listings(store, "rims", open_tasks["rims"], "completed", errors)
