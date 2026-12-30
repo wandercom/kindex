@@ -2999,7 +2999,12 @@ def cmd_suggest(args):
         return
 
     if reject_id is not None:
-        store.update_suggestion(reject_id, "rejected")
+        try:
+            store.update_suggestion(reject_id, "rejected")
+        except ValueError as exc:
+            print(f"Cannot reject: {exc}", file=sys.stderr)
+            store.close()
+            raise SystemExit(1) from exc
         print(f"Rejected suggestion {reject_id}.")
         store.close()
         return

@@ -784,9 +784,10 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
                         reason=s["reason"],
                         source=CROSS_COMPONENT_SUGGESTION_SOURCE,
                         identity_kind="node_id",
+                        scanned_titles=(s["concept_a"], s["concept_b"]),
                     )
                 except ValueError:
-                    # An endpoint left the graph since the scan; skip the pair.
+                    # Endpoints or decisions changed since the scan.
                     continue
             else:
                 store.add_suggestion(

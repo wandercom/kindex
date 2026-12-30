@@ -1840,6 +1840,7 @@ class Store:
         source: str = "",
         *,
         identity_kind: str = "title",
+        scanned_titles: tuple[str, str] | None = None,
     ) -> int:
         """Add a bridge opportunity suggestion. Returns the suggestion ID."""
         if identity_kind not in SUGGESTION_IDENTITY_KINDS:
@@ -1869,13 +1870,23 @@ class Store:
             "AND status IN ('pending', 'rejected') AND ((concept_a = ? AND concept_b = ?) "
             "OR (concept_a = ? AND concept_b = ?)) ORDER BY id LIMIT 1",
             (identity_kind, concept_a, concept_b, concept_b, concept_a)).fetchone()
-        if existing is not None:
+        cron_pair = identity_kind == "node_id" and source == CROSS_COMPONENT_SUGGESTION_SOURCE
+        if existing is not None and not (cron_pair and scanned_titles is not None):
             return existing["id"]
         with self.conn:
-            if identity_kind == "node_id" and source == CROSS_COMPONENT_SUGGESTION_SOURCE:
+            if cron_pair:
                 # The graph scan and existence checks predate this write.
                 self.conn.execute("BEGIN IMMEDIATE")
-                self._require_active_endpoints(concept_a, concept_b)
+                titles = self._require_active_endpoints(concept_a, concept_b)
+                if scanned_titles is not None and titles != scanned_titles:
+                    raise ValueError("Suggestion titles changed since the scan.")
+                # A legacy rejection can commit after cron retires the row.
+                # Serialize both identity checks with the replacement write.
+                if (
+                    self.suggestion_exists(*titles, status=None, identity_kind="title")
+                    or self.suggestion_exists(concept_a, concept_b, status=None, identity_kind="node_id")
+                ):
+                    raise ValueError("Suggestion pair already exists.")
             cur = self.conn.execute(
                 """INSERT INTO suggestions
                    (concept_a, concept_b, reason, source, identity_kind, kind)
@@ -2116,16 +2127,19 @@ class Store:
             self.conn.commit()
         return count
 
-    def _require_active_endpoints(self, from_id: str, to_id: str) -> None:
-        """Check both nodes while the caller holds the SQLite write lock."""
+    def _require_active_endpoints(self, from_id: str, to_id: str) -> tuple[str, str]:
+        """Check both nodes and return their titles under the caller's write lock."""
+        titles = []
         for node_id in (from_id, to_id):
             row = self.conn.execute(
-                "SELECT status FROM nodes WHERE id = ?", (node_id,)
+                "SELECT status, title FROM nodes WHERE id = ?", (node_id,)
             ).fetchone()
             if row is None:
                 raise ValueError(f"node {node_id} not found.")
             if row["status"] != "active":
                 raise ValueError(f"node {node_id} is {row['status']}.")
+            titles.append(row["title"])
+        return titles[0], titles[1]
 
     def _require_suggestion_endpoints(
         self, suggestion: sqlite3.Row, from_id: str, to_id: str,
@@ -2173,6 +2187,28 @@ class Store:
         edge, self._dream_edge = self._dream_edge, None
         conn = self.conn
         with conn:
+            if status == "rejected":
+                # If replacement won the lock, rejecting the retired ID would
+                # falsely report success while leaving the new row actionable.
+                conn.execute("BEGIN IMMEDIATE")
+                replacement = conn.execute(
+                    """SELECT new.id FROM suggestions old
+                       JOIN suggestions new ON new.source = old.source
+                       JOIN nodes a ON a.id = new.concept_a
+                       JOIN nodes b ON b.id = new.concept_b
+                       WHERE old.id = ? AND old.status = 'stale'
+                         AND old.source = ? AND old.identity_kind = 'title'
+                         AND new.identity_kind = 'node_id' AND new.kind = 'bridge'
+                         AND new.status != 'stale'
+                         AND ((a.title = old.concept_a AND b.title = old.concept_b)
+                           OR (a.title = old.concept_b AND b.title = old.concept_a))
+                       LIMIT 1""",
+                    (suggestion_id, CROSS_COMPONENT_SUGGESTION_SOURCE),
+                ).fetchone()
+                if replacement:
+                    raise ValueError(
+                        f"suggestion {suggestion_id} was replaced. List suggestions again."
+                    )
             if status == "accepted":
                 conn.execute("BEGIN IMMEDIATE")
                 pair = conn.execute(

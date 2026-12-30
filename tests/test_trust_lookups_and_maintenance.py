@@ -415,6 +415,56 @@ def test_a_stuck_pending_title_row_is_replaced_by_a_node_id_row(store):
     assert {pending[0]["concept_a"], pending[0]["concept_b"]} == {"twin-a", "twin-b"}
 
 
+@pytest.mark.parametrize("reject_first", [True, False])
+def test_cli_rejection_during_legacy_replacement(store, tmp_path, monkeypatch, reject_first):
+    import os
+    import sys
+
+    from kindex import daemon, dream
+
+    twins(store)
+    legacy = store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
+    insert = store.add_suggestion
+    results = []
+
+    def reject():
+        results.append(subprocess.run(
+            [sys.executable, "-m", "kindex.cli", "suggest", "--reject", str(legacy),
+             "--data-dir", str(tmp_path / "kindex")],
+            capture_output=True, text=True, timeout=60,
+            env=dict(os.environ, HOME=str(tmp_path / "home")),
+        ))
+
+    def replace(**kwargs):
+        if reject_first:
+            reject()
+        return insert(**kwargs)
+
+    monkeypatch.setattr(store, "add_suggestion", replace)
+    count = daemon._suggest_links(store)
+    if not reject_first:
+        reject()
+    (result,) = results
+    status = store.conn.execute(
+        "SELECT status FROM suggestions WHERE id = ?", (legacy,)
+    ).fetchone()[0]
+    if reject_first:
+        assert result.returncode == 0, result.stderr
+        assert status == "rejected"
+        assert count == 0
+        assert store.pending_suggestions() == []
+        assert daemon._suggest_links(store) == 0
+        assert dream.auto_apply_suggestions(store) == 0
+        assert not store.conn.execute("SELECT 1 FROM edges WHERE type = 'relates_to'").fetchone()
+    else:
+        assert count == 1
+        assert result.returncode == 1
+        assert "Cannot reject" in result.stderr
+        assert status == "stale"
+        (replacement,) = store.pending_suggestions()
+        assert replacement["identity_kind"] == "node_id"
+
+
 def test_a_rejected_title_row_still_answers_the_pair(store):
     """The user's decision stands even when its titles were ambiguous."""
     from kindex import daemon
