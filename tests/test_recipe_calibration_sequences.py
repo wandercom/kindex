@@ -130,6 +130,19 @@ def test_same_second(collections, scores):
     target.check()
 
 
+@pytest.mark.parametrize("elapsed_seconds", [0, 1])
+def test_save_with_pending_write_survives_reopen(collections, elapsed_seconds):
+    source, _ = collections
+    source.measure(0.50)
+    source.clock.instant += timedelta(seconds=elapsed_seconds)
+    source.store.conn.execute("INSERT INTO meta (key, value) VALUES ('unrelated', 'keep')")
+    assert source.store.conn.in_transaction
+    source.measure(0.75)
+    source.reopen()
+    source.check()
+    assert source.store.get_meta("unrelated") == "keep"
+
+
 def test_adjacent_seconds_retry_and_interruption(collections):
     source, _ = collections
     source.measure(0.5)

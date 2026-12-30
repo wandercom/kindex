@@ -247,7 +247,9 @@ def save_calibration(store: "Store", record: CalibrationRecord) -> None:
                 break
             suffix += 1
             key = f"{base}.{suffix:06d}"
-        conn.execute("RELEASE save_calibration")
+        # Match Store.set_meta on success. RELEASE alone would leave a
+        # nested save pending until the caller commits or closes the store.
+        conn.commit()
     except BaseException:
         # SQLite can end the transaction itself on a fatal error.
         if conn.in_transaction:
