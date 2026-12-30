@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import hashlib
-from itertools import product
+from itertools import combinations, product
 import json
 import sqlite3
 import time
@@ -701,6 +701,22 @@ def _legacy_claim_request(receipt: dict, scope: dict) -> bool:
     return False
 
 
+def _legacy_update_request(receipt: dict, scope: dict) -> bool:
+    """Old receipts saved the resulting task but omitted the edited field names."""
+    result = receipt["result"]
+    task = result["task"]
+    args = {"id": task["id"], "operation_id": result["operation_id"]}
+    # Try smaller edits first. Only the fixed update fields in the snapshot
+    # can be reconstructed, so arbitrary receipt keys cannot expand the search.
+    fields = sorted(_FIELDS.intersection(task))
+    for size in range(1, len(fields) + 1):
+        for names in combinations(fields, size):
+            values = {name: task[name] for name in names}
+            if _request_digest("update", {**args, **values}, scope) == receipt.get("request_digest"):
+                return True
+    return False
+
+
 def _bare_claim(store, node: dict, claim: dict, scope: dict) -> bool:
     """Resolve unmarked claims from before session and repair provenance."""
     holder = claim["agent"]
@@ -761,12 +777,8 @@ def _bare_claim(store, node: dict, claim: dict, scope: dict) -> bool:
                     return False
                 # A writer match alone cannot distinguish a refresh from
                 # an edit. Only accept edits we can positively reconstruct.
-                args = {"id": task["id"], "operation_id": result["operation_id"]}
-                for field in _FIELDS.intersection(task):
-                    digest = _request_digest("update", {**args, field: task[field]}, writer)
-                    if digest == receipt.get("request_digest"):
-                        verified_edit = True
-                        break
+                if _legacy_update_request(receipt, writer):
+                    verified_edit = True
         if not verified_edit:
             ambiguous = True
     if ambiguous:

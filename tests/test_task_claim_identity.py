@@ -232,6 +232,23 @@ class ClaimIdentityTests(unittest.TestCase):
         self.assertEqual(tasks.get_task(self.store, self.task_id), before)
         self.assertTrue(self.operate("release", self.other)["ok"])
 
+    def test_pre_upgrade_multi_field_edit_keeps_repaired_owner(self):
+        self.repair(self.other, historical=True)
+        claim = tasks.get_task(self.store, self.task_id)["extra"]["claim"]
+        with patch("kindex.task_service._bare_claim", return_value=False):
+            result = self.operate("update", self.owner, title="Edited", priority=1)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["task"]["claim"], claim)
+        self.before_upgrade()
+        before = tasks.get_task(self.store, self.task_id)
+        self.assertFalse(self.operate("release", self.owner)["ok"])
+        self.assertEqual(tasks.get_task(self.store, self.task_id), before)
+        released = self.operate("release", self.other)
+        self.assertTrue(released["ok"], released)
+        self.assertIsNone(released["task"]["claim"])
+        self.assertEqual(released["task"]["title"], "Edited")
+        self.assertEqual(released["task"]["priority"], 1)
+
     def test_pre_upgrade_global_refresh_from_another_project(self):
         tasks.update_task(self.store, self.task_id, scope="global")
         self.check_global_refresh()
