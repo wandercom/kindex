@@ -1,6 +1,8 @@
 """Offline notebook edits checked against independent note and link records."""
 
 import random
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from typing import NamedTuple
 from unittest.mock import patch
 
@@ -75,6 +77,39 @@ def test_split_backlink(tmp_vault, action):
     if action != "save":
         interrupted_link(tmp_vault, "a", "b")
         check(tmp_vault, notes, links)
+
+
+def test_overlapping_edge_saves(tmp_vault, monkeypatch):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    links = {("a", "b"): (0.6, "first"), ("a", "c"): (0.7, "second")}
+    saving_first = Event()
+    second_started = Event()
+    second_done = Event()
+    save_topic = tmp_vault.save_topic
+
+    def pause_first(node):
+        if not saving_first.is_set():
+            saving_first.set()
+            assert second_started.wait(5)
+            # Let an overlapping writer finish, or resume if it is serialized.
+            second_done.wait(1)
+        save_topic(node)
+
+    def add_second():
+        second_started.set()
+        tmp_vault.add_edge("a", "c", *links["a", "c"])
+        second_done.set()
+
+    monkeypatch.setattr(tmp_vault, "save_topic", pause_first)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(tmp_vault.add_edge, "a", "b", *links["a", "b"])
+        assert saving_first.wait(5)
+        second = pool.submit(add_second)
+        first.result()
+        second.result()
+    check(tmp_vault, notes, links)
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4, 5, 6, 7, 8, 15])

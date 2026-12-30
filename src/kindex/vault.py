@@ -7,6 +7,7 @@ import re
 import tempfile
 from collections import defaultdict
 from pathlib import Path
+from threading import Lock
 
 import yaml
 
@@ -58,6 +59,7 @@ class Vault:
         self.skills: dict[str, SkillNode] = {}
         self.forward: dict[str, list[Edge]] = defaultdict(list)
         self.reverse: dict[str, list[tuple[str, Edge]]] = defaultdict(list)
+        self._edge_lock = Lock()
 
     @property
     def data_path(self) -> Path:
@@ -165,6 +167,12 @@ class Vault:
         self._atomic_write(node.path, content)
 
     def add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
+        # Serialize snapshot creation through index publication so a later
+        # save cannot overwrite a concurrent edge with a stale snapshot.
+        with self._edge_lock:
+            self._add_edge(source, target, weight, reason)
+
+    def _add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
         node = self.get(source)
         if node is None:
             raise KeyError(f"Node '{source}' not found")
