@@ -9,7 +9,7 @@ from __future__ import annotations
 from ..privacy import redacting_print as print
 
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -55,9 +55,11 @@ def _csv_partial_result(error: Exception) -> IngestResult:
 
     # The example adapter builds its receipt only on normal return.
     # Other CSV plugins may use these names for input fields (e.g. timestamps).
+    # Subclasses can inherit the same implementation unchanged.
+    csv_ingest = getattr(frame.f_globals.get("CSVAdapter"), "ingest", None)
     if (
         Path(frame.f_code.co_filename).name == "kindex_adapter_csv.py"
-        and type(values.get("self")).__name__ == "CSVAdapter"
+        and getattr(csv_ingest, "__code__", None) is frame.f_code
         and type(values.get("created")) is int
         and type(values.get("skipped")) is int
     ):
@@ -129,8 +131,9 @@ def run_adapter(
         # A short row can parse successfully and fail during field handling.
         if name == "csv":
             partial = _csv_partial_result(e)
-            partial.errors.append(msg)
-            return partial
+            # A plugin can reuse its progress object on retry.
+            return replace(partial, errors=[*partial.errors, msg],
+                           warnings=list(partial.warnings))
         return IngestResult(errors=[msg])
 
     if config.verbose:
