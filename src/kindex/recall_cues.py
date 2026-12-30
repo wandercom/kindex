@@ -217,7 +217,10 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     # produce a spelling absent from both sources (e.g. ﬂuß becomes ﬂuss).
     def fold_word(match: re.Match[str]) -> str:
         word = match[0]
-        return word if re.search(r"[\ufb00-\ufb06]", word) else word.casefold()
+        # Unicode case folding expands these Armenian and Latin ligatures.
+        if re.search(r"[\u0587\ufb00-\ufb06\ufb13-\ufb17]", word):
+            return word
+        return word.casefold()
 
     folded = re.sub(r"\w+", fold_word, query)
     tokens = list(dict.fromkeys(re.findall(r"\w+", folded)))[:32]
