@@ -56,7 +56,8 @@ def test_deferral_and_project_handoffs_after_reopen(tmp_path):
     config = Config(data_dir=str(tmp_path))
     transcript = tmp_path / "tern.jsonl"
     transcript.write_text("{}\n")
-    cwd = str(tmp_path / "missing")
+    # A relative cwd stays unknown even inside an established checkout.
+    cwd = "survey-workspace"
     projects = {"east": "count nests", "west": "map shoreline"}
     with closing(Store(config)) as store:
         for project, focus in projects.items():
