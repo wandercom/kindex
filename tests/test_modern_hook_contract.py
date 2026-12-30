@@ -17,7 +17,9 @@ register((name, callback) => callbacks.set(name, callback));
 const commands = [], requests = [], statuses = [], invalidations = [];
 let downstream = 0;
 let owner = "kindex";
+let describeOK = true;
 let reply = {ok: true};
+let taskResponder;
 let exitCode = 0;
 let width = 0;
 const host = {
@@ -33,16 +35,20 @@ const host = {
       const request = JSON.parse(stdin);
       requests.push(request);
       if (request.action === "describe" || request.action === "context") {
-        return {exitCode: 0, stdout: JSON.stringify({ok: true, policy_owner: owner, context: "notes"})};
+        return {exitCode: 0, stdout: JSON.stringify({
+          ok: request.action === "context" || describeOK, policy_owner: owner, context: "notes",
+        })};
       }
       if (request.action === "supervisor") return {exitCode: 0, stdout: '{"ok":true}'};
+      if (request.action === "task" && taskResponder) return taskResponder(request);
       // Trailing JSON whitespace changes the wire length without changing the result.
       return {exitCode, stdout: JSON.stringify(reply).padEnd(width)};
     },
   },
 };
 const emit = (name, event, next = async e => e) => callbacks.get(name)(host, event, next);
-const native = {tool: "TaskCreate", tool_use_id: "native-id", subject: "Sort samples"};
+const native = {tool: "TaskCreate", tool_use_id: "native-id", subject: "Sort samples",
+                description: "Order samples by label"};
 const task = {tool: "host_task", tool_use_id: "custom-id", operation: "create",
               args: {title: "Sort samples"}};
 async function call(event) {
@@ -85,7 +91,7 @@ for (const argv of commands) assert.deepEqual(argv, [...runtime.argv, "hook-rpc"
 def test_native_rpc_exit_and_size_boundary(tmp_path):
     run_hook(tmp_path, r"""
 await start();
-reply = {ok: true, native_result: {task: {id: "sample"}}};
+reply = {ok: true, native_result: {task: {id: "sample", subject: native.subject}}};
 exitCode = 1;
 denied(await call(native));
 exitCode = 0;
@@ -99,7 +105,7 @@ assert.deepEqual(requests.map(r => r.action), ["describe", ...Array(3).fill("nat
 for (const r of requests.slice(1)) {
   assert.equal(r.operation_id, native.tool_use_id);
   assert.equal(r.source_tool, native.tool);
-  assert.deepEqual(r.input, {subject: native.subject});
+  assert.deepEqual(r.input, {subject: native.subject, description: native.description});
 }
 """)
 
@@ -112,10 +118,14 @@ async function blocked() {
   denied(await call(task));
   assert.equal(requests.length, count);
 }
+describeOK = false;
+await start();
+await blocked();
+describeOK = true;
 owner = "unknown";
 await start();
 await blocked();
-reply = {ok: true, native_result: {id: "sample"}};
+reply = {ok: true, native_result: {task: {id: "sample", subject: native.subject}}};
 async function allowed() {
   const count = requests.length;
   assert.deepEqual(await call(native), {result: reply.native_result});
@@ -157,9 +167,58 @@ const results = await Promise.all(ids.map(tool_use_id =>
   call({...task, tool_use_id, args: {title: "Sort " + tool_use_id}})
 ));
 for (const response of results) assert.deepEqual(JSON.parse(response.result), reply);
+assert.deepEqual(requests.map(r => r.action), ["describe", "task", "task"]);
 const creates = requests.filter(r => r.action === "task" && r.operation === "create");
 assert.deepEqual(creates.map(r => [r.args.title, r.args.operation_id]).sort(),
                  [["Sort first", "first"], ["Sort second", "second"]]);
+""")
+
+
+def test_overlapping_retry_and_fresh_create_keep_distinct_receipts(tmp_path):
+    run_hook(tmp_path, r"""
+await start();
+// Identical titles do not imply the same write. Finish the fresh call first.
+const pending = Promise.withResolvers();
+const replay = {ok: true, replayed: true, task: {id: "previous", title: task.args.title}};
+const fresh = {ok: true, task: {id: "new", title: task.args.title}};
+taskResponder = request => request.args.operation_id === "stable-write"
+  ? pending.promise : {exitCode: 0, stdout: JSON.stringify(fresh)};
+const retry = call({...task, tool_use_id: "retry", args: {...task.args, operation_id: "stable-write"}});
+const created = await call({...task, tool_use_id: "fresh"});
+pending.resolve({exitCode: 0, stdout: JSON.stringify(replay)});
+const retried = await retry;
+for (const [response, expected] of [[created, fresh], [retried, replay]]) {
+  assert.equal(typeof response.result, "string");
+  assert.deepEqual(JSON.parse(response.result), expected);
+}
+assert.deepEqual(requests.slice(1).map(r => [r.action, r.operation, r.args]), [
+  ["task", "create", {title: "Sort samples", operation_id: "stable-write"}],
+  ["task", "create", {title: "Sort samples", operation_id: "fresh"}],
+]);
+""")
+
+
+def test_explicit_empty_operation_id_is_left_for_backend_validation(tmp_path):
+    run_hook(tmp_path, r"""
+await start();
+// The registered schema allows any string. Only an absent ID gets a new identity.
+reply = {ok: false, error: {message: "Invalid operation_id"}};
+assert.deepEqual(await call({...task, args: {...task.args, operation_id: ""}}),
+                 {deny: "Invalid operation_id"});
+assert.deepEqual(requests.map(r => r.action), ["describe", "task"]);
+assert.equal(requests.at(-1).args.operation_id, "");
+assert.deepEqual(invalidations, []);
+""")
+
+
+def test_invalid_success_flag_cannot_confirm_writes(tmp_path):
+    run_hook(tmp_path, r"""
+await start();
+reply = {ok: "false", native_result: {task: {id: "sample", subject: native.subject}}};
+denied(await call(native));
+denied(await call(task));
+assert.deepEqual(requests.map(r => r.action), ["describe", "native-task", "task"]);
+assert.deepEqual(invalidations, []);
 """)
 
 
