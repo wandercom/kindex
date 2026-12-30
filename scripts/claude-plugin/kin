@@ -5,6 +5,14 @@
 if command -v kin >/dev/null 2>&1; then
     exec kin "$@"
 fi
+
+# A failed redirection on a compound command can terminate dash. Probe
+# with a regular builtin so closed stdin still gets cat's own diagnostic.
+if ! true 2>/dev/null 3<&0; then
+    cat >/dev/null
+    exit 0
+fi
+
 # A trapped TERM interrupts wait. Reap the reader before restoring the
 # caller-visible signal status, even if TERM arrived just after launch.
 cancel() {
@@ -23,8 +31,5 @@ trap cancel TERM
 {
     cat <&3 3<&- >/dev/null &
     wait "$!"
-    exit 0
 } 3<&0
-# With stdin already closed, let cat report the original diagnostic.
-cat >/dev/null
 exit 0
