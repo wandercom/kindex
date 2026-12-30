@@ -63,7 +63,7 @@ class ExtractionEvalContract(TestCase):
         self.assertEqual(score.per_doc_best, [0.0, 1.0])
         self.assertEqual(score.recall, 0.5)
 
-    def test_one_recall_gain_within_grounding_tolerance_passes_gate(self):
+    def _evaluate_candidates(self, *candidates):
         def controlled_score(name, sample, **kwargs):
             recalled, grounded = {
                 "keyword": (1, 50),
@@ -80,10 +80,14 @@ class ExtractionEvalContract(TestCase):
             patch.object(evaluation, "build_sample", return_value=[{"id": "a"}, {"id": "b"}]),
             patch.object(evaluation, "score_engine", side_effect=controlled_score),
         ):
-            verdict = evaluation.run_eval(
-                None, None, engines=("keyword", "excessive", "boundary", "tied")
-            )
+            return evaluation.run_eval(None, None, engines=("keyword", *candidates))
 
+    def test_recall_gain_alone_cannot_pass_gate(self):
+        verdict = self._evaluate_candidates("excessive")
+        self.assertFalse(verdict["passes_gate"])
+
+    def test_one_recall_gain_within_grounding_tolerance_passes_gate(self):
+        verdict = self._evaluate_candidates("excessive", "boundary", "tied")
         gate = verdict["gate"]
         self.assertTrue(gate["boundary"]["clears_grounding_floor"])
         self.assertTrue(gate["boundary"]["beats_baseline"])
