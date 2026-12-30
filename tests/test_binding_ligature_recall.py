@@ -109,3 +109,13 @@ def test_nonligature_folding_and_token_budget(store):
     assert ids(store, "Maß") == ["unit"]
     terms = " ".join(f"unused{i}" for i in range(30))
     assert ids(store, f"µm μm {terms} needle") == ["last"]
+
+
+@pytest.mark.parametrize("word", WORDS)
+def test_ligature_case_variants_share_one_token_slot(store, word):
+    store.add_node("Binding", content="needle", node_id="last")
+    build_cues(store)
+    variant = word[0] + word[1:].upper()
+    terms = " ".join(f"unused{i}" for i in range(30))
+    assert ids(store, f"{word} {variant} {terms} needle") == ["last"]
+    assert ids(store, f"{word} {variant} {terms} extra needle") == []

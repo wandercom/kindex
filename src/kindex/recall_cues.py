@@ -223,7 +223,15 @@ def cue_candidates(store, query: str, *, limit: int = 20,
         return word.casefold()
 
     folded = re.sub(r"\w+", fold_word, query)
-    tokens = list(dict.fromkeys(re.findall(r"\w+", folded)))[:32]
+    # Lowercase keys keep ligatures intact while case variants share a slot.
+    # Send the first spelling to FTS5 unchanged.
+    distinct: dict[str, str] = {}
+    for match in re.finditer(r"\w+", folded):
+        word = match[0]
+        distinct.setdefault(word.lower(), word)
+        if len(distinct) == 32:
+            break
+    tokens = list(distinct.values())
     if not tokens:
         return []
 
