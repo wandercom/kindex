@@ -5,6 +5,7 @@ from pathlib import Path
 import select
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -58,9 +59,25 @@ class HookCancelTests(unittest.TestCase):
     def test_group_sigint_releases_pipes_with_input_still_open(self):
         self.assert_cancel_releases_pipes(signal.SIGINT)
 
+    def test_hangup_releases_pipes_with_input_still_open(self):
+        self.assert_cancel_releases_pipes(signal.SIGHUP)
+
+    def test_group_sigquit_releases_pipes_with_input_still_open(self):
+        self.assert_cancel_releases_pipes(signal.SIGQUIT)
+
     def assert_cancel_releases_pipes(self, sig):
+        command = [WRAPPER, "prompt-check"]
+        # Detached runners can inherit ignored HUP and QUIT. Restore the
+        # normal disposition in the child only, keeping the same hook PID.
+        if signal.getsignal(sig) == signal.SIG_IGN:
+            command = [
+                sys.executable, "-c",
+                "import os, signal, sys; signal.signal(int(sys.argv[1]), signal.SIG_DFL); "
+                "os.execv(sys.argv[2], sys.argv[2:])",
+                str(int(sig)), *command,
+            ]
         with subprocess.Popen(
-            [WRAPPER, "prompt-check"],
+            command,
             env={"PATH": "/bin"},
             start_new_session=True,
             stdin=subprocess.PIPE,
@@ -71,10 +88,10 @@ class HookCancelTests(unittest.TestCase):
                 hook.stdin.write(b'{"prompt":"unfinished')
                 time.sleep(0.5)
                 self.assertIsNone(hook.poll())
-                if sig == signal.SIGINT:
+                if sig in (signal.SIGINT, signal.SIGQUIT):
                     os.killpg(hook.pid, sig)
                 else:
-                    hook.terminate()
+                    hook.send_signal(sig)
                 ready, _, _ = select.select([hook.stderr], [], [], 1)
                 self.assertTrue(ready, f"stderr stayed open after {sig.name}")
                 self.assertEqual(hook.stderr.read(1), b"")
