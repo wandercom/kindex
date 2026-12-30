@@ -291,6 +291,8 @@ def join_conversation(store: Store, conversation: str, agent: str) -> dict:
     def _mutate(extra: dict) -> None:
         if extra.get("coord_status") != "active":
             raise ValueError(f"Conversation is not active: {conversation}")
+        if _is_expired(extra.get("expires_at")):
+            raise ValueError(f"Conversation expired: {conversation}")
         members = _members_of(extra)
         for member in members:
             if member.get("agent") == agent:
