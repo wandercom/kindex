@@ -64,6 +64,16 @@ class ClaimIdentityTests(unittest.TestCase):
         self.assertTrue(self.operate("update", self.other, title="Edited")["ok"])
         self.assertTrue(self.operate("release", self.other)["ok"])
 
+    def test_pre_marker_colon_owner_after_storage_edits(self):
+        self.repair(self.other, historical=True)
+        tasks.update_task(self.store, self.task_id, title="Edited")
+        before = tasks.update_task(self.store, self.task_id, priority=1)
+        self.assertNotIn("repaired_from", before["extra"]["claim"])
+        self.assertFalse(self.operate("release", self.owner)["ok"])
+        self.assertEqual(tasks.get_task(self.store, self.task_id), before)
+        self.assertTrue(self.operate("release", self.other)["ok"])
+        self.assertNotIn("claim", tasks.get_task(self.store, self.task_id)["extra"])
+
     def test_old_repair_does_not_authorize_a_replacement_claim(self):
         self.repair(self.other, historical=True)
         self.assertTrue(self.operate("release", self.other)["ok"])

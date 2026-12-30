@@ -409,11 +409,6 @@ def _apply(store, operation: str, args: dict, scope: dict, *, source_tool: str =
         if "status" in args:
             fields["task_status"] = args["status"]
         result = tasks.update_task(store, task_id, actor=actor, force=force, **fields)
-        # Preserve a pre-marker transfer when this edit supersedes its audit row.
-        if (actor == scope["agent"] and ":" in actor and "repaired_from" not in claim
-                and result["extra"].get("claim") == claim):
-            result["extra"]["claim"]["repaired_from"] = "claude"
-            result = tasks._write_task(store, result)
     elif operation in ("complete", "cancel"):
         result = tasks.update_task(store, task_id, actor=actor, force=force,
                                    task_status="done" if operation == "complete" else "cancelled")
@@ -424,6 +419,9 @@ def _apply(store, operation: str, args: dict, scope: dict, *, source_tool: str =
                 raise TaskServiceError("invalid_argument", "ttl_minutes must be positive")
             result = tasks.claim_task(store, task_id, actor, ttl_minutes=ttl,
                                       note=args.get("note", ""), force=force)
+            # A replacement can have the same holder and second as a repair.
+            # Record the boundary atomically, without another task version.
+            store._log_in_transaction(store.conn, "claim_task", task_id, result["title"], actor)
         else:
             result = tasks.release_task_claim(store, task_id, agent=actor, force=force)
     else:
@@ -668,12 +666,19 @@ def _bare_claim(store, node: dict, claim: dict) -> bool:
     if claim.get("repaired_from") == "claude" or ":" not in holder:
         # Even before repair markers, a session holder always had a colon.
         return True
-    # Older doctor repairs logged the transfer immediately after writing
-    # the task. A later write could replace the claim even in the same second.
+    # Ordinary update_node rows say nothing about ownership. Look back to
+    # the last ownership event, excluding repairs older than this claim.
+    # Task times are local ISO strings, activity_log timestamps are UTC.
     row = store.conn.execute(
         """SELECT action, actor, details FROM activity_log
-           WHERE target_id=? AND action IN ('repair_task_owner','update_node','add_node')
-           ORDER BY id DESC LIMIT 1""", (node["id"],)
+           WHERE target_id=? AND (
+               action IN ('claim_task','add_node') OR
+               (action='repair_task_owner' AND EXISTS (
+                   SELECT 1 FROM json_each(details, '$.changes')
+                   WHERE value LIKE 'claim.agent: %' OR value LIKE 'claim: %'
+               ) AND datetime(timestamp, 'localtime') >= datetime(?))
+           )
+           ORDER BY id DESC LIMIT 1""", (node["id"], claim.get("claimed_at") or "1970-01-01")
     ).fetchone()
     return bool(row and row["action"] == "repair_task_owner" and row["actor"] == holder
                 and "claim.agent: claude -> " + holder in json.loads(row["details"]).get("changes", []))
