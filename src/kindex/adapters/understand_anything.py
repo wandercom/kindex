@@ -57,7 +57,7 @@ class UnderstandAnythingAdapter:
                 with path.open(encoding="utf-8") as source:
                     mtime = os.fstat(source.fileno()).st_mtime
                     graph = json.loads(source.read())
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
                 return IngestResult(errors=[f"Understand-Anything graph not found: {path}"])
             except json.JSONDecodeError as exc:
                 return IngestResult(errors=[f"Invalid JSON in {path}: {exc}"])

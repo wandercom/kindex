@@ -130,3 +130,13 @@ def test_replacement_after_decode_cannot_change_import(tmp_path, monkeypatch, di
         assert not result.errors
         assert (result.created, result.updated) == (0, 3)
         assert_snapshot(store, path, 3)
+
+
+def test_cutoff_preserves_missing_graph_error_when_parent_is_file(tmp_path):
+    (tmp_path / ".understand-anything").write_text("", encoding="utf-8")
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        baseline = adapter.ingest(store, directory=tmp_path)
+        assert baseline.errors and "graph not found" in baseline.errors[0]
+        filtered = adapter.ingest(store, directory=tmp_path, since="2024-02-02")
+        assert filtered.errors == baseline.errors
+        assert store.all_nodes() == []
