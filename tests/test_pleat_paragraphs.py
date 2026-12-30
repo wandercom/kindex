@@ -49,6 +49,8 @@ def check_books(books):
     ("disk", 'Cookie:\n\n"disk": pleated outward'),
     ("disk", 'Cookie:\n\n"disk" — pleated outward'),
     ("disk", 'Cookie:\n\n"Disk"—outward.'),
+    ("disk", 'Cookie:\n\n"Disk"→outward.'),
+    ("rosette", "Cookie:\n\n'Rosette'…clockwise."),
     ("rosette", "Cookie:\n\n'Rosette':clockwise."),
     ("disk", "Cookie:\n\n  disk pleated outward"),
     ("disk", "Cookie:\n\n  • disk pleated outward"),
@@ -89,6 +91,8 @@ def test_header_value_is_still_redacted(header):
     '"paperfold"', '"sid=paperfold" extra text', "'sid' =paperfold", "'session id' =paperfold",
     '"sid = paperfold; other=sample"',
     '"sid=paperfold"—outward.', '"paperfold—sample"',
+    '"sid=paperfold"→outward.', '"paperfold→sample"', '"sid"=paperfold',
+    r'"paper\"→sample"',
 ])
 def test_quoted_cookie_value_is_redacted(value):
     assert redact_text("Cookie:\n\n" + value) == "Cookie:\n\n" + REDACTED
