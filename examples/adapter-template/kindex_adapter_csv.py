@@ -51,7 +51,9 @@ def _import_id(
     display = redact_text(title)
     if rows.get(fallback) == display or fallback in archived:
         return None
-    if rows.get(base) == display or archived.get(base) == display:
+    # A literal redaction marker can share the slug and display text of a
+    # different title. Only the digest identifies a redacted input on retry.
+    if rows.get(base) == title or archived.get(base) == title:
         return None
     if fallback in rows:
         raise ValueError("CSV title digest ID is already occupied")

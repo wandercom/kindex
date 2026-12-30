@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
+import pytest
+
 from kindex.archive import archive_nodes, restore_node
 from kindex.config import Config
 from kindex.store import Store
@@ -102,15 +104,21 @@ def test_retry_after_archive(tmp_path):
         store.close()
 
 
-def test_redacted_titles_retry(tmp_path):
+@pytest.mark.parametrize("first,second", [
+    ("fictionalA", "fictionalB"),
+    ("[REDACTED]", "fictionalA"),
+    ("fictionalA", "[REDACTED]"),
+])
+def test_redacted_titles_retry(tmp_path, first, second):
     adapter = load_adapter()
     store = Store(Config(data_dir=str(tmp_path)))
     path = tmp_path / "books.csv"
     prefix = "Notes on the history of imaginary waterways password="
-    path.write_text(f"title,content\n{prefix}fictionalA,one\n{prefix}fictionalB,two\n")
+    path.write_text(f"title,content\n{prefix}{first},one\n{prefix}{second},two\n")
     try:
         for counts in [(2, 0, 0), (0, 0, 2)]:
             result = adapter.ingest(store, path=str(path))
+            assert not result.errors
             assert (result.created, result.updated, result.skipped) == counts
             nodes = store.all_nodes()
             assert sorted(n["content"] for n in nodes) == ["one", "two"]
