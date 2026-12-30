@@ -35,7 +35,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 if TYPE_CHECKING:
     from .budget import BudgetLedger
@@ -209,11 +209,53 @@ _ORIGIN_PREFIX = "extractor_origin:"
 def get_extractor_origin(store: "Store", source_digest: str) -> ExtractorOrigin | None:
     """Resolve a candidate's source_digest or an accepted node's prov_source.
 
-    The lookup is local to the staging store. Older captures, imported nodes
-    and sources outside this staging path may have no record.
+    Private graph transfers retain prov_why but filter custom extra fields.
+    Older captures and sources outside this staging path may have no record.
     """
     value = store.get_meta(_ORIGIN_PREFIX + source_digest)
-    return ExtractorOrigin.model_validate_json(value) if value is not None else None
+    if value is not None:
+        return ExtractorOrigin.model_validate_json(value)
+    for row in store.conn.execute(
+        "SELECT prov_why FROM nodes WHERE prov_source = ? AND prov_activity = 'capture-review'",
+        (source_digest,),
+    ):
+        _, marker, payload = (row[0] or "").partition("\nExtractor: ")
+        if marker:
+            try:
+                return ExtractorOrigin.model_validate_json(payload)
+            except ValidationError:
+                continue  # Imported provenance can contain arbitrary text.
+    return None
+
+
+def _ensure_origin_triggers(conn):
+    """Review and erasure may happen on a different connection after reopening."""
+    conn.execute(f"""
+        CREATE TRIGGER IF NOT EXISTS promote_extractor_origin
+        AFTER UPDATE OF status ON capture_candidates
+        WHEN NEW.status = 'accepted' AND OLD.status IN ('pending', 'conflicted')
+        BEGIN
+            UPDATE nodes
+               SET extra = json_set(extra, '$.extractor_origin', json(meta.value)),
+                   prov_why = prov_why || char(10) || 'Extractor: ' || meta.value
+              FROM meta
+             WHERE meta.key = '{_ORIGIN_PREFIX}' || NEW.source_digest
+               AND nodes.id = NEW.created_node_id
+               AND nodes.prov_source = NEW.source_digest
+               AND nodes.prov_activity = 'capture-review';
+        END
+    """)
+    conn.execute(f"""
+        CREATE TRIGGER IF NOT EXISTS erase_extractor_origin
+        AFTER DELETE ON capture_candidates
+        BEGIN
+            DELETE FROM meta
+             WHERE key = '{_ORIGIN_PREFIX}' || OLD.source_digest
+               AND NOT EXISTS (
+                   SELECT 1 FROM capture_candidates WHERE source_digest = OLD.source_digest
+               );
+        END
+    """)
 
 
 @contextmanager
@@ -231,6 +273,7 @@ def _stage_origin(store: "Store", digest: str, origin: ExtractorOrigin):
         return
 
     conn = store.conn
+    _ensure_origin_triggers(conn)
     # SQLite trigger definitions cannot bind parameters. Let SQLite quote
     # the redacted JSON literal. The digest is generated locally as hex.
     value = conn.execute(
