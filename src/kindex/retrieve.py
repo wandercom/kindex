@@ -1312,7 +1312,7 @@ def _format_full(
     for r in results:
         title = r.get("title", r["id"])
         node_type = r.get("type", "concept")
-        content = _strip_frontmatter(r.get("content") or "")[:600]
+        content = _strip_frontmatter(r.get("content") or "")
         weight = r.get("weight", 0)
         edges_out = r.get("edges_out", [])
 
