@@ -2,13 +2,13 @@
 
 from contextlib import closing
 from random import Random
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 from kindex import extractors
 from kindex.config import Config
-from kindex.extract_eval import run_eval
+from kindex.extract_eval import EngineScore, run_eval
 from kindex.store import Store
 
 
@@ -62,3 +62,26 @@ def test_paper_floor(tmp_path, monkeypatch, seed, title, staged):
             assert gate["beats_title_recall"] is recalled
             assert gate["beats_baseline"] is (grounded >= 7 and recalled)
             assert result["passes_gate"] is gate["beats_baseline"]
+
+
+@pytest.mark.parametrize(
+    "grounded, proposed, accepted",
+    [(2102, 3003, False), (2100, 3000, True)],
+    ids=["just-below", "exact-floor"],
+)
+def test_grounding_floor_before_rounding(grounded, proposed, accepted):
+    # Across 200 documents, 2102/3003 falls just short of 70% but displays as 0.7.
+    baseline = EngineScore("keyword", documents=200, items_grounded=200, items_proposed=200)
+    trial = EngineScore("trial", documents=200, documents_recalled=1,
+                        items_grounded=grounded, items_proposed=proposed)
+    with patch("kindex.extract_eval.build_sample", return_value=[{}] * 200), \
+         patch("kindex.extract_eval.score_engine", side_effect=[baseline, trial]):
+        result = run_eval(Mock(), Mock(), engines=("keyword", "trial"))
+
+    gate = result["gate"]["trial"]
+    assert result["scores"]["trial"]["grounding_precision"] == 0.7
+    assert gate["grounding_delta"] == -0.3
+    assert gate["beats_title_recall"] is True
+    assert gate["clears_grounding_floor"] is accepted
+    assert gate["beats_baseline"] is accepted
+    assert result["passes_gate"] is accepted
