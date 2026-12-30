@@ -70,6 +70,7 @@ def test_summary_defaults_to_750_prime_tokens(tmp_path):
     "scope, client, instance_key",
     [
         ("client", "", ""),
+        ("client", " \t", ""),
         ("client", "plain", ""),
         ("client", "alpha.beta", ""),
         ("instance", "alpha", ""),
