@@ -41,9 +41,9 @@ class ProjectsAdapter:
         # Store.add_node is an upsert. Only SQLite knows which concurrent
         # writer inserted the row. Observe this connection for both scans.
         conn = store.conn
-        if not conn.execute(
-            "SELECT 1 FROM pragma_function_list WHERE name = ?", (_RECORDER,)
-        ).fetchone():
+        # A caller's table named pragma_function_list can shadow the SQL
+        # table-valued function. The direct pragma bypasses table lookup.
+        if not any(row[0] == _RECORDER for row in conn.execute("PRAGMA function_list")):
             conn.create_function(_RECORDER, 2, _record_project)
 
         writes = {}

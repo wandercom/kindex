@@ -91,7 +91,8 @@ def test_project_adapter_counts_distinct_projects(tmp_path, with_claude_md):
         store.close()
 
 
-def test_project_adapter_with_active_reader(tmp_path):
+@pytest.mark.parametrize("shadow_function_list", [False, True])
+def test_project_adapter_with_active_reader(tmp_path, shadow_function_list):
     from kindex.adapters.projects import adapter
 
     root = tmp_path / "projects"
@@ -104,6 +105,8 @@ def test_project_adapter_with_active_reader(tmp_path):
     observer = Store(cfg)
     try:
         conn = store.conn
+        if shadow_function_list:
+            conn.execute("CREATE TEMP TABLE pragma_function_list (label TEXT)")
         schema = "SELECT type, name FROM sqlite_temp_master ORDER BY type, name"
         before = conn.execute(schema).fetchall()
         reader = conn.execute("SELECT name FROM sqlite_master ORDER BY name")
