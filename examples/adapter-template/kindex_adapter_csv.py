@@ -13,6 +13,7 @@ Then:
 from __future__ import annotations
 
 import csv
+import json
 import sqlite3
 from contextlib import closing
 from hashlib import sha256
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
     from kindex.store import Store
 
 
-def _archived_titles(store: Store) -> dict[str, str]:
+def _archived_titles(store: Store) -> dict[str, tuple[str, str]]:
     """Keep IDs available for restoration from current and rotated archives."""
     titles = {}
     for path in (store.config.data_path / "archive").glob("*.db"):
@@ -37,31 +38,43 @@ def _archived_titles(store: Store) -> dict[str, str]:
                 "AND name IN ('archived_nodes', 'archived_edges')"
             ).fetchone():
                 continue
-            titles.update(db.execute(
-                "SELECT id, title FROM archived_nodes WHERE id GLOB 'csv-*'"
-            ))
+            for node_id, title, why in db.execute(
+                "SELECT id, title, prov_why FROM archived_nodes WHERE id GLOB 'csv-*'"
+            ):
+                titles[node_id] = (title, why)
     return titles
 
 
 def _import_id(
-    store: Store, title: str, archived: dict[str, str], previous: set[tuple[str, str]]
+    store: Store, title: str, fallback: str,
+    archived: dict[str, tuple[str, str]], previous: set[tuple[str, str]]
 ) -> str | None:
     """Resolve an exact title while holding the SQLite writer lock."""
     base = f"csv-{title.lower().replace(' ', '-')[:40]}"
     display = redact_text(title)
     if (base, display) in previous:
         return None
-    # Longer than any natural slug. Never expose a sensitive title in a new ID.
-    fallback = "csv-sha256-" + sha256(title.encode("utf-8")).hexdigest()
-    rows = dict(store.conn.execute(
-        "SELECT id, title FROM nodes WHERE id IN (?, ?)", (base, fallback)
-    ))
-    # The digest identifies the original CSV title even after a user renames the node.
+    rows = {
+        node_id: (name, why, aliases, activity)
+        for node_id, name, why, aliases, activity in store.conn.execute(
+            "SELECT id, title, prov_why, aka, prov_activity FROM nodes WHERE id IN (?, ?)",
+            (base, fallback),
+        )
+    }
     if fallback in rows or fallback in archived:
         return None
-    # Legacy slugs retain only the display title after Store redaction.
-    if rows.get(base) == display or archived.get(base) == display:
-        return None
+    # Slug owners keep the original title digest in provenance across edits.
+    if base in rows:
+        name, why, aliases, activity = rows[base]
+        if name == display or why == fallback:
+            return None
+        # Older imports predate the digest. Store preserves renamed titles as aliases.
+        if not why and activity == "csv-ingest" and display in json.loads(aliases or "[]"):
+            return None
+    if base in archived:
+        name, why = archived[base]
+        if name == display or why == fallback:
+            return None
     # Keep literal markers off the legacy slug too, so a later redacted
     # input with the same display title can still get its own digest.
     if display != title or REDACTED in title or redact_text(base) != base:
@@ -128,11 +141,15 @@ class CSVAdapter:
                 extra = {k: v for k, v in row.items()
                          if k not in ("title", "content", "type") and v}
 
+                # Longer than any natural slug. Also identifies the original
+                # title when the node gets the readable slug instead.
+                fallback = "csv-sha256-" + sha256(title.encode("utf-8")).hexdigest()
+
                 # add_node upserts and commits. Serialize the decision through
                 # that commit, including against other adapter connections.
                 with store.conn:
                     store.conn.execute("BEGIN IMMEDIATE")
-                    node_id = _import_id(store, title, archived, previous)
+                    node_id = _import_id(store, title, fallback, archived, previous)
                     if node_id is None:
                         skipped += 1
                         continue
@@ -143,6 +160,7 @@ class CSVAdapter:
                         node_type=node_type,
                         prov_activity="csv-ingest",
                         prov_source=path,
+                        prov_why=fallback if node_id != fallback else "",
                         extra=extra or None,
                     )
                 created += 1

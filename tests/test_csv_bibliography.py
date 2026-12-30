@@ -243,3 +243,36 @@ def test_retry_after_collision_title_edit(tmp_path):
             assert not result.errors
             assert (result.created, result.updated, result.skipped) == counts
             check_rows(store, {"Ink Map": "first", "Revised": "second", "Next": "third"})
+
+
+@pytest.mark.parametrize("revised", ["Revised", "INK MAP"])
+def test_retry_after_slug_owner_edit(tmp_path, revised):
+    adapter = load_adapter()
+    config = Config(data_dir=str(tmp_path))
+    path = tmp_path / "books.csv"
+    path.write_text("title,content\nInk Map,first\nInk-Map,second\n", encoding="utf-8")
+    with closing(Store(config)) as store:
+        assert adapter.ingest(store, path=str(path)).created == 2
+        store.edit_node("csv-ink-map", title=revised)
+
+    with closing(Store(config)) as store:
+        result = adapter.ingest(store, path=str(path))
+        assert not result.errors
+        assert (result.created, result.updated, result.skipped) == (0, 0, 2)
+        check_rows(store, {revised: "first", "Ink-Map": "second"})
+        assert archive_nodes(config, store, ["csv-ink-map"]) == 1
+        result = adapter.ingest(store, path=str(path))
+        assert (result.created, result.updated, result.skipped) == (0, 0, 2)
+        assert restore_node(config, store, "csv-ink-map")
+        check_rows(store, {revised: "first", "Ink-Map": "second"})
+
+
+def test_retry_after_legacy_slug_owner_edit(tmp_path):
+    path = tmp_path / "books.csv"
+    path.write_text("title,content\nInk Map,first\nInk-Map,second\n", encoding="utf-8")
+    with closing(Store(Config(data_dir=str(tmp_path)))) as store:
+        store.add_node("Ink Map", "first", node_id="csv-ink-map", prov_activity="csv-ingest")
+        store.edit_node("csv-ink-map", title="Revised")
+        result = load_adapter().ingest(store, path=str(path))
+        assert (result.created, result.updated, result.skipped) == (1, 0, 1)
+        check_rows(store, {"Revised": "first", "Ink-Map": "second"})
