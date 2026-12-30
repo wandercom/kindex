@@ -88,13 +88,14 @@ def test_replay_original_after_one_replacement(canal):
             check_result(compare(reader, candidate, ids[-1], at), ids, ids[-1])
 
 
-def check_history(store, ids):
+def check_history(store, ids, verified_at):
     assert len(set(ids)) == len(ids)
     for index, node_id in enumerate(ids):
         node = store.peek_node(node_id)
         assert node["content"] == LEGENDS[index]
         assert node["type"] == "decision"
         assert node["verified_by"] == "cartographer"
+        assert node["verified_at"] == verified_at[node_id].replace("+00:00", "Z")
         assert node["prov_method"] == "map review"
         assert node["status"] == ("active" if node_id == ids[-1] else "superseded")
         if index:
@@ -118,6 +119,7 @@ def check_history(store, ids):
 def test_week_of_legend_reviews(canal, seed):
     config, original, candidate = canal
     ids = [original]
+    verified_at = {original: START.isoformat()}
     rng = Random(seed)
     # Guarantee all transitions, including a reopen after the final revision.
     actions = ["revise"] * 2 + ["note", "reopen", "repeat"] * 3 + ["read"] * 36
@@ -129,6 +131,7 @@ def test_week_of_legend_reviews(canal, seed):
             at = (START + timedelta(days=7) * step / len(actions)).isoformat()
             if action == "revise":
                 revise(store, ids, at)
+                verified_at[ids[-1]] = at
             elif action == "note":
                 note = store.add_node(f"Weather {step}", "Light rain", queue_embedding=False)
                 assert store.peek_node(note)["content"] == "Light rain"
@@ -141,14 +144,18 @@ def test_week_of_legend_reviews(canal, seed):
                     first = compare(reader, candidate, target, at)
                     check_result(first, ids, target)
                     if action == "repeat":
-                        # Edit only one side of the caller's copy, then read a
-                        # different revision before repeating the same request.
+                        # Keep the first reply untouched while editing a later one.
                         expected = deepcopy(first)
-                        first["baseline"]["matching_evidence_ids"].append("local")
-                        assert first["proposed"]["matching_evidence_ids"] == []
+                        second = compare(reader, candidate, target, at)
+                        assert second == expected
+                        second["baseline"]["matching_evidence_ids"].append("local")
+                        assert second["proposed"]["matching_evidence_ids"] == []
+                        assert first == expected
                         other = original if target == ids[-1] else ids[-1]
                         check_result(compare(reader, candidate, other, at), ids, other)
+                        assert first == expected
                         assert compare(reader, candidate, target, at) == expected
-            check_history(store, ids)
+                        assert first == expected
+            check_history(store, ids, verified_at)
     finally:
         store.close()
