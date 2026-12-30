@@ -217,7 +217,9 @@ def keyword_extract(text: str, existing_titles: list[str] | None = None) -> dict
     for match in noun_phrase.finditer(text):
         full_phrase = quoted.get(match.span(), f"{match[1]} {match[2]}")
         if len(full_phrase) > 5:
-            add_concept(full_phrase, context=match[0])
+            # Candidate content accepts LF but rejects carriage returns.
+            context = match[0].replace("\r\n", "\n").replace("\r", "\n")
+            add_concept(full_phrase, context=context)
 
     # 3. Quoted terms
     for q in quoted.values():

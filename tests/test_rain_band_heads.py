@@ -81,6 +81,9 @@ def test_exact_input_survives_reopen(tmp_path, text):
 @pytest.mark.parametrize(("text", "model_source"), [
     ("rain\nband model. rain band pattern. rain band model", "rain\nband model"),
     ("rain band model. rain band pattern. rain\nband model", "rain band model"),
+    ("rain band\r\nmodel. rain band pattern. rain band model", "rain band\nmodel"),
+    ("rain band model. rain band pattern. rain band\r\nmodel", "rain band model"),
+    ("rain\r\nband model. rain band pattern", "rain\nband model"),
 ])
 def test_wrapped_prefix_survives_reopen(tmp_path, text, model_source):
     check_reviewed_phrases(
