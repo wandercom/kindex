@@ -47,9 +47,16 @@ def test_nonpositive_ttl_in_second_hour(tmp_path, monkeypatch, ttl):
     _check_tile_lock(tmp_path, monkeypatch, 11, 1, [], 0, ttl=ttl, offset=60)
 
 
+def test_reader_without_spring_transition(tmp_path, monkeypatch):
+    # Both start at UTC-7. Only the writer advances to UTC-6.
+    _check_tile_lock(tmp_path, monkeypatch, 3, 8, [60, 599], 600,
+                     writer="America/Denver", reader="America/Phoenix")
+
+
 def _check_tile_lock(tmp_path, monkeypatch, month, day, probes, release_at, *,
-                     microsecond=0, ttl=10, refresh=None, offset=0):
-    zone = ZoneInfo("America/Chicago")
+                     microsecond=0, ttl=10, refresh=None, offset=0,
+                     writer="America/Chicago", reader=None):
+    zone = ZoneInfo(writer)
     start = datetime(2026, month, day, 1, 59, microsecond=microsecond, tzinfo=zone).timestamp() + offset
     elapsed = 0
 
@@ -73,6 +80,8 @@ def _check_tile_lock(tmp_path, monkeypatch, month, day, probes, release_at, *,
         locks.lock_node(notebook, tile, "kiln", ttl_minutes=ttl)
         if refresh is not None:
             locks.lock_node(notebook, tile, "kiln", ttl_minutes=refresh)
+        if reader is not None:
+            zone = ZoneInfo(reader)
 
         def check_observation(expected, absent):
             assert notebook.get_node(tile)["content"] == expected
