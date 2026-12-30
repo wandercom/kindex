@@ -129,3 +129,20 @@ def test_tight_budget_keeps_heading_before_provenance(store):
     assert block.endswith("*[truncated to fit token budget]*")
     assert len(block) <= 69 * 4
     assert _estimate_tokens(block) <= 69
+
+
+def test_questions_do_not_displace_selected_description(store):
+    for i in range(5):
+        store.add_node(f"Question {i}", "keel " * 40, node_type="question")
+    row = {
+        "id": "port",
+        "title": "Port hull",
+        "content": "boat " * 120 + "A",
+        "prov_source": "boat log",
+    }
+    block = format_context_block(store, [row], level="full", max_tokens_approx=356)
+    assert row["content"] in block
+    assert "*Provenance: source: boat log*" in block
+    assert block.count("Question ") == 3
+    assert block.endswith("*[truncated to fit token budget]*")
+    assert _estimate_tokens(block) <= 356

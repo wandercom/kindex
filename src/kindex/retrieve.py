@@ -1179,11 +1179,13 @@ def format_context_block(
         if content and heading >= 0 and output.startswith(content, start):
             end = start + len(content)
             tail = output[end:]
-            # The token estimate rounds down. Reserve metadata only if the
-            # complete heading also fits the exact truncation limit.
+            # Reserve the tail only if it leaves room for at least the
+            # former full-tier excerpt. Otherwise trim in display order
+            # so later sections cannot crowd out the selected concept.
+            excerpt_end = start + min(len(content), 600)
             if (
-                start + len(tail) <= max_chars
-                and _estimate_tokens(prefix + output[:start] + tail + marker) <= budget
+                excerpt_end + len(tail) <= max_chars
+                and _estimate_tokens(prefix + output[:excerpt_end] + tail + marker) <= budget
             ):
                 output = output[:end]
                 suffix = tail
