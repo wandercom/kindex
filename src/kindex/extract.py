@@ -158,64 +158,72 @@ def keyword_extract(text: str, existing_titles: list[str] | None = None) -> dict
     decisions = []
     questions = []
     bridge_opportunities = []
-    seen = set()
-
     # ── Concept extraction ─────────────────────────────────────────────
+
+    noun_phrase = re.compile(
+        r'\b([a-z]+(?:\s+[a-z]+){1,3})\s+(system|pattern|architecture|model|framework|'
+        r'algorithm|method|approach|technique|protocol|strategy|mechanism|process|structure|'
+        r'design|concept|principle|theory|analysis)\b',
+        re.IGNORECASE,
+    )
+    quoted = {m.span(1): m[1] for m in re.finditer(r'"([^"]{3,50})"', text)}
+    # A single quoted spelling can overlap prose. Multiple literal spellings
+    # must remain distinguishable even when they match the noun grammar.
+    spellings = {}
+    for literal in quoted.values():
+        key = " ".join(literal.lower().split())
+        spellings.setdefault(key, set()).add(literal.lower())
+
+    by_phrase = {}
+
+    def add_concept(phrase: str, content: str = "", *, context: str = "") -> None:
+        # Compare complete phrases before truncating learned titles for display.
+        key = phrase.lower()
+        if noun_phrase.fullmatch(phrase):
+            normalized = " ".join(key.split())
+            literals = spellings.get(normalized, ())
+            # Flatten wrapped prose for storage, preserving literal whitespace
+            # in quoted terms such as regular expressions.
+            if key not in literals:
+                # Only try the start of each space run. Retrying every suffix
+                # costs quadratic time when no line break or tab follows.
+                phrase = re.sub(r"(?<! ) *[\t\r\n\f\v]\s*", " ", phrase)
+                key = phrase.lower()
+            if len(literals) < 2:
+                key = normalized
+        if key not in by_phrase:
+            concept = {
+                "title": phrase[:60] if content else phrase,
+                "content": content,
+                "domains": [],
+                "type": "concept",
+            }
+            by_phrase[key] = concept
+            concepts.append(concept)
+        concept = by_phrase[key]
+        if content and not concept["content"]:
+            concept["content"] = content
+        # Candidate staging uses source context when there is no learned summary.
+        if context:
+            concept.setdefault("context", context)
 
     # 1. Capitalized multi-word phrases (proper nouns / concepts)
     phrases = re.findall(r'\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\b', text)
     for phrase in phrases:
-        lower = phrase.lower()
-        if lower not in seen and len(phrase) > 5:
-            seen.add(lower)
-            concepts.append({
-                "title": phrase,
-                "content": "",
-                "domains": [],
-                "type": "concept",
-            })
+        if len(phrase) > 5:
+            add_concept(phrase)
 
     # 2. Noun phrases: adjective+noun or noun+noun patterns (lowercase)
-    noun_phrases = re.findall(
-        r'\b([a-z]+(?:\s+[a-z]+){1,3})\s+(?:system|pattern|architecture|model|framework|'
-        r'algorithm|method|approach|technique|protocol|strategy|mechanism|process|structure|'
-        r'design|concept|principle|theory|analysis)\b',
-        text, re.IGNORECASE,
-    )
-    for np_match in noun_phrases:
-        # Reconstruct the full noun phrase with the head noun
-        full_start = text.lower().find(np_match.lower())
-        if full_start >= 0:
-            # Find the head noun that follows
-            after = text[full_start + len(np_match):].strip()
-            head_match = re.match(
-                r'(system|pattern|architecture|model|framework|algorithm|method|approach|'
-                r'technique|protocol|strategy|mechanism|process|structure|design|concept|'
-                r'principle|theory|analysis)\b', after, re.IGNORECASE)
-            if head_match:
-                full_phrase = f"{np_match} {head_match.group(1)}".strip()
-                lower = full_phrase.lower()
-                if lower not in seen and len(full_phrase) > 5:
-                    seen.add(lower)
-                    concepts.append({
-                        "title": full_phrase,
-                        "content": "",
-                        "domains": [],
-                        "type": "concept",
-                    })
+    for match in noun_phrase.finditer(text):
+        full_phrase = quoted.get(match.span(), f"{match[1]} {match[2]}")
+        if len(full_phrase) > 5:
+            # Candidate content accepts LF but rejects carriage returns.
+            context = match[0].replace("\r\n", "\n").replace("\r", "\n")
+            add_concept(full_phrase, context=context)
 
     # 3. Quoted terms
-    quoted = re.findall(r'"([^"]{3,50})"', text)
-    for q in quoted:
-        lower = q.lower()
-        if lower not in seen:
-            seen.add(lower)
-            concepts.append({
-                "title": q,
-                "content": "",
-                "domains": [],
-                "type": "concept",
-            })
+    for q in quoted.values():
+        add_concept(q)
 
     # 4. "learned that ..." patterns
     learned_patterns = re.findall(
@@ -224,15 +232,7 @@ def keyword_extract(text: str, existing_titles: list[str] | None = None) -> dict
         text, re.IGNORECASE,
     )
     for finding in learned_patterns:
-        lower = finding.strip().lower()
-        if lower not in seen:
-            seen.add(lower)
-            concepts.append({
-                "title": finding.strip()[:60],
-                "content": finding.strip(),
-                "domains": [],
-                "type": "concept",
-            })
+        add_concept(finding.strip(), content=finding.strip())
 
     # ── Decision extraction ────────────────────────────────────────────
 
