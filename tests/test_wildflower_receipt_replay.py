@@ -84,6 +84,16 @@ def test_replay_after_ttl_tightens_before_delivery(store):
     assert original["expires_at"] == 70
 
 
+@pytest.mark.parametrize("ttl", [60, 1])
+def test_replay_after_ttl_tightens_after_acknowledgment(store, ttl):
+    original = receipt(store, "fen")
+    store.config.sim.adaptive.advice_ttl_seconds = ttl
+    emit(store, "fen")
+    assert receipt(store, "fen") == original
+    store.reopen()
+    assert receipt(store, "fen") == original
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_replay_preserves_acknowledgment(store, seed, monkeypatch):
     original = receipt(store, "fen")
