@@ -394,7 +394,7 @@ def _apply(store, operation: str, args: dict, scope: dict, *, source_tool: str =
     force = args.get("force") is True
     claim = (node.get("extra") or {}).get("claim") or {}
     holder = claim.get("agent")
-    if not force and holder in (actor, scope["agent"]) and _bare_claim(store, node, claim):
+    if not force and holder in (actor, scope["agent"]) and _bare_claim(store, node, claim, scope):
         # Storage compares strings. A session can encode to another agent's
         # bare name, including on a refresh of an existing claim.
         if holder != scope["agent"]:
@@ -658,7 +658,7 @@ def task_owner_findings(store, agent: str) -> list[dict]:
         tasks.list_tasks(store, status="all", limit=None), agent)
 
 
-def _bare_claim(store, node: dict, claim: dict) -> bool:
+def _bare_claim(store, node: dict, claim: dict, scope: dict) -> bool:
     """Recognize stable owners without confusing them with session holders."""
     holder = claim["agent"]
     if holder == "claude":
@@ -683,20 +683,31 @@ def _bare_claim(store, node: dict, claim: dict) -> bool:
         return False
 
     # Before claim_task events, both edits and releases logged update_node.
-    # Match later versions to saved service results. An absent or different
-    # holder ends the repair, even if a new session reuses the same string.
-    interrupted = store.conn.execute(
-        """SELECT 1 FROM meta
+    # Match later versions to saved service results. A refresh can reuse
+    # the repaired name without ever recording an empty claim. Receipt keys
+    # identify the writing session even when timestamps and holders coincide.
+    agent, _, session = holder.partition(":")
+    session_scope = dict(scope, agent=agent.replace("%3A", ":").replace("%25", "%"),
+                         session_id=session)
+    receipts = store.conn.execute(
+        """SELECT key, json_extract(value, '$.result.operation_id') AS operation_id,
+                  json_extract(value, '$.result.task.claim.agent') AS holder
+           FROM meta
            WHERE key GLOB 'task.operation.*'
              AND json_extract(value, '$.result.task.id') = ?
-             AND json_extract(value, '$.result.task.claim.agent') IS NOT ?
              AND json_extract(value, '$.result.task.version') IN (
                  SELECT json_extract(details, '$.task_version') FROM activity_log
                  WHERE target_id=? AND id>? AND action='update_node' AND json_valid(details)
-             )
-           LIMIT 1""", (node["id"], holder, node["id"], row["id"])
-    ).fetchone()
-    return interrupted is None
+             )""", (node["id"], node["id"], row["id"])
+    )
+    for receipt in receipts:
+        if receipt["holder"] != holder:
+            return False
+        for include_global in (False, True):
+            session_scope["include_global"] = include_global
+            if receipt["key"] == "task.operation." + _operation_key(session_scope, receipt["operation_id"]):
+                return False
+    return True
 
 
 def repair_task_owners(store, agent: str) -> list[dict]:

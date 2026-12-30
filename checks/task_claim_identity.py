@@ -108,6 +108,37 @@ class ClaimIdentityTests(unittest.TestCase):
                 self.assertEqual(tasks.get_task(self.store, self.task_id), before)
         self.assertTrue(self.operate("release", self.owner)["ok"])
 
+    def refresh_before_upgrade(self):
+        with patch.object(tasks, "_now", return_value=tasks._now()):
+            self.repair(self.other, historical=True)
+            result = execute(self.store, "claim", {
+                "id": self.task_id, "operation_id": "refresh-42",
+                "ttl_minutes": 60, "force": True,
+            }, self.owner, source_tool="kindex.task_execute")
+            self.assertTrue(result["ok"], result)
+        # The old service retained the receipt but wrote no claim event.
+        with tasks.transaction(self.store):
+            self.store.conn.execute(
+                "DELETE FROM activity_log WHERE target_id=? AND action='claim_task'",
+                (self.task_id,))
+
+    def test_pre_upgrade_refresh_owner_release(self):
+        self.refresh_before_upgrade()
+        self.assertTrue(self.operate("release", self.owner)["ok"])
+        self.assertNotIn("claim", tasks.get_task(self.store, self.task_id)["extra"])
+
+    def test_pre_upgrade_same_holder_refresh(self):
+        self.refresh_before_upgrade()
+        before = tasks.get_task(self.store, self.task_id)
+        for operation in ("update", "complete", "cancel", "release"):
+            with self.subTest(operation=operation):
+                args = {"title": "Changed"} if operation == "update" else {}
+                result = self.operate(operation, self.other, **args)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(tasks.get_task(self.store, self.task_id), before)
+        self.assertTrue(self.operate("release", self.owner)["ok"])
+        self.assertNotIn("claim", tasks.get_task(self.store, self.task_id)["extra"])
+
     def test_pre_upgrade_release_across_time_zones(self):
         self.addCleanup(time.tzset)
         with patch.dict(os.environ, TZ="UTC"):
