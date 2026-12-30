@@ -11,14 +11,20 @@ cancel() {
     trap '' TERM
     if [ -n "$!" ]; then
         kill -TERM "$!" 2>/dev/null
-        wait "$!"
+        # dash reports "Terminated" when reaping the cancelled reader.
+        wait "$!" 2>/dev/null
     fi
     trap - TERM
     kill -TERM "$$"
 }
 
 trap cancel TERM
-# Explicit stdin keeps the background reader on the hook pipe.
-cat <&0 >/dev/null &
-wait "$!"
+# Save stdin before dash redirects background jobs' stdin to /dev/null.
+{
+    cat <&3 3<&- >/dev/null &
+    wait "$!"
+    exit 0
+} 3<&0
+# With stdin already closed, let cat report the original diagnostic.
+cat >/dev/null
 exit 0
