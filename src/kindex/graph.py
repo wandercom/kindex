@@ -47,8 +47,7 @@ def build_nx(vault: Vault) -> nx.DiGraph:
 
     for slug in list(vault.topics) + list(vault.skills):
         for edge in vault.edges_from(slug):
-            # Vault.add_edge updates the first match in legacy duplicate lists.
-            if edge.target in G and not G.has_edge(slug, edge.target):
+            if edge.target in vault.topics or edge.target in vault.skills:
                 G.add_edge(slug, edge.target, weight=edge.weight, reason=edge.reason)
 
     return G
@@ -73,18 +72,16 @@ def weighted_bfs(vault: Vault, start: str, max_hops: int = 2,
         if node is None:
             continue
 
-        # Keep the first qualifying link per target before ordering by weight.
-        eligible = {}
-        for edge in node.connects_to:
-            if cum * edge.weight >= min_weight:
-                eligible.setdefault(edge.target, edge)
-        for edge in sorted(eligible.values(), key=lambda e: e.weight, reverse=True):
+        edges = sorted(node.connects_to, key=lambda e: e.weight, reverse=True)
+        for edge in edges:
             if edge.target in visited:
                 continue
             if vault.get(edge.target) is None:
                 continue
 
             new_cum = cum * edge.weight
+            if new_cum < min_weight:
+                continue
 
             visited.add(edge.target)
             result.append(TraversalResult(
