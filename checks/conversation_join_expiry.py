@@ -43,6 +43,14 @@ class ConversationJoinExpiry(unittest.TestCase):
         self.expire()
         self.assert_join_rejected(self.room)
 
+    def test_offset_expiry_by_name(self):
+        self.store.atomic_extra_update(
+            self.room, lambda extra: extra.update(expires_at="2026-01-01T10:05:00+00:00")
+        )
+        now = datetime(2026, 1, 1, 10, 6, tzinfo=timezone.utc)
+        self.now.return_value = now.astimezone().replace(tzinfo=None)
+        self.assert_join_rejected("handoff")
+
     def test_offset_expiry_by_id(self):
         self.store.atomic_extra_update(
             self.room, lambda extra: extra.update(expires_at="2026-01-01T10:05:00+00:00")
