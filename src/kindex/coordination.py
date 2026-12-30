@@ -164,7 +164,7 @@ def create_conversation(
             raise ValueError(
                 f"A conversation named '{conv_name}' is already active "
                 f"({existing[0]['id']}); join it or end it first")
-        _ensure_inject_counter_trigger(conn)
+        _ensure_inject_counter_triggers(conn)
         conv_id = store.add_node(
             conv_name,
             node_type="coordination",
@@ -505,7 +505,7 @@ def attach_resource(store: Store, conversation: str, node_id: str) -> list:
 _LEGACY_INJECT_ID_FLOOR = 1 << 48
 
 
-def _ensure_inject_counter_trigger(conn: sqlite3.Connection) -> None:
+def _ensure_inject_counter_triggers(conn: sqlite3.Connection) -> None:
     """Remember appends by older clients in the same transaction as their write.
 
     Legacy writers append the highest ID but leave the counter unchanged.
@@ -513,6 +513,24 @@ def _ensure_inject_counter_trigger(conn: sqlite3.Connection) -> None:
     Install inside the conversation write transaction so other handles see
     the trigger as soon as a counter becomes visible.
     """
+    # A stale whole-extra replacement through update_node must not undo
+    # an allocation. Only a new highest message can advance the counter.
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS coordination_inject_guard
+        BEFORE UPDATE OF extra ON nodes
+        WHEN OLD.type = 'coordination' AND json_valid(OLD.extra)
+          AND json_extract(OLD.extra, '$.last_inject_id') > 0
+          AND (json_type(NEW.extra, '$.last_inject_id') IS NOT 'integer'
+            OR json_extract(NEW.extra, '$.last_inject_id')
+                < json_extract(OLD.extra, '$.last_inject_id')
+            OR (json_extract(NEW.extra, '$.last_inject_id')
+                > json_extract(OLD.extra, '$.last_inject_id')
+              AND json_extract(NEW.extra, '$.last_inject_id')
+                  IS NOT json_extract(NEW.extra, '$.inject_messages[#-1].id')))
+        BEGIN
+            SELECT RAISE(ABORT, 'Invalid standing message counter change');
+        END
+    """)
     conn.execute("""
         CREATE TRIGGER IF NOT EXISTS coordination_inject_counter
         AFTER UPDATE OF extra ON nodes
@@ -524,6 +542,27 @@ def _ensure_inject_counter_trigger(conn: sqlite3.Connection) -> None:
             UPDATE nodes SET extra = json_set(
                 NEW.extra, '$.last_inject_id',
                 json_extract(NEW.extra, '$.inject_messages[#-1].id')
+            ) WHERE id = NEW.id;
+        END
+    """)
+    # A legacy append always raises the last live ID, even if it also
+    # prunes expired entries. A clear can only lower it or leave it alone.
+    # Use a separate trigger so stores with the original trigger upgrade too.
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS coordination_inject_reuse
+        AFTER UPDATE OF extra ON nodes
+        WHEN NEW.type = 'coordination' AND json_valid(NEW.extra) AND json_valid(OLD.extra)
+          AND json_extract(NEW.extra, '$.last_inject_id')
+              = json_extract(OLD.extra, '$.last_inject_id')
+          AND json_type(NEW.extra, '$.inject_messages[#-1].id') = 'integer'
+          AND json_extract(NEW.extra, '$.inject_messages[#-1].id')
+              BETWEEN coalesce(json_extract(OLD.extra, '$.inject_messages[#-1].id'), 0) + 1
+                  AND json_extract(OLD.extra, '$.last_inject_id')
+        BEGIN
+            UPDATE nodes SET extra = json_set(
+                NEW.extra,
+                '$.inject_messages[#-1].id', json_extract(OLD.extra, '$.last_inject_id') + 1,
+                '$.last_inject_id', json_extract(OLD.extra, '$.last_inject_id') + 1
             ) WHERE id = NEW.id;
         END
     """)
@@ -580,7 +619,7 @@ def set_inject_message(
         msgs = [m for m in (extra.get("inject_messages") or [])
                 if isinstance(m, dict)]
         ttl = ttl_minutes if ttl_minutes is not None else _ttl_from_extra(extra)
-        _ensure_inject_counter_trigger(store.conn)
+        _ensure_inject_counter_triggers(store.conn)
         extra["last_inject_id"] = _last_inject_id(extra, msgs) + 1
         entry = {
             "id": extra["last_inject_id"],
@@ -639,7 +678,7 @@ def clear_inject_messages(
         else:
             kept = []
         cleared["count"] = len(msgs) - len(kept)
-        _ensure_inject_counter_trigger(store.conn)
+        _ensure_inject_counter_triggers(store.conn)
         extra["last_inject_id"] = _last_inject_id(extra, msgs)
         extra["inject_messages"] = kept
 

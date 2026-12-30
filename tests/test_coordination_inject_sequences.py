@@ -1,6 +1,7 @@
 """Standing message identity across retries and store restarts."""
 
 import random
+import sqlite3
 
 import pytest
 
@@ -104,6 +105,46 @@ def test_retry_after_legacy_client_set_and_clear(seating, existing):
     assert replacement != retired
     ledger[replacement] = "B"
     _check(store, room, ledger, "mixed")
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_legacy_append_after_updated_clear(seating, existing):
+    store, room, restart = seating
+    ledger = {}
+    if existing:
+        ledger[_set(store, room, "keep")] = "keep"
+    retired = _set(store, room, "A")
+    assert _clear(store, room, retired) == 1
+
+    def legacy_append(extra):
+        messages = extra["inject_messages"]
+        mid = max((m["id"] for m in messages), default=0) + 1
+        assert mid == retired
+        messages.append({"id": mid, "text": "B", "set_by": "reviewer"})
+
+    restart().atomic_extra_update(room, legacy_append)
+    store = restart()
+    assert _clear(store, room, retired) == 0
+    replacement = list_inject_messages(store, room)[-1]["id"]
+    assert replacement > retired
+    ledger[replacement] = "B"
+    _check(store, room, ledger, "legacy-retry")
+    assert _clear(store, room, replacement) == 1
+    assert _set(restart(), room, "C") > replacement
+
+
+def test_generic_update_cannot_reset_retired_id(seating):
+    store, room, restart = seating
+    stale = store.peek_node(room)["extra"]
+    retired = _set(store, room, "A")
+    assert _clear(store, room, retired) == 1
+    with pytest.raises(sqlite3.IntegrityError, match="standing message counter"):
+        store.update_node(room, extra=stale)
+    store = restart()
+    replacement = _set(store, room, "B")
+    assert replacement > retired
+    assert _clear(store, room, retired) == 0
+    _check(store, room, {replacement: "B"}, "generic")
 
 
 @pytest.mark.parametrize("remaining", [[], [1]])
