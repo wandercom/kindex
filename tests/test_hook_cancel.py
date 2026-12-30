@@ -13,6 +13,17 @@ WRAPPER = Path(__file__).resolve().parents[1] / "scripts/claude-plugin/kin"
 
 
 class HookCancelTests(unittest.TestCase):
+    def test_missing_cat_warns_but_exits_zero(self):
+        result = subprocess.run(
+            [WRAPPER, "prompt-check"],
+            env={"PATH": "/nonexistent"},
+            input=b"{}",
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertIn(b"cat", result.stderr)
+        self.assertEqual(result.returncode, 0)
+
     def test_cancel_releases_pipes_with_input_still_open(self):
         with subprocess.Popen(
             [WRAPPER, "prompt-check"],

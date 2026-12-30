@@ -6,4 +6,8 @@ if command -v kin >/dev/null 2>&1; then
     exec kin "$@"
 fi
 # Keep the reader on the hook PID so cancellation closes both pipes.
-exec cat >/dev/null
+if command -v cat >/dev/null 2>&1; then
+    exec cat >/dev/null
+fi
+echo "$0: cat: command not found" >&2
+exit 0
