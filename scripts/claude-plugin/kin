@@ -6,10 +6,10 @@ if command -v kin >/dev/null 2>&1; then
     exec kin "$@"
 fi
 
-# A failed redirection on a compound command can terminate dash. Probe
-# with a regular builtin so closed stdin still gets cat's own diagnostic.
+# Probe with a regular builtin before the compound redirection below.
+# Some cat implementations silently accept a closed input descriptor.
 if ! true 2>/dev/null 3<&0; then
-    cat >/dev/null
+    printf '%s\n' 'kin: cannot run cat with closed stdin' >&2
     exit 0
 fi
 

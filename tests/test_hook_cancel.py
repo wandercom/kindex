@@ -22,6 +22,7 @@ class HookCancelTests(unittest.TestCase):
             timeout=5,
         )
         self.assertIn(b"cat", result.stderr)
+        self.assertIn(b"closed stdin", result.stderr)
         self.assertEqual(result.returncode, 0)
 
     def test_nonblocking_read_error_is_nonfatal(self):
