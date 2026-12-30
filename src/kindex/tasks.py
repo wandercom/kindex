@@ -599,8 +599,12 @@ def list_tasks(
     # Sort: weight DESC, then due date ASC (None last)
     def sort_key(t):
         extra = t.get("extra") or {}
-        due = extra.get("due") or "9999"
-        return (-t.get("weight", 0), due)
+        due = extra.get("due")
+        instant = datetime.datetime.fromisoformat(due) if due else None
+        if instant is not None and instant.tzinfo is None:
+            # Keep date-only and naive deadlines comparable across hosts.
+            instant = instant.replace(tzinfo=datetime.timezone.utc)
+        return (-t.get("weight", 0), instant is None, instant)
 
     result.sort(key=sort_key)
     return result if limit is None else result[:limit]
