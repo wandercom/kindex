@@ -74,6 +74,38 @@ def test_retry_clear_leaves_replacement(seating, reopen):
     _check(store, room, {second: "review row B\nwindow | aisle"}, "retry")
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_retry_after_legacy_client_set_and_clear(seating, existing):
+    store, room, restart = seating
+    ledger = {}
+    if existing:
+        ledger[_set(store, room, "keep")] = "keep"
+
+    # Reproduce the base writer's two transactions. It preserves unknown
+    # extra fields and allocates solely from the surviving messages.
+    def legacy_set(extra):
+        messages = extra["inject_messages"]
+        mid = max((m["id"] for m in messages), default=0) + 1
+        messages.append({"id": mid, "text": "A", "set_by": "reviewer"})
+
+    store = restart()
+    saved = store.atomic_extra_update(room, legacy_set)
+    retired = saved["inject_messages"][-1]["id"]
+
+    def legacy_clear(extra):
+        extra["inject_messages"] = [
+            m for m in extra["inject_messages"] if m["id"] != retired
+        ]
+
+    store.atomic_extra_update(room, legacy_clear)
+    store = restart()
+    replacement = _set(store, room, "B")
+    assert _clear(store, room, retired) == 0
+    assert replacement != retired
+    ledger[replacement] = "B"
+    _check(store, room, ledger, "mixed")
+
+
 @pytest.mark.parametrize("remaining", [[], [1]])
 def test_retry_pre_upgrade_clear(seating, remaining):
     store, room, restart = seating
