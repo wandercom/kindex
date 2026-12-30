@@ -55,7 +55,23 @@ def test_write_after_text_wrapper_iteration():
         assert buffer.read() == "previous\n2040-03-04T05:06:07+00:00 p"
 
 
-@pytest.mark.parametrize("backend", [StringIO, TextIOWrapper])
+class Pipe:
+    """An in-memory sink with no readable cursor."""
+
+    def __init__(self):
+        self._sink = StringIO()
+
+    def seekable(self):
+        return False
+
+    def write(self, text):
+        return self._sink.write(text)
+
+    def getvalue(self):
+        return self._sink.getvalue()
+
+
+@pytest.mark.parametrize("backend", [StringIO, TextIOWrapper, Pipe])
 def test_writer_can_continue_line_before_first_write_returns(backend):
     accepted = Event()
     release = Event()

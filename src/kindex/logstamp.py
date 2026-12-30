@@ -50,18 +50,29 @@ class TimestampedStream:
         self._pending: dict[int, tuple[int | None, bool]] = {}
 
     def _position(self) -> int | None:
-        if isinstance(self._stream, (StringIO, TextIOWrapper)) and self._stream.seekable():
+        stream = self._stream
+        if not isinstance(stream, (StringIO, TextIOWrapper)):
+            return None
+        if stream.seekable():
             try:
-                return self._stream.tell()
+                return stream.tell()
             except OSError:
                 # Iteration can disable tell() while writes still work.
-                pass
+                return None
+        # Append progress is still observable on in-memory sinks that
+        # expose no cursor. Never use a length as a seek offset.
+        if isinstance(stream, StringIO):
+            return len(stream.getvalue())
+        if isinstance(stream.buffer, BytesIO) and stream.write_through:
+            return len(stream.buffer.getvalue())
         return None
 
     def _correct_tail(self, start: int, rendered: str, prefix: str) -> None:
         # Another write reached the buffer first. Only revise a verified
         # in-memory tail, never seek back and rewrite a log file or pipe.
         stream = self._stream
+        if not stream.seekable():
+            return
         if not isinstance(stream, StringIO) and not (
             isinstance(stream, TextIOWrapper) and isinstance(stream.buffer, BytesIO)
         ):
@@ -89,10 +100,10 @@ class TimestampedStream:
         with self._state_lock:
             at_line_start = self._at_line_start
             position = self._position()
-            # An outstanding call is evidence of accepted text only if
-            # the cursor has actually advanced.
+            # Pipes expose no progress information, so preserve call order
+            # there. With an observable cursor, wait for actual progress.
             for start, line_end in reversed(self._pending.values()):
-                if position is not None and start is not None and position > start:
+                if start is None or position is None or position > start:
                     at_line_start = line_end
                     break
             stamped = at_line_start
