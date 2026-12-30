@@ -226,3 +226,20 @@ def test_retry_across_legacy_suffix_gap(tmp_path):
         check_rows(store, {"Ink-Map": "second"})
     finally:
         store.close()
+
+
+def test_retry_after_collision_title_edit(tmp_path):
+    adapter = load_adapter()
+    path = tmp_path / "books.csv"
+    path.write_text("title,content\nInk Map,first\nInk-Map,second\n", encoding="utf-8")
+    with closing(Store(Config(data_dir=str(tmp_path)))) as store:
+        assert adapter.ingest(store, path=str(path)).created == 2
+        node_id = next(n["id"] for n in store.all_nodes() if n["title"] == "Ink-Map")
+        store.edit_node(node_id, title="Revised")
+
+        path.write_text("title,content\nInk-Map,second\nNext,third\n", encoding="utf-8")
+        for counts in [(1, 0, 1), (0, 0, 2)]:
+            result = adapter.ingest(store, path=str(path))
+            assert not result.errors
+            assert (result.created, result.updated, result.skipped) == counts
+            check_rows(store, {"Ink Map": "first", "Revised": "second", "Next": "third"})

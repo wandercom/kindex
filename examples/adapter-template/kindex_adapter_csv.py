@@ -56,13 +56,12 @@ def _import_id(
     rows = dict(store.conn.execute(
         "SELECT id, title FROM nodes WHERE id IN (?, ?)", (base, fallback)
     ))
-    if rows.get(fallback) == display or fallback in archived:
+    # The digest identifies the original CSV title even after a user renames the node.
+    if fallback in rows or fallback in archived:
         return None
     # Legacy slugs retain only the display title after Store redaction.
     if rows.get(base) == display or archived.get(base) == display:
         return None
-    if fallback in rows:
-        raise ValueError("CSV title digest ID is already occupied")
     # Keep literal markers off the legacy slug too, so a later redacted
     # input with the same display title can still get its own digest.
     if display != title or REDACTED in title or redact_text(base) != base:
