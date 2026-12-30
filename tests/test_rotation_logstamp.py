@@ -126,6 +126,58 @@ def test_rejection_preserves_intervening_successful_write(backend, rejected):
     assert output == "2040-03-04T05:06:07+00:00 qp\n"
 
 
+@pytest.mark.parametrize("backend", [StringIO, TextIOWrapper])
+@pytest.mark.parametrize("reject", [True, False])
+def test_second_writer_reaches_buffer_first(backend, reject):
+    pending = Event()
+    release = Event()
+
+    class DelayedBuffer(backend):
+        def seekable(self):
+            return not reject
+
+        def tell(self):
+            if reject:
+                raise OSError("not seekable")
+            return super().tell()
+
+        def write(self, text):
+            if not pending.is_set():
+                pending.set()
+                assert release.wait(timeout=5)
+                if reject:
+                    raise OSError("write rejected")
+            return super().write(text)
+
+    if backend is TextIOWrapper:
+        raw = BytesIO()
+        buffer = DelayedBuffer(raw, encoding="utf-8", write_through=True)
+
+        def output():
+            return raw.getvalue().decode("utf-8")
+    else:
+        buffer = DelayedBuffer()
+        output = buffer.getvalue
+
+    stream = TimestampedStream(buffer, fixed_clock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(stream.write, "p")
+        try:
+            assert pending.wait(timeout=5)
+            assert stream.write("q") == 1
+            assert output() == single_batch("q")
+        finally:
+            release.set()
+        if reject:
+            with pytest.raises(OSError, match="write rejected"):
+                first.result()
+        else:
+            assert first.result() == 1
+    assert stream.write("r") == 1
+    assert stream.write("\ns") == 2
+    assert output() == single_batch("qr\ns" if reject else "qpr\ns")
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_accepted_writes_match_single_batch(seed):
     rng = random.Random(seed)

@@ -19,7 +19,8 @@ from __future__ import annotations
 import os
 import sys
 from datetime import datetime
-from io import StringIO, TextIOWrapper
+from io import BytesIO, StringIO, TextIOWrapper
+from itertools import count
 from threading import RLock
 from typing import Callable, TextIO
 
@@ -45,48 +46,92 @@ class TimestampedStream:
         self._clock = clock
         self._state_lock = RLock()
         self._at_line_start = True
-        self._pending: dict[object, tuple[int | None, bool]] = {}
+        self._sequence = count()
+        self._pending: dict[int, tuple[int | None, bool]] = {}
+
+    def _position(self) -> int | None:
+        if isinstance(self._stream, (StringIO, TextIOWrapper)) and self._stream.seekable():
+            try:
+                return self._stream.tell()
+            except OSError:
+                # Iteration can disable tell() while writes still work.
+                pass
+        return None
+
+    def _correct_tail(self, start: int, rendered: str, prefix: str) -> None:
+        # Another write reached the buffer first. Only revise a verified
+        # in-memory tail, never seek back and rewrite a log file or pipe.
+        stream = self._stream
+        if not isinstance(stream, StringIO) and not (
+            isinstance(stream, TextIOWrapper) and isinstance(stream.buffer, BytesIO)
+        ):
+            return
+        end = self._position()
+        if end is None or end <= start:
+            return
+        stream.seek(start)
+        try:
+            if stream.read() != rendered or stream.tell() != end:
+                return
+        finally:
+            stream.seek(end)
+        if prefix:
+            corrected = rendered[len(prefix):]
+        else:
+            corrected = self._clock().isoformat(timespec="seconds") + " " + rendered
+        stream.seek(start)
+        stream.write(corrected)
+        stream.truncate()
 
     def write(self, text: str) -> int:
         if not text:
             return 0
         with self._state_lock:
             at_line_start = self._at_line_start
-            # A writer can pause either before accepting text or after
-            # buffering it. Only the latter advances a seekable stream.
-            position = None
-            if isinstance(self._stream, (StringIO, TextIOWrapper)) and self._stream.seekable():
-                try:
-                    position = self._stream.tell()
-                except OSError:
-                    # Iteration can disable tell() while writes still work.
-                    position = None
+            position = self._position()
+            # An outstanding call is evidence of accepted text only if
+            # the cursor has actually advanced.
             for start, line_end in reversed(self._pending.values()):
-                if position is None or position != start:
+                if position is not None and start is not None and position > start:
                     at_line_start = line_end
                     break
+            stamped = at_line_start
             out = []
             for line in text.splitlines(keepends=True):
                 if at_line_start:
                     out.append(self._clock().isoformat(timespec="seconds") + " ")
                 out.append(line)
                 at_line_start = line.endswith("\n")
-            token = object()
+            rendered = "".join(out)
+            token = next(self._sequence)
             self._pending[token] = (position, at_line_start)
         succeeded = False
         try:
-            self._stream.write("".join(out))
+            self._stream.write(rendered)
             succeeded = True
         finally:
             with self._state_lock:
-                if succeeded and token in self._pending:
-                    # This success supersedes all earlier writes, even those
-                    # whose callers are still waiting for them to return.
+                pending = self._pending.pop(token, None)
+                if succeeded and pending is not None:
+                    start, _ = pending
+                    if (
+                        not self._pending
+                        and start is not None
+                        and start != position
+                        and stamped != self._at_line_start
+                    ):
+                        self._correct_tail(start, rendered, out[0] if stamped else "")
                     self._at_line_start = at_line_start
-                    while token in self._pending:
-                        del self._pending[next(iter(self._pending))]
-                else:
-                    self._pending.pop(token, None)
+                    for earlier in list(self._pending):
+                        if earlier > token:
+                            break
+                        cursor, line_end = self._pending[earlier]
+                        if cursor is not None and cursor == start:
+                            # Still waiting to write at the old cursor.
+                            self._pending[earlier] = (self._position(), line_end)
+                        else:
+                            del self._pending[earlier]
+                self._pending.pop(token, None)
         return len(text)
 
     def writelines(self, lines) -> None:
