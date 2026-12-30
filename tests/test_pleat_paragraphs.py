@@ -68,3 +68,20 @@ def test_repeated_edits(notebooks, seed):
 def test_header_value_is_still_redacted(header):
     text = f"{header}: sample=value; other=example\n\ndisk pleated outward"
     assert redact_text(text) == f"{header}: {REDACTED}\n\ndisk pleated outward"
+
+
+@pytest.mark.parametrize("separator", ["\n", "\n  ", "\n\n  ", "\r\n  \r\n\r\n    "])
+def test_continued_cookie_is_redacted(notebooks, separator):
+    store, ids, notes = notebooks[0]
+    prefix = "Cookie:" + separator
+    paragraph = "\n\ndisk pleated outward"
+    text = prefix + "session=paperfold; other=sample" + paragraph
+    expected = prefix + REDACTED + paragraph
+    store.update_node(ids["disk"], content=text, audience="public")
+    notes["disk"] = expected
+    check_books(notebooks)
+    assert not store.fts_search("paperfold")
+    node = store.get_node(ids["disk"])
+    assert export_record(node, [], {ids["disk"]}, public=True)["content"] == expected
+    # Public export must also protect records written before filtering.
+    assert export_record(dict(node, content=text), [], {ids["disk"]}, public=True)["content"] == expected
