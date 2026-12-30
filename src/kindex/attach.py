@@ -280,17 +280,17 @@ HARNESSES: tuple[HarnessSpec, ...] = (
         name="grok",
         mcp=PartSpec(
             kind="toml-entry", paths=(("grok", "config" + _TOML),),
-            command=("kin", "setup-grok-mcp")),
+            command=("kin", "setup-grok-mcp"), reads_user_config=True),
         hooks=PartSpec(
             kind="hooks", paths=(("grok", "hooks/kindex" + _JSON),), root="hooks",
             inspect_events="none",
             events=(("UserPromptSubmit", "supervisor-hook"), ("PreToolUse", "agent-prime-hook"),
                     ("PostToolUse", "attention-hook"), ("PreCompact", "compact-hook"),
                     ("Stop", "agent-stop-hook")),
-            command=("kin", "setup-grok-hooks")),
+            command=("kin", "setup-grok-hooks"), reads_user_config=True),
         instructions=PartSpec(
             kind="exists", paths=(("grok", "rules/kindex.md"),),
-            command=("kin", "setup-grok-rules", "--install"))),
+            command=("kin", "setup-grok-rules", "--install"), reads_user_config=True)),
 )
 
 HARNESS_NAMES = tuple(spec.name for spec in HARNESSES)

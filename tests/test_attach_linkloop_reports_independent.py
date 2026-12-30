@@ -111,6 +111,7 @@ def parts(harness):
     (".claude", parts("claude") | {SHARED}),
     (".codex", parts("codex") | {SHARED}),
     (".cursor", parts("cursor")),
+    (".grok", parts("grok")),
     (".gemini", parts("antigravity")),
     (".config/muse", {("muse", "mcp")}),
     (".config", {("muse", "mcp")}),

@@ -601,7 +601,8 @@ to itself, with the prefix replaced as in the example:
 - Which parts a looping directory reaches follows from their files. `.claude`
   reaches the three Claude parts and Muse `instructions`, which reads the Claude
   instructions file; `.codex` the three Codex parts and Muse `instructions`;
-  `.cursor` the three Cursor parts; `.gemini` the three Antigravity parts,
+  `.cursor` the three Cursor parts and `.grok` the three Grok Build parts.
+  `.gemini` reaches the three Antigravity parts,
   `.gemini/config` alone its `mcp` and `hooks`, `.gemini/antigravity-cli` alone
   its `mcp`; `.config/muse`, or `.config` above it, Muse `mcp`. Muse `hooks` stays
   `unsupported`.
@@ -763,10 +764,10 @@ the example:
   `instructions` step, `kin setup-claude-md --install`, which stays planned.
   The Claude `mcp` step runs `claude mcp add`, which is not a Kindex installer,
   and stays planned too. In that made-up HOME, otherwise empty, those two steps
-  were the whole plan and the other twelve parts were `config-link-loop`.
+  were the whole plan and the other fifteen parts were `config-link-loop`.
 - A part's own state is decided first. A `present` part is in neither list, and
   a part that is in `not_planned` for a reason of its own keeps that entry.
-  With `.config` a link loop, Muse `mcp` is `link-loop` and the other eleven are
+  With `.config` a link loop, Muse `mcp` is `link-loop` and the other fourteen are
   `config-link-loop`, all with `<HOME>/.config` as `path`.
 - `config-link-loop` is decided before `not-writable`.
 - Only a candidate the installers would reach counts. With a valid `kin.yaml`
