@@ -39,6 +39,17 @@ def test_first_matching_window_is_768_bytes(api, env):
     assert entry["text"].encode("utf-8") == body.encode("utf-8")[:768]
 
 
+def test_window_keeps_multibyte_character_crossing_byte_768_intact(api):
+    prefix = "frostrelay ".ljust(767, "x")
+    suffix = "雪 falls"
+    body = prefix + suffix
+
+    assert list(api._windows(body)) == [
+        (0, 767, prefix),
+        (767, len(body.encode("utf-8")), suffix),
+    ]
+
+
 def test_whole_source_at_exact_envelope_capacity(api, env):
     first = "frostrelay runs at dusk."
     body = first + "\n\n" + "Café lights remain on overnight. " * 12
