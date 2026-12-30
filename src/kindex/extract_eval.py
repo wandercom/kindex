@@ -23,6 +23,7 @@ from __future__ import annotations
 import difflib
 import logging
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -81,9 +82,13 @@ class EngineScore:
         the engine guessed the curator's own title — and on a corpus whose
         titles carry dates and file paths no engine can win it.
         """
+        return float(self._grounding_ratio)
+
+    @property
+    def _grounding_ratio(self) -> Fraction:
         if not self.items_proposed:
-            return 0.0
-        return self.items_grounded / self.items_proposed
+            return Fraction(0)
+        return Fraction(self.items_grounded, self.items_proposed)
 
     @property
     def mean_best_similarity(self) -> float:
@@ -224,6 +229,8 @@ def run_eval(store: "Store", config: "Config", *, engines: tuple[str, ...],
         verdict["baseline_recall"] = round(baseline.recall, 4)
         verdict["baseline_grounding"] = round(baseline.grounding_precision, 4)
         gates = {}
+        # Keep decimal tolerance exact so 7/10 clears a 1.0 baseline at 0.30.
+        floor = baseline._grounding_ratio - Fraction(str(GROUNDING_TOLERANCE))
         for name, s in scores.items():
             if name == "keyword":
                 continue
@@ -243,7 +250,7 @@ def run_eval(store: "Store", config: "Config", *, engines: tuple[str, ...],
             # both.
             grounding_delta = s.grounding_precision - baseline.grounding_precision
             recall_delta = s.recall - baseline.recall
-            clears_floor = grounding_delta >= -GROUNDING_TOLERANCE
+            clears_floor = s._grounding_ratio >= floor
             beats_recall = recall_delta > 0
             gates[name] = {
                 "beats_baseline": clears_floor and beats_recall,
