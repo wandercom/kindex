@@ -120,6 +120,29 @@ def test_project_adapter_with_active_reader(tmp_path):
         store.close()
 
 
+def test_project_adapter_rollback_does_not_restore_triggers(store_with_projects):
+    import sqlite3
+
+    from kindex.adapters.projects import adapter
+
+    store, cfg, root = store_with_projects
+    config = root / "project-alpha" / ".kin" / "config"
+    config.parent.mkdir()
+    config.write_text("audience: null\n")
+    conn = store.conn
+    triggers = "SELECT name FROM sqlite_temp_master WHERE type='trigger' ORDER BY name"
+    before = conn.execute(triggers).fetchall()
+
+    with pytest.raises(sqlite3.IntegrityError, match="nodes.audience"):
+        adapter.ingest(store, _config=cfg)
+    conn.rollback()
+    assert conn.execute(triggers).fetchall() == before
+
+    config.write_text("audience: team\n")
+    retry = adapter.ingest(store, _config=cfg)
+    assert (retry.created, retry.updated) == (0, 1)
+
+
 def test_project_adapter_preserves_caller_trigger(store_with_projects):
     from kindex.adapters.projects import adapter
 

@@ -61,8 +61,16 @@ class ProjectsAdapter:
                     END
                 """)
                 cleanup.callback(conn.execute, f"DROP TRIGGER temp.{trigger}")
-            scan_projects(cfg, store, verbose=verbose)
-            scan_kin_files(cfg, store, verbose=verbose)
+            caller_transaction = conn.in_transaction
+            try:
+                scan_projects(cfg, store, verbose=verbose)
+                scan_kin_files(cfg, store, verbose=verbose)
+            except Exception:
+                # A failed write can leave a transaction open. Dropping the
+                # triggers inside it would let a later rollback restore them.
+                if not caller_transaction and conn.in_transaction:
+                    conn.rollback()
+                raise
             created = sum(writes.values())
             return IngestResult(created=created, updated=len(writes) - created)
 
