@@ -10,6 +10,7 @@ import pytest
 from kindex import tasks
 from kindex.config import Config
 from kindex.store import Store
+from kindex.vectors import PROVIDER_DEFAULTS
 
 
 DATES = (
@@ -21,14 +22,27 @@ DATES = (
 )
 
 
+@pytest.fixture(autouse=True)
+def hermetic_provider_env(monkeypatch):
+    """Mirror tests/conftest.py because its fixtures do not extend to checks/."""
+    keys = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"}
+    keys.update(d["api_key_env"] for d in PROVIDER_DEFAULTS.values() if d.get("api_key_env"))
+    for key in keys:
+        monkeypatch.delenv(key, raising=False)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("limit", [None, 1])
-@pytest.mark.parametrize("wind_due", ["2040-06-02T00:15:00+01:00", "2040-06-01T23:15:00+00:00"])
-def test_earlier_deadline_first(tmp_path, monkeypatch, reverse, limit, wind_due):
+@pytest.mark.parametrize("wind_due, gauge_due", [
+    ("2040-06-02T00:15:00+01:00", "2040-06-01T23:45:00+00:00"),
+    ("2040-06-01T23:15:00+00:00", "2040-06-01T23:45:00+00:00"),
+    ("2040-06-02T05:30:00+05:45", "2040-06-01T23:55:00+00:00"),
+])
+def test_earlier_deadline_first(tmp_path, monkeypatch, reverse, limit, wind_due, gauge_due):
     config = Config(data_dir=str(tmp_path))
     # Isolate the due-date tie breaker from clock-dependent urgency bonuses.
     monkeypatch.setattr(tasks, "compute_task_weight", lambda priority, due=None: 0.5)
-    pair = [("Log wind", wind_due), ("Read gauge", "2040-06-01T23:45:00+00:00")]
+    pair = [("Log wind", wind_due), ("Read gauge", gauge_due)]
     with closing(Store(config)) as store:
         for title, due in reversed(pair) if reverse else pair:
             tasks.create_task(store, title, priority=3, due=due)
