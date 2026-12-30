@@ -28,7 +28,7 @@ esac
 """)
     kin = commands / "kin"
     kin.write_text(r"""#!/bin/sh
-printf '%s\000' "$@" '' >> calls
+printf '%s\000' "$#" "$@" >> calls
 case "$1" in
     policy) exit "${POLICY_EXIT:-0}" ;;
     add|status) exit 9 ;;
@@ -50,8 +50,21 @@ def run_hook(repo, name, policy_exit=0):
         [str(hook)], cwd=repo, timeout=5,
         env={"PATH": str(repo.parent / "bin"), "POLICY_EXIT": str(policy_exit)},
     )
-    invocations = calls.read_text().split("\0\0")[:-1]
-    return result.returncode, [args.split("\0") for args in invocations]
+    # Each call starts with its argument count so empty arguments survive.
+    fields = calls.read_bytes().decode().split("\0")
+    assert fields.pop() == ""
+    tokens = iter(fields)
+    invocations = []
+    for count in tokens:
+        invocations.append([next(tokens) for _ in range(int(count))])
+    return result.returncode, invocations
+
+
+def test_recorder_preserves_empty_argument(repo):
+    hook = repo / ".git" / "hooks" / "pre-push"
+    hook.write_text('#!/bin/sh\nkin status --trigger pre-push "" || true\n')
+    hook.chmod(0o755)
+    assert run_hook(repo, "pre-push") == (0, [["status", "--trigger", "pre-push", ""]])
 
 
 @pytest.mark.parametrize("existing", [False, True])
