@@ -1,0 +1,83 @@
+"""Offline contracts for extractor results and the review queue."""
+
+from unittest.mock import Mock, patch, sentinel
+
+import pytest
+
+from kindex.extractors import KEYWORD, LLM, ExtractionResult, get_extractor, stage_candidates
+
+
+@pytest.mark.parametrize(
+    "config, ledger",
+    [
+        pytest.param(None, sentinel.ledger, id="missing-config"),
+        pytest.param(sentinel.config, None, id="missing-ledger"),
+    ],
+)
+def test_llm_requires_both_prerequisites(config, ledger):
+    with pytest.raises(ValueError):
+        get_extractor(LLM, config=config, ledger=ledger)
+
+
+def test_unavailable_llm_returns_keyword_result():
+    extractor = get_extractor(LLM, config=sentinel.config, ledger=sentinel.ledger)
+    text = "Rain gauges measure rainfall."
+    titles = ["Rainfall"]
+    concepts = [{"title": "Rain gauges", "content": text}]
+    with (
+        patch("kindex.extract.llm_extract", return_value=None) as llm,
+        patch("kindex.extract.keyword_extract", return_value={"concepts": concepts}) as keyword,
+    ):
+        result = extractor.extract(text, titles)
+
+    llm.assert_called_once_with(text, titles, sentinel.config, sentinel.ledger)
+    keyword.assert_called_once_with(text, existing_titles=titles)
+    assert result == ExtractionResult(engine=KEYWORD, concepts=concepts)
+
+
+def test_questions_survive_legacy_round_trip_and_count_as_items():
+    result = ExtractionResult(
+        concepts=[{"title": "Rain gauges"}],
+        decisions=[{"title": "Record daily totals"}],
+        questions=[
+            {"question": "Where should gauges go?", "context": "Uneven terrain"},
+            {"question": "Who records the readings?"},
+        ],
+    )
+    legacy = result.to_legacy()
+    assert legacy["questions"] == result.questions
+    restored = ExtractionResult.from_legacy(legacy, engine=result.engine)
+    assert restored == result
+    assert restored.item_count == 4
+
+
+def test_staging_preserves_decision_metadata_and_distinguishes_content():
+    store = Mock(spec=["add_capture_candidate"])
+    result = ExtractionResult(decisions=[
+        {"title": "Sampling", "content": "Daily", "domains": ["weather", "fieldwork"]},
+        {"title": "Sampling", "content": "Hourly", "domains": ["weather", "fieldwork"]},
+    ])
+
+    stage_candidates(store, result, ttl_days=7)
+
+    first, second = store.add_capture_candidate.call_args_list
+    for call in (first, second):
+        assert call.kwargs["node_type"] == "decision"
+        assert call.kwargs["domains"] == ["weather", "fieldwork"]
+        assert call.kwargs["ttl_days"] == 7
+    assert first.kwargs["source_digest"] != second.kwargs["source_digest"]
+
+
+def test_staging_continues_after_middle_candidate_is_rejected():
+    store = Mock(spec=["add_capture_candidate"])
+    store.add_capture_candidate.side_effect = ["first", ValueError("duplicate"), "last"]
+    result = ExtractionResult(
+        concepts=[{"title": "Rain gauges"}],
+        decisions=[{"title": "Record daily totals"}],
+        questions=[{"question": "Where should gauges go?"}],
+    )
+
+    assert stage_candidates(store, result) == ["first", "last"]
+    assert [call.kwargs["title"] for call in store.add_capture_candidate.call_args_list] == [
+        "Rain gauges", "Record daily totals", "Where should gauges go?",
+    ]
