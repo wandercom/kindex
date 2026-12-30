@@ -13,6 +13,8 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   Cron rechecks both nodes at insertion. CLI acceptance and Dream auto-apply
   refuse inactive endpoints even if they change during lookup. A concurrent
   supersession during auto-apply stops that Dream pass with an error.
+  Dream commits both edge directions together with acceptance for id and
+  legacy title suggestions, so a failed acceptance leaves no new link.
   `kin suggest` and MCP `suggest` show such rows as `Title (id)`. As for any
   pair whose titles are at least 0.7 similar, the dream cycle may now apply a
   same-titled pair on its own. Raising, resolving and listing suggestions no

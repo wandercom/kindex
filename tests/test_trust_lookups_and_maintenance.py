@@ -260,6 +260,61 @@ def test_dream_refuses_supersession_between_lookups(store, monkeypatch, existing
     ).fetchone()
 
 
+def test_manual_edge_with_dream_provenance_commits_immediately(store):
+    first, second = twins(store)
+    store.add_edge(first, second, weight=0.4, provenance="dream-cycle auto-apply")
+    assert not store.conn.in_transaction
+    assert [edge["to_id"] for edge in store.edges_from(first)] == [second]
+
+
+@pytest.mark.parametrize("identity", ["node_id", "title"])
+@pytest.mark.parametrize("failure", ["supersede", "existing_edge", "status_write"])
+def test_dream_commits_edge_only_with_acceptance(store, monkeypatch, identity, failure):
+    import sqlite3
+
+    from kindex import daemon, dream
+
+    if identity == "node_id":
+        twins(store)
+        assert daemon._suggest_links(store) == 1
+    else:
+        store.add_node(TITLE, node_id="twin-a")
+        store.add_node(TITLE + " today", node_id="twin-b")
+        store.add_suggestion(TITLE, TITLE + " today", source="cron-auto-suggest")
+    (proposal,) = store.pending_suggestions()
+    assert proposal["identity_kind"] == identity
+    writer = Store(store.config)
+    update = store.update_suggestion
+
+    def supersede_before_acceptance(suggestion_id, status):
+        assert writer.pending_suggestions() == [proposal]
+        writer.supersede_node("twin-a", TITLE)
+        return update(suggestion_id, status)
+
+    try:
+        if failure == "existing_edge":
+            store.add_edge("twin-a", "twin-b", edge_type="depends_on")
+        if failure != "status_write":
+            monkeypatch.setattr(store, "update_suggestion", supersede_before_acceptance)
+            with pytest.raises(ValueError, match="node twin-a is superseded"):
+                dream.auto_apply_suggestions(store)
+        else:
+            store.conn.execute("""
+                CREATE TEMP TRIGGER refuse_dream BEFORE UPDATE OF status ON suggestions
+                WHEN NEW.status = 'accepted'
+                BEGIN SELECT RAISE(ABORT, 'status write failed'); END
+            """)
+            with pytest.raises(sqlite3.IntegrityError, match="status write failed"):
+                dream.auto_apply_suggestions(store)
+        assert not store.conn.in_transaction
+        assert writer.pending_suggestions() == [proposal]
+        assert not writer.conn.execute(
+            "SELECT 1 FROM edges WHERE type = 'relates_to'"
+        ).fetchone()
+    finally:
+        writer.close()
+
+
 def test_accept_rolls_back_both_edges_if_status_write_fails(store):
     import sqlite3
 

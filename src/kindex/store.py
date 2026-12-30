@@ -377,6 +377,8 @@ class Store:
         old_db = config.data_path / "conv.db"
         self.db_path = old_db if old_db.exists() and not new_db.exists() else new_db
         self._conn: sqlite3.Connection | None = None
+        self._resolved_endpoints: list[tuple[str, str, str]] = []
+        self._dream_edge: tuple[str, str, str, float, str, bool] | None = None
         self._sqlite_timeout = max(0.0, float(sqlite_timeout))
         self._migration_step_hook = migration_step_hook
         self._migrate = migrate
@@ -1665,6 +1667,8 @@ class Store:
         return drift
 
     def close(self) -> None:
+        self._dream_edge = None
+        self._resolved_endpoints.clear()
         if self._conn:
             self._conn.close()
             self._conn = None
@@ -1977,6 +1981,18 @@ class Store:
         identity_kind: str,
     ) -> dict | None:
         """Resolve one endpoint from the identity contract stored on its row."""
+        node = self._resolve_suggestion_node(value, identity_kind)
+        # Dream passes only IDs to add_edge and only the row ID to
+        # update_suggestion. Keep the two lookups to bind those calls.
+        if node is None:
+            self._resolved_endpoints.clear()
+        else:
+            self._resolved_endpoints = self._resolved_endpoints[-1:] + [
+                (identity_kind, value, node["id"])
+            ]
+        return node
+
+    def _resolve_suggestion_node(self, value: str, identity_kind: str) -> dict | None:
         if identity_kind == "node_id":
             # Resolving an endpoint is not use of the node: the dream cycle
             # re-resolves pending rows every pass, and get_node would refresh
@@ -2135,23 +2151,47 @@ class Store:
 
     def update_suggestion(self, suggestion_id: int, status: str) -> None:
         """Update suggestion status (accepted/rejected)."""
-        with self.conn:
+        resolved, self._resolved_endpoints = self._resolved_endpoints, []
+        edge, self._dream_edge = self._dream_edge, None
+        conn = self.conn
+        with conn:
             if status == "accepted":
-                # Dream also accepts pairs with an existing edge, bypassing add_edge.
-                self.conn.execute("BEGIN IMMEDIATE")
-                pair = self.conn.execute(
-                    "SELECT concept_a, concept_b FROM suggestions "
-                    "WHERE id = ? AND identity_kind = 'node_id'",
+                conn.execute("BEGIN IMMEDIATE")
+                pair = conn.execute(
+                    "SELECT concept_a, concept_b, identity_kind FROM suggestions "
+                    "WHERE id = ? AND status = 'pending'",
                     (suggestion_id,),
                 ).fetchone()
-                if pair is not None:
+                if pair is None:
+                    raise ValueError(f"suggestion {suggestion_id} is no longer pending.")
+                kind = pair["identity_kind"]
+                refs = [(kind, pair["concept_a"]), (kind, pair["concept_b"])]
+                if [(k, value) for k, value, _ in resolved] == refs:
+                    # Also covers Dream accepting an existing relationship.
+                    endpoints = (resolved[0][2], resolved[1][2])
+                    if edge is not None and edge[:2] != endpoints:
+                        raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
+                    self._require_active_endpoints(*endpoints)
+                    if kind == "title":
+                        for _, title, expected in resolved:
+                            node = self._resolve_suggestion_node(title, kind)
+                            if node is None or node["id"] != expected:
+                                raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
+                elif edge is not None:
+                    raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
+                elif kind == "node_id":
                     self._require_active_endpoints(pair["concept_a"], pair["concept_b"])
-            self.conn.execute(
+                if edge is not None:
+                    from_id, to_id, edge_type, weight, _, _ = edge
+                    self._insert_edge(*edge)
+                    self._log_in_transaction(conn, "add_edge", f"{from_id}->{to_id}",
+                                             details={"type": edge_type, "weight": weight})
+            conn.execute(
                 "UPDATE suggestions SET status = ? WHERE id = ?",
                 (status, suggestion_id),
             )
-        self._log("update_suggestion", str(suggestion_id), "",
-                  details={"status": status})
+            self._log_in_transaction(conn, "update_suggestion", str(suggestion_id),
+                                     details={"status": status})
 
     # ── Node operations ────────────────────────────────────────────────
 
@@ -3887,12 +3927,13 @@ class Store:
                  weight: float = 0.5, provenance: str = "",
                  bidirectional: bool = True) -> None:
         """Add an edge. Bidirectional by default (enforces graph invariant)."""
+        if (provenance == "dream-cycle auto-apply"
+                and [ref[2] for ref in self._resolved_endpoints] == [from_id, to_id]):
+            # Dream calls update_suggestion next. Stage only in memory so no
+            # reader can see the edge while the suggestion is still pending.
+            self._dream_edge = (from_id, to_id, edge_type, weight, provenance, bidirectional)
+            return
         with self.conn:
-            # Dream writes the edge before updating the suggestion. Refuse here
-            # too, before either direction can land on a retired endpoint.
-            if provenance == "dream-cycle auto-apply":
-                self.conn.execute("BEGIN IMMEDIATE")
-                self._require_active_endpoints(from_id, to_id)
             self._insert_edge(from_id, to_id, edge_type, weight, provenance, bidirectional)
         self._log("add_edge", f"{from_id}->{to_id}", "",
                   details={"type": edge_type, "weight": weight})
