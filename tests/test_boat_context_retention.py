@@ -66,7 +66,8 @@ def test_full_budget(store):
     assert expected[1]["title"] not in one
 
     clipped = format_context_block(store, records, level="full", max_tokens_approx=100)
-    assert len(clipped) <= 100 * 4
+    assert len(clipped) == 403
+    assert _estimate_tokens(clipped) == 100
     assert expected[0]["title"] in clipped
     assert clipped.endswith("*[truncated to fit token budget]*")
     assert records == expected
@@ -127,8 +128,8 @@ def test_tight_budget_keeps_heading_before_provenance(store):
     block = format_context_block(store, [row], level="full", max_tokens_approx=69)
     assert "#### [concept] Port hull (w=0.89)\nkeel " in block
     assert block.endswith("*[truncated to fit token budget]*")
-    assert len(block) <= 69 * 4
-    assert _estimate_tokens(block) <= 69
+    assert len(block) == 279
+    assert _estimate_tokens(block) == 69
 
 
 def test_questions_do_not_displace_selected_description(store):
@@ -164,3 +165,19 @@ def test_multiline_query_does_not_hide_metadata_when_clipping(store):
     assert "Check ballast" in block
     assert block.endswith("*[truncated to fit token budget]*")
     assert _estimate_tokens(block) <= 4000
+
+
+def test_full_budget_preserves_blocking_constraint_and_source_at_231_tokens(store):
+    store.add_node("Check ballast", node_type="constraint", extra={"action": "block"})
+    row = {
+        "id": "port",
+        "title": "Port hull",
+        "content": "keel" * 500,
+        "prov_source": "boat log",
+    }
+    block = format_context_block(store, [row], level="full", max_tokens_approx=231)
+    assert "keel" * 150 + "\n*Provenance: source: boat log*" in block
+    assert "### Active constraints\n- [block] Check ballast" in block
+    assert block.endswith("*[truncated to fit token budget]*")
+    assert len(block) == 927
+    assert _estimate_tokens(block) == 231

@@ -1121,7 +1121,8 @@ def format_context_block(
     display_results = []
     # Full renders only try prefixes of the ranked rows. The estimator floors
     # len / 4, so even a perfect fit can have three extra characters.
-    remaining = budget * 4 + 3
+    char_limit = budget * 4 + 3
+    remaining = char_limit
     for node in results:
         if formatter_fn is _format_full:
             content = node.get("content") or ""
@@ -1167,7 +1168,7 @@ def format_context_block(
     if _estimate_tokens(prefix) >= budget:
         return prefix
     marker = "\n\n*[truncated to fit token budget]*"
-    max_chars = max(0, budget * 4 - len(prefix) - len(marker))
+    max_chars = max(0, char_limit - len(prefix) - len(marker))
     suffix = ""
     if formatter_fn is _format_full:
         # The last attempt contains one concept. Its heading follows the
