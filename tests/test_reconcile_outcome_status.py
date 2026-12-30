@@ -62,6 +62,15 @@ class ReconcileOutcomeStatus(unittest.TestCase):
     def test_empty_path(self):
         self.check_outcome({"project_path": ""}, invalid=True)
 
+    def test_nul_in_path(self):
+        self.check_outcome({"project_path": "/bad\x00path"}, invalid=True)
+
+    def test_overlong_path(self):
+        self.check_outcome({"project_path": "/" + "a" * 4096}, invalid=True)
+
+    def test_relative_path(self):
+        self.check_outcome({"project_path": "relative"}, invalid=True)
+
     def test_other_worktree(self):
         other = self.project.parent / "other"
         subprocess.run(["git", "init", "-q", other], check=True)

@@ -142,10 +142,14 @@ def _host_scope(scope: dict) -> dict:
     return {key: scope[key] for key in ("project_path", "session_id", "agent")}
 
 
+def _within_path_boundary(path: str) -> bool:
+    return len(path) <= 4096 and "\x00" not in path
+
+
 def project_scope(scope: dict) -> dict:
     if not isinstance(scope, dict) or not isinstance(scope.get("project_path"), str):
         raise IntegrationError("invalid_scope", "Explicit project_path is required")
-    if len(scope["project_path"]) > 4096 or "\x00" in scope["project_path"]:
+    if not _within_path_boundary(scope["project_path"]):
         raise IntegrationError("invalid_scope", "project_path exceeds the supported path boundary")
     for name, value in (("session_id", scope.get("session_id")), ("agent", scope.get("agent", "claude"))):
         if not isinstance(value, str) or not re.fullmatch(HOST_IDENTIFIER_PATTERN, value):
@@ -324,7 +328,9 @@ def reconcile_outcomes(scope: dict, max_attempts: int = 16) -> dict:
                 if item["acknowledged"]:
                     continue
                 project_path = item["scope"].get("project_path")
-                if not isinstance(project_path, str) or not project_path:
+                if (not isinstance(project_path, str)
+                        or not _within_path_boundary(project_path)
+                        or not Path(project_path).is_absolute()):
                     raise ValueError("Invalid outcome")
                 if project_path != scoped["project_path"]:
                     continue
