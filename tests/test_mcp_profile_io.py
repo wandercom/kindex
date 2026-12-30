@@ -1,65 +1,25 @@
-"""Exercise the plugin launcher directly with an isolated HOME and PATH."""
+"""Collect the standalone launcher fixture and check restrictive file creation."""
 
-import os
+import runpy
 import subprocess
-import tempfile
+import sys
 import unittest
 from pathlib import Path
 
-LAUNCHER = Path(__file__).resolve().parents[1] / "scripts/claude-plugin/kin-mcp"
+FIXTURE = Path(__file__).resolve().parents[1] / "qa/mcp_profile_io.py"
 
 
-def create_file(path, mode, content):
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w") as stream:
-        stream.write(content)
+class TestMcpProfileIO(runpy.run_path(str(FIXTURE))["TestMcpProfileIO"]):
+    """Run the standalone cases under repository test discovery."""
 
 
-class TestMcpProfileIO(unittest.TestCase):
-    def setUp(self):
-        home = tempfile.TemporaryDirectory()
-        self.addCleanup(home.cleanup)
-        self.home = Path(home.name)
-        self.profile = self.home / ".profile"
-        create_file(
-            self.home / "kin-mcp",
-            0o700,
-            """#!/bin/sh
-echo started
-if [ "$#" -gt 0 ]; then
-    printf '<%s>\\n' "$@"
-fi
-exit "${SERVER_STATUS:-0}"
-""",
-        )
-
-    def launch(self, *args):
-        return subprocess.run(
-            [LAUNCHER, *args],
-            env={"HOME": str(self.home), "PATH": str(self.home)},
+class TestFixtureEnvironment(unittest.TestCase):
+    def test_restrictive_umask(self):
+        result = subprocess.run(
+            [sys.executable, "-IB", FIXTURE],
+            umask=0o177,
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=30,
         )
-
-    def test_unreadable_profile(self):
-        create_file(self.profile, 0o000, "")
-        result = self.launch()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "started\n")
-        self.assertEqual(self.profile.stat().st_mode & 0o777, 0)
-
-    def test_missing_profile(self):
-        result = self.launch()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "started\n")
-
-    def test_readable_profile_and_server_arguments(self):
-        create_file(
-            self.profile,
-            0o600,
-            "echo loading\necho diagnostic >&2\nexport SERVER_STATUS=23\n",
-        )
-        result = self.launch("--example", "two words", "")
-        self.assertEqual(result.returncode, 23, result.stderr)
-        self.assertEqual(result.stdout, "started\n<--example>\n<two words>\n<>\n")
-        self.assertEqual(result.stderr, "")
