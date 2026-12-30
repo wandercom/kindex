@@ -136,6 +136,27 @@ def test_legacy_record_matches_installed_commands(config):
     assert record["commands"] == commands
 
 
+def test_uninstall_after_kin_moves_uses_persisted_commands(config, tmp_path, monkeypatch):
+    base = config.claude_path
+    base.mkdir()
+    settings = base / "settings.json"
+    foreign = {"matcher": "startup", "hooks": [{"type": "command", "command": "user-hook"}]}
+    settings.write_text(json.dumps({"hooks": {"SessionStart": [foreign]}}))
+    adapter.install(config, mode="legacy")
+    record = base / "kindex-adapter.json"
+    commands = json.loads(record.read_text())["commands"]
+    assert commands
+    assert all(str(tmp_path / "kin") in command for command in commands)
+
+    monkeypatch.setattr(setup, "_find_kin_path", lambda: str(tmp_path / "new" / "kin"))
+    actions = adapter.install(config, uninstall=True)
+    assert actions[0].startswith(f"Removed {len(commands)} exact")
+    hooks = json.loads(settings.read_text())["hooks"]
+    assert hooks.pop("SessionStart") == [foreign]
+    assert all(entries == [] for entries in hooks.values())
+    assert json.loads(record.read_text())["commands"] == []
+
+
 def test_uninstall_persists_ownership_even_when_settings_are_current(config):
     base = config.claude_path
     base.mkdir()
@@ -169,15 +190,21 @@ def test_refuses_nested_link_in_owned_plugin(config, populated, tmp_path):
     assert snapshot(tmp_path) == before
 
 
-def test_dry_run_creates_nothing(config):
-    actions = adapter.install(config, mode="modern", dry_run=True)
-    assert any(action.startswith(f"Install {adapter.PLUGIN_NAME} ") for action in actions)
+@pytest.mark.parametrize("mode, uninstall, expected", [
+    ("modern", False, f"Install {adapter.PLUGIN_NAME} "),
+    ("legacy", False, "Install canonical legacy adapter"),
+    ("legacy", True, "Disable owned modern plugin"),
+])
+def test_dry_run_creates_nothing(config, mode, uninstall, expected):
+    actions = adapter.install(config, mode=mode, uninstall=uninstall, dry_run=True)
+    assert any(action.startswith(expected) for action in actions)
     assert not config.claude_path.exists()
 
 
-def test_dry_run_preserves_existing_install(config, populated):
+@pytest.mark.parametrize("mode", ["modern", "legacy"])
+def test_dry_run_preserves_existing_install(config, populated, mode):
     before = snapshot(config.claude_path)
-    actions = adapter.install(config, mode="modern", dry_run=True)
+    actions = adapter.install(config, mode=mode, dry_run=True)
     assert actions[0].startswith("Removed 1 exact")
     assert snapshot(config.claude_path) == before
 
