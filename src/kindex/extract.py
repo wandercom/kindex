@@ -178,15 +178,16 @@ def keyword_extract(text: str, existing_titles: list[str] | None = None) -> dict
 
     def add_concept(phrase: str, content: str = "", *, context: str = "") -> None:
         # Compare complete phrases before truncating learned titles for display.
-        is_noun = noun_phrase.fullmatch(phrase) is not None
-        if is_noun:
-            # Store titles cannot contain line breaks or tabs. Keep the
-            # original match in context for citation and preserve plain spaces.
-            phrase = re.sub(r" *[\t\r\n\f\v]+\s*", " ", phrase)
         key = phrase.lower()
-        if is_noun:
+        if noun_phrase.fullmatch(phrase):
             normalized = " ".join(key.split())
-            if len(spellings.get(normalized, ())) < 2:
+            literals = spellings.get(normalized, ())
+            # Flatten wrapped prose for storage, preserving literal whitespace
+            # in quoted terms such as regular expressions.
+            if key not in literals:
+                phrase = re.sub(r" *[\t\r\n\f\v]+\s*", " ", phrase)
+                key = phrase.lower()
+            if len(literals) < 2:
                 key = normalized
         if key not in by_phrase:
             concept = {

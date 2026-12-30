@@ -37,6 +37,12 @@ def test_quoted_noun_regexes_preserve_significant_spaces():
     ]
 
 
+@pytest.mark.parametrize("literal", ["rain\tband model", "rain band\tmodel"])
+def test_quoted_regexes_preserve_literal_tabs(literal):
+    result = keyword_extract(f'Compare regexes "{literal}" and "rain band model".')
+    assert [item["title"] for item in result["concepts"]] == [literal, "rain band model"]
+
+
 def test_quoted_regexes_preserve_significant_spaces():
     result = keyword_extract('Compare regexes "^a b$" and "^a  b$".')
     assert [item["title"] for item in result["concepts"]] == ["^a b$", "^a  b$"]
