@@ -81,11 +81,16 @@ def assert_plugin_warning(caplog, plugin_name):
 def test_incomplete_plugin_warns_and_discovery_continues(entry_points, caplog, missing):
     incomplete = fake_adapter("sample-incomplete")
     delattr(incomplete, missing)
-    valid = fake_adapter("valid")
-    entry_points.return_value = [entry("sample-incomplete", incomplete), entry("valid", valid)]
+    first = fake_adapter("first")
+    last = fake_adapter("last")
+    entry_points.return_value = [
+        entry("first", first),
+        entry("sample-incomplete", incomplete),
+        entry("last", last),
+    ]
 
     with caplog.at_level(logging.WARNING, logger=registry.__name__):
-        assert registry.discover() == {"valid": valid}
+        assert registry.discover() == {"first": first, "last": last}
     assert_plugin_warning(caplog, "sample-incomplete")
 
 
@@ -93,11 +98,12 @@ def test_incomplete_plugin_warns_and_discovery_continues(entry_points, caplog, m
 def test_load_failure_warns_and_discovery_continues(entry_points, caplog, error):
     broken = entry("sample-broken", None)
     broken.load.side_effect = error
-    valid = fake_adapter("valid")
-    entry_points.return_value = [broken, entry("valid", valid)]
+    first = fake_adapter("first")
+    last = fake_adapter("last")
+    entry_points.return_value = [entry("first", first), broken, entry("last", last)]
 
     with caplog.at_level(logging.WARNING, logger=registry.__name__):
-        assert registry.discover() == {"valid": valid}
+        assert registry.discover() == {"first": first, "last": last}
     assert_plugin_warning(caplog, broken.name)
 
 
