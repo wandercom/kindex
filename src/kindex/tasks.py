@@ -40,7 +40,16 @@ def _now_dt() -> datetime.datetime:
 
 def _claim_expires_at(ttl_minutes: int | None) -> str:
     ttl = 120 if ttl_minutes is None else ttl_minutes
-    return (_now_dt() + datetime.timedelta(minutes=ttl)).isoformat()
+    now = _now_dt()
+    duration = datetime.timedelta(minutes=ttl)
+    try:
+        expiry = now + duration
+    except OverflowError:
+        # The last hours of year 9999 west of UTC can fall in UTC year 10000.
+        # A fixed offset keeps the same instant representable without DST shifts.
+        west = datetime.timezone(datetime.timedelta(hours=-12))
+        expiry = now.astimezone(west) + duration
+    return expiry.isoformat()
 
 
 def _claim_expired(claim: dict | None) -> bool:
