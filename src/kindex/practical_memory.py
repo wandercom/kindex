@@ -737,7 +737,6 @@ def prepare(store, request):
         payload = _payload(request)
         packed = {name: [] for name in _COMPONENTS}
         if len(_c(payload)) > request["total_max_bytes"]:
-            counts = {name: Counter() for name in _COMPONENTS}
             counts["sources"]["envelope_budget"] += 1
             text = ""
         else:
