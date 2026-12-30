@@ -50,7 +50,7 @@ def lock_node(store: Store, node_id: str, agent: str, ttl_minutes: int = 60,
         lock = {
             "agent": agent,
             "acquired_at": acquired_at.isoformat(timespec="seconds"),
-            "expires_at": expires_at.isoformat(timespec="seconds"),
+            "expires_at": expires_at.isoformat(),
             "note": note,
         }
         extra["lock"] = lock

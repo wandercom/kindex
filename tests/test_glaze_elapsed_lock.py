@@ -22,15 +22,21 @@ def test_elapsed_tile_lock(tmp_path, monkeypatch, seed, day):
     _check_tile_lock(tmp_path, monkeypatch, 3, day, probes, 600)
 
 
+@pytest.mark.parametrize("day", [8, 9], ids=["spring-forward", "ordinary"])
+def test_fractional_start_keeps_full_ttl(tmp_path, monkeypatch, day):
+    _check_tile_lock(tmp_path, monkeypatch, 3, day, [60, 599.5, 599.999999], 600,
+                     microsecond=750_000)
+
+
 def test_rollback_keeps_foreign_edit_blocked(tmp_path, monkeypatch):
     # The first 01:59 must not see a second-hour 01:09 as already past.
     # The legacy local deadline of 02:09 is 70 elapsed minutes later.
     _check_tile_lock(tmp_path, monkeypatch, 11, 1, [1, 60, 599], 70 * 60)
 
 
-def _check_tile_lock(tmp_path, monkeypatch, month, day, probes, release_at):
+def _check_tile_lock(tmp_path, monkeypatch, month, day, probes, release_at, *, microsecond=0):
     zone = ZoneInfo("America/Chicago")
-    start = datetime(2026, month, day, 1, 59, tzinfo=zone).timestamp()
+    start = datetime(2026, month, day, 1, 59, microsecond=microsecond, tzinfo=zone).timestamp()
     elapsed = 0
 
     class Clock(datetime):
