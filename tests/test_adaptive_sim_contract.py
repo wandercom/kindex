@@ -563,6 +563,38 @@ def test_quiet_review_persists_legacy_pending_eviction(box):
     assert box.meta(sim.SIM_PENDING_META) == pending[1:]
 
 
+def test_quiet_eviction_replays_health_discards_after_reopen(box, monkeypatch):
+    for conv in ("alpha", "beta", "gamma"):
+        generate_advice(box, conv)
+    pending = box.meta(sim.SIM_PENDING_META)
+    box.cfg.sim.max_queue = 1
+    discards = []
+
+    def record(scope, kind, **details):
+        if details.get("state") == "discarded":
+            discards.append((scope, kind, details))
+            return available
+        return True
+
+    available = False
+    monkeypatch.setattr(supervisor, "record_health", record)
+    assert box.outcome(conv="delta")["quiet_streak"] == 1
+    expected = [
+        (item["scope"], "review", dict(state="discarded", reason="evicted",
+         source="worker", review_id=item["review_id"],
+         event_id=item["review_id"] + ":discarded:evicted"))
+        for item in pending[:2]
+    ]
+    assert discards == expected
+    box.reopen()
+    assert box.meta(sim.SIM_PENDING_META) == pending[2:]
+    available = True
+    box.drain()
+    assert discards == expected * 2
+    box.drain()
+    assert discards == expected * 2
+
+
 def test_legacy_pending_without_generation_time_expires_conservatively(box):
     """C7: legacy missing time treated fresh forever fails."""
     generate_advice(box)

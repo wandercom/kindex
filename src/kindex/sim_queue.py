@@ -52,6 +52,8 @@ class ReviewClaim(BaseModel):
 class DiscardedReview(BaseModel):
     review_id: str
     scope: dict[str, Any] | None = None
+    # Older receipts only recorded superseded advice.
+    reason: Literal["superseded", "evicted"] = "superseded"
 
 
 class ReviewReceipt(BaseModel):
@@ -180,8 +182,6 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
             superseded = [p for p in pending if p.get("conversation_id") == conv
                           and p.get("review_id") != job.get("review_id")]
             pending = [p for p in pending if p.get("conversation_id") != conv] + [claim.pending]
-            receipt.discarded = [DiscardedReview(review_id=p["review_id"], scope=p.get("scope"))
-                                 for p in superseded if isinstance(p.get("review_id"), str) and p["review_id"]]
         # All adaptive facts share the exact terminal commit and claim identity.
         control = adaptive.read_control(store)
         clock = adaptive.now()
@@ -189,9 +189,14 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
                                str(job.get("review_id") or claim.attempt_id), outcome, clock)
         evicted = pending[:-max(1, config.sim.max_queue)]
         pending = pending[-max(1, config.sim.max_queue):]
-        for previous in superseded + evicted:
-            adaptive.record_advice(control, settings, previous, status="discarded",
-                                   reason="superseded" if previous in superseded else "saturation", clock=clock)
+        for entries, cause in ((superseded, "superseded"), (evicted, "evicted")):
+            for previous in entries:
+                review_id = previous.get("review_id")
+                if isinstance(review_id, str) and review_id:
+                    receipt.discarded.append(DiscardedReview(
+                        review_id=review_id, scope=previous.get("scope"), reason=cause))
+                adaptive.record_advice(control, settings, previous, status="discarded",
+                                       reason="saturation" if cause == "evicted" else cause, clock=clock)
         if claim.pending is not None:
             adaptive.record_advice(control, settings, claim.pending, clock=clock)
         store.conn.execute("BEGIN IMMEDIATE")
@@ -225,9 +230,9 @@ def flush_receipts(store) -> None:
             continue
         outcomes = [
             record_health(
-                discarded.scope, "review", state="discarded", reason="superseded",
+                discarded.scope, "review", state="discarded", reason=discarded.reason,
                 source="worker", review_id=discarded.review_id,
-                event_id=discarded.review_id + ":discarded:superseded")
+                event_id=f"{discarded.review_id}:discarded:{discarded.reason}")
             for discarded in receipt.discarded
         ]
         outcomes.append(record_health(
