@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import datetime
 import hashlib
+from pathlib import Path
 import re
 from typing import Literal
 from uuid import UUID
@@ -323,8 +324,9 @@ def _source_state(store, node, project, descriptor, evaluation):
     if node is None:
         return None, "missing_source", False
     extra = node.get("extra")
+    # A stored relative path has no stable base in the reader's process.
     if (not isinstance(extra, dict) or not isinstance(extra.get("project_path"), str)
-            or not extra["project_path"].strip()
+            or not Path(extra["project_path"]).is_absolute()
             or normalize_project_path(extra["project_path"]) != project):
         return None, "project_scope_denied", False
     try:
