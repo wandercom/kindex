@@ -4,6 +4,8 @@ import os
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from pathlib import Path
 
 LAUNCHER = Path(__file__).resolve().parents[1] / "scripts/claude-plugin/kin-mcp"
@@ -35,10 +37,10 @@ exit "${SERVER_STATUS:-0}"
 """,
         )
 
-    def launch(self, *args):
+    def launch(self, *args, **env):
         return subprocess.run(
             [LAUNCHER, *args],
-            env={"HOME": str(self.home), "PATH": str(self.home)},
+            env={"HOME": str(self.home), "PATH": str(self.home), **env},
             capture_output=True,
             text=True,
             timeout=5,
@@ -50,6 +52,38 @@ exit "${SERVER_STATUS:-0}"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "started\n")
         self.assertEqual(self.profile.stat().st_mode & 0o777, 0)
+
+    def test_profile_replaced_during_launch(self):
+        readable = self.home / "readable"
+        unreadable = self.home / "unreadable"
+        pending = self.home / "pending"
+        create_file(readable, 0o600, "")
+        create_file(unreadable, 0o000, "")
+        os.link(readable, self.profile)
+        stop = Event()
+
+        def replace_profile():
+            while not stop.is_set():
+                for source in (unreadable, readable):
+                    os.link(source, pending)
+                    os.replace(pending, self.profile)
+
+        def launch_repeatedly():
+            for _ in range(60):
+                result = self.launch(SERVER_STATUS="37")
+                self.assertEqual(result.returncode, 37, result.stderr)
+                self.assertEqual(result.stdout, "started\n")
+                self.assertEqual(result.stderr, "")
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            writer = pool.submit(replace_profile)
+            try:
+                workers = [pool.submit(launch_repeatedly) for _ in range(2)]
+                for worker in workers:
+                    worker.result()
+            finally:
+                stop.set()
+                writer.result()
 
     def test_missing_profile(self):
         result = self.launch()
