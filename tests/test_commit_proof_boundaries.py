@@ -41,6 +41,20 @@ def make_binding():
 
 
 class TestSampling(unittest.TestCase):
+    def test_fractional_start_preserves_the_full_sampling_bracket(self):
+        clock = Mock()
+        # A millisecond between readings spans 1,000,001 ns after rounding
+        # the start down and the end up to enclosing nanoseconds.
+        clock.monotonic.side_effect = [1.25000000075, 1.25100000075]
+        clock.time.return_value = 100
+        self.assertEqual(cp.sample(clock, uncertainty_ms=0)["wall_upper_ms"], 100_002)
+
+    def test_fractional_wall_time_rounds_up_without_elapsed_time(self):
+        clock = Mock()
+        clock.monotonic.side_effect = [1, 1]
+        clock.time.return_value = 100.2501
+        self.assertEqual(cp.sample(clock, uncertainty_ms=0)["wall_upper_ms"], 100_251)
+
     def test_rounds_interval_up_to_whole_milliseconds(self):
         for elapsed, added_ms in [(0, 0), (0.0001, 1), (0.001, 1)]:
             with self.subTest(elapsed=elapsed):
