@@ -21,6 +21,8 @@ import datetime
 import json
 from typing import TYPE_CHECKING, Optional
 
+from .privacy import redact
+
 if TYPE_CHECKING:
     from .store import Store
 
@@ -300,10 +302,6 @@ def import_mode(store: Store, artifact: dict) -> str:
     if not name:
         raise ValueError("Artifact missing 'name' field")
 
-    def apply_fields(extra: dict) -> None:
-        for field in ("primer", "boundary", "permissions"):
-            extra[field] = artifact.get(field, extra.get(field, ""))
-
     # Reserve the writer before lookup so concurrent imports cannot both
     # observe a missing mode. Reuse an open transaction as Store writes do.
     conn = store.conn
@@ -321,13 +319,21 @@ def import_mode(store: Store, artifact: dict) -> str:
             )
 
         mode_id = existing["id"]
-        if "description" in artifact:
-            # Reject invalid content before changing the primer. Never write
-            # the metadata snapshot from the lookup back to the store.
-            store.update_node(mode_id, content=artifact["description"])
 
-    # atomic_extra_update starts its own transaction and reads fresh metadata.
+    def apply_fields(extra: dict) -> None:
+        for field in ("primer", "boundary", "permissions"):
+            extra[field] = artifact.get(field, extra.get(field, ""))
+        if "description" in artifact:
+            # Stay inside atomic_extra_update's transaction. update_node
+            # would commit the description before the metadata write.
+            content = redact(artifact["description"])
+            if isinstance(content, (list, dict)):
+                content = json.dumps(content)
+            conn.execute("UPDATE nodes SET content = ? WHERE id = ?", (content, mode_id))
+
     store.atomic_extra_update(mode_id, apply_fields)
+    fields = ["extra", "content"] if "description" in artifact else ["extra"]
+    store._log("update_node", mode_id, details={"fields": fields})
     return mode_id
 
 

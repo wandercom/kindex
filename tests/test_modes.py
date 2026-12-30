@@ -55,6 +55,22 @@ class TestModeImport(TestCase):
             node = store.get_node(mode_id)
             self.assertEqual((node["content"], node["extra"]["primer"]), ("new", "new"))
 
+    def test_rejected_metadata_rolls_back_description(self):
+        with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:
+            mode_id = import_mode(store, {"name": "雪", "primer": "old", "description": "first"})
+            store.conn.execute("""
+                CREATE TEMP TRIGGER reject_metadata BEFORE UPDATE OF extra ON nodes
+                BEGIN
+                    SELECT RAISE(ABORT, 'metadata rejected');
+                END
+            """)
+            with self.assertRaisesRegex(IntegrityError, "metadata rejected"):
+                import_mode(store, {"name": "mode:雪", "primer": "new", "description": "second"})
+
+            self.assertFalse(store.conn.in_transaction)
+            node = store.get_node(mode_id)
+            self.assertEqual((node["content"], node["extra"]["primer"]), ("first", "old"))
+
     def test_import_with_open_transaction(self):
         with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:
             store.conn.execute("BEGIN")
