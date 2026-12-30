@@ -335,7 +335,7 @@ def post_message(
     if snapshot.get("coord_status") != "active":
         raise ValueError(f"Conversation is not active: {conversation}")
     if _is_expired(snapshot.get("expires_at")):
-        end_conversation(store, node["id"], summary="Expired before post")
+        _archive_conversation(store, node, summary="Expired before post", expired_only=True)
         raise ValueError(f"Conversation expired: {conversation}")
 
     posted: dict = {}
@@ -705,10 +705,22 @@ def end_conversation(store: Store, conversation: str, *, summary: str = "",
     if (node.get("extra") or {}).get("coord_status") == "ended":
         return node
 
-    ended: dict = {}
+    _archive_conversation(store, node, summary=summary, actor=actor, expired_only=False)
+    return store.peek_node(node["id"])
+
+
+def _archive_conversation(store: Store, node: dict, *, summary: str,
+                          actor: str | None = None, expired_only: bool) -> bool:
+    """Return whether this writer ended the conversation."""
+    ended = False
 
     def _mutate(extra: dict) -> None:
+        nonlocal ended
         if extra.get("coord_status") == "ended":
+            return
+        # A post can renew the room after the caller checked its snapshot.
+        if expired_only and (extra.get("coord_status") != "active"
+                             or not _is_expired(extra.get("expires_at"))):
             return
         if actor is not None and _is_live({"extra": extra}):
             _require_participant(extra, actor, "end")
@@ -718,13 +730,13 @@ def end_conversation(store: Store, conversation: str, *, summary: str = "",
             extra["ended_by"] = actor.strip()
         extra["message_count"] = len(extra.get("messages") or [])
         extra["messages"] = []
-        ended["now"] = True
+        ended = True
 
     store.atomic_extra_update(node["id"], _mutate)
     if ended:
         content = summary or node.get("content") or "Ended coordination conversation."
         store.update_node(node["id"], status="archived", content=content)
-    return store.peek_node(node["id"])
+    return ended
 
 
 def cleanup_expired_conversations(store: Store) -> int:
@@ -733,8 +745,10 @@ def cleanup_expired_conversations(store: Store) -> int:
     for node in _conversation_rows(store, status="active"):
         extra = node.get("extra") or {}
         if _is_expired(extra.get("expires_at")):
-            end_conversation(store, node["id"], summary="Expired coordination conversation.")
-            count += 1
+            if _archive_conversation(
+                store, node, summary="Expired coordination conversation.", expired_only=True
+            ):
+                count += 1
     return count
 
 

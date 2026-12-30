@@ -1,0 +1,95 @@
+"""Deterministic interleavings at the boundary before BEGIN IMMEDIATE."""
+
+import unittest
+from datetime import datetime, timedelta
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from kindex import coordination as coord
+from kindex.config import Config
+from kindex.store import Store
+
+
+class ConversationExpiry(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        config = Config(data_dir=directory.name)
+        self.writer = Store(config)
+        self.addCleanup(self.writer.close)
+        self.sweeper = Store(config)
+        self.addCleanup(self.sweeper.close)
+        self.deadline = datetime(2030, 1, 1, 10)
+        self.now = self.deadline - timedelta(hours=1)
+        clock = patch.object(coord, "_now_dt", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.room = coord.create_conversation(
+            self.writer, "sample", ttl_minutes=60, created_by="alice"
+        )
+
+    def test_post_commits_after_selection(self):
+        def sweep():
+            self.assertEqual(coord.cleanup_expired_conversations(self.sweeper), 0)
+
+        self.assert_renewal_survives(sweep)
+
+    def test_expired_post_cannot_archive_renewed_room(self):
+        def late_post():
+            with self.assertRaisesRegex(ValueError, "Conversation expired"):
+                coord.post_message(self.sweeper, self.room, "bob", "late")
+
+        self.assert_renewal_survives(late_post)
+
+    def assert_renewal_survives(self, attempt_archive):
+        self.now = self.deadline - timedelta(seconds=1)
+        post_update = self.writer.atomic_extra_update
+        sweep_update = self.sweeper.atomic_extra_update
+
+        def pause_post(node_id, mutate):
+            self.now = self.deadline + timedelta(seconds=1)
+
+            def resume_post(selected, archive):
+                self.assertEqual(selected, node_id)
+                post_update(node_id, mutate)
+                return sweep_update(selected, archive)
+
+            with patch.object(self.sweeper, "atomic_extra_update", resume_post):
+                attempt_archive()
+
+        with patch.object(self.writer, "atomic_extra_update", pause_post):
+            message = coord.post_message(self.writer, self.room, "alice", "hello")
+        room = self.sweeper.peek_node(self.room)
+        self.assertEqual(room["status"], "active")
+        self.assertEqual(room["extra"]["coord_status"], "active")
+        self.assertEqual(room["extra"]["messages"], [message])
+        self.assertEqual(room["extra"]["expires_at"], "2030-01-01T11:00:01")
+
+    def test_only_winning_sweeper_counts_expiry(self):
+        coord.post_message(self.writer, self.room, "alice", "hello")
+        self.now = self.deadline + timedelta(seconds=1)
+        update = self.sweeper.atomic_extra_update
+
+        def sweep_first(node_id, mutate):
+            self.assertEqual(coord.cleanup_expired_conversations(self.writer), 1)
+            return update(node_id, mutate)
+
+        with patch.object(self.sweeper, "atomic_extra_update", sweep_first):
+            self.assertEqual(coord.cleanup_expired_conversations(self.sweeper), 0)
+        room = self.writer.peek_node(self.room)
+        self.assertEqual(room["status"], "archived")
+        self.assertEqual(room["extra"]["coord_status"], "ended")
+        self.assertEqual(room["extra"]["messages"], [])
+        self.assertEqual(room["extra"]["message_count"], 1)
+
+    def test_creator_can_end_live_room(self):
+        coord.post_message(self.writer, self.room, "alice", "hello")
+        room = coord.end_conversation(self.writer, self.room, actor="alice")
+        self.assertEqual(room["status"], "archived")
+        self.assertEqual(room["extra"]["ended_by"], "alice")
+        self.assertEqual(room["extra"]["messages"], [])
+        self.assertEqual(room["extra"]["message_count"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
