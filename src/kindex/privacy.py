@@ -54,9 +54,12 @@ _AUTH = re.compile(
     r"(?P<prefix>\b(?:Authorization|Proxy-Authorization)[\"']?\s*[:=]\s*"
     r"[\"']?(?:Bearer|Basic|Token)\s+)(?P<value>[A-Za-z0-9._~+/=-]+)", re.I,
 )
-# An unindented paragraph after a blank line starts new text. Indented
-# YAML values can follow several blank lines and still belong to Cookie.
-_NOT_EMPTY_COOKIE = r"(?!Cookie:(?:[^\S\r\n]*\r?\n){2,}\S)"
+# Only a standalone Cookie heading can introduce a new paragraph. Keep
+# inline assignments, indented values, quoted scalars and cookie pairs masked.
+_NOT_EMPTY_COOKIE = (
+    r"(?!(?m:^Cookie:)(?:[^\S\r\n]*\r?\n){2,}"
+    r"""(?![^\s=]+[ \t]*=)[^\s"'])"""
+)
 _HEADER = re.compile(
     rf"^(?P<prefix>\s*{_NOT_EMPTY_COOKIE}(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie):\s*)[^\r\n]+",
     re.I | re.M,

@@ -85,3 +85,21 @@ def test_continued_cookie_is_redacted(notebooks, separator):
     assert export_record(node, [], {ids["disk"]}, public=True)["content"] == expected
     # Public export must also protect records written before filtering.
     assert export_record(dict(node, content=text), [], {ids["disk"]}, public=True)["content"] == expected
+
+
+@pytest.mark.parametrize("prefix,suffix", [
+    ('headers: {Cookie:\n\n"', '"}'),
+    ("headers: { Cookie:\n\n", "}"),
+    ("Cookie:\n\n", ""),
+])
+def test_cookie_pair_after_blank_line(notebooks, prefix, suffix):
+    store, ids, notes = notebooks[0]
+    text = prefix + "sid=paperfold" + suffix
+    expected = prefix + REDACTED + suffix
+    store.update_node(ids["disk"], content=text, audience="public")
+    notes["disk"] = expected
+    check_books(notebooks)
+    assert not store.fts_search("paperfold")
+    node = store.get_node(ids["disk"])
+    for record in (node, dict(node, content=text)):
+        assert export_record(record, [], {ids["disk"]}, public=True)["content"] == expected
