@@ -79,30 +79,44 @@ def test_split_backlink(tmp_vault, action):
         check(tmp_vault, notes, links)
 
 
-def test_overlapping_edge_saves(tmp_vault, monkeypatch):
+@pytest.mark.parametrize("second_action", ["edge", "edit"])
+def test_overlapping_edge_saves(tmp_vault, monkeypatch, second_action):
     notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
     for slug, note in notes.items():
         save(tmp_vault, slug, note)
-    links = {("a", "b"): (0.6, "first"), ("a", "c"): (0.7, "second")}
+    links = {("a", "b"): (0.6, "first")}
     saving_first = Event()
-    second_started = Event()
-    second_done = Event()
-    save_topic = tmp_vault.save_topic
+    resume_first = Event()
+    lock = tmp_vault._write_lock
+    write = tmp_vault._atomic_write
 
-    def pause_first(node):
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                resume_first.set()
+                lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    def pause_first(path, content):
         if not saving_first.is_set():
             saving_first.set()
-            assert second_started.wait(5)
-            # Let an overlapping writer finish, or resume if it is serialized.
-            second_done.wait(1)
-        save_topic(node)
+            assert resume_first.wait(5), "second writer neither blocked nor finished"
+        write(path, content)
 
     def add_second():
-        second_started.set()
-        tmp_vault.add_edge("a", "c", *links["a", "c"])
-        second_done.set()
+        if second_action == "edge":
+            links["a", "c"] = (0.7, "second")
+            tmp_vault.add_edge("a", "c", *links["a", "c"])
+        else:
+            notes["a"] = Note("revised", "New page", "New")
+            save(tmp_vault, "a", notes["a"])
+        # An unlocked writer finishes before the stale first write resumes.
+        resume_first.set()
 
-    monkeypatch.setattr(tmp_vault, "save_topic", pause_first)
+    monkeypatch.setattr(tmp_vault, "_write_lock", ObservedLock())
+    monkeypatch.setattr(tmp_vault, "_atomic_write", pause_first)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(tmp_vault.add_edge, "a", "b", *links["a", "b"])
         assert saving_first.wait(5)
@@ -143,6 +157,27 @@ def test_notebook_history(tmp_vault, seed):
 
 @pytest.mark.parametrize("text", ["---title: Page\n---\nBody", "---\ntitle: Page\n---Body"])
 def test_partial_boundary_is_plain_text(tmp_vault, text):
+    path = tmp_vault.config.topics_dir / "page.md"
+    path.write_text(text, encoding="utf-8")
+    page = tmp_vault.load().topics["page"]
+    assert not page.has_frontmatter
+    assert page.body == text
+
+
+def test_commented_opening(tmp_vault):
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    tmp_vault.add_edge("a", "b", 0.6, "split")
+    path = tmp_vault.topics["a"].path
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace("---", "--- # legacy note", 1), encoding="utf-8")
+    check(tmp_vault.load(), notes, {("a", "b"): (0.6, "split")})
+
+
+@pytest.mark.parametrize("value", ['"up---down"', "- item", "false", "null"])
+def test_non_mapping_is_plain_text(tmp_vault, value):
+    text = f"---\n{value}\n---\nBody\n"
     path = tmp_vault.config.topics_dir / "page.md"
     path.write_text(text, encoding="utf-8")
     page = tmp_vault.load().topics["page"]

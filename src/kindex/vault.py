@@ -7,7 +7,7 @@ import re
 import tempfile
 from collections import defaultdict
 from pathlib import Path
-from threading import Lock
+from threading import RLock
 
 import yaml
 
@@ -15,6 +15,7 @@ from .config import Config, load_config
 from .models import Edge, SkillNode, TopicNode
 
 
+_OPENING = re.compile(r"---(?:[ \t]+(?:#[^\n]*)?)?\n")
 _BOUNDARY = re.compile(r"^---[ \t]*(?:\n|\Z)", re.MULTILINE)
 
 
@@ -25,7 +26,7 @@ def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
     """
     content = filepath.read_text(encoding="utf-8").replace("\r\n", "\n")
 
-    opening = _BOUNDARY.match(content)
+    opening = _OPENING.match(content)
     if not opening:
         return {}, content
     closing = _BOUNDARY.search(content, opening.end())
@@ -34,10 +35,12 @@ def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
 
     try:
         meta = yaml.safe_load(content[opening.end():closing.start()])
-        # Remove only the final newline added by serialize_frontmatter.
-        return meta or {}, content[closing.end():].removesuffix("\n")
     except yaml.YAMLError:
         return {}, content
+    if not isinstance(meta, dict):
+        return {}, content
+    # Remove only the final newline added by serialize_frontmatter.
+    return meta, content[closing.end():].removesuffix("\n")
 
 
 def serialize_frontmatter(meta: dict, body: str) -> str:
@@ -59,7 +62,7 @@ class Vault:
         self.skills: dict[str, SkillNode] = {}
         self.forward: dict[str, list[Edge]] = defaultdict(list)
         self.reverse: dict[str, list[tuple[str, Edge]]] = defaultdict(list)
-        self._edge_lock = Lock()
+        self._write_lock = RLock()
 
     @property
     def data_path(self) -> Path:
@@ -155,21 +158,23 @@ class Vault:
             raise
 
     def save_topic(self, node: TopicNode) -> None:
-        if node.path is None:
-            node.path = self.config.topics_dir / f"{node.slug}.md"
-        content = serialize_frontmatter(node.frontmatter_dict(), node.body)
-        self._atomic_write(node.path, content)
+        with self._write_lock:
+            if node.path is None:
+                node.path = self.config.topics_dir / f"{node.slug}.md"
+            content = serialize_frontmatter(node.frontmatter_dict(), node.body)
+            self._atomic_write(node.path, content)
 
     def save_skill(self, node: SkillNode) -> None:
-        if node.path is None:
-            node.path = self.config.skills_dir / f"{node.slug}.md"
-        content = serialize_frontmatter(node.frontmatter_dict(), node.body)
-        self._atomic_write(node.path, content)
+        with self._write_lock:
+            if node.path is None:
+                node.path = self.config.skills_dir / f"{node.slug}.md"
+            content = serialize_frontmatter(node.frontmatter_dict(), node.body)
+            self._atomic_write(node.path, content)
 
     def add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
         # Serialize snapshot creation through index publication so a later
         # save cannot overwrite a concurrent edge with a stale snapshot.
-        with self._edge_lock:
+        with self._write_lock:
             self._add_edge(source, target, weight, reason)
 
     def _add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
