@@ -75,6 +75,8 @@ def test_fold_log_import(tmp_path, seed):
             corrected = content.replace("flat", "twice")
             store.update_node(node["id"], content=corrected)
             ledger[title] = (corrected, source)
+            with closing(Store(config)) as reader:
+                verify(reader)
             verify(store)
 
         for source in sources:
@@ -87,3 +89,30 @@ def test_fold_log_import(tmp_path, seed):
 
     with closing(Store(config)) as store:
         verify(store)
+
+
+def test_fold_log_across_csv_files(tmp_path):
+    config = Config(data_dir=str(tmp_path))
+    ledger = {}
+    for suffix, color in (("1", "Blue"), ("2", "Gold")):
+        path = tmp_path / f"log-{suffix}.csv"
+        title = "A" * 40 + suffix
+        content = f"Fold flat. {color}."
+        ledger[title] = (content, str(path))
+        with path.open("w", newline="", encoding="utf-8") as stream:
+            csv.writer(stream).writerows([("title", "content"), (title, content)])
+
+        # Each file may arrive in a separate invocation.
+        adapter = runpy.run_path(str(ADAPTER))["adapter"]
+        with closing(Store(config)) as store:
+            result = adapter.ingest(store, path=str(path))
+            assert not result.errors
+
+        with closing(Store(config)) as reader:
+            for expected_title, expected in ledger.items():
+                node = reader.get_node_by_title(expected_title)
+                assert node is not None, f"Missing reading log {expected_title!r}"
+                assert node["title"] == expected_title
+                assert (node["content"], node["prov_source"]) == expected
+                assert node["prov_activity"] == "csv-ingest"
+            assert (result.created, result.skipped) == (1, 0)
