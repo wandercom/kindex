@@ -23,7 +23,7 @@ def test_short_writes_complete_utf8_line(config, tmp_path):
 
     def short_write(fd, data):
         nonlocal total
-        assert data == expected[total:]
+        assert data and expected[total:].startswith(data)
         written = write(fd, data[:2])
         total += written
         return written
@@ -35,15 +35,27 @@ def test_short_writes_complete_utf8_line(config, tmp_path):
     assert destination.read_bytes() == expected
 
 
-def test_zero_write_stops_without_fallback(config, tmp_path):
-    config.reminders.output_destination = str(tmp_path / "notice")
-    # A second call exhausts the sequence immediately, even if the loop regresses.
-    with patch.object(notify.os, "write", side_effect=[0]) as write, patch.object(
+@pytest.mark.parametrize("prefix", [b"", b"R"], ids=["immediate", "after-short-write"])
+def test_zero_write_stops_without_fallback(config, tmp_path, prefix):
+    destination = tmp_path / "notice"
+    config.reminders.output_destination = str(destination)
+    expected = b"Reminder due: Check inventory\n"
+    write_bytes = os.write
+    limits = iter([len(prefix), 0] if prefix else [0])
+
+    def stalled_write(fd, data):
+        limit = next(limits)  # Any retry after zero fails immediately.
+        remaining = expected if limit else expected[len(prefix):]
+        assert data and remaining.startswith(data)
+        return write_bytes(fd, data[:limit]) if limit else 0
+
+    with patch.object(notify.os, "write", side_effect=stalled_write) as write, patch.object(
         notify.TerminalChannel, "send"
     ) as fallback:
         results = notify.dispatch({"title": "Check inventory"}, config, ["output", "terminal"])
 
-    write.assert_called_once()
+    assert write.call_count == (2 if prefix else 1)
+    assert destination.read_bytes() == prefix
     fallback.assert_not_called()
     assert [(result.channel, result.success) for result in results] == [("output", False)]
 
@@ -66,6 +78,7 @@ def test_maximum_descriptor():
 @pytest.mark.parametrize("code, stdout, accepted", [
     (1, "200\n", False),
     (0, "invalid\n", False),
+    (0, "2_00\n", False),  # int() accepts underscores, the helper protocol does not.
     (0, "199\n", False),
     (0, "200\n", True),
     (0, "299\n", True),
