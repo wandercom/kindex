@@ -30,6 +30,28 @@ def test_sha256_file_includes_bytes_after_first_chunk(tmp_path):
     assert first_digest != second_digest
 
 
+def test_ingest_counts_all_imports_and_only_changed_sources(store, tmp_path):
+    directory = tmp_path / "docs"
+    directory.mkdir()
+    paths = [directory / name for name in ("intro.md", "guide.md", "index.md")]
+    for path in paths:
+        path.write_text(f"Original {path.stem}", encoding="utf-8")
+
+    adapter = FilesAdapter()
+    imported = adapter.ingest(store, directory=directory)
+    assert (imported.created, imported.updated) == (3, 0)
+    repeated_import = adapter.ingest(store, directory=directory)
+    assert (repeated_import.created, repeated_import.updated) == (0, 0)
+
+    for path in paths[:2]:
+        path.write_text(f"Revised {path.stem}", encoding="utf-8")
+
+    refreshed = adapter.ingest(store)
+    assert (refreshed.created, refreshed.updated) == (0, 2)
+    repeated_refresh = adapter.ingest(store)
+    assert (repeated_refresh.created, repeated_refresh.updated) == (0, 0)
+
+
 def test_directory_import_keeps_first_4000_characters_of_uppercase_md(store, tmp_path):
     directory = tmp_path / "docs"
     directory.mkdir()
