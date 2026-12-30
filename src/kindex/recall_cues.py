@@ -31,6 +31,8 @@ _SOURCE_DEFAULTS = {
 }
 _JSON_FIELDS = {"aka", "domains", "prov_who", "extra", "referent"}
 _RETIRED = {"archived", "superseded"}
+# Python's \w splits decomposed accents that FTS5 keeps within a word.
+_QUERY_WORD = re.compile(r"\w[\w\u0300-\u036f]*")
 
 
 class RecallCue(BaseModel):
@@ -222,11 +224,11 @@ def cue_candidates(store, query: str, *, limit: int = 20,
             return word
         return word.casefold()
 
-    folded = re.sub(r"\w+", fold_word, query)
+    folded = _QUERY_WORD.sub(fold_word, query)
     # Lowercase keys keep ligatures intact while case variants share a slot.
     # Send the first spelling to FTS5 unchanged.
     distinct: dict[str, str] = {}
-    for match in re.finditer(r"\w+", folded):
+    for match in _QUERY_WORD.finditer(folded):
         word = match[0]
         distinct.setdefault(word.lower(), word)
         if len(distinct) == 32:
@@ -239,7 +241,7 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     # Both passes share the same row budget and source admission checks.
     fallback = []
     if folded != query.casefold():
-        normalized = re.findall(r"\w+", " ".join(tokens).casefold())
+        normalized = _QUERY_WORD.findall(" ".join(tokens).casefold())
         fallback = [term for term in dict.fromkeys(normalized) if term not in tokens][:32]
 
     def matching_rows(tokens: list[str], budget: int):

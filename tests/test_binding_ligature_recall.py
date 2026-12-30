@@ -119,3 +119,23 @@ def test_ligature_case_variants_share_one_token_slot(store, word):
     terms = " ".join(f"unused{i}" for i in range(30))
     assert ids(store, f"{word} {variant} {terms} needle") == ["last"]
     assert ids(store, f"{word} {variant} {terms} extra needle") == []
+
+
+def test_decomposed_accent_in_ligature_word(store):
+    word = "ﬁance\u0301e"
+    store.add_node("Binding", content=word, node_id="leaf")
+    store.add_node("Binding", content=word.casefold(), node_id="competitor")
+    store.add_node("Binding", content="e", node_id="fragment")
+    build_cues(store)
+    assert ids(store, word) == ["leaf", "competitor"]
+
+    store.update_node("leaf", title="Updated binding")
+    assert ids(store, word) == ["competitor"]
+    build_cues(store, node_ids=["leaf"])
+    assert ids(store, word, limit=1) == ["leaf"]
+
+    with store.conn:
+        store.conn.execute("DELETE FROM recall_cues_fts")
+        store.conn.execute("DELETE FROM recall_cue_sets")
+    build_cues(store)
+    assert ids(store, word) == ["leaf", "competitor"]
