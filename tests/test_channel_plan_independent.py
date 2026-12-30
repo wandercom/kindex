@@ -1,19 +1,44 @@
 import concurrent.futures
-import errno
 import hashlib
-import io
 import json
 import os
 import pathlib
-import runpy
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "src/kindex/channel_plan.py"
+# Run the standalone CLI with only manifest lookups affected.
+LOOKUP_FAILURE = """
+import errno
+import os
+from pathlib import Path
+import runpy
+import sys
+
+fail_at = int(sys.argv[1])
+sys.argv = sys.argv[2:]
+manifest = Path(sys.argv[2])
+real_lstat = os.lstat
+lookups = 0
+
+def lookup(path, *args, **kwargs):
+    global lookups
+    if Path(path) != manifest:
+        return real_lstat(path, *args, **kwargs)
+    lookups += 1
+    print(f"lookup {lookups}", file=sys.stderr)
+    if lookups < fail_at:
+        # Simulate absence before locking so the locked check runs.
+        raise FileNotFoundError(errno.ENOENT, "No such file")
+    raise OSError(errno.EIO, "I/O error")
+
+os.lstat = lookup
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
 KEYS = {
     "schema",
     "status",
@@ -58,8 +83,10 @@ class Oracle(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def call(self, *a, path=None):
+    def call(self, *a, path=None, fail_at=None):
         command = [sys.executable, str(SCRIPT), "--file", str(path or self.file), *a]
+        if fail_at is not None:
+            command[1:1] = ["-c", LOOKUP_FAILURE, str(fail_at)]
         # Independent macOS receipt enforces OS network denial; other runners prove behavior only.
         if sys.platform == "darwin" and pathlib.Path("/usr/bin/sandbox-exec").is_file():
             command = [
@@ -206,43 +233,26 @@ class Oracle(unittest.TestCase):
         self.deny(self.create(4), before)
 
     def check_init_lookup_error(self, fail_at):
-        main = runpy.run_path(str(SCRIPT))["main"]
-
-        def invoke(*args):
-            argv = [str(SCRIPT), "--file", str(self.file), *args]
-            with patch.object(sys, "argv", argv), patch("sys.stdout", new=io.StringIO()) as out:
-                return main(), out.getvalue()
-
-        status, output = invoke("init", "--workspace", "first")
-        self.assertEqual(status, 0)
-        self.assertEqual(json.loads(output)["manifest"]["generation"], 1)
-        status, output = invoke(
+        result = self.call("init", "--workspace", "first")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["manifest"]["generation"], 1)
+        result = self.call(
             "create", "--expected-generation", "1", "--scope-kind", "channel",
             "--scope-id", "a", "--kind", "topic", "--id", "t", "--label", "Topic",
             "--source-ref", "source-a", "--classification", "restricted",
         )
-        self.assertEqual(status, 0)
+        self.assertEqual(result.returncode, 0, result.stderr)
         before = self.file.read_bytes()
         self.assertEqual(json.loads(before)["generation"], 2)
-        real_lstat = os.lstat
-        lookups = 0
 
-        def lookup(path, *args, **kwargs):
-            nonlocal lookups
-            if pathlib.Path(path) != self.file:
-                return real_lstat(path, *args, **kwargs)
-            lookups += 1
-            if lookups < fail_at:
-                # Simulate absence before locking so the locked check runs.
-                raise FileNotFoundError(errno.ENOENT, "No such file")
-            raise OSError(errno.EIO, "I/O error")
-
-        with patch("os.lstat", lookup), patch("sys.stderr", new=io.StringIO()):
-            status, output = invoke("init", "--workspace", "second")
-        self.assertNotEqual(status, 0)
-        self.assertEqual(output, "")
-        self.assertEqual(self.file.read_bytes(), before)
-        self.assertEqual(lookups, fail_at)
+        result = self.call("init", "--workspace", "second", fail_at=fail_at)
+        self.deny(result, before)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(
+            result.stderr.splitlines(),
+            [f"lookup {i}".encode() for i in range(1, fail_at + 1)]
+            + [b"draft plan unavailable or invalid"],
+        )
 
     def test_init_lookup_error_before_lock(self):
         self.check_init_lookup_error(1)
