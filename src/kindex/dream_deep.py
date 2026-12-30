@@ -86,11 +86,6 @@ def dream_deep(
         if not summary:
             continue
 
-        # Check for existing summary node (idempotency — CD004)
-        existing = store.get_node_by_title(summary["title"])
-        if existing:
-            continue
-
         nid = store.add_node(
             title=summary["title"],
             content=summary["content"],
