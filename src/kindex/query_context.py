@@ -352,11 +352,14 @@ def _source_state(store, node, project, descriptor, evaluation):
 def _windows(text, query_tokens):
     cursor = 0
     byte_cursor = 0
+    after_bare_cr_break = False
     for boundary in [*list(_PARAGRAPH_BREAK.finditer(text)), None]:
         stop = boundary.start() if boundary else len(text)
         paragraph = text[cursor:stop]
         body = paragraph.encode("utf-8")
-        words = _TOKENS.finditer(paragraph)
+        # Only newly recognized breaks can require protecting a match
+        # from a shifted cutoff. Keep established windows query-independent.
+        words = _TOKENS.finditer(paragraph) if after_bare_cr_break else iter(())
         word = next(words, None)
         char_start = 0
         offset = byte_cursor
@@ -371,7 +374,7 @@ def _windows(text, query_tokens):
                     end -= 1
             if end == start:
                 raise ValueError("Invalid UTF-8 source window")
-            if end < len(body):
+            if word and end < len(body):
                 # Only move a cutoff that would split a query match. Keep
                 # original character positions even when casefold expands text.
                 cut = char_start + len(literal)
@@ -391,6 +394,7 @@ def _windows(text, query_tokens):
                 yield offset + start, offset + end, literal
             start = end
         next_cursor = boundary.end() if boundary else len(text)
+        after_bare_cr_break = bool(boundary and re.search(r"\r(?!\n)", boundary.group()))
         byte_cursor += len(body) + len(text[stop:next_cursor].encode("utf-8"))
         cursor = next_cursor
 

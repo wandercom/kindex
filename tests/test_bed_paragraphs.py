@@ -70,3 +70,30 @@ def test_cr_break_keeps_query_token_across_window_cutoff(env, split):
     match = "ASH grove"
     assert len(prefix.encode()) == 5 + 768 - split
     _check_budgets(env, prefix + match, match, len(prefix.encode()))
+
+
+def test_split_match_does_not_shift_later_plain_text_windows(env):
+    body = "oak " * 191 + "in " + "ash " + "elm " * 191 + " ash"
+    env.source(body, verified=True)
+    store = env.ro()
+
+    def retrieve(limit):
+        return prepare_query_context(
+            store, query="ash", project_path=env.project,
+            client_scope=TrustedClientScope(mode="unscoped_only"),
+            evaluation_time=AT, retrieval_max_bytes=limit,
+        )["retrieval"]
+
+    full = retrieve(4096)
+    entry, = json.loads(full["text"])["entries"]
+    assert entry["text"] == body
+    # ASCII text shrinks by 1536 bytes, start_byte grows from 0 to 1536.
+    budget = len(full["text"].encode()) - 1536 + 3
+    result = retrieve(budget)
+    assert result["utf8_bytes"] == len(result["text"].encode()) == budget
+    entry, = json.loads(result["text"])["entries"]
+    assert entry["text"] == "ash"
+    assert entry["span"] == {
+        "start_byte": 1536, "end_byte": 1539, "sha256": sha256(b"ash").hexdigest(),
+    }
+    assert retrieve(budget - 1)["text"] == ""
