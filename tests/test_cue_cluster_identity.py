@@ -216,3 +216,34 @@ def test_summary_retry_preserves_independent_notes(tmp_path, monkeypatch, interr
                     if n["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE]
         assert sorted(e["to_id"] for e in store.edges_from(summary["id"])
                       if e["type"] == "context_of") == ["cue", "light", "moon", "rope"]
+
+
+def test_late_note_survives_routine_merge(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    config = Config(data_dir=str(tmp_path))
+    monkeypatch.setattr(
+        dream_deep, "_llm_summarise_cluster",
+        lambda cluster, timeout: {"title": "Final beat", "content": "Lift moon"},
+    )
+    with closing(Store(config)) as store:
+        store.add_node("Moon", node_id="moon", domains=["stage"])
+        for key in ("cue", "light", "rope"):
+            store.add_node(key, node_id=key, domains=["stage"])
+            store.add_edge(key, "moon")
+        assert dream.dream_cycle(config, store, mode="deep")["cluster_summaries"] == 1
+        summary, = [n for n in store.all_nodes()
+                    if n["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE]
+        store.add_node("e182c5b0 · Final beat!", "Lift moon", node_id="copy")
+
+    with closing(Store(config)) as store:
+        for mode in ("deep", "lightweight", "deep"):
+            result = dream.dream_cycle(config, store, mode=mode)
+            assert "skipped" not in result
+            assert not result.get("merges_skipped_unprotected")
+            if mode == "deep":
+                assert result["cluster_summaries"] == 0
+            assert store.get_node("copy")["status"] == "active"
+            assert not store.edges_from("copy")
+            assert store.get_node(summary["id"])["status"] == "active"
+            assert sorted(e["to_id"] for e in store.edges_from(summary["id"])
+                          if e["type"] == "context_of") == ["cue", "light", "moon", "rope"]

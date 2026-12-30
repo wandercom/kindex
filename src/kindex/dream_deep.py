@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from .config import Config
     from .store import Store
 
-from .dream import PROTECTED_TYPES, dream_full
+from .dream import PROTECTED_TYPES, dream_full, find_duplicates
 
 from .privacy import protect_logger, redact_text
 from .privacy import redacting_print as print
@@ -50,13 +50,12 @@ class _DeepDreamStore:
         ]
 
 
-def _summary_title(store: Store, title: str, signature: str) -> str:
+def _summary_title(store: Store, base: str) -> str:
     """Reserve a distinct four-character bucket for routine dream.find_duplicates."""
     occupied = {
         row["title"].lower()[:4]
         for row in store.conn.execute("SELECT title FROM nodes WHERE status = 'active'")
     }
-    base = f"{signature[:8]} · {title}"
     # Keep the usual short qualifier, then try distinct prefixes even when
     # two signatures share leading digits. Check aliases and IDs as well.
     for number in range(1, 0x10000):
@@ -120,6 +119,23 @@ def dream_deep(
             if member_ids:
                 existing_member_sets.append(member_ids)
 
+    # A note added since the last deep cycle can now match a generated
+    # title. Move only summaries at risk of a routine automatic merge.
+    if existing_signatures and not dry_run:
+        at_risk = {
+            nid for left, right, _ in find_duplicates(store)["merge"]
+            for nid in (left, right)
+        }
+        for signature, nid in existing_signatures.items():
+            if nid not in at_risk:
+                continue
+            title = store.get_node(nid)["title"]
+            # Reuse the signed title without stacking fallback prefixes.
+            marker = f"{signature[:8]} · "
+            _, separator, label = title.partition(marker)
+            base = marker + label if separator else marker + title
+            store.update_node(nid, title=_summary_title(store, base))
+
     attempts = 0
     for cluster in clusters:
         # Failed calls cost too: attempts are bounded, not just successes.
@@ -146,7 +162,7 @@ def dream_deep(
         if not summary:
             continue
 
-        title = _summary_title(store, summary["title"], signature)
+        title = _summary_title(store, f"{signature[:8]} · {summary['title']}")
         nid = store.add_node(
             title=title,
             content=summary["content"],
