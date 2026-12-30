@@ -75,7 +75,11 @@ def response(
 def valid_text(value: Any) -> bool:
     return (
         isinstance(value, str) and 0 < len(value) <= 128
-        and all(ord(char) >= 32 and ord(char) != 127 for char in value)
+        # JSON escapes can introduce lone surrogates after strict UTF-8 decoding.
+        and all(
+            ord(char) >= 32 and ord(char) != 127 and not 0xD800 <= ord(char) <= 0xDFFF
+            for char in value
+        )
     )
 
 

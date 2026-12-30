@@ -18,6 +18,7 @@ import logging
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from contextvars import ContextVar
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -62,15 +63,30 @@ def _node_age_days(node: dict) -> int | None:
     if not ts:
         return None
     try:
+        # Python 3.10's fromisoformat needs an explicit offset for UTC.
+        if isinstance(ts, str) and ts.endswith("Z"):
+            ts = ts[:-1] + "+00:00"
         dt = datetime.fromisoformat(ts)
-        return max(0, (datetime.now() - dt).days)
+        return max(0, (datetime.now(dt.tzinfo) - dt).days)
     except (ValueError, TypeError):
         return None
+
+
+# MCP search requests the label and caveat separately. Hand off one reading
+# within the current task without adding display state to the result dict.
+_pending_age: ContextVar[tuple[dict, str | None, int | None] | None] = ContextVar(
+    "pending_age", default=None
+)
 
 
 def _node_age_str(node: dict) -> str:
     """Human-readable age string for a node."""
     days = _node_age_days(node)
+    _pending_age.set((node, node.get("updated_at") or node.get("created_at"), days))
+    return _format_age(days)
+
+
+def _format_age(days: int | None) -> str:
     if days is None:
         return ""
     if days == 0:
@@ -99,7 +115,23 @@ def _has_mutable_references(content: str) -> bool:
     return bool(_STALE_CONTENT_PATTERNS.search(content))
 
 
+def _age_and_caveat(node: dict) -> tuple[str, str]:
+    """Use one clock reading so the label and warning agree at day boundaries."""
+    days = _node_age_days(node)
+    return _format_age(days), _caveat_for_age(node, days)
+
+
 def _staleness_caveat(node: dict) -> str:
+    pending = _pending_age.get()
+    if pending is not None:
+        _pending_age.set(None)
+        previous, timestamp, days = pending
+        if previous is node and timestamp == (node.get("updated_at") or node.get("created_at")):
+            return _caveat_for_age(node, days)
+    return _caveat_for_age(node, _node_age_days(node))
+
+
+def _caveat_for_age(node: dict, days: int | None) -> str:
     """Staleness warning based on age, type, AND content analysis.
 
     A recorded stale-referent marker (R0: the referent sweep re-hashed the
@@ -108,7 +140,6 @@ def _staleness_caveat(node: dict) -> str:
     """
     if (node.get("extra") or {}).get("referent_stale"):
         return " [stale-referent]"
-    days = _node_age_days(node)
     if days is None or days <= 1:
         return ""
     ntype = node.get("type", "concept")
@@ -1285,8 +1316,7 @@ def _format_full(
         weight = r.get("weight", 0)
         edges_out = r.get("edges_out", [])
 
-        age = _node_age_str(r)
-        caveat = _staleness_caveat(r)
+        age, caveat = _age_and_caveat(r)
         age_tag = f", {age}" if age else ""
         lines.append(f"\n#### [{node_type}] {title} (w={weight:.2f}{age_tag}){caveat}")
         if content:
@@ -1380,8 +1410,7 @@ def _format_abridged(
         edges_out = r.get("edges_out", [])
         connected = ", ".join(e.get("to_title", e["to_id"]) for e in edges_out[:3])
 
-        age = _node_age_str(r)
-        caveat = _staleness_caveat(r)
+        age, caveat = _age_and_caveat(r)
         age_suffix = f" [{age}]" if age else ""
         block = f"- **{title}** ({node_type}{age_suffix}){caveat}: {content_preview}"
         if connected:
