@@ -29,7 +29,9 @@ _WARNING = (
     "no original external source chain or authenticated authorship is implied."
 )
 _TOKENS = re.compile(r"[^\W_]+", re.UNICODE)
-_PARAGRAPH_BREAK = re.compile(r"\r?\n[ \t]*\r?\n(?:[ \t]*\r?\n)*")
+# A CRLF must stay one ending even if the regex backtracks.
+_LINE_END = r"(?:\r\n|\r(?!\n)|\n)"
+_PARAGRAPH_BREAK = re.compile(rf"{_LINE_END}(?:[ \t]*{_LINE_END})+")
 
 
 class _Strict(BaseModel):
