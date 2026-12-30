@@ -41,6 +41,20 @@ def test_earlier_deadline_first(tmp_path, monkeypatch, reverse, limit, wind_due)
         assert [row["title"] for row in rows] == ["Log wind", "Read gauge"][:limit]
 
 
+@pytest.mark.parametrize("limit", [None, 1])
+def test_weight_precedes_deadline(tmp_path, limit):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        early = tasks.create_task(store, "Log wind", priority=5, due="2040-06-01T23:15:00+00:00")
+        late = tasks.create_task(store, "Read gauge", priority=1, due="2040-06-01T23:45:00+00:00")
+
+    with closing(Store(config)) as store:
+        rows = tasks.list_tasks(store, limit=limit)
+        assert [row["id"] for row in rows] == [late, early][:limit]
+        if limit is None:
+            assert rows[0]["weight"] > rows[1]["weight"]
+
+
 @dataclass
 class Expected:
     project: str
@@ -78,10 +92,10 @@ def check_listing(store, expected, status, project):
         return -weights[key], selected[key].instant
 
     wanted = sorted(map(rank, selected))
-    for result in (rows, first):
+    for limit, result in ((None, rows), (1, first)):
         actual = [rank(row["id"]) for row in result]
-        if actual != wanted[:len(result)]:
-            return f"{status=} {project=} limit={len(result)}: {actual} expected {wanted[:len(result)]}"
+        if actual != wanted[:limit]:
+            return f"{status=} {project=} {limit=}: {actual} expected {wanted[:limit]}"
 
 
 @pytest.mark.parametrize("seed", range(10))
