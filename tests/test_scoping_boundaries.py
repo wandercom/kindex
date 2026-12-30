@@ -69,7 +69,7 @@ class TestScopingBoundaries(unittest.TestCase):
         self.assertFalse(extra_matches_conversation({"chat_id": "None"}, None))
 
     def test_chat_scope_without_id_is_never_legacy(self):
-        for marker in ("chat", "conversation", "session", "thread"):
+        for marker in ("chat", "conversation", "session", "thread", " CHAT "):
             with self.subTest(marker=marker):
                 self.assertFalse(
                     extra_matches_conversation({"scope": marker}, "current", include_legacy=True)
