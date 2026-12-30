@@ -14,6 +14,7 @@ OLD = "1.2.3"
 VERSION = "4.5.6"
 MIXED = """@_tool()
 @_readonly_query_tool()
+@_readonly_query_tool
 @mcp.tool()
 @_tool_extra()
 @mcpxtool()
@@ -86,7 +87,7 @@ class TestSyncVersion(unittest.TestCase):
 
     def test_mixed_tools_and_matching_changelog(self):
         baseline = self.prepare(MIXED, VERSION)
-        done = self.check_release(baseline, 3)
+        done = self.check_release(baseline, 4)
         self.assertNotIn("CHANGELOG.md", done.stderr)
 
     def test_zero_tools_and_missing_changelog_entry(self):
