@@ -182,6 +182,14 @@ def test_dry_run_preserves_existing_install(config, populated):
     assert snapshot(config.claude_path) == before
 
 
+def test_uninstall_dry_run_preserves_recorded_handler_on_retry(config, populated):
+    before = snapshot(config.claude_path)
+    for _ in range(2):
+        actions = adapter.install(config, uninstall=True, dry_run=True)
+        assert actions[0].startswith("Removed 1 exact")
+        assert snapshot(config.claude_path) == before
+
+
 def test_concurrent_edit_prevents_plugin_swap(config, populated, monkeypatch):
     base = config.claude_path
     settings = base / "settings.json"
