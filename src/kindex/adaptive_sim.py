@@ -325,6 +325,11 @@ def record_advice(state, settings, item, *, status="generated", reason="", clock
         receipt = AdviceReceipt(review_id=review, conversation_id=conversation, state=status,
                                 generated_at=generated, expires_at=expires, reason=reason)
         state.receipts.append(receipt)
+    elif (receipt.state == "acknowledged" and status == "emitted"
+          and receipt.emitted_at == clock and receipt.generated_at == generated
+          and receipt.expires_at == expires):
+        # Replaying the original delivery must not undo its acknowledgment.
+        return receipt
     else:
         receipt.state, receipt.reason = status, reason
     if status == "emitted":
