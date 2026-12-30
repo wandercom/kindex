@@ -13,12 +13,51 @@ Then:
 from __future__ import annotations
 
 import csv
+import sqlite3
+from contextlib import closing
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
 from kindex.adapters.base import AdapterMeta, AdapterOption, IngestResult
+from kindex.privacy import redact_text, redacting_print as print
 
 if TYPE_CHECKING:
     from kindex.store import Store
+
+
+def _archived_titles(store: Store) -> dict[str, str]:
+    """Keep IDs available for restoration from current and rotated archives."""
+    titles = {}
+    for path in (store.config.data_path / "archive").glob("*.db"):
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            titles.update(db.execute(
+                "SELECT id, title FROM archived_nodes WHERE id GLOB 'csv-*'"
+            ))
+    return titles
+
+
+def _import_id(
+    store: Store, title: str, archived: dict[str, str], previous: set[tuple[str, str]]
+) -> str | None:
+    """Resolve an exact title while holding the SQLite writer lock."""
+    base = f"csv-{title.lower().replace(' ', '-')[:40]}"
+    if (base, title) in previous:
+        return None
+    # Longer than any natural slug. Never expose a sensitive title in a new ID.
+    fallback = "csv-sha256-" + sha256(title.encode("utf-8")).hexdigest()
+    rows = dict(store.conn.execute(
+        "SELECT id, title FROM nodes WHERE id IN (?, ?)", (base, fallback)
+    ))
+    display = redact_text(title)
+    if rows.get(fallback) == display or fallback in archived:
+        return None
+    if rows.get(base) == display or archived.get(base) == display:
+        return None
+    if fallback in rows:
+        raise ValueError("CSV title digest ID is already occupied")
+    if base in rows or base in archived or display != title or redact_text(base) != base:
+        return fallback
+    return base
 
 
 class CSVAdapter:
@@ -55,6 +94,17 @@ class CSVAdapter:
 
         created = 0
         skipped = 0
+        archived = _archived_titles(store)
+        # Recognize imports from the numeric-suffix adapter, even across gaps.
+        # Index them once rather than walking the same suffix chain per row.
+        previous = {
+            (node_id.rsplit("-", 1)[0], title)
+            for node_id, title in store.conn.execute(
+                "SELECT id, title FROM nodes WHERE id GLOB 'csv-*-[0-9]*' "
+                "AND prov_activity = 'csv-ingest'"
+            )
+            if node_id.rsplit("-", 1)[1].isdigit()
+        }
 
         with open(path, newline="", encoding="utf-8") as f:
             # Check the range first so DictReader never parses a row past the limit.
@@ -63,32 +113,27 @@ class CSVAdapter:
                 content = row.get("content", "")
                 node_type = row.get("type", "concept")
 
-                # Keep legacy IDs, but a shortened slug alone cannot identify a title.
-                base_id = f"csv-{title.lower().replace(' ', '-')[:40]}"
-                node_id = base_id
-                suffix = 2
-                existing = store.get_node(node_id)
-                while existing is not None and existing["title"] != title:
-                    node_id = f"{base_id}-{suffix}"
-                    suffix += 1
-                    existing = store.get_node(node_id)
-                if existing is not None:
-                    skipped += 1
-                    continue
-
                 # Extra columns become metadata
                 extra = {k: v for k, v in row.items()
                          if k not in ("title", "content", "type") and v}
 
-                store.add_node(
-                    node_id=node_id,
-                    title=title,
-                    content=content,
-                    node_type=node_type,
-                    prov_activity="csv-ingest",
-                    prov_source=path,
-                    extra=extra or None,
-                )
+                # add_node upserts and commits. Serialize the decision through
+                # that commit, including against other adapter connections.
+                with store.conn:
+                    store.conn.execute("BEGIN IMMEDIATE")
+                    node_id = _import_id(store, title, archived, previous)
+                    if node_id is None:
+                        skipped += 1
+                        continue
+                    store.add_node(
+                        node_id=node_id,
+                        title=title,
+                        content=content,
+                        node_type=node_type,
+                        prov_activity="csv-ingest",
+                        prov_source=path,
+                        extra=extra or None,
+                    )
                 created += 1
 
                 if verbose:

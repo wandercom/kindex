@@ -3,8 +3,11 @@
 import random
 import runpy
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
+from kindex.archive import archive_nodes, restore_node
 from kindex.config import Config
 from kindex.store import Store
 
@@ -17,13 +20,13 @@ PAIRS = (
 
 
 def check_rows(store, expected):
-    rows = sorted((node["title"], node["content"]) for node in store.all_nodes())
+    nodes = store.all_nodes(limit=len(expected) + 1)
+    rows = sorted((node["title"], node["content"]) for node in nodes)
     assert rows == sorted(expected.items())
 
 
 def exercise_bibliography(tmp_path, seed):
-    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
-    adapter = runpy.run_path(str(template / "kindex_adapter_csv.py"))["adapter"]
+    adapter = load_adapter()
     rng = random.Random(seed)
     actions = rng.choices(("pair", "single", "read", "reopen"), weights=(4, 3, 2, 1), k=50)
 
@@ -47,9 +50,12 @@ def exercise_bibliography(tmp_path, seed):
                         titles = pair[::-1] if reverse else pair
                         if action == "single":
                             titles = titles[:1]
-                        content = "leaf" if action == "pair" else "revised"
+                        contents = {
+                            t: f"leaf {pair.index(t)}" if action == "pair" else "revised"
+                            for t in titles
+                        }
                         path.write_text(
-                            "title,content\n" + "".join(f"{t},{content}\n" for t in titles),
+                            "title,content\n" + "".join(f"{t},{contents[t]}\n" for t in titles),
                             encoding="utf-8",
                         )
                         result = adapter.ingest(store, path=str(path))
@@ -59,7 +65,7 @@ def exercise_bibliography(tmp_path, seed):
                             created, 0, len(titles) - created
                         )
                         for title in titles:
-                            expected.setdefault(title, content)
+                            expected.setdefault(title, contents[title])
                     check_rows(store, expected)
                     check_rows(store, expected)
             finally:
@@ -71,3 +77,108 @@ def test_csv_bibliography(tmp_path):
         directory = tmp_path / str(seed)
         directory.mkdir()
         exercise_bibliography(directory, seed)
+
+
+def load_adapter():
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    return runpy.run_path(str(template / "kindex_adapter_csv.py"))["adapter"]
+
+
+def test_retry_after_archive(tmp_path):
+    adapter = load_adapter()
+    config = Config(data_dir=str(tmp_path))
+    store = Store(config)
+    path = tmp_path / "books.csv"
+    try:
+        path.write_text("title,content\nInk Map,first\nInk-Map,second\n")
+        assert adapter.ingest(store, path=str(path)).created == 2
+        assert archive_nodes(config, store, ["csv-ink-map"]) == 1
+        path.write_text("title,content\nInk-Map,revised\n")
+        result = adapter.ingest(store, path=str(path))
+        assert (result.created, result.updated, result.skipped) == (0, 0, 1)
+        assert restore_node(config, store, "csv-ink-map")
+        check_rows(store, {"Ink Map": "first", "Ink-Map": "second"})
+    finally:
+        store.close()
+
+
+def test_redacted_titles_retry(tmp_path):
+    adapter = load_adapter()
+    store = Store(Config(data_dir=str(tmp_path)))
+    path = tmp_path / "books.csv"
+    prefix = "Notes on the history of imaginary waterways password="
+    path.write_text(f"title,content\n{prefix}fictionalA,one\n{prefix}fictionalB,two\n")
+    try:
+        for counts in [(2, 0, 0), (0, 0, 2)]:
+            result = adapter.ingest(store, path=str(path))
+            assert (result.created, result.updated, result.skipped) == counts
+            nodes = store.all_nodes()
+            assert sorted(n["content"] for n in nodes) == ["one", "two"]
+            assert all(n["title"] == prefix + "[REDACTED]" for n in nodes)
+            assert all("fictional" not in n["id"] for n in nodes)
+    finally:
+        store.close()
+
+
+def test_concurrent_csv_imports(tmp_path):
+    adapter = load_adapter()
+    config = Config(data_dir=str(tmp_path))
+    store = Store(config)
+    store.add_node("Ink Map", "first", node_id="csv-ink-map")
+    ready = Barrier(2)
+
+    def ingest(title):
+        path = tmp_path / f"{title}.csv"
+        path.write_text(f"title,content\n{title},{title}\n")
+        writer = Store(config)
+        try:
+            writer.conn.execute("SELECT 1")
+            ready.wait(timeout=5)
+            return adapter.ingest(writer, path=str(path))
+        finally:
+            writer.close()
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(ingest, ["Ink-Map", "Ink Map 2"]))
+        assert [r.created for r in results] == [1, 1]
+        check_rows(store, {"Ink Map": "first", "Ink-Map": "Ink-Map", "Ink Map 2": "Ink Map 2"})
+    finally:
+        store.close()
+
+
+def test_shared_prefix_lookup_count(tmp_path):
+    adapter = load_adapter()
+    store = Store(Config(data_dir=str(tmp_path)))
+    path = tmp_path / "books.csv"
+    titles = ["The Hollow Library Beneath the Quiet Sea " + str(i) for i in range(750)]
+    path.write_text("title,content\n" + "".join(f"{t},{i}\n" for i, t in enumerate(titles)))
+    queries = []
+
+    def trace(sql):
+        if sql.lstrip().upper().startswith("SELECT") and "FROM NODES" in sql.upper():
+            queries.append(sql)
+
+    try:
+        store.conn.set_trace_callback(trace)
+        for counts in [(750, 0, 0), (0, 0, 750)]:
+            queries.clear()
+            result = adapter.ingest(store, path=str(path), limit=750)
+            assert (result.created, result.updated, result.skipped) == counts
+            assert len(queries) <= 4 * len(titles)
+            check_rows(store, {t: str(i) for i, t in enumerate(titles)})
+    finally:
+        store.close()
+
+
+def test_retry_across_legacy_suffix_gap(tmp_path):
+    store = Store(Config(data_dir=str(tmp_path)))
+    path = tmp_path / "books.csv"
+    path.write_text("title,content\nInk-Map,revised\n")
+    try:
+        store.add_node("Ink-Map", "second", node_id="csv-ink-map-2", prov_activity="csv-ingest")
+        result = load_adapter().ingest(store, path=str(path))
+        assert (result.created, result.updated, result.skipped) == (0, 0, 1)
+        check_rows(store, {"Ink-Map": "second"})
+    finally:
+        store.close()
