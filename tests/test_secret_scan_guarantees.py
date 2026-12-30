@@ -102,7 +102,11 @@ def test_live_failure_rolls_back_and_propagates(store, mask, monkeypatch):
     assert _apply_count(store) == 0
 
 
-def test_apply_maintains_search_embeddings_wal_and_reports_snapshot(store, mask, monkeypatch):
+@pytest.mark.parametrize("state_dir", ["state", SECRET])
+def test_apply_maintains_search_embeddings_wal_and_reports_snapshot(
+    store, mask, monkeypatch, tmp_path, state_dir
+):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / state_dir))
     node_id = _seed_node(store)
     store.add_node("Unchanged note", "clean")
     enqueue = Mock()
@@ -125,6 +129,8 @@ def test_apply_maintains_search_embeddings_wal_and_reports_snapshot(store, mask,
 
     snapshot, = report.snapshots
     assert Path(snapshot).is_file()
+    assert tmp_path / state_dir in Path(snapshot).parents
     rendered = secret_scan.format_report(report)
-    assert snapshot in rendered
-    assert SECRET not in rendered
+    # Only the required recovery path may contain the synthetic value.
+    assert f"  {snapshot}" in rendered.splitlines()
+    assert SECRET not in rendered.replace(snapshot, "", 1)
