@@ -354,18 +354,24 @@ sys.exit(1)
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(binary_dir) + os.pathsep + os.environ.get("PATH", ""))
     cfg = Config(data_dir=str(tmp_path / "data"), sim={
-        "enabled": True, "backend": "claude", "agent_timeout": 1,
+        "enabled": True, "backend": "claude", "agent_timeout": 5,
         "max_conversation_reviews": 5, "max_daily_reviews": 10,
     })
     try:
         first = native.run_review(cfg, "claude-init-before-flush", "Initial review interrupted before native persistence")
         assert first.get("status") != "ok", first
+        assert first.get("status") == "subscription_timeout", first
         assert (receipts / "provider.pid").exists(), "Fixture must emit init and enter the timeout path"
         assert len(rows(receipts / "calls.jsonl")) == 1
+        # Only the first call should time out. On resumes, wait for the fake's
+        # nonzero exit even if Python startup takes longer than a second.
+        resumed_config = cfg.model_dump()
+        resumed_config["sim"]["agent_timeout"] = 60
         for admission in (2, 3):
-            result = native.run_review(Config(**cfg.model_dump()), "claude-init-before-flush",
+            result = native.run_review(Config(**resumed_config), "claude-init-before-flush",
                                        f"Fresh admission {admission} with explicit known identity")
             assert result.get("status") != "ok", result
+            assert result.get("status") == "subscription_provider_failed", result
             calls = rows(receipts / "calls.jsonl")
             assert len(calls) == admission, "Each admission permits one attempt, with no retry or new-session fallback"
             resumed = calls[-1]["argv"]
