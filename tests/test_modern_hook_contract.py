@@ -149,6 +149,20 @@ assert.deepEqual(invalidations, []);
 """)
 
 
+def test_concurrent_creates_use_each_calls_tool_use_id(tmp_path):
+    run_hook(tmp_path, r"""
+await start();
+const ids = ["first", "second"];
+const results = await Promise.all(ids.map(tool_use_id =>
+  call({...task, tool_use_id, args: {title: "Sort " + tool_use_id}})
+));
+for (const response of results) assert.deepEqual(JSON.parse(response.result), reply);
+const creates = requests.filter(r => r.action === "task" && r.operation === "create");
+assert.deepEqual(creates.map(r => [r.args.title, r.args.operation_id]).sort(),
+                 [["Sort first", "first"], ["Sort second", "second"]]);
+""")
+
+
 def test_retry_identity_refusals_and_registered_results(tmp_path):
     run_hook(tmp_path, r"""
 await start();
