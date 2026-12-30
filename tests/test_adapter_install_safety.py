@@ -111,6 +111,31 @@ def test_uninstall_releases_recorded_command_for_user_reuse(config, populated):
     assert settings.read_bytes() == original
 
 
+def test_modern_reinstall_releases_legacy_command_for_user_reuse(config, populated):
+    base = config.claude_path
+    settings = base / "settings.json"
+    record = base / "kindex-adapter.json"
+    handlers = json.loads(settings.read_text())["hooks"]["SessionStart"][0]["hooks"]
+    for removed in (1, 0):
+        actions = adapter.install(config, mode="modern")
+        assert actions[0].startswith(f"Removed {removed} exact")
+        ownership = json.loads(record.read_text())
+        assert ownership["mode"] == "modern"
+        assert ownership["commands"] == []
+        data = json.loads(settings.read_text())
+        assert data["hooks"]["SessionStart"][0]["hooks"] == handlers[1:]
+        assert data["enabledPlugins"][f"{adapter.PLUGIN_NAME}@skills-dir"] is True
+        assert (populated / "hooks" / "runtime.ts").is_file()
+
+    # The user adds the old wrapper back after switching to the plugin.
+    data["hooks"]["SessionStart"][0]["hooks"] = handlers
+    settings.write_text(json.dumps(data))
+    actions = adapter.install(config, uninstall=True)
+    assert actions[0].startswith("Removed 0 exact")
+    data["enabledPlugins"][f"{adapter.PLUGIN_NAME}@skills-dir"] = False
+    assert json.loads(settings.read_text()) == data
+
+
 def test_uninstall_backs_up_original_bytes(config, populated):
     base = config.claude_path
     original = (base / "settings.json").read_bytes()
