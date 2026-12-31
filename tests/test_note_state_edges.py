@@ -1,0 +1,416 @@
+"""The parts of a note's state that a wrong answer would hide.
+
+Tasks, watches, reminders, modes and rooms; what a client, a tag or trusted
+recall withholds; a small token budget; and dates that no calendar holds.
+"""
+
+import datetime
+import io
+import json
+import re
+import time
+from argparse import Namespace
+
+import pytest
+
+from kindex.config import AttentionConfig, BudgetConfig, Config, LLMConfig
+from kindex.store import Store
+from kindex.trust import holds, state_of
+
+YESTERDAY = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+LONG_AGO = "2026-07-01T12:00:00Z"
+
+
+@pytest.fixture
+def store(tmp_path):
+    opened = Store(Config(data_dir=str(tmp_path / "data")))
+    yield opened
+    opened.close()
+
+
+@pytest.fixture
+def server(store, monkeypatch, tmp_path):
+    pytest.importorskip("mcp", reason="mcp not installed")
+    import kindex.mcp_server as mcp_server
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mcp_server, "_store", store)
+    monkeypatch.setattr(mcp_server, "_config", store.config)
+    return mcp_server
+
+
+def text_of(store, node_id):
+    return state_of(store, store.get_node(node_id)).text()
+
+
+def withdraw(store, node_id, reason="the pump was sold"):
+    store.invalidate_node(node_id, invalidated_by="tester", disposition_code=reason, invalid_at=LONG_AGO)
+
+
+def expire(store, node_id):
+    store.update_node(node_id, extra={**(store.get_node(node_id)["extra"] or {}), "expires": YESTERDAY})
+
+
+def replace(store, node_id):
+    return store.supersede_node(node_id, "The zqnew one", reason="burst seal")["id"]
+
+
+ENDINGS = {
+    "withdrawn": (withdraw, r"ended 2026-07-01: withdrawn, reason: the pump was sold"),
+    "expired": (expire, rf"ended {YESTERDAY}"),
+    "replaced": (replace, r"ended [\d-]{10}: replaced by \"The zqnew one\".*reason: burst seal"),
+}
+
+
+@pytest.fixture(params=ENDINGS)
+def ending(request):
+    return ENDINGS[request.param]
+
+
+# ── Tasks, watches, reminders, modes and rooms ────────────────────────
+
+def test_a_watch_that_ended_is_not_an_active_watch(store, server, ending):
+    end, says = ending
+    lifted = store.add_node("zqlifted pressure", node_type="watch")
+    store.add_node("zqlive pressure", node_type="watch")
+    assert "zqlifted" in server.watch_list()
+    end(store, lifted)
+    active = server.watch_list()
+    assert "zqlive" in active and "zqlifted" not in active
+    everything = server.watch_list(status="all").splitlines()
+    assert re.search(says, next(line for line in everything if "zqlifted" in line))
+    assert "ended" not in next(line for line in everything if "zqlive" in line)
+
+
+def test_a_live_watch_prints_its_end_date_once(store, server):
+    store.add_node("Pressure", node_type="watch", extra={"expires": "2999-01-01"})
+    assert server.watch_list().count("2999-01-01") == 1
+
+
+@pytest.mark.parametrize("ending", ["withdrawn", "expired"])  # a task is never replaced
+def test_every_read_of_a_task_says_that_it_ended(store, server, ending, capsys):
+    from kindex.cli import cmd_task
+    from kindex.tasks import create_task
+
+    end, says = ENDINGS[ending]
+    task = create_task(store, "zqlifted bleed the pump", scope="global")
+    assert "ended" not in server.task_list(scope="global")
+    end(store, task)
+    assert re.search(says, server.task_list(scope="global", status="all"))
+    assert re.search(says, server.task_get(task)["state"])
+    data = str(store.config.data_path)
+    for args in (dict(task_action="list", all=True), dict(task_action="show", task_id=task)):
+        defaults = dict(data_dir=data, json=False, status=None, scope=None, priority=None, limit=20,
+                        project_path=None, all=False, config=None)
+        cmd_task(Namespace(**{**defaults, **args}))
+        assert re.search(says, capsys.readouterr().out), args
+
+
+def test_a_finished_task_is_not_called_ended(store, server):
+    from kindex.tasks import complete_task, create_task
+
+    task = create_task(store, "Bleed the pump", scope="global")
+    complete_task(store, task)
+    assert "[ended" not in server.task_list(scope="global", status="done")
+
+
+FIELDS = {"action_instructions": "Look.", "action_command": ""}
+
+
+def test_a_reminder_says_that_its_note_was_lifted(store, ending):
+    from kindex.actions import _compose_agent_prompt
+
+    end, says = ending
+    rule = store.add_node("zqlifted rule", content="Open the valve first.")
+    reminder = {"id": "r1", "title": "Check", "body": "", "related_node_id": rule,
+                "extra": {}, "next_due": "", "tags": ""}
+    assert "ended" not in _compose_agent_prompt(reminder, FIELDS, store)
+    end(store, rule)
+    assert re.search(says, _compose_agent_prompt(reminder, FIELDS, store))
+
+
+def test_a_mode_that_ended_is_not_activated(store, server, ending):
+    from kindex.modes import create_mode
+
+    end, says = ending
+    mode = create_mode(store, "zqmode", primer="Prime.", boundary="Bound.", permissions="Permit.")
+    assert "Prime." in server.mode_activate("zqmode")
+    end(store, mode)
+    refused = server.mode_activate("zqmode")
+    assert "Prime." not in refused and re.search(says, refused)
+    assert re.search(says, server.mode_list()) and re.search(says, server.mode_show("zqmode"))
+
+
+def test_a_room_that_was_withdrawn_is_not_active(store, server):
+    from kindex.coordination import create_conversation
+
+    room = create_conversation(store, "zqroom", created_by="tester")
+    assert "zqroom" in server.coord_list()
+    withdraw(store, room)
+    assert "zqroom" not in server.coord_list()
+    says = ENDINGS["withdrawn"][1]
+    assert re.search(says, server.coord_list(status="all"))
+    assert re.search(says, server.coord_read(room, agent="tester"))
+
+
+def test_a_resumed_session_says_that_its_note_was_lifted(store, ending):
+    from kindex.sessions import format_resume_context, start_tag
+
+    end, says = ending
+    rule = store.add_node("zqlifted rule")
+    tag = start_tag(store, "pump-work", focus="pumps")
+    extra = store.get_node(tag)["extra"]
+    store.update_node(tag, extra={**extra, "linked_nodes": [rule]})
+    assert "ended" not in format_resume_context(store, "pump-work", trusted_only=False)
+    end(store, rule)
+    resumed = format_resume_context(store, "pump-work", max_tokens=4000, trusted_only=False)
+    assert re.search(says, resumed.replace("\\", ""))
+
+
+@pytest.mark.parametrize("ended_after_judgement", [False, True])
+def test_the_attention_hook_does_not_hand_over_a_lifted_rule(
+        tmp_path, monkeypatch, capsys, ending, ended_after_judgement):
+    """The hook itself, from a judged note to what the agent is told."""
+    import kindex.attention as attention
+    import kindex.cli as cli
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(attention, "spawn_background_attention_drain", lambda config: None)
+    cfg = Config(data_dir=str(tmp_path / "data"), llm=LLMConfig(enabled=True),
+                 budget=BudgetConfig(daily=1.0, weekly=5.0, monthly=10.0),
+                 attention=AttentionConfig(enabled=True, tick_interval=1, max_check_cost=0.05,
+                                           max_conversation_cost=0.5))
+    monkeypatch.setattr(cli, "_config", lambda args: cfg)
+    store = Store(cfg)
+    rule = store.add_node("Deploy checklist", node_type="directive",
+                          extra={"attention_triggers": ["deploy"]})
+
+    def hook(conversation):
+        payload = {"hook_event_name": "UserPromptSubmit", "session_id": conversation, "prompt": "deploy this"}
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+        cli.cmd_attention_hook(Namespace(adapter="claude", event="UserPromptSubmit", deadline_ms=50,
+                                         text=None, conversation_id=None, data_dir=cfg.data_dir))
+        return capsys.readouterr().out
+
+    def judge(conversation):
+        """Queue the review and run it; returns how many notes it picked."""
+        prepared = attention._prepare_attention_job(store, cfg, "deploy this", conversation, force=True)
+        if not prepared.get("job"):
+            return 0
+        attention.enqueue_attention_review(store, cfg, prepared["job"])
+        return attention.drain_attention_queue(store, cfg, client=_judge(f"node:{rule}"))["flagged"]
+
+    assert judge("before") == 1 and "Verify the build first" in hook("before")
+    if ended_after_judgement:
+        assert judge("after") == 1
+        ending[0](store, rule)
+    else:
+        ending[0](store, rule)
+        assert judge("after") == 0
+    assert "Verify the build first" not in hook("after")
+    store.close()
+
+
+def _judge(candidate_id):
+    """A model that always picks one candidate."""
+    from types import SimpleNamespace
+
+    answer = json.dumps({"inject": [{"id": candidate_id, "message": "Verify the build first.",
+                                     "reason": "deploying", "confidence": 0.9}]})
+    usage = SimpleNamespace(input_tokens=1, output_tokens=1, cache_creation_input_tokens=0,
+                            cache_read_input_tokens=0)
+    reply = SimpleNamespace(content=[SimpleNamespace(text=answer)], usage=usage)
+    return SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: reply))
+
+
+# ── What a scope withholds ────────────────────────────────────────────
+
+QUERY = "valve order for the pump"
+READS = {
+    "search": lambda server: server.search(QUERY),
+    "search by tag": lambda server: server.search(QUERY, tags="pump"),
+    "context": lambda server: server.context(topic=QUERY),
+    "context full": lambda server: server.context(topic=QUERY, level="full"),
+    "context evidence": lambda server: server.context(topic=QUERY, level="evidence"),
+    "ask": lambda server: server.ask(QUERY),
+    "prime": lambda server: server.prime(topic=QUERY),
+}
+
+
+@pytest.mark.parametrize("read", READS)
+def test_a_state_never_names_a_note_scoped_to_another_client(store, server, monkeypatch, read):
+    """A rival or a replacement that this client may not read is said to exist,
+    without its title, its id or its words."""
+    monkeypatch.setenv("KIN_CLIENT", "claude")
+    disputed = store.add_node("zqdisputed valve order for the pump", node_type="constraint", domains=["pump"])
+    rival = store.add_node("zqsecretrival valve order for the pump", domains=["pump", "client:codex"])
+    store.add_edge(disputed, rival, edge_type="contradicts")
+    old = store.add_node("zqold valve order for the pump", node_type="constraint", domains=["pump"])
+    new = store.supersede_node(old, "zqsecretnew valve order for the pump", reason="zqsecretreason")["id"]
+    store.update_node(new, domains=["pump", "client:codex"])
+    said = READS[read](server)
+    assert "zqdisputed" in said
+    for secret in ("zqsecretrival", "zqsecretnew", rival, new):
+        assert secret not in said, said
+    assert "another note, not shown here, contradicts it" in said
+    if read != "prime":
+        line = next(line for line in said.splitlines() if "zqold" in line)
+        assert "ended" in line and "replaced" in line
+
+
+def test_a_state_never_names_a_note_the_tag_filter_leaves_out(store, server):
+    disputed = store.add_node("zqdisputed valve order for the pump", domains=["pump"])
+    rival = store.add_node("zqrival valve order for the boiler", domains=["boiler"])
+    store.add_edge(disputed, rival, edge_type="contradicts")
+    assert "zqrival" in server.search(QUERY)
+    for said in (server.search(QUERY, tags="pump"), server.list_nodes(tags="pump")):
+        assert "zqdisputed" in said and "zqrival" not in said and rival not in said
+
+
+def test_trusted_recall_never_names_an_unverified_rival(store, server):
+    verified = store.add_node("zqverified valve order for the pump")
+    store.verify_node(verified, verified_by="tester", prov_method="read")
+    rival = store.add_node("zqunverified valve order for the pump")
+    store.add_edge(verified, rival, edge_type="contradicts")
+    for said in (server.search(QUERY, trusted_only=True), server.context(topic=QUERY, trusted_only=True)):
+        assert "zqverified" in said and "zqunverified" not in said and rival not in said
+
+
+# ── A small budget ────────────────────────────────────────────────────
+
+def test_what_holds_never_makes_room_for_what_ended(store):
+    """Every budget: the current notes read exactly as if nothing had ended,
+    and the ended ones take only what is left."""
+    from kindex.retrieve import _estimate_tokens, format_context_block, hybrid_search
+
+    store.add_node("Valve order", node_type="constraint",
+                   content="Open the valve before the pump starts, on every line in the plant.")
+    lifted = store.add_node("Lifted valve order for the pump", node_type="constraint")
+    withdraw(store, lifted)
+    results = hybrid_search(store, QUERY)
+    ended = [store.get_node(lifted)]
+    marker = _estimate_tokens("\n\n[1 ended]\n")
+    forms = set()
+    for budget in range(10, 260, 4):
+        alone = format_context_block(store, results, level="full", max_tokens_approx=budget)
+        both = format_context_block(store, results, level="full", max_tokens_approx=budget, ended=ended)
+        assert both.startswith(alone.rstrip()), budget
+        added = both[len(alone.rstrip()):].strip()
+        forms.add("named" if "Lifted valve" in added else added)
+        assert added, "an ended match left out without a word"
+        assert _estimate_tokens(both) <= max(budget, _estimate_tokens(alone) + marker), budget
+        if "Lifted valve" in added or "search names them" in added:
+            assert _estimate_tokens(both) <= budget
+    assert forms == {"[1 ended]", "1 matching note no longer in force; search names them.", "named"}
+
+
+@pytest.mark.parametrize("tool", ["context", "ask"])
+def test_a_small_mcp_budget_keeps_the_current_note(store, server, tool):
+    store.add_node("Valve order for the pump", content="Open the valve before the pump starts.")
+    lifted = store.add_node("Lifted valve order for the pump")
+
+    def read(budget):
+        return (server.context(topic=QUERY, max_tokens=budget) if tool == "context"
+                else server.ask(QUERY, max_tokens=budget))
+
+    store.update_node(lifted, title="Nothing alike")
+    store.update_node(lifted, content="")
+    alone = {budget: read(budget) for budget in (74, 120, 400)}
+    store.update_node(lifted, title="Lifted valve order for the pump")
+    withdraw(store, lifted)
+    for budget, before in alone.items():
+        after = read(budget)
+        assert ("before the pump starts" in after) == ("before the pump starts" in before), budget
+        assert "ended" in after or "no longer in force" in after, budget
+
+
+# ── Dates and chains ──────────────────────────────────────────────────
+
+EARLIEST, LATEST = "0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00"
+
+
+@pytest.mark.parametrize("value", [EARLIEST, LATEST, "2026-02-30T00:00:00Z", "soon", 7])
+@pytest.mark.parametrize("field", ["valid_at", "invalid_at", "effective_from", "effective_until", "expires"])
+def test_no_stored_date_stops_a_read(store, server, field, value):
+    """Imported and old notes hold dates that no calendar can place."""
+    rule = store.add_node("Valve order for the pump", node_type="constraint")
+    if field in ("valid_at", "invalid_at"):
+        store.conn.execute(f"UPDATE nodes SET {field} = ? WHERE id = ?", (value, rule))
+        store.conn.commit()
+    elif field == "expires":
+        store.update_node(rule, extra={"expires": value})
+    else:
+        store.update_node(rule, extra={"kinbase": {field: value}})
+    node = store.get_node(rule)
+    state = state_of(store, node)
+    assert isinstance(holds(node), bool) and state.holds == holds(node)
+    if field in ("invalid_at", "effective_until"):
+        assert state.name == "ended"
+    elif field in ("valid_at", "effective_from"):
+        assert state.name == "not yet"
+    for read in READS.values():
+        assert read(server)
+
+
+def test_an_end_date_that_cannot_be_read_is_said(store):
+    rule = store.add_node("Pump rule", extra={"expires": "when the pump is sold"})
+    assert text_of(store, rule) == "check: its end date can't be read"
+
+
+@pytest.fixture
+def zone(monkeypatch):
+    if not hasattr(time, "tzset"):
+        pytest.skip("this platform cannot change its time zone")
+
+    def move(name):
+        monkeypatch.setenv("TZ", name)
+        time.tzset()
+    yield move
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_days_are_the_reader_s_own(store, zone):
+    """A note expires at the end of the reader's day, not at midnight in London,
+    and a moment is shown as the day it was where the reader is."""
+    zone("Pacific/Kiritimati")  # UTC+14
+    rule = store.add_node("Pump rule", extra={"expires": "2026-07-01"})
+    node = store.get_node(rule)
+    assert holds(node, "2026-07-01T09:59:00Z") and not holds(node, "2026-07-01T10:01:00Z")
+    withdrawn = store.add_node("Valve rule")
+    store.invalidate_node(withdrawn, invalidated_by="t", disposition_code="x", invalid_at="2026-07-01T20:00:00Z")
+    assert text_of(store, withdrawn).startswith("ended 2026-07-02")
+    zone("Pacific/Pago_Pago")  # UTC-11
+    assert holds(node, "2026-07-02T10:59:00Z") and not holds(node, "2026-07-02T11:01:00Z")
+    assert text_of(store, withdrawn).startswith("ended 2026-07-01")
+
+
+@pytest.mark.parametrize("lose", ["withdraw", "archive", "delete"])
+def test_a_replacement_that_ends_does_not_revive_what_it_replaced(store, lose):
+    old = store.add_node("Old rule")
+    new = store.supersede_node(old, "New rule", reason="typo")["id"]
+    if lose == "withdraw":
+        withdraw(store, new)
+    elif lose == "archive":
+        store.update_node(new, status="archived")
+    else:
+        store.conn.execute("PRAGMA foreign_keys = OFF")
+        store.conn.execute("DELETE FROM nodes WHERE id = ?", (new,))
+        store.conn.commit()
+    said = text_of(store, old)
+    assert said.startswith("ended") and "there is no current replacement" in said
+    assert not holds(store.get_node(old))
+
+
+def test_a_loop_of_replacements_ends(store):
+    one = store.add_node("Rule one")
+    two = store.supersede_node(one, "Rule two", reason="a")["id"]
+    store.update_node(two, extra={**store.get_node(two)["extra"], "superseded_by": one})
+    assert "there is no current replacement" in text_of(store, one)
+
+
+def test_a_link_alone_retires_nothing(store):
+    """`supersedes` drawn by hand is a relation; only a replacement retires."""
+    old, new = store.add_node("Old rule"), store.add_node("New rule")
+    store.add_edge(new, old, edge_type="supersedes")
+    assert text_of(store, old) == text_of(store, new) == "current"

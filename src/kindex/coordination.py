@@ -845,15 +845,15 @@ def format_messages(payload: dict, *, since_flag: str = "since_id=") -> str:
     """Render a read. ``since_flag`` is how the caller names the since id
     ("since_id=" for the MCP tool, "--since-id " for the CLI)."""
     messages = payload.get("messages") or []
+    mark = state_mark(payload) if payload.get("status") != "ended" else ""
     if not messages:
         earlier = int(payload.get("already_read") or 0)
         if earlier:
             return (f"No new messages ({earlier} already read; "
-                    f"pass {since_flag}0 to read them again).")
-        return "No messages."
+                    f"pass {since_flag}0 to read them again).{mark}")
+        return f"No messages.{mark}"
     lines = [
-        f"Conversation: {payload.get('name')} ({payload.get('status')})"
-        f"{state_mark(payload) if payload.get('status') != 'ended' else ''}",
+        f"Conversation: {payload.get('name')} ({payload.get('status')}){mark}",
         f"Expires: {payload.get('expires_at', '')}",
     ]
     for msg in messages:

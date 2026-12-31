@@ -454,8 +454,10 @@ def _display_task_record(record: dict | None, graph: str,
     return record
 
 
-def _task_with_graph_ref(task: dict, graph: str) -> dict:
+def _task_with_graph_ref(store, task: dict, graph: str) -> dict:
+    """A task for ``format_task_list``: its reference on this server and its state."""
     ref = _display_ref(graph, task["id"])
+    task = {**task, "state": _state(store, task, graph)[0]}
     return ({**task, "_graph_source": graph, "_graph_ref": ref}
             if ref != task["id"] else task)
 
@@ -1743,7 +1745,8 @@ def context(
             evidence: the matching nodes in full, dated and oldest first, with
             the standing directives (what `ask` returns; default 4,000 tokens).
         max_tokens: Token budget (overrides level with auto-selection if set;
-            with level=evidence, the evidence budget).
+            with level=evidence, the evidence budget). Matches that no longer
+            hold take only what the current ones leave; "[N ended]" always shows.
         trusted_only: Admit only current, explicitly verified,
             non-contradicted knowledge. False preserves ordinary recall.
         graph: Read scope: auto, project, or global.
@@ -3924,7 +3927,7 @@ def task_list(status: str = "open", scope: str = "",
                              if not (task.get("extra") or {}).get("project_path")
                              or Path(task["extra"]["project_path"]).resolve()
                              == Path(local_project).resolve()]
-                tasks = [_task_with_graph_ref(task, "project") for task in tasks]
+                tasks = [_task_with_graph_ref(selected, task, "project") for task in tasks]
             if home is not None:
                 home_tasks = list_tasks(
                     home, status=status, scope=scope or None,
@@ -3938,15 +3941,13 @@ def task_list(status: str = "open", scope: str = "",
                         task_root = Path(task_project).resolve() if task_project else None
                         if (extra.get("scope") == "global" or task_root
                                 and (task_root == target or task_root in target.parents)):
-                            tasks.append(_task_with_graph_ref(task, "global"))
+                            tasks.append(_task_with_graph_ref(home, task, "global"))
                     tasks.sort(key=task_sort_key)
                 else:
-                    tasks = [_task_with_graph_ref(task, "global") for task in home_tasks]
-            sources = _read_sources(selected, home)
-            tasks = [{**task, "state": _state(sources[source := task["_graph_source"]], task, source)[0]}
-                     for task in tasks[:max_rows]]
+                    tasks = [_task_with_graph_ref(home, task, "global") for task in home_tasks]
     except ValueError as exc:
         return f"Error: {exc}"
+    tasks = tasks[:max_rows]
     if not tasks:
         return "No tasks found."
     return format_task_list(tasks)

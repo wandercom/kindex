@@ -214,7 +214,7 @@ def store(tmp_path):
 
 def test_a_rule_that_ended_is_the_only_match(store):
     """Search must not answer "nothing" when it knows the rule was lifted."""
-    from kindex.retrieve import ended_matches, ended_section, format_context_block, hybrid_search
+    from kindex.retrieve import ended_lines, ended_matches, format_context_block, hybrid_search
 
     rule = store.add_node("No deploys on Fridays", node_type="constraint")
     store.invalidate_node(rule, invalidated_by="tester", disposition_code="the freeze is over")
@@ -222,24 +222,26 @@ def test_a_rule_that_ended_is_the_only_match(store):
     results = hybrid_search(store, "deploys on Fridays")
     ended = ended_matches(store, "deploys on Fridays", results)
     assert results == [] and [node["id"] for node in ended] == [rule]
-    assert "withdrawn, reason: the freeze is over" in ended_section(store, ended)
+    assert "withdrawn, reason: the freeze is over" in ended_lines(store, ended)[0]
     block = format_context_block(store, results, ended=ended)
     assert "No current notes match" in block and "No deploys on Fridays" in block
 
 
-def test_the_ended_list_counts_what_it_leaves_out_and_fits_its_budget(store):
-    from kindex.retrieve import ENDED_SHOWN, ended_section
+def test_the_ended_list_counts_what_it_leaves_out(store):
+    from kindex.retrieve import ENDED_SHOWN, ended_lines, ended_section
 
     ended = []
     for i in range(ENDED_SHOWN + 3):
         node_id = store.add_node(f"Lifted rule {i}", extra={"expires": YESTERDAY})
         ended.append(store.get_node(node_id))
-    whole = ended_section(store, ended)
+    lines = ended_lines(store, ended)
+    whole = ended_section(lines, len(ended))
     assert whole.count("Lifted rule") == ENDED_SHOWN and whole.endswith("- and 3 more")
-    short = ended_section(store, ended, max_tokens=60)
-    assert len(short) <= 60 * 4 and "more" in short
-    assert ended_section(store, ended, max_tokens=1) == (
+    short = ended_section(lines, len(ended), lambda text: len(text) < 320)
+    assert short.count("Lifted rule") == 2 and short.endswith("- and 6 more")
+    assert ended_section(lines, len(ended), lambda text: len(text) < 80) == (
         "8 matching notes no longer in force; search names them.")
+    assert ended_section(lines, len(ended), lambda text: False) == "[8 ended]"
 
 
 def test_verifying_a_withdrawn_note_makes_it_current_again(store):
