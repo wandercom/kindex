@@ -113,7 +113,9 @@ class EngineScore:
 
 
 def _similar(a: str, b: str) -> float:
-    return difflib.SequenceMatcher(None, a.lower().strip(), b.lower().strip()).ratio()
+    a = unicodedata.normalize("NFC", a.lower().strip())
+    b = unicodedata.normalize("NFC", b.lower().strip())
+    return difflib.SequenceMatcher(None, a, b).ratio()
 
 
 def _word_char(char: str) -> bool:
