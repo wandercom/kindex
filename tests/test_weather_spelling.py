@@ -983,3 +983,46 @@ def test_trailing_separators_keep_marked_alias_at_cue_limit(weather_config, word
         assert ids(reopened, f"extra {last}") == []
         beyond = " ".join(compounds[:33 - term_count])
         assert ids(reopened, f"{beyond} {alias}___") == []
+
+
+@pytest.mark.parametrize(("query", "preferred", "short", "ordinary"), [
+    ("Weiß Kurzﬁlm Berlin", "Weiß Kurzﬁlm aus Berlin", "Weiß", ["preferred"]),
+    ("Weiß İstanbul", "Weiss İstanbul", "İstanbul", []),
+], ids=["literal-with-context", "folded-with-context"])
+def test_context_at_candidate_limit(weather_config, query, preferred, short, ordinary):
+    weather_config.recall_cues.candidate_limit = 1
+    with closing(Store(weather_config)) as store:
+        store.add_node(short, node_id="short", audience="private")
+        store.add_node(preferred, node_id="preferred", audience="private")
+        assert build_cues(store)["built"] == 2
+
+        assert cue_candidates(store, query, limit=1) == [("preferred", 1.0)]
+        assert ids(store, query) == ["preferred", "short"]
+        assert ids(store, query, limit=1,
+                   node_filter=lambda n: n["id"] != "preferred") == ["short"]
+
+        for enabled, expected in [(False, ordinary), (True, ["preferred"])]:
+            weather_config.recall_cues.enabled = enabled
+            hits = hybrid_search(store, query, ranking="rrf", top_k=1, use_vectors=False)
+            assert [hit["id"] for hit in hits] == expected
+
+
+@pytest.mark.parametrize(("context", "brief", "detailed", "slots"), [
+    ("Kurzﬁlm", "Weiß", "Weiß im Kurzﬁlm", 2),
+    ("Kurzfilm", "Weiß", "Weiß im Kurzfilm", 2),
+    ("Kurzﬁlm", "Weiss", "Weiss im Kurzﬁlm", 2),
+    ("Kurzﬁlm", "Weiss", "Weiss im Kurzfilm", 2),
+    ("İstanbul", "Weiss", "Weiss in İstanbul", 3),
+])
+def test_last_admitted_context_word_counts_once(weather_config, context, brief, detailed, slots):
+    # The extra word breaks the phrase. With these lengths BM25 favors the
+    # longer title only when the shared spelling isn't counted twice.
+    with closing(Store(weather_config)) as store:
+        store.add_node(brief, node_id="brief")
+        store.add_node(detailed, node_id="detailed")
+        build_cues(store)
+        query = f"Weiß {context}"
+        prefix = " ".join(f"w{i}" for i in range(32 - slots))
+        assert ids(store, query, limit=1) == ["detailed"]
+        assert ids(store, f"{prefix} {query}", limit=1) == ["detailed"]
+        assert ids(store, f"extra {prefix} {query}", limit=1) == ["brief"]

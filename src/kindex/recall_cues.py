@@ -304,7 +304,15 @@ def _sharp_s_terms(query: str, has_ligature: bool):
             yield match.start() + start, original, part[0]
 
 
-def _sharp_s_groups(query: str, has_ligature: bool) -> list[list[str]]:
+class _SearchGroup(BaseModel):
+    """Require a spelling, score its context and optionally prefer literal neighbors."""
+
+    terms: list[str]
+    context: tuple[str, ...] = ()
+    preferred_context: tuple[str, ...] = ()
+
+
+def _sharp_s_groups(query: str, has_ligature: bool) -> list[_SearchGroup]:
     """Use the cue index's tokenizer for symbol boundaries and case variants."""
     probe = None
 
@@ -398,7 +406,7 @@ def _folded_words(words: Iterable[str], has_ligature: bool) -> list[str]:
 
 
 def _group_spellings(query: str, has_ligature: bool,
-                     indexed_char: Callable[[str], str | None]) -> list[list[str]]:
+                     indexed_char: Callable[[str], str | None]) -> list[_SearchGroup]:
     """Reserve priority for sharp-s hits, counting Weiß and Weiss as one word."""
     admitted: dict[str, str] = {}
     runs: dict[str, str] = {}
@@ -481,22 +489,44 @@ def _group_spellings(query: str, has_ligature: bool,
     originals.extend(alternatives[i:i + _MAX_QUERY_TERMS]
                      for i in range(0, len(alternatives), _MAX_QUERY_TERMS))
     if has_ligature:
-        # Reserve slots for new words before case variants of context already
-        # searched. Even those variants may be distinct in unicode61.
+        # Reserve slots for new words before variants of context that has
+        # its own literal search. Even those variants may differ in unicode61.
         normalized = _folded_words(admitted.values(), has_ligature)
         folded = sorted(normalized, key=lambda term: term in context)[:_MAX_QUERY_TERMS]
+        sharp_keys = set(_folded_words(exact.values(), has_ligature))
         # Don't reintroduce terms beyond the cap through another spelling.
         seen = set(normalized)
     else:
         # Plain terms were already split after case folding.
         folded = list(admitted)
+        sharp_keys = set(exact)
         seen = set(folded)
     fallbacks = []
     for group in originals:
         keys = _folded_words(group, has_ligature)
         fallbacks.append([key for key in keys if key not in seen][:_MAX_QUERY_TERMS])
         seen.update(keys)
-    return [*originals, list(context.values()), list(context_variants.values()), folded, *fallbacks]
+
+    # Score each spelling with its neighbors. Keep the literal and folded
+    # vocabularies separate so both fit even at the 32-term cutoff.
+    neighbors = tuple(dict.fromkeys(word for key, word in admitted.items() if key not in exact))
+    folded_sharp = [term for term in folded if term in sharp_keys]
+    other_folds = [term for term in folded if term not in sharp_keys]
+    groups = [_SearchGroup(terms=group, context=neighbors) for group in originals if group]
+    # Literal context (e.g. İstanbul) used to get a search before folding.
+    # Prefer its matches within the folded results, never ahead of them.
+    preferred = neighbors if context else ()
+    groups.extend(_SearchGroup(terms=group, context=tuple(other_folds), preferred_context=preferred)
+                  for group in [folded_sharp, *fallbacks] if group)
+    # Context-only hits can fill spare slots after both spellings.
+    for group in (list(context.values()), list(context_variants.values()), other_folds):
+        if group:
+            groups.append(_SearchGroup(terms=group))
+    return groups
+
+
+def _or_expression(terms: Iterable[str]) -> str:
+    return " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
 
 
 def _cue_searches(query: str) -> list[str]:
@@ -517,32 +547,46 @@ def _cue_searches(query: str) -> list[str]:
             if len(distinct) == _MAX_QUERY_TERMS:
                 break
         tokens = list(distinct.values())
-        groups = [tokens]
+        groups = [_SearchGroup(terms=tokens)]
         if has_ligature:
             normalized = _folded_words(tokens, has_ligature)
-            groups.append([term for term in normalized
-                           if _term_key(term) not in distinct][:_MAX_QUERY_TERMS])
+            fallback = [term for term in normalized if _term_key(term) not in distinct]
+            groups.append(_SearchGroup(terms=fallback[:_MAX_QUERY_TERMS]))
 
     # Prefer the complete phrase over a BM25 hit on a shared word. The
     # regex can omit indexed symbols even when it finds just one word.
     if (has_sharp_s or has_ligature) and len(query) <= _MAX_QUERY_SPAN:
         # NUL separates indexed words but terminates the FTS5 MATCH expression.
-        groups.insert(0, [query.replace("\x00", " ")])
+        groups.insert(0, _SearchGroup(terms=[query.replace("\x00", " ")]))
 
     searches = []
     previous = []
     sent: set[str] = set()
-    for terms in groups:
+
+    def add(match: str) -> None:
+        searches.append(f"({match}) NOT ({' OR '.join(previous)})" if previous else match)
+
+    for group in groups:
         # An intact token can also be the phrase or an attached spelling.
-        terms = [term for term in terms if term not in sent]
+        terms = [term for term in group.terms if term not in sent]
         if not terms:
             continue
         sent.update(terms)
-        match = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
-        # Each earlier search is exhausted before the next one starts. Exclude
-        # its matches so rejected rows cannot use the refill budget twice.
-        searches.append(f"({match}) NOT ({' OR '.join(previous)})" if previous else match)
-        previous.append(match)
+        required = _or_expression(terms)
+        room = _MAX_QUERY_TERMS - len(terms)
+        preferred = _or_expression(group.preferred_context[:room])
+        optional = _or_expression(group.context[:room])
+        if preferred:
+            add(f"({required}) AND ({preferred})")
+        match = required
+        if optional:
+            # Score the ordinary OR query, then subtract context-only hits.
+            # An AND with the required terms would score them twice.
+            match = f"({required} OR {optional}) NOT (({optional}) NOT ({required}))"
+        # Exclude only earlier required matches. Rejected rows must not use
+        # the refill budget twice, and context alone can still match later.
+        add(f"({match}) NOT ({preferred})" if preferred else match)
+        previous.append(required)
     return searches
 
 
