@@ -7,7 +7,6 @@ from itertools import groupby
 import json
 import math
 import shlex
-import sqlite3
 import subprocess
 import sys
 import time
@@ -306,16 +305,6 @@ def _joined_record(model, row):
 
 
 def inbox_snapshot(conn):
-    # status() needs one snapshot for the count and both transport receipts.
-    # Its _db() context ends the transaction. Standalone reads of the same
-    # database must release their snapshot when the SELECT finishes.
-    if isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
-        # The module spec also identifies supervisor_health under python -m.
-        caller = sys._getframe(1)
-        module = getattr(caller.f_globals.get("__spec__"), "name", None)
-        if module == f"{__package__}.supervisor_health" and caller.f_code.co_name == "status":
-            conn.execute("BEGIN")
-
     # Limit occurrences before joining their receipts. One statement keeps the
     # global count, evidence and receipts in the same SQLite snapshot.
     rows = conn.execute(

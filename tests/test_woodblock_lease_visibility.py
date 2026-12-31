@@ -1,6 +1,10 @@
 """Transport status must keep unfinished attempts on unread alerts visible."""
 
+import json
+import os
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from random import Random
@@ -132,15 +136,27 @@ def _check_ack_before_receipts(tmp_path, at):
             assert ack["alert"]["state"] == "acknowledged"
             return read_receipts(conn, cfg)
 
-        with patch.object(notifications, "transport_snapshot", ack_then_read):
-            during = health.status()
+        # Only a caller that explicitly starts a transaction should retain
+        # the earlier unread failure across the acknowledgment.
+        before = health.status()
+        with health._db() as pinned:
+            pinned.execute("BEGIN")
+            assert notifications.inbox_snapshot(pinned)["unread_count"] == before["unread_count"]
+            with patch.object(notifications, "transport_snapshot", ack_then_read):
+                during = health.status()
+            assert read_receipts(pinned, CONFIG) == before["transports"]
+            assert pinned.in_transaction
         after = health.status()
 
-    desktop = during["transports"]["desktop"]
-    assert (during["unread_count"], desktop["state"]) == (2, "failed")
+    desktop = before["transports"]["desktop"]
+    assert (before["unread_count"], desktop["state"]) == (2, "failed")
     assert desktop["attempted_at"] == failed_at.isoformat()
     assert desktop["error"] == "timeout"
     assert desktop["accepted_at"] is None
+    # The ordinary status reader counted both entries before the commit,
+    # then selected receipts when only cedar was still unread.
+    assert during["unread_count"] == 2
+    assert during["transports"] == after["transports"]
     desktop = after["transports"]["desktop"]
     assert (after["unread_count"], desktop["state"]) == (1, "expired")
     assert desktop["attempted_at"] == MIDNIGHT.isoformat()
@@ -189,6 +205,74 @@ def _check_reused_reader(tmp_path, at, seed):
                 other.rollback()
             _check(other, 1, "submitted", submitted_at, accepted_at=submitted_at)
             assert not other.in_transaction
+
+
+def _check_completion_before_receipts(tmp_path, at):
+    deadline = at + TICK
+    with (
+        patch.object(health, "health_dir", return_value=tmp_path / "completion"),
+        patch.object(health, "settings", return_value=CONFIG),
+        patch.object(notifications.time, "time", return_value=at.timestamp()) as clock,
+    ):
+        with health._db() as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            cedar = _add(writer, "cedar", "wave", at, lease=deadline)
+
+        assert health.status()["transports"]["desktop"]["state"] == "attempting"
+        read_receipts = notifications.transport_snapshot
+
+        def complete_then_read(conn, cfg):
+            # Commit the worker's acceptance before expiry, then resume the
+            # status reader one microsecond past the original deadline.
+            with health._db() as worker:
+                completed = worker.execute(
+                    """UPDATE health_alert_transports
+                       SET accepted_at=?, claim_until=NULL, claim_token=NULL
+                       WHERE alert_id=? AND name='desktop' AND claim_token='worker'""",
+                    (at.timestamp(), cedar),
+                )
+                assert completed.rowcount == 1
+            clock.return_value = (deadline + TICK).timestamp()
+            return read_receipts(conn, cfg)
+
+        with patch.object(notifications, "transport_snapshot", complete_then_read):
+            during = health.status()
+        assert during["unread_count"] == 1
+        desktop = during["transports"]["desktop"]
+        assert desktop["state"] == "submitted"
+        assert desktop["attempted_at"] == desktop["accepted_at"] == MIDNIGHT.isoformat()
+        assert during == health.status()
+
+
+def _check_ack_in_default_journal(tmp_path, at):
+    root = tmp_path / "default-journal"
+    with (
+        patch.object(health, "health_dir", return_value=root),
+        patch.object(health, "settings", return_value=CONFIG),
+    ):
+        with health._db() as writer:
+            cedar = _add(writer, "cedar", "wave", at)
+            _add(writer, "mulberry", "wave", at, submitted=True)
+
+        read_receipts = notifications.transport_snapshot
+
+        def ack_then_read(conn, cfg):
+            # A paused status read must not prevent the CLI from committing.
+            ack = subprocess.run(
+                [sys.executable, "-m", "kindex.supervisor_health", "ack", "--id", cedar, "--json"],
+                env={**os.environ, "KIN_HEALTH_DIR": str(root)},
+                capture_output=True, text=True, timeout=20,
+            )
+            assert ack.returncode == 0, ack.stderr or ack.stdout
+            alert = json.loads(ack.stdout)["alert"]
+            assert (alert["id"], alert["state"]) == (cedar, "acknowledged")
+            return read_receipts(conn, cfg)
+
+        with patch.object(notifications, "transport_snapshot", ack_then_read):
+            during = health.status()
+        assert during["unread_count"] == 2
+        assert during["transports"]["desktop"]["state"] == "submitted"
+        assert health.status()["unread_count"] == 1
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -254,6 +338,10 @@ def test_unread_attempt_without_lease(inbox, seed, tmp_path):
     )
     _check(inbox, 3, "submitted", latest, accepted_at=latest)
 
+    if seed == 0:
+        _check_completion_before_receipts(tmp_path, same_instant)
+    if seed == 1:
+        _check_ack_in_default_journal(tmp_path, same_instant)
     _check_ack_during_status(tmp_path, same_instant)
     _check_ack_before_receipts(tmp_path, same_instant)
     _check_reused_reader(tmp_path, same_instant, seed)
