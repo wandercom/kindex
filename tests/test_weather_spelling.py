@@ -80,3 +80,15 @@ def test_folded_context_and_term_budget(tmp_path, monkeypatch):
         query = f"Weiß Weiss {terms}"
         assert "last" in ids(store, f"{query} Nebel")
         assert "last" not in ids(store, f"{query} extra Nebel")
+
+
+def test_sharp_s_with_combining_mark_and_extra_context(tmp_path, monkeypatch):
+    for key in ("KIN_PROFILE", "KIN_PROJECT", "KIN_PROJECT_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        title = "Gru\u0308ße"
+        store.add_node(title, node_id="exact", audience="private")
+        build_cues(store)
+        assert ids(store, title) == ["exact"]
+        assert ids(store, f"{title} heute") == ["exact"]

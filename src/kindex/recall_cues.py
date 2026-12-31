@@ -39,6 +39,7 @@ _DIACRITICS = (r"\u0300-\u0304\u0306-\u030c\u030f\u0311\u031b"
                r"\u0323-\u0328\u032d\u032e\u0330\u0331")
 _LIGATURE = re.compile(r"[\u0587\ufb00-\ufb06\ufb13-\ufb17]")
 _LIGATURE_WORD = re.compile(rf"[{_WORD_CHAR}][{_WORD_CHAR}{_DIACRITICS}]*")
+_MARKED_WORD = re.compile(rf"\w[\w{_DIACRITICS}]*")
 _PLAIN_WORD = re.compile(r"\w+")
 
 
@@ -225,10 +226,13 @@ def _term_key(word: str) -> str:
 
 
 def _mixed_words(query: str):
-    """Keep unicode61 spans intact only where a ligature needs them."""
+    """Keep combining marks within expanding spellings."""
     for match in _LIGATURE_WORD.finditer(query):
         if _LIGATURE.search(match[0]):
             yield match[0]
+        elif "ß" in match[0] or "ẞ" in match[0]:
+            # Keep pasted private-use bullets separate from sharp-s words.
+            yield from _MARKED_WORD.findall(match[0])
         else:
             # Pasted bullets and combining marks still separate ordinary OR terms.
             for part in _PLAIN_WORD.finditer(match[0]):
