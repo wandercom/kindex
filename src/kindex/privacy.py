@@ -69,7 +69,8 @@ _EMPTY_COOKIE = (
     # Check the first word after a label and any blockquote, list or task markers.
     rf"|{_QUOTED_LABEL}:?[ \t]*\r?\n[ \t]*(?:>[ \t]*)*"
     r"(?:[-*+•—][ \t]+(?:\[[ x]\][ \t]+)?)?"
-    r"(?![^\s=]+[ \t]*=)\w"
+    # Markdown emphasis may precede the first word. Check the whole token first.
+    r"(?![^\s=]+[ \t]*=)\*{0,3}\w"
     # A second word can complete a cookie name ("session id=value").
     # Check both leading tokens for assignment, allowing measurements later.
     r"|(?![^\s=]+(?:[^\S\r\n]+|\r?\n[ \t]*)[^\s=]+[^\S\r\n]*=)"
