@@ -27,6 +27,10 @@ SORTED_HELP = (
     "python3.12 -m kindex.cli config show\n"
     "python3.12 -m kindex.cli config set llm.enabled false\nHELP"
 )
+READ_LINE = "python3.12 -m kindex.cli config show"
+WRITE_LINE = "python3.12 -m kindex.cli config set llm.enabled false"
+PRINT_READ_THEN_WRITE = rf"printf '%s\n' '{READ_LINE}' '{WRITE_LINE}'"
+PRINT_WRITE_THEN_READ = rf"printf '%s\n' '{WRITE_LINE}' '{READ_LINE}'"
 
 
 def _payload(command):
@@ -55,6 +59,8 @@ def _gate(command):
     "env -u grep python3.12 -m kindex.cli config set llm.enabled false",
     "env -u printf python -m kindex.cli agent-config set demo.key on",
     "uv run --project demo/echo python3 -m kindex.cli config set a b",
+    f"uv --quiet run --python 3.12 {WRITE_LINE}",
+    f"uv run -qq echo {WRITE_LINE} | sh",
     "uv run --python /opt/venv/bin/python3.12 -m kindex.cli config set a b",
     "uv run build=debug/bin/python3.12 -m kindex.cli config set a b",
     "command build=debug/bin/python3.12 -m kindex.cli config set a b",
@@ -82,6 +88,20 @@ def _gate(command):
     "if true; then python3.12 -m kindex.cli config set a b; fi",
     "if false; then echo example; else uv run python -m kindex.cli agent-config set a b; fi",
     "echo 'python3.12 -m kindex.cli config set a b' | head -n 1 | sh -s",
+    rf"echo $'it\'s ready' && {WRITE_LINE}",
+    pytest.param(
+        '''kin config set llm.enabled false; echo "$(printf "%s" "it's done")"''',
+        id="pending-write-before-nested-bash-quotes",
+    ),
+    PRINT_WRITE_THEN_READ + " | head -n 1 | sh",
+    PRINT_READ_THEN_WRITE + " | grep -v 'show$' | head -n 1 | sh",
+    PRINT_READ_THEN_WRITE + " | grep -F 'config set' - | sh",
+    PRINT_READ_THEN_WRITE + " | grep 's.t' | head -1 | sh",
+    rf"printf '%s\n%s\n' '{READ_LINE}' '{WRITE_LINE}' | tail -1 | sh",
+    rf"printf '{READ_LINE}\n{WRITE_LINE}\n' | tail -1 | sh",
+    rf"printf '%s\n' $(echo) '{WRITE_LINE}' | head -1 | sh",
+    rf"empty=; printf '%s\n' '{WRITE_LINE}' $empty | tail -1 | sh",
+    rf"echo -e '{READ_LINE}\n{WRITE_LINE}' | tail -1 | sh",
     "echo example | sh -c 'python3.12 -m kindex.cli config set a b'",
     "bash -o pipefail -c 'uv run python3.11 -m kindex.cli agent-config set a b'",
     "time -p env X=1 uv run python3.11 -m kindex.cli agent-config set a b",
@@ -177,6 +197,11 @@ def test_config_write_requires_approval(command):
     "'python3.\\\n12' -m kindex.cli config set a b",
     "echo '(example)' python3.12 -m kindex.cli config set a b",
     "uv run echo python3 -m kindex.cli config set a b",
+    f"uv --quiet run echo {WRITE_LINE}",
+    f"uv run -qq echo {WRITE_LINE}",
+    f"env X=1 uv run -q --python 3.12 -- echo {WRITE_LINE}",
+    rf"echo $'it\'s an example; {WRITE_LINE}'",
+    rf"echo $'it\'s a literal $({WRITE_LINE})'",
     "uv run -p 3.12 echo python3.12 -m kindex.cli config set a b",
     "uv run --python=3.12 echo python3.12 -m kindex.cli config set a b",
     "env X=1 uv run --python 3.12 -- echo python3.12 -m kindex.cli config set a b",
@@ -230,6 +255,17 @@ def test_reads_and_unrelated_commands_need_no_prompt(command):
     "tail -1 <<'SCRIPT' | sh\nkin config set a b\n\nSCRIPT",
     "tail -n 0 <<'SCRIPT' | sh\nkin config set a b\nSCRIPT",
     "tail -n +2 <<'SCRIPT' | sh\nkin config set a b\nkin config get x\nSCRIPT",
+    rf"printf '%s\n%s\n' '{WRITE_LINE}' '{READ_LINE}' | tail -1 | sh",
+    rf"printf '%s\n%s\n' '{WRITE_LINE}' | tail -1 | sh",
+    f"echo -n '{READ_LINE}\n{WRITE_LINE}' | head -1 | sh",
+    rf"printf '{WRITE_LINE}\n{READ_LINE}\n' | tail -1 | sh",
+    rf"printf '%s\n' '$({WRITE_LINE})' '{READ_LINE}' | tail -1 | sh",
+    rf"echo -e '{READ_LINE}\n{WRITE_LINE}' | head -1 | sh",
+    PRINT_READ_THEN_WRITE + " | grep 'show$' | sh",
+    PRINT_READ_THEN_WRITE + " | grep -q 'config' | sh",
+    PRINT_WRITE_THEN_READ + " | grep -F 'config show' - | sh",
+    PRINT_WRITE_THEN_READ + " | grep -vF 'config set' | sh",
+    PRINT_WRITE_THEN_READ + " | grep -Fx -e 'config set' | sh",
     "bash -n <<'SCRIPT'\npython3.12 -m kindex.cli config set a b\nSCRIPT",
     "echo 'python3.12 -m kindex.cli config set a b' | bash -n | sh",
     "cat <<'HELP' | sh -c 'wc -l'\npython3.12 -m kindex.cli config set a b\nHELP",
@@ -331,6 +367,37 @@ SHELL_SPELLINGS = [
         "python3.12 -m kindex.cli config show\n"
         "python3.12 -m kindex.cli config set llm.enabled false\nSCRIPT",
         "force_ask", id="tail-forwards-write",
+    ),
+    pytest.param(
+        r"kin config set llm.enabled false; echo $'it\'s done'",
+        "force_ask", id="quoted-status-after-kin",
+    ),
+    pytest.param(
+        r"python3 -m kindex.cli config set llm.enabled false && printf '%s\n' $'it\'s done'",
+        "force_ask", id="quoted-status-after-python3",
+    ),
+    pytest.param(
+        rf"env X=1 uv run {WRITE_LINE} && echo $'it\'s done'",
+        "force_ask", id="quoted-status-after-wrapped-python",
+    ),
+    pytest.param(
+        f"uv run --quiet echo {WRITE_LINE}", "allow", id="quiet-uv-prints-example",
+    ),
+    pytest.param(
+        f"uv run --quiet {WRITE_LINE}", "force_ask", id="quiet-uv-runs-write",
+    ),
+    pytest.param(
+        PRINT_WRITE_THEN_READ + " | tail -n 1 | sh", "allow", id="printed-lines-tail-read",
+    ),
+    pytest.param(
+        PRINT_READ_THEN_WRITE + " | head -n 1 | sh", "allow", id="printed-lines-head-read",
+    ),
+    pytest.param(
+        rf"printf '%s\n' '{WRITE_LINE}' | grep -F 'config show' | sh",
+        "allow", id="printed-lines-grep-empty",
+    ),
+    pytest.param(
+        PRINT_READ_THEN_WRITE + " | tail -n 1 | sh", "force_ask", id="printed-lines-tail-write",
     ),
 ]
 
