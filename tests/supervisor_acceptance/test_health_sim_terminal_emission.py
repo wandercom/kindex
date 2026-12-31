@@ -887,3 +887,172 @@ def test_mask_matching_retry_key_keeps_empty_drain_operational(b, monkeypatch, v
                 assert json.loads(store.get_meta("sim.receipt.c"))["health_pending"]
         else:
             assert session(b.check(offset=901))["completed_reviews"] == 2
+
+
+@pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
+def test_masked_attempts_do_not_replace_earlier_pending_results(tmp_path, monkeypatch, apply):
+    """Two successive scans can give distinct attempts the same stored name."""
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    from kindex import sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.secret_mask import SecretMask
+    from kindex.secret_scan import scan
+    from kindex.store import Store
+
+    cfg = Config(data_dir=str(tmp_path / "store"))
+    profile = tmp_path / "synthetic.env"
+    record = Mock(return_value=False)
+    monkeypatch.setattr(supervisor, "record_health", record)
+    with closing(Store(cfg)) as store:
+        for review_id in ("r1", "r2", "r3"):
+            sim_queue.flush_receipts(store)
+            complete_quiet_review(store, "c", review_id)
+            sim_queue.flush_receipts(store)
+            receipt = json.loads(store.get_meta("sim.receipt.c"))
+            assert receipt["health_pending"]
+            if review_id != "r3":
+                profile.write_text(f"API_ATTEMPT={receipt['attempt_id']}\n")
+                report = scan(store, SecretMask([profile]), apply=apply)
+                assert report.by_location["meta.value"] == 1
+                assert report.applied is apply
+                if apply:
+                    assert json.loads(store.get_meta("sim.receipt.c"))["attempt_id"] == "$API_ATTEMPT"
+
+    record.reset_mock()
+    record.return_value = True
+    with closing(Store(cfg)) as store:
+        assert sim_queue.claim_next(store) == (None, False)
+        sim_queue.flush_receipts(store)
+        assert sorted(call.kwargs["event_id"] for call in record.call_args_list) == [
+            "r1:result", "r2:result", "r3:result",
+        ]
+        sim_queue.flush_receipts(store)
+        assert record.call_count == 3
+
+
+@pytest.mark.parametrize(("field", "elapsed"), [
+    pytest.param("project_path", 0, id="project-path"),
+    pytest.param("session_id", 0, id="session-id"),
+    pytest.param("session_id", 10, id="past-retry-deadline"),
+])
+def test_flush_recovers_both_results_despite_other_rejected_scopes(b, monkeypatch, field, elapsed):
+    """Masking a shared prefix can invalidate many distinct, previously valid scopes."""
+    from contextlib import closing
+    from time import time
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from kindex import sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.secret_mask import SecretMask
+    from kindex.secret_scan import scan
+    from kindex.store import Store
+
+    monkeypatch.setenv("KIN_HEALTH_DIR", str(b.state))
+    cfg = Config(data_dir=str(b.root / "sim-store"))
+    projects = b.root / "older-projects"
+    old_ids = [f"old-{i}" for i in range(2 * sim_queue.HEALTH_BATCH_SIZE)]
+    with closing(Store(cfg)) as store, monkeypatch.context() as outage:
+        outage.setattr(supervisor, "record_health", lambda *args, **kwargs: False)
+        for rid in old_ids:
+            scope = {**b.scope, "project_path": str(projects / rid), "session_id": "older-id" * 16 + rid}
+            assert supervisor.session_key(scope)
+            complete_quiet_review(store, rid, rid, scope=scope)
+            sim_queue.flush_receipts(store)
+        for review_id in ("r1", "r2"):
+            sim_queue.flush_receipts(store)
+            complete_quiet_review(store, "c", review_id, scope=b.scope)
+            sim_queue.flush_receipts(store)
+
+        # Replacing the root makes paths relative. Expanding the repeated
+        # session fragment takes each ID beyond health's 256-character limit.
+        profile = b.root / "synthetic.env"
+        value = projects if field == "project_path" else "older-id"
+        profile.write_text(f"API_OLDER_IDENTIFIER={value}\n")
+        report = scan(store, SecretMask([profile]), apply=True)
+        assert report.applied and report.by_location["meta.value"] == len(old_ids)
+
+    # Only a writer failure should enforce the deadline on valid receipts.
+    record = Mock(wraps=supervisor.record_health)
+    monkeypatch.setattr(supervisor, "record_health", record)
+    clock = SimpleNamespace(time=time, monotonic=lambda: elapsed * record.call_count)
+    monkeypatch.setattr(sim_queue, "time", clock)
+    with closing(Store(cfg)) as store:
+        assert sim_queue.claim_next(store) == (None, False)
+        for _ in range(2):
+            sim_queue.flush_receipts(store)
+            assert sorted(call.kwargs["event_id"] for call in record.call_args_list
+                          if call.args[0] == b.scope) == ["r1:result", "r2:result"]
+            assert session(b.check(offset=901))["completed_reviews"] == 2
+        recovered = Mock(return_value=True)
+        monkeypatch.setattr(supervisor, "record_health", recovered)
+        sim_queue.flush_receipts(store)
+        assert sorted(call.kwargs["event_id"] for call in recovered.call_args_list) == sorted(
+            rid + ":result" for rid in old_ids
+        )
+
+
+def test_slow_health_writer_defers_other_valid_scopes(tmp_path, monkeypatch):
+    """One SQLite timeout must not turn into a timeout for each session."""
+    from contextlib import closing
+    from time import time
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from kindex import sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.store import Store
+
+    writer = Mock(return_value=False)
+    monkeypatch.setattr(supervisor, "record_health", writer)
+    clock = SimpleNamespace(time=time, monotonic=lambda: 10 * writer.call_count)
+    monkeypatch.setattr(sim_queue, "time", clock)
+    with closing(Store(Config(data_dir=str(tmp_path)))) as store:
+        for rid in ("r1", "r2"):
+            scope = {"project_path": str(tmp_path), "session_id": rid, "agent": "unknown"}
+            complete_quiet_review(store, rid, rid, scope=scope)
+        sim_queue.flush_receipts(store)
+        assert writer.call_count == 1
+        writer.return_value = True
+        sim_queue.flush_receipts(store)
+        assert sorted(call.kwargs["event_id"] for call in writer.call_args_list[1:]) == ["r1:result", "r2:result"]
+
+
+@pytest.mark.parametrize("interrupt_after", [1, 2])
+def test_interrupted_recovery_does_not_count_quiet_results_twice(b, monkeypatch, interrupt_after):
+    """A worker can exit after health commits but before updating a receipt."""
+    from contextlib import closing
+
+    from kindex import sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.store import Store
+
+    monkeypatch.setenv("KIN_HEALTH_DIR", str(b.state))
+    cfg = Config(data_dir=str(b.root / "sim-store"))
+    record = supervisor.record_health
+    recorded = []
+
+    def interrupt(scope, kind, **details):
+        assert record(scope, kind, **details)
+        recorded.append(details["event_id"])
+        if len(recorded) == interrupt_after:
+            raise SystemExit
+        return True
+
+    with closing(Store(cfg)) as store, monkeypatch.context() as worker:
+        worker.setattr(supervisor, "record_health", lambda *args, **kwargs: False)
+        for review_id in ("r1", "r2"):
+            complete_quiet_review(store, "c", review_id, scope=b.scope)
+            sim_queue.flush_receipts(store)
+        worker.setattr(supervisor, "record_health", interrupt)
+        with pytest.raises(SystemExit):
+            sim_queue.flush_receipts(store)
+    assert session(b.check(offset=901))["completed_reviews"] == interrupt_after
+
+    with closing(Store(cfg)) as store:
+        assert sim_queue.claim_next(store) == (None, False)
+        for _ in range(2):
+            sim_queue.flush_receipts(store)
+            assert session(b.check(offset=901))["completed_reviews"] == 2

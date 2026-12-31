@@ -5,7 +5,6 @@ import json
 import time
 from collections.abc import Collection
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -223,12 +222,14 @@ def _put_receipt(store, receipt: ReviewReceipt) -> None:
     if prior:
         old = ReviewReceipt.model_validate_json(prior)
         if old.health_pending:
-            retry_key = HEALTH_RETRY_PREFIX + old.attempt_id
+            # Separate scans can replace distinct attempt IDs with the same
+            # $NAME. Allocate a fresh key and never overwrite another retry.
+            retry_key = HEALTH_RETRY_PREFIX + uuid4().hex
             if redact_text(retry_key) != retry_key:
-                # Mask scans cannot rewrite identifiers. Use an opaque storage
-                # key and keep the original event identity in the receipt.
+                # The configured mask can also match the prefix itself.
                 retry_key = _OPAQUE_RETRY_PREFIX + uuid4().hex
-            _put(store, retry_key, old.model_dump(exclude={"result"}))
+            payload = json.dumps(redact(old.model_dump(exclude={"result"})))
+            store.conn.execute("INSERT INTO meta(key,value) VALUES (?,?)", (retry_key, payload))
     _put(store, key, receipt.model_dump())
 
 
@@ -293,13 +294,18 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
     return superseded
 
 
-def _retry_group(scope: dict[str, Any] | None) -> dict[str, Any] | str | None:
-    # A scan can replace one project's path across many sessions. Health
-    # rejects a nonabsolute path before it checks the session identity.
-    project = scope.get("project_path") if scope else None
-    if isinstance(project, str) and not Path(project).is_absolute():
-        return project
-    return scope
+def _invalid_health_scope(scope: dict[str, Any] | None) -> bool:
+    """Use health's own validation to distinguish rejection from a busy writer."""
+    from .supervisor_health import _scope
+
+    if scope is None:
+        return False  # Unscoped events are settled by record_health.
+    try:
+        _scope(scope)
+    except (ValueError, TypeError, OSError, RuntimeError):
+        # Includes malformed fields and paths that cannot be resolved.
+        return True
+    return False
 
 
 def flush_receipts(store) -> None:
@@ -316,14 +322,16 @@ def flush_receipts(store) -> None:
            ) ORDER BY CAST(json_extract(value, '$.health_failed_at') AS REAL)""",
         (HEALTH_RETRY_PREFIX + "*", _OPAQUE_RETRY_PREFIX + "*"),
     ).fetchall()
-    # An empty queue won't schedule another drain. Bound failed writes under
-    # the worker lock, without charging other receipts for a rejected scope.
-    failed_groups = []
+    # Invalid scopes fail before the health database is opened. After one
+    # rejection, defer all such scopes together, even across projects. Only
+    # a failure with a valid scope can signal contention at the writer.
+    invalid_rejected = False
+    failed_scopes = []
     retry_deadline = time.monotonic() + 1
 
     def retries_exhausted() -> bool:
-        return len(failed_groups) >= HEALTH_BATCH_SIZE or (
-            bool(failed_groups) and time.monotonic() >= retry_deadline
+        return len(failed_scopes) + int(invalid_rejected) >= HEALTH_BATCH_SIZE or (
+            bool(failed_scopes) and time.monotonic() >= retry_deadline
         )
 
     for receipt_key, displaced in rows:
@@ -347,14 +355,17 @@ def flush_receipts(store) -> None:
         deferred, failed = [], []
         for key in pending:
             scope, review_id, state, reason, suffix = events[key]
-            group = _retry_group(scope)
-            if group in failed_groups or retries_exhausted():
+            if (scope in failed_scopes or retries_exhausted()
+                    or (invalid_rejected and _invalid_health_scope(scope))):
                 deferred.append(key)
             elif record_health(
                 scope, "review", source="worker", state=state, reason=reason,
                 review_id=review_id, timestamp=timestamp, event_id=key + suffix,
             ) is False:
-                failed_groups.append(group)
+                if _invalid_health_scope(scope):
+                    invalid_rejected = True
+                else:
+                    failed_scopes.append(scope)
                 failed.append(key)
         # A deferred legacy receipt still needs its first observation pinned.
         if deferred and deferred == pending and not needs_timestamp:
