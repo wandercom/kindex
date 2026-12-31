@@ -1,0 +1,54 @@
+"""Sharp-s source spelling survives cue rebuilds and database reopens."""
+
+import random
+from contextlib import closing
+
+import pytest
+
+from kindex.config import Config
+from kindex.recall_cues import build_cues, cue_candidates
+from kindex.store import Store
+
+
+def ids(store, query, **kwargs):
+    return [key for key, _ in cue_candidates(store, query, **kwargs)]
+
+
+def check_reads(store, exact):
+    for _ in range(3):
+        assert ids(store, "Weiß") == [exact, "plain"]
+        assert ids(store, "Weiß", limit=1) == [exact]
+        assert ids(store, "WEIẞ", limit=1) == [exact]
+        assert ids(store, "Weiss") == ["plain"]
+        assert ids(store, "Bruma") == []
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_weather_spelling(tmp_path, monkeypatch, seed):
+    for key in ("KIN_PROFILE", "KIN_PROJECT", "KIN_PROJECT_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    rng = random.Random(seed)
+    config = Config(data_dir=str(tmp_path / "data"))
+    with closing(Store(config)) as store:
+        store.add_node("Weiß", node_id="original", audience="private")
+        build_cues(store)
+        assert ids(store, "Weiß") == ["original"]
+
+        notes = [("plain", "Weiss"), ("fog", "Bruma"), ("rain", "Regen")]
+        rng.shuffle(notes)
+        for key, title in notes:
+            store.add_node(title, node_id=key, audience="private")
+        build_cues(store)
+        assert ids(store, "Weiß") == ["original", "plain"]
+        assert ids(store, "Bruma") == ["fog"]
+
+        store.update_node("original", title="Wind")
+        store.update_node("fog", title="Weiß")
+        assert ids(store, "Weiß") == ["plain"]
+        build_cues(store)
+        check_reads(store, "fog")
+        assert ids(store, "Regen") == ["rain"]
+
+    with closing(Store(config)) as reopened:
+        check_reads(reopened, "fog")
