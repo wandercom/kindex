@@ -1,0 +1,113 @@
+"""Desktop status must keep unfinished attempts on unread alerts visible."""
+
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from random import Random
+from unittest.mock import patch
+
+import pytest
+
+from kindex import supervisor_notifications as notifications
+
+
+MIDNIGHT = datetime(2032, 3, 1, tzinfo=timezone.utc)
+TICK = timedelta(microseconds=1)
+CONFIG = {"enabled": True, "desktop_enabled": True, "mail_enabled": False}
+
+
+@pytest.fixture
+def inbox():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        notifications.ensure_schema(conn)
+        with patch.object(notifications.time, "time", return_value=MIDNIGHT.timestamp()), \
+             patch.object(notifications, "submit_desktop") as submit:
+            yield conn
+        submit.assert_not_called()
+
+
+def _add(conn, drawer, label, at, *, submitted=False, lease=None, error=None):
+    alert_id = f"{drawer}/{label}"
+    payload = notifications._projection({
+        "code": "missing_hooks",
+        "scope": {"project_path": f"/{drawer}", "session_id": label},
+    })
+    stamp = at.timestamp()
+    conn.execute(
+        """INSERT INTO health_alerts (id, issue_id, created_at, updated_at, payload)
+           VALUES (?, ?, ?, ?, ?)""",
+        (alert_id, f"issue/{alert_id}", stamp, stamp, payload),
+    )
+    conn.execute(
+        """INSERT INTO health_alert_transports
+           (alert_id, name, attempted_at, accepted_at, error, claim_until, claim_token)
+           VALUES (?, 'desktop', ?, ?, ?, ?, ?)""",
+        (alert_id, stamp, stamp if submitted else None, error,
+         lease.timestamp() if lease else None, "worker" if lease else None),
+    )
+    return alert_id
+
+
+def _check(conn, unread, state, at, *, error=None):
+    before = notifications.inbox_snapshot(conn)
+    assert before["unread_count"] == unread
+    changes = conn.total_changes
+    desktop = notifications.transport_snapshot(conn, CONFIG)["desktop"]
+    assert conn.total_changes == changes
+    assert notifications.inbox_snapshot(conn) == before
+    assert desktop["state"] == state
+    assert desktop["attempted_at"] == at.isoformat()
+    assert desktop["accepted_at"] == (at.isoformat() if state == "submitted" else None)
+    assert desktop["error"] == error
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_unread_attempt_without_lease(inbox, seed):
+    rng = Random(seed)
+    offset = timezone(timedelta(minutes=rng.choice((-480, -210, 60, 330, 525))))
+    same_instant = MIDNIGHT.astimezone(offset)
+    cedar = _add(inbox, "cedar", "wave", same_instant)
+    _check(inbox, 1, "expired", MIDNIGHT)
+
+    # The adjacent earlier submission is the control for the exact tie and later success.
+    success = MIDNIGHT + (0, 1, -1)[seed % 3] * TICK
+    _add(inbox, "mulberry", "wave", success, submitted=True)
+    _check(inbox, 2, "expired", MIDNIGHT)
+
+    # A second shared label gives both drawers independent, competing receipts.
+    older = MIDNIGHT - timedelta(seconds=20)
+    lease = _add(inbox, "cedar", "crest", older, lease=same_instant)
+    _check(inbox, 3, "expired", MIDNIGHT)
+    failure = MIDNIGHT + rng.randint(1, 1000) * TICK
+    failed = _add(inbox, "mulberry", "crest", failure, error="timeout")
+    _check(inbox, 4, "failed", failure, error="timeout")
+    inbox.execute(
+        "UPDATE health_alert_transports SET claim_until=? WHERE alert_id=?",
+        ((MIDNIGHT + TICK).timestamp(), lease),
+    )
+    _check(inbox, 4, "attempting", older)
+
+    # Once these attempts finish, only the original unread attempt has no outcome.
+    inbox.execute(
+        """UPDATE health_alert_transports SET claim_until=NULL, claim_token=NULL,
+           error=NULL, accepted_at=attempted_at WHERE alert_id IN (?, ?)""",
+        (lease, failed),
+    )
+    _check(inbox, 4, "expired", MIDNIGHT)
+    if seed % 3 == 0:
+        inbox.execute("UPDATE health_alerts SET acknowledged_at=? WHERE id=?",
+                      (MIDNIGHT.timestamp(), cedar))
+    elif seed % 3 == 1:
+        inbox.execute("UPDATE health_alerts SET resolved_at=? WHERE id=?",
+                      (MIDNIGHT.timestamp(), cedar))
+    else:
+        inbox.execute("DELETE FROM health_alerts WHERE id=?", (cedar,))
+    _check(inbox, 3, "submitted", failure)
+
+    # An unread alert with a fresh desktop receipt has no attempt to report.
+    inbox.execute(
+        "UPDATE health_alert_transports SET attempted_at=NULL, accepted_at=NULL WHERE alert_id=?",
+        (lease,),
+    )
+    _check(inbox, 3, "submitted", failure)
