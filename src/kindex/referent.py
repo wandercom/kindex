@@ -164,13 +164,14 @@ def _snapshot_current(store: "Store", row: Row) -> bool:
 
 def _same_binding(store: "Store", row: Row) -> Row | None:
     """Refresh a retry's snapshot across unrelated commits, including renames."""
-    # import_node also logs metadata-only updates. For imports, compare the
-    # binding and clocks here and the file version in validate(). Explicit
-    # rebinds and replacements invalidate even an identical binding.
+    # A partial import can fill a legacy binding's NULL clocks without
+    # changing the referent. Require only clocks present at inspection to
+    # match. Explicit rebinds and replacements still invalidate the check.
     return store.conn.execute(
         _OBSERVATION + """
         AND nodes.rowid = ? AND referent = ? AND created_at IS ?
-        AND asserted_at IS ? AND true_of IS ?
+        AND asserted_at IS COALESCE(?, asserted_at)
+        AND true_of IS COALESCE(?, true_of)
         AND NOT EXISTS (
             SELECT 1 FROM activity_log WHERE id > ? AND target_id = nodes.id
             AND action IN ('bind_referent', 'add_node', 'delete_node')

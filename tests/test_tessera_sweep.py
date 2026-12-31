@@ -860,3 +860,103 @@ def test_fresh_retry_clears_concurrently_imported_marker(tmp_path, monkeypatch, 
         assert node["intent"] == "Review"
         assert node["referent"]["content_digest"] == digest
         assert "referent_stale" not in node["extra"]
+
+
+@pytest.mark.parametrize("mode", ["staged", "batch"])
+@pytest.mark.parametrize("target", ["a", "z"], ids=["inaccessible", "changed"])
+def test_sweep_while_import_fills_missing_clocks(tmp_path, monkeypatch, mode, target):
+    config = Config(data_dir=str(tmp_path / "library"))
+    paths = {"a": "x" * 256, "z": "changed"}
+    (tmp_path / paths["z"]).write_bytes(b"changed")
+    sketches = [
+        {"id": key, "title": f"Sketch {key}", "content": f"Note {key}",
+         "referent": {"path": path, "digest_scope": "file", "content_digest": GOLD}}
+        for key, path in paths.items()
+    ]
+    fields = {
+        "intent": "Review",
+        "asserted_at": "2026-01-02T00:00:00Z",
+        "true_of": "2026-01-01T00:00:00Z",
+    }
+    updates = [{"id": target, field: value} for field, value in fields.items()]
+    stages = [[record] for record in updates] if mode == "staged" else [updates]
+
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        # Import the initial sketches because add_node would supply both clocks.
+        assert import_records(store, sketches)["created"] == 2
+        before = store.peek_node(target)
+        assert before["asserted_at"] is None
+        assert before["true_of"] is None
+        original = Path.is_file
+        update = store.atomic_extra_update
+
+        def import_next():
+            batch = stages.pop(0)
+            assert import_records(writer, batch)["updated"] == len(batch)
+
+        def inspect(path):
+            if path == tmp_path / paths[target] and stages:
+                import_next()
+            return original(path)
+
+        def mark(key, mutate):
+            # A retry can reuse its observation before all three inspections.
+            # Deliver any remaining fields just before it takes the write lock.
+            if key == target:
+                while stages:
+                    import_next()
+            return update(key, mutate)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        monkeypatch.setattr(store, "atomic_extra_update", mark)
+        report = stale_sweep(store, base_dir=tmp_path)
+        assert not stages
+        assert report["checked"] == 2
+        assert [entry["id"] for entry in report["missing"]] == ["a"]
+        assert [entry["id"] for entry in report["stale"]] == ["z"]
+
+    with closing(Store(config)) as reopened:
+        updated = reopened.peek_node(target)
+        assert {field: updated[field] for field in fields} == fields
+        for sketch in sketches:
+            node = reopened.peek_node(sketch["id"])
+            assert node["status"] == "active"
+            assert node["content"] == sketch["content"]
+            assert node["referent"] == sketch["referent"]
+            marker = node["extra"]["referent_stale"]
+            assert marker["expected_digest"] == GOLD
+            if sketch["id"] == "a":
+                assert marker["reason"] == "referent-missing"
+                assert marker["actual_digest"] is None
+            else:
+                assert marker["reason"] == "digest-mismatch"
+                assert marker["actual_digest"] == sha256(b"changed").hexdigest()
+
+
+@pytest.mark.parametrize("clock", ["asserted_at", "true_of"])
+def test_fresh_retry_counts_a_partially_dated_sketch(tmp_path, monkeypatch, clock):
+    # A fresh file with no marker has no write to trigger another retry.
+    config = Config(data_dir=str(tmp_path / "library"))
+    path = tmp_path / ("x" * 255)
+    path.write_bytes(b"gold")
+    clocks = {"asserted_at": "2026-01-02T00:00:00Z", "true_of": "2026-01-01T00:00:00Z"}
+    sketch = {"id": "a", "referent": {"path": path.name, "content_digest": GOLD}, **clocks}
+    del sketch[clock]
+    stages = [{"id": "a", "intent": "Review"}, {"id": "a", clock: clocks[clock]}]
+    original = Path.is_file
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        assert import_records(store, [sketch])["created"] == 1
+        assert store.peek_node("a")[clock] is None
+
+        def inspect(candidate):
+            if candidate == path and stages:
+                assert import_records(writer, [stages.pop(0)])["updated"] == 1
+            return original(candidate)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        report = stale_sweep(store, base_dir=tmp_path)
+        assert not stages
+        assert report["checked"] == report["fresh"] == 1
+        node = store.peek_node("a")
+        assert {key: node[key] for key in clocks} == clocks
+        assert "referent_stale" not in node["extra"]
