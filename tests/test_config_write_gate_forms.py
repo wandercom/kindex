@@ -23,6 +23,8 @@ def _gate(command):
     "env X=1 python3 -m kindex.cli config set a b",
     "cd demo && python3.9 -m kindex.cli config set a b",
     "cd demo&&python3.12 -m kindex.cli config set a b",
+    '"/opt/demo env/bin/python3.11" -m kindex.cli agent-config set a b',
+    "echo demo;env X=1 uv run python3.12 -m kindex.cli config set a b",
     "kin config set a b",
     "python3 -m kindex.cli config set a b",
 ])
@@ -34,6 +36,12 @@ def test_config_write_requires_approval(command):
     "kin config get x",
     "python3.12 -m kindex.cli config show",
     "echo config set",
+    "echo python3.12 -m kindex.cli config set a b",
+    "printf '%s' uv run python -m kindex.cli config set a b",
+    "echo 'demo; python3.12 -m kindex.cli config set a b'",
+    'echo "&&" python3 -m kindex.cli agent-config set a b',
+    r"echo \| python3.12 -m kindex.cli config set a b",
+    "echo kin config set a b",
     "python3 -m other.cli config set",
     "python3.12x -m kindex.cli config set a b",
 ])

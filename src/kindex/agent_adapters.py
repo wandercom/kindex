@@ -261,39 +261,50 @@ def extract_shell_command(payload: dict[str, Any] | None) -> str:
 
 
 _PYTHON_NAME = r"python(?:3(?:\.[0-9]+)?)?"
-_CONFIG_WRITE_RE = re.compile(
-    r"(?:^|[;&|]\s*)"
-    r"(?:"
-    r"(?:[A-Za-z0-9_./-]*kin)|"
-    rf"(?:[A-Za-z0-9_./-]*/)?{_PYTHON_NAME}\s+-m\s+kindex\.cli"
-    r")\s+"
-    r"(?:agent-config\s+set|config\s+set)\b"
+# Find control operators before shlex removes quoting and escapes.
+_SHELL_PARTS = re.compile(
+    r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?P<separator>[;&|\n]+)""",
+    re.DOTALL,
 )
+
+
+def _writes_config(tokens: list[str]) -> bool:
+    idx = 0
+    while idx < len(tokens):
+        base = tokens[idx].rsplit("/", 1)[-1]
+        if base == "env" or re.match(r"[A-Za-z_]\w*=", tokens[idx]):
+            idx += 1
+        elif base == "uv" and tokens[idx + 1:idx + 2] == ["run"]:
+            idx += 2
+        elif base == "kin":
+            idx += 1
+            break
+        elif (
+            re.fullmatch(_PYTHON_NAME, base)
+            and tokens[idx + 1:idx + 3] == ["-m", "kindex.cli"]
+        ):
+            idx += 3
+            break
+        else:
+            return False
+    return tokens[idx:idx + 2] in (["config", "set"], ["agent-config", "set"])
 
 
 def is_kindex_config_write(payload: dict[str, Any] | None) -> bool:
     """True when a tool call is trying to mutate Kindex configuration."""
     command = extract_shell_command(payload)
-    if not command.strip():
-        return False
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        tokens = []
-    for idx, token in enumerate(tokens):
-        base = token.rsplit("/", 1)[-1]
-        if base == "kin":
-            start = idx + 1
-        elif (
-            re.fullmatch(_PYTHON_NAME, base)
-            and tokens[idx + 1:idx + 3] == ["-m", "kindex.cli"]
-        ):
-            start = idx + 3
-        else:
+    start = 0
+    for part in _SHELL_PARTS.finditer(command + "\n"):
+        if not part.lastgroup:
             continue
-        if tokens[start:start + 2] in (["config", "set"], ["agent-config", "set"]):
+        try:
+            tokens = shlex.split(command[start:part.start()])
+        except ValueError:
+            return False
+        if _writes_config(tokens):
             return True
-    return bool(_CONFIG_WRITE_RE.search(command))
+        start = part.end()
+    return False
 
 
 def permission_gate_output(
