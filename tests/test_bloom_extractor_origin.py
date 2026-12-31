@@ -30,6 +30,7 @@ class Claim(BaseModel, frozen=True):
     content: str = "bloom rosé bud"
     engine: str | None = "keyword"
     engine_version: str = "1"
+    reviewer: str = "reviewer"
     method: str = "field comparison"
 
     @property
@@ -82,14 +83,31 @@ def _pending_entry(store, claim, candidate_id):
     )
 
 
+def _candidate_origin(candidate):
+    # Older manual records can lack both keys. Upgraded stores may return nulls.
+    pair = candidate.get("engine"), candidate.get("engine_version")
+    return None if pair == (None, None) else pair
+
+
+def _check_review(shown, entry):
+    assert shown["id"] == entry.candidate_id and shown["status"] == "pending"
+    assert (shown["title"], shown["content"]) == (entry.claim.title, entry.claim.content)
+    assert shown["source_digest"] == entry.source_digest
+    assert shown["payload_digest"] == entry.payload_digest
+    assert entry.token and shown["review_token"] == entry.token
+    assert _candidate_origin(shown) == entry.claim.origin
+
+
 def _record_acceptance(entry, receipt):
     assert receipt["status"] == "accepted"
     assert receipt["id"] == entry.candidate_id
     assert receipt["source_digest"] == entry.source_digest
     assert receipt["payload_digest"] == entry.payload_digest
-    assert receipt["reviewed_by"] == "reviewer"
+    assert receipt["reviewed_by"] == entry.claim.reviewer
     assert receipt["review_method"] == entry.claim.method
-    assert receipt["title"] is None and receipt["content"] is None
+    assert receipt["reviewed_at"]
+    for key in ("title", "content", "node_type", "domains", "connections"):
+        assert receipt[key] is None
     entry.node_id = receipt["created_node_id"]
     assert isinstance(entry.node_id, str) and entry.node_id
 
@@ -98,7 +116,7 @@ def _accept(store, entry):
     assert entry.token
     receipt = store.accept_capture_candidate(
         entry.candidate_id, review_token=entry.token,
-        reviewed_by="reviewer", prov_method=entry.claim.method,
+        reviewed_by=entry.claim.reviewer, prov_method=entry.claim.method,
     )
     _record_acceptance(entry, receipt)
 
@@ -117,6 +135,7 @@ def _lookup(store, digest, candidate_id=None):
 def _check_single_source(store, entry):
     """For an unambiguous source both lookup forms must agree with the proposal."""
     claim = entry.claim
+    assert _candidate_origin(store.get_capture_candidate(entry.candidate_id)) == claim.origin
     assert _lookup(store, entry.source_digest, entry.candidate_id) == claim.origin
     origin = extractors.get_extractor_origin(store, entry.source_digest)
     assert origin is not None
@@ -129,10 +148,19 @@ def _node_origin(node):
     return None if origin is None else (origin["engine"], origin["engine_version"])
 
 
+def _proposing_agents(node, claim):
+    """Compare agent identities without assuming their spelling or ordering."""
+    agents = node["prov_who"]
+    assert isinstance(agents, list)
+    assert all(isinstance(agent, str) and agent for agent in agents)
+    return sorted(agent for agent in agents if agent != claim.reviewer)
+
+
 def _check_node(node, entry):
     assert node["id"] == entry.node_id
     assert (node["title"], node["content"]) == (entry.claim.title, entry.claim.content)
-    assert node["verified_by"] == "reviewer"
+    assert node["prov_source"] == entry.source_digest
+    assert node["verified_by"] == entry.claim.reviewer
     assert node["prov_method"] == entry.claim.method
     assert node["extra"]["capture_candidate_id"] == entry.candidate_id
     assert node["extra"]["payload_digest"] == entry.payload_digest
@@ -170,23 +198,28 @@ def _cli_json(data, *args, payload=None):
     return json.loads(_cli(data, *args, "--json", payload=payload).stdout)
 
 
-def _cli_promote(data, entry):
+def _cli_review(data, entry):
     shown = _cli_json(data, "candidate", "show", entry.candidate_id)
-    assert shown["id"] == entry.candidate_id and shown["status"] == "pending"
-    assert (shown["title"], shown["content"]) == (entry.claim.title, entry.claim.content)
-    assert shown["source_digest"] == entry.source_digest
-    assert shown["payload_digest"] == entry.payload_digest
+    entry.token = shown["review_token"]
     with closing(_store(data)) as store:
-        token = store.candidate_review_token(entry.candidate_id)
-    assert token and shown["review_token"] == token
+        assert entry.token and entry.token == store.candidate_review_token(entry.candidate_id)
+    return shown
+
+
+def _cli_accept(data, entry):
     accepted = _cli_json(
-        data, "candidate", "accept", entry.candidate_id, "--review-token", shown["review_token"],
-        "--by", "reviewer", "--method", entry.claim.method,
+        data, "candidate", "accept", entry.candidate_id, "--review-token", entry.token,
+        "--by", entry.claim.reviewer, "--method", entry.claim.method,
     )
     _record_acceptance(entry, accepted)
-    node = _cli_json(data, "show", entry.node_id)
-    _check_node(node, entry)
-    return node
+    with closing(_store(data)) as store:
+        receipt = store.get_capture_candidate(entry.candidate_id)
+        assert receipt["status"] == "accepted"
+        assert receipt["created_node_id"] == entry.node_id
+        assert receipt["reviewed_at"] == accepted["reviewed_at"]
+        node = store.get_node(entry.node_id)
+        _check_node(node, entry)
+        return node
 
 
 def test_clean_stores_distinguish_engine_and_version(tmp_path):
@@ -282,7 +315,7 @@ def test_mixed_batch_preserves_the_first_proposer_of_each_item(tmp_path):
             questions=[{"question": question.title, "context": question.content}],
             engine=concept.engine, engine_version=concept.engine_version,
         )
-        ids = extractors.stage_candidates(store, batch)
+        ids = extractors.stage_candidates(store, batch, source="field notes")
         assert len(ids) == len(set(ids)) == 4
         assert first.candidate_id in ids
 
@@ -301,6 +334,7 @@ def test_mixed_batch_preserves_the_first_proposer_of_each_item(tmp_path):
             claim, kind = expected[candidate["title"]]
             entry = _pending_entry(store, claim, cid)
             assert candidate["node_type"] == kind
+            assert _candidate_origin(candidate) == claim.origin
             assert _lookup(store, digest, cid) == claim.origin
             if cid != first.candidate_id:
                 assert digest != first.source_digest
@@ -320,12 +354,24 @@ def test_cli_promotes_exact_claim_independently_of_method(tmp_path, engine, vers
         assert extractors.stage_candidates(store, claim.extraction()) == [entry.candidate_id]
         assert store.fts_search("bloom") == []
 
-    node = _cli_promote(data, entry)
+    shown = _cli_review(data, entry)
+    # A second engine cannot take over the proposal between show and accept.
+    rival = claim.model_copy(update={"engine": "deterministic", "engine_version": "3.5"})
+    with closing(_store(data)) as store:
+        assert extractors.stage_candidates(store, rival.extraction()) == [entry.candidate_id]
+        assert store.fts_search("bloom") == []
+    promoted = _cli_accept(data, entry)
+    node = _cli_json(data, "show", entry.node_id)
+    _check_node(node, entry)
     hits = _cli_json(data, "search", "bloom")
     assert [(row["id"], row["title"], row["content_preview"]) for row in hits] == [
         (entry.node_id, claim.title, claim.content)
     ]
+    _check_review(shown, entry)
+    assert _node_origin(promoted) == claim.origin
     assert _node_origin(node) == claim.origin
+    assert _proposing_agents(promoted, claim)
+    assert _proposing_agents(node, claim) == _proposing_agents(promoted, claim)
     with closing(_store(data)) as store:
         assert _lookup(store, entry.source_digest, entry.candidate_id) == claim.origin
         assert _lookup(store, entry.source_digest) == claim.origin
@@ -352,14 +398,17 @@ def test_cli_shared_digest_does_not_attribute_an_unrelated_proposal(tmp_path, ma
         pending = [_lookup(store, digest, entry.candidate_id) for entry in order]
         assert store.fts_search("bloom") == []
 
-    # Both proposals are reviewed by the same reviewer using the same method.
-    displayed = {entry.candidate_id: _cli_promote(data, entry) for entry in order}
+    # Hold both reviews before accepting either, then vary only the order.
+    reviews = {e.candidate_id: _cli_review(data, e) for e in (extracted, unrelated)}
+    promoted = {e.candidate_id: _cli_accept(data, e) for e in order}
     hits = _cli_json(data, "search", "bloom")
-    assert sorted((row["id"], row["title"]) for row in hits) == sorted(
-        (entry.node_id, entry.claim.title) for entry in order
+    assert sorted((row["id"], row["title"], row["content_preview"]) for row in hits) == sorted(
+        (entry.node_id, entry.claim.title, entry.claim.content) for entry in order
     )
-    assert _node_origin(displayed[unrelated.candidate_id]) is None
-    assert _node_origin(displayed[extracted.candidate_id]) == extracted.claim.origin
+    for entry in order:
+        _check_review(reviews[entry.candidate_id], entry)
+        assert _node_origin(promoted[entry.candidate_id]) == entry.claim.origin
+    assert not _proposing_agents(promoted[unrelated.candidate_id], manual)
     assert pending == [entry.claim.origin for entry in order]
     with closing(_store(data)) as store:
         for entry in order:
@@ -367,6 +416,81 @@ def test_cli_shared_digest_does_not_attribute_an_unrelated_proposal(tmp_path, ma
             assert _node_origin(store.get_node(entry.node_id)) == entry.claim.origin
         assert store.erase_capture_candidate(unrelated.candidate_id) is True
         assert _lookup(store, digest, extracted.candidate_id) == extracted.claim.origin
+
+
+def test_mcp_candidate_show_returns_the_same_proposal_and_review_token(tmp_path, monkeypatch):
+    pytest.importorskip("mcp", reason="The MCP extra is installed in CI")
+    from kindex import mcp_server
+
+    data = tmp_path / "graph"
+    with closing(_store(data)) as store:
+        entry = _stage(store, Claim(engine_version="2", reviewer="observer"))
+    cli_review = _cli_review(data, entry)
+    _check_review(cli_review, entry)
+    with closing(_store(data)) as store:
+        monkeypatch.setattr(mcp_server, "_store", store)
+        monkeypatch.setattr(mcp_server, "_config", store.config)
+        shown = mcp_server.candidate_show(entry.candidate_id)
+        if isinstance(shown, str):
+            shown = json.loads(shown)
+        _check_review(shown, entry)
+        assert store.fts_search("bloom") == []
+        receipt = mcp_server.candidate_accept(
+            entry.candidate_id, review_token=shown["review_token"],
+            reviewed_by=entry.claim.reviewer, prov_method=entry.claim.method,
+        )
+        if isinstance(receipt, str):
+            receipt = json.loads(receipt)
+        _record_acceptance(entry, receipt)
+        node = store.get_node(entry.node_id)
+        _check_node(node, entry)
+        assert _node_origin(node) == entry.claim.origin
+        assert [row["id"] for row in store.fts_search("bloom")] == [entry.node_id]
+
+
+def test_plain_review_keeps_the_existing_display_and_token(tmp_path):
+    data = tmp_path / "graph"
+    claim = Claim(title="Carré A", content="bloom rose\u0301 bud", engine_version="trial-7")
+    with closing(_store(data)) as store:
+        entry = _stage(store, claim)
+        token = store.candidate_review_token(entry.candidate_id)
+    lines = _cli(data, "candidate", "show", entry.candidate_id).stdout.splitlines()
+    assert f"Title: {claim.title}" in lines
+    assert claim.content in lines
+    assert f"Source digest: {entry.source_digest}" in lines
+    assert f"Review token: {token}" in lines
+    assert not any(
+        line.lower().startswith(("engine:", "engine version:", "engine_version:"))
+        for line in lines
+    )
+
+
+def test_compact_hook_still_quarantines_transcript_claims_without_inferred_origin(tmp_path):
+    data = tmp_path / "graph"
+    with closing(_store(data)) as store:
+        staged = _stage(store, Claim())
+    transcript = tmp_path / "transcript.jsonl"
+    observation = "the violet seed tray needs a second layer of shade during the afternoon"
+    transcript.write_text(json.dumps({
+        "type": "assistant",
+        "message": {"role": "assistant", "content": [
+            {"type": "text", "text": f"We learned that {observation}."},
+        ]},
+    }) + "\n", encoding="utf-8")
+    _cli(data, "compact-hook", payload={
+        "session_id": "garden-check", "cwd": str(tmp_path), "hook_event_name": "PreCompact",
+        "trigger": "auto", "transcript_path": str(transcript),
+    })
+    with closing(_store(data)) as store:
+        pending = store.list_capture_candidates(status="pending", limit=10)
+        assert staged.candidate_id in [row["id"] for row in pending]
+        (hook_id,) = [row["id"] for row in pending if row["id"] != staged.candidate_id]
+        candidate = store.get_capture_candidate(hook_id)
+        assert "violet seed tray" in candidate["title"]
+        assert candidate["content"] == observation
+        assert _candidate_origin(candidate) is None
+        assert store.all_nodes(limit=10) == []
+        assert store.fts_search("violet") == []
 
 
 def test_manual_resubmission_after_rejection_cannot_inherit_the_old_origin(tmp_path):
@@ -385,6 +509,7 @@ def test_manual_resubmission_after_rejection_cannot_inherit_the_old_origin(tmp_p
         entry = _pending_entry(store, manual, new_id)
         assert entry.payload_digest == original.payload_digest
         assert entry.source_digest == original.source_digest
+        assert _candidate_origin(store.get_capture_candidate(new_id)) is None
         assert _lookup(store, entry.source_digest, new_id) is None
     with closing(_store(tmp_path)) as store:
         _review_and_promote(store, entry)
@@ -400,6 +525,7 @@ def test_zero_day_ttl_rejected_before_any_capture_or_snapshot(tmp_path):
     data = tmp_path / "graph"
     claim = Claim()
     with closing(_store(data)) as store:
+        schema = store.get_meta("schema_version")
         assert extractors.stage_candidates(store, claim.extraction(), ttl_days=0) == []
         assert store.list_capture_candidates(limit=10) == []
     result = _cli(data, "candidate", "create", "--json", expected_exit=2, payload={
@@ -410,7 +536,7 @@ def test_zero_day_ttl_rejected_before_any_capture_or_snapshot(tmp_path):
     with closing(_store(data)) as store:
         assert store.list_capture_candidates(limit=10) == []
         assert store.all_nodes(limit=10) == []
-        assert store.get_meta("schema_version") == "16"
+        assert store.get_meta("schema_version") == schema
     assert not _migration_snapshots()
 
 
@@ -418,7 +544,7 @@ def test_first_new_extraction_takes_one_recoverable_pre_change_snapshot(tmp_path
     data = tmp_path / "graph"
     claim = Claim()
     with closing(_store(data)) as store:
-        assert store.get_meta("schema_version") == "16"
+        schema = store.get_meta("schema_version")
         db_name = store.db_path.name
         old_node = store.add_node("Trellis", content="Prior observation")
         manual_id = store.add_capture_candidate(
@@ -435,16 +561,21 @@ def test_first_new_extraction_takes_one_recoverable_pre_change_snapshot(tmp_path
         fresh = _stage(store, Claim(title="Plot B", content="bloom lilás stem"))
         snapshots = _migration_snapshots()
         assert len(snapshots) == 1
-        assert store.get_meta("schema_version") == "16"
+        upgraded_schema = store.get_meta("schema_version")
         assert store.get_node(old_node)["content"] == "Prior observation"
-        assert store.get_capture_candidate(manual_id) == before
+        manual = store.get_capture_candidate(manual_id)
+        assert {key: manual[key] for key in before} == before
+        assert _candidate_origin(manual) is None
         assert _lookup(store, LEGACY_SOURCE, manual_id) is None
         assert _lookup(store, fresh.source_digest, fresh.candidate_id) == fresh.claim.origin
 
     with closing(_store(data)) as store:
         assert extractors.stage_candidates(store, fresh.claim.extraction()) == [fresh.candidate_id]
         _stage(store, Claim(title="Plot C", content="bloom violet leaf"))
-        assert store.get_meta("schema_version") == "16"
+        assert store.get_meta("schema_version") == upgraded_schema
+        assert _candidate_origin(store.get_capture_candidate(manual_id)) is None
+        reopened = store.get_capture_candidate(fresh.candidate_id)
+        assert _candidate_origin(reopened) == fresh.claim.origin
     assert _migration_snapshots() == snapshots
 
     # Exercise the documented recovery path without touching the live database.
@@ -453,7 +584,7 @@ def test_first_new_extraction_takes_one_recoverable_pre_change_snapshot(tmp_path
     (snapshot,) = snapshots
     shutil.copyfile(snapshot, restored / db_name)
     with closing(_store(restored)) as store:
-        assert store.get_meta("schema_version") == "16"
+        assert store.get_meta("schema_version") == schema
         assert store.get_node(old_node)["content"] == "Prior observation"
         assert store.get_capture_candidate(manual_id) == before
         assert store.get_capture_candidate(fresh.candidate_id) is None
@@ -470,6 +601,7 @@ def test_unavailable_snapshot_leaves_proposal_unstaged_and_retryable(tmp_path, m
     blocked.write_text("occupied", encoding="utf-8")
     claim = Claim()
     with closing(_store(data)) as store:
+        schema = store.get_meta("schema_version")
         old_node = store.add_node("Seed tray", content="Prior observation")
     with monkeypatch.context() as patch:
         patch.setenv("XDG_STATE_HOME", str(blocked))
@@ -485,7 +617,7 @@ def test_unavailable_snapshot_leaves_proposal_unstaged_and_retryable(tmp_path, m
             assert store.list_capture_candidates(limit=10) == []
             assert store.fts_search("bloom") == []
     with closing(_store(data)) as store:
-        assert store.get_meta("schema_version") == "16"
+        assert store.get_meta("schema_version") == schema
         assert store.get_node(old_node)["content"] == "Prior observation"
         assert store.list_capture_candidates(limit=10) == []
         entry = _stage(store, claim)
@@ -526,10 +658,8 @@ def test_concurrent_first_submissions_keep_one_coherent_proposal(tmp_path):
     assert len(_migration_snapshots()) == 1
 
 
-@pytest.fixture
-def promoted(tmp_path):
-    claim = Claim(engine="deterministic", engine_version="2")
-    with closing(_store(tmp_path / "source")) as store:
+def _promote_and_erase(source, claim):
+    with closing(_store(source)) as store:
         entry = _stage(store, claim)
         entry.token = store.candidate_review_token(entry.candidate_id)
         _accept(store, entry)
@@ -537,26 +667,62 @@ def promoted(tmp_path):
     return entry
 
 
-def test_private_transfer_preserves_origin_without_receipt(tmp_path, promoted):
+@pytest.mark.parametrize("claim, edit_reason", [
+    pytest.param(Claim(engine="deterministic", engine_version="2"), False, id="original-reason"),
+    pytest.param(Claim(engine_version="1"), True, id="edited-keyword-1"),
+    pytest.param(Claim(engine_version="2"), True, id="edited-keyword-2"),
+])
+def test_private_transfer_preserves_origin_without_receipt(tmp_path, claim, edit_reason):
     source, target = tmp_path / "source", tmp_path / "target"
+    promoted = _promote_and_erase(source, claim)
+    with closing(_store(source)) as store:
+        assert store.get_capture_candidate(promoted.candidate_id) is None
+        original = store.get_node(promoted.node_id)
+        _check_node(original, promoted)
+        proposers = _proposing_agents(original, claim)
+        reason = original["prov_why"]
+        if edit_reason:
+            reason = "Second field check"
+            store.update_node(promoted.node_id, prov_why=reason)
+        edited = store.get_node(promoted.node_id)
+        assert edited["prov_why"] == reason
+        assert _proposing_agents(edited, claim) == proposers
+        after_edit = _lookup(store, promoted.source_digest)
+
     with closing(_store(target)) as store:
         before_import = _lookup(store, promoted.source_digest)
+        assert store.fts_search("bloom") == []
+
     transfer = tmp_path / "graph.json"
-    transfer.write_text(
-        _cli(source, "export", "--audience", "private", "--format", "json").stdout,
-        encoding="utf-8",
-    )
+    raw = _cli(source, "export", "--audience", "private", "--format", "json").stdout
+    transfer.write_text(raw, encoding="utf-8")
+    (exported,) = [row for row in json.loads(raw) if row["id"] == promoted.node_id]
     _cli(target, "import", str(transfer))
     with closing(_store(target)) as store:
         assert store.get_capture_candidate(promoted.candidate_id) is None
-        node = store.get_node(promoted.node_id)
-        assert (node["title"], node["content"]) == (promoted.claim.title, promoted.claim.content)
-        assert _lookup(store, promoted.source_digest) == promoted.claim.origin
+        imported = store.get_node(promoted.node_id)
+        for node in (exported, imported):
+            assert (node["title"], node["content"]) == (claim.title, claim.content)
+            assert node["prov_source"] == promoted.source_digest
+            assert node["prov_why"] == reason
+            assert _proposing_agents(node, claim) == proposers
+        for rows in (
+            store.fts_search("bloom"),
+            hybrid_search(store, "bloom", use_vectors=False, expand_graph=False),
+        ):
+            assert [(r["id"], r["title"], r["content"]) for r in rows] == [
+                (promoted.node_id, claim.title, claim.content)
+            ]
+        assert proposers, "private transfer retained only the reviewer"
+        assert _node_origin(edited) == claim.origin
+        assert after_edit == claim.origin
         assert before_import is None
+        assert _lookup(store, promoted.source_digest) == claim.origin
 
 
-def test_origin_survives_reason_edits_and_notes_without_receipt(tmp_path, promoted):
+def test_origin_survives_reason_edits_and_notes_without_receipt(tmp_path):
     source = tmp_path / "source"
+    promoted = _promote_and_erase(source, Claim(engine="deterministic", engine_version="2"))
     with closing(_store(source)) as store:
         assert store.get_capture_candidate(promoted.candidate_id) is None
         store.update_node(promoted.node_id, prov_why="Second field check")
@@ -617,8 +783,13 @@ def _check_ledger(store, ledger, step, mismatches):
         assert receipt["created_node_id"] == entry.node_id
         if entry.node_id is None:
             assert (receipt["title"], receipt["content"]) == (claim.title, claim.content)
+            observed = _candidate_origin(receipt)
+            if observed != claim.origin:
+                mismatches.setdefault("candidate", (step, claim.origin, observed))
         else:
+            assert receipt["reviewed_by"] == claim.reviewer
             assert receipt["review_method"] == claim.method
+            assert receipt["title"] is None and receipt["content"] is None
             node = store.get_node(entry.node_id)
             _check_node(node, entry)
             observed = _node_origin(node)
@@ -645,6 +816,7 @@ def test_capture_review_sequence(tmp_path, seed):
             content=f"{term} {word} bud {index}",
             engine=rng.choice(["keyword", "deterministic", "llm"]),
             engine_version=rng.choice(["1", "2", "3.5"]),
+            reviewer=rng.choice(["reviewer", "observer"]),
             method=rng.choice(["manual inspection", "field comparison"]),
         ))
     ledger = {}
