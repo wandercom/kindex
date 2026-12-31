@@ -31,7 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from contextlib import contextmanager
+import sqlite3
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
@@ -210,7 +210,10 @@ class ExtractorOrigin(BaseModel):
 
 
 _ORIGIN_PREFIX = "candidate_extractor_origin:"
+_LEGACY_ORIGIN_PREFIX = "extractor_origin:"
 _ORIGIN_LABEL = "Extractor: "
+_ORIGIN_SCHEMA = "extractor_origin_schema_version"
+_ORIGIN_MIGRATION_REQUIRED = "Extractor origin storage needs migration"
 
 
 def get_extractor_origin(
@@ -234,7 +237,7 @@ def get_extractor_origin(
     if candidate_id is None:
         # Early snapshots keyed an origin only by source. Keep it available
         # for source lookups without assigning it to any particular receipt.
-        legacy = store.get_meta("extractor_origin:" + source_digest)
+        legacy = store.get_meta(_LEGACY_ORIGIN_PREFIX + source_digest)
         if legacy is not None:
             return ExtractorOrigin.model_validate_json(legacy)
     for stored, reason, accepted_id in store.conn.execute(
@@ -259,10 +262,15 @@ def get_extractor_origin(
     return None
 
 
-def _ensure_origin_triggers(conn):
-    """Review and erasure may happen on a different connection after reopening."""
+def _migrate_origin_v1(conn: sqlite3.Connection) -> None:
+    """Review and erasure can run in a process that never imports this module."""
+    # Replace both unversioned drafts atomically. A legacy source record can
+    # still be read and erased, but cannot identify a particular proposal.
+    for name in ("promote_extractor_origin", "erase_extractor_origin",
+                 "promote_candidate_extractor_origin", "erase_candidate_extractor_origin"):
+        conn.execute(f"DROP TRIGGER IF EXISTS main.{name}")
     conn.execute(f"""
-        CREATE TRIGGER IF NOT EXISTS promote_candidate_extractor_origin
+        CREATE TRIGGER promote_candidate_extractor_origin
         AFTER UPDATE OF status ON capture_candidates
         WHEN NEW.status = 'accepted' AND OLD.status IN ('pending', 'conflicted')
         BEGIN
@@ -272,62 +280,89 @@ def _ensure_origin_triggers(conn):
               FROM meta
              WHERE meta.key = '{_ORIGIN_PREFIX}' || NEW.id
                AND nodes.id = NEW.created_node_id
+               AND json_extract(nodes.extra, '$.capture_candidate_id') = NEW.id
                AND nodes.prov_source = NEW.source_digest
                AND nodes.prov_activity = 'capture-review';
         END
     """)
     conn.execute(f"""
-        CREATE TRIGGER IF NOT EXISTS erase_candidate_extractor_origin
+        CREATE TRIGGER erase_candidate_extractor_origin
         AFTER DELETE ON capture_candidates
         BEGIN
             DELETE FROM meta WHERE key = '{_ORIGIN_PREFIX}' || OLD.id;
+            DELETE FROM meta
+             WHERE key = '{_LEGACY_ORIGIN_PREFIX}' || OLD.source_digest
+               AND NOT EXISTS (
+                   SELECT 1 FROM capture_candidates WHERE source_digest = OLD.source_digest
+               );
         END
     """)
+    conn.execute("INSERT INTO meta(key, value) VALUES (?, '1')", (_ORIGIN_SCHEMA,))
 
 
-@contextmanager
-def _stage_origin(store: "Store", digest: str, origin: ExtractorOrigin):
-    """Include the origin in Store's own candidate insert transaction.
+def _migrate_origin_schema(store: "Store") -> None:
+    """Version the optional origin registry separately from the unchanged core tables."""
+    from .schema import SCHEMA_VERSION
+    from .store import SchemaMigrationPending, UnsupportedSchemaVersionError
 
-    A live duplicate never fires the insert trigger. A rollback also rolls
-    back the metadata. Keep the trigger local to this connection and call.
-    """
+    if store.read_only or not store._migrate:
+        raise SchemaMigrationPending(_ORIGIN_MIGRATION_REQUIRED)
+    with store._schema_migration_lock():
+        version = store.get_meta(_ORIGIN_SCHEMA)
+        if version == "1":
+            return  # A concurrent first writer already migrated.
+        if version is not None:
+            raise UnsupportedSchemaVersionError("Unsupported extractor origin schema")
+
+        snapshot, reason = store._snapshot_schema_migration(SCHEMA_VERSION)
+        reason += " (extractor origin v0 to v1)"
+        store._record_schema_recovery_metadata(snapshot, reason)
+        with store.conn as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _migrate_origin_v1(conn)
+        store._record_schema_migration_snapshot(snapshot, reason)
+
+
+def _stage_candidate(store: "Store", origin: ExtractorOrigin, **payload) -> str:
+    """Bind an origin only on a new insert, in Store's own transaction."""
     from .store import Store
 
     if not isinstance(store, Store):
         # Lightweight candidate sinks only implement add_capture_candidate.
-        yield
-        return
+        return store.add_capture_candidate(**payload)
 
     conn = store.conn
-    value = redact_serialized(origin.model_dump_json())
-
-    def bind_origin(candidate_id: str, source_digest: str) -> None:
-        if source_digest != digest:
-            return
-        _ensure_origin_triggers(conn)
-        conn.execute(
-            "INSERT INTO meta(key, value) VALUES (?, ?)",
-            (_ORIGIN_PREFIX + candidate_id, value),
-        )
-
-    # SQLite cannot bind parameters in a trigger definition. The temporary
-    # callback runs only after validation and a real insert, before commit.
-    conn.create_function("bind_extractor_origin", 2, bind_origin)
+    # SQLite trigger definitions cannot bind parameters. Let SQLite quote both
+    # values and keep them local to this one call, even with an open read cursor.
+    digest, value = conn.execute(
+        "SELECT quote(?), quote(?)",
+        (payload["source_digest"], redact_serialized(origin.model_dump_json())),
+    ).fetchone()
+    conn.execute(f"""
+        CREATE TEMP TRIGGER stage_extractor_origin
+        AFTER INSERT ON main.capture_candidates
+        WHEN NEW.source_digest = {digest}
+        BEGIN
+            SELECT RAISE(ABORT, '{_ORIGIN_MIGRATION_REQUIRED}')
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM meta WHERE key = '{_ORIGIN_SCHEMA}' AND value = '1'
+             );
+            INSERT INTO meta(key, value) VALUES ('{_ORIGIN_PREFIX}' || NEW.id, {value});
+        END
+    """)
     try:
-        conn.execute("""
-            CREATE TEMP TRIGGER stage_extractor_origin
-            AFTER INSERT ON main.capture_candidates
-            BEGIN
-                SELECT bind_extractor_origin(NEW.id, NEW.source_digest);
-            END
-        """)
         try:
-            yield
-        finally:
-            conn.execute("DROP TRIGGER temp.stage_extractor_origin")
+            return store.add_capture_candidate(**payload)
+        except sqlite3.IntegrityError as exc:
+            if str(exc) != _ORIGIN_MIGRATION_REQUIRED:
+                raise
+        # Only an actual insert needs the registry. Store has rolled back that
+        # first attempt, so migrate under its normal lock and retry once.
+        # Validation failures and live duplicates never request a migration.
+        _migrate_origin_schema(store)
+        return store.add_capture_candidate(**payload)
     finally:
-        conn.create_function("bind_extractor_origin", 2, None)
+        conn.execute("DROP TRIGGER temp.stage_extractor_origin")
 
 
 def stage_candidates(store: "Store", result: ExtractionResult, *,
@@ -342,6 +377,9 @@ def stage_candidates(store: "Store", result: ExtractionResult, *,
     Live duplicates return the existing id and retain the first proposal's
     source digest. Use get_extractor_origin with the digest and candidate_id
     to resolve the proposing engine before or after review.
+
+    The first new proposal initializes the origin registry with a recovery
+    snapshot. If that migration cannot run, the proposal is left unstaged.
     """
     staged: list[str] = []
     origin = ExtractorOrigin(engine=result.engine, engine_version=result.engine_version)
@@ -358,16 +396,15 @@ def stage_candidates(store: "Store", result: ExtractionResult, *,
         if not title:
             continue
         try:
-            digest = origin.source_digest(title, content)
-            with _stage_origin(store, digest, origin):
-                cid = store.add_capture_candidate(
-                    title=title,
-                    content=content,
-                    node_type=node_type,
-                    domains=list(item.get("domains") or []),
-                    source_digest=digest,
-                    ttl_days=ttl_days,
-                )
+            cid = _stage_candidate(
+                store, origin,
+                title=title,
+                content=content,
+                node_type=node_type,
+                domains=list(item.get("domains") or []),
+                source_digest=origin.source_digest(title, content),
+                ttl_days=ttl_days,
+            )
             staged.append(cid)
         except Exception as exc:
             # A rejected candidate (duplicate digest, bad type, oversize) must
