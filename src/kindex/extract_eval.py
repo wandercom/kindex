@@ -310,29 +310,26 @@ def build_sample(store: "Store", *, limit: int = 200,
     minified bundles would measure the wrong thing. Ordered by id so the sample
     is stable across runs; an eval whose sample moves cannot detect regressions.
     """
-    # SQLite LENGTH stops at the first NUL. Keep those candidates and check
-    # the full decoded text before a row can consume a sample slot.
-    # Handle zero in SQL so the store still checks the profile on open and
-    # binding the limit still enforces SQLite's signed integer range.
-    rows = store.conn.execute(
+    # SQLite LENGTH stops at NUL. Count those strings in Python inside the
+    # predicate so LIMIT can still bound the sort of full descriptions.
+    conn = store.conn
+    # Re-registering a function can fail while another cursor is active.
+    if not any(row[0] == "kindex_eval_length" for row in conn.execute("PRAGMA function_list")):
+        conn.create_function("kindex_eval_length", 1, len, deterministic=True)
+    rows = conn.execute(
         """SELECT id, title, content FROM nodes
            WHERE status = 'active'
              AND type IN ('concept', 'decision', 'question', 'document')
              AND id NOT LIKE 'code-sym-%'
              AND id NOT LIKE 'code-mod-%'
              AND id NOT LIKE 'file-%'
-             AND (LENGTH(content) BETWEEN ? AND ? OR INSTR(content, CHAR(0)) > 0)
-             AND ? <> 0
-           ORDER BY id""",
+             AND CASE WHEN INSTR(content, CHAR(0)) > 0 THEN kindex_eval_length(content)
+                      ELSE LENGTH(content) END BETWEEN ? AND ?
+           ORDER BY id
+           LIMIT ?""",
         (min_content_chars, max_content_chars, limit),
     )
-    sample = []
-    for row in rows:
-        if min_content_chars <= len(row["content"]) <= max_content_chars:
-            sample.append(dict(row))
-            if len(sample) == limit:  # Negative limits remain unlimited, as in SQLite.
-                break
-    return sample
+    return [dict(row) for row in rows]
 
 
 def score_engine(engine_name: str, sample: list[dict], *,

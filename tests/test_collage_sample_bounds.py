@@ -191,3 +191,54 @@ def test_out_of_range_limit_does_not_score_corpus(tmp_path, boundary, step):
     assert json.loads(_cli(tmp_path, *args, str(boundary)))["sample_size"] == 2
     with pytest.raises(subprocess.CalledProcessError):
         _cli(tmp_path, *args, str(boundary + step))
+
+
+def test_limit_one_does_not_sort_all_descriptions_on_disk(tmp_path):
+    """A one-row sample should fit under an 8 MiB per-file limit."""
+    path = tmp_path / "notes.jsonl"
+    content = _description(8000, "!")
+    with path.open("w", encoding="utf-8") as stream:
+        for i in reversed(range(1400)):
+            stream.write(json.dumps({
+                "id": f"note-{i:04d}", "type": "document", "status": "active",
+                "title": "blue seam" if i == 0 else f"pattern {i}", "content": content,
+            }) + "\n")
+    assert "1400 created" in _cli(tmp_path, "import", str(path))
+
+    # Apply the file limit in the child only, after the database has been written.
+    capped_cli = """
+import os
+import sys
+from resource import RLIMIT_FSIZE, getrlimit, setrlimit
+
+setrlimit(RLIMIT_FSIZE, (8 * 1024**2, getrlimit(RLIMIT_FSIZE)[1]))
+os.execv(sys.executable, [sys.executable, "-m", "kindex.cli", *sys.argv[1:]])
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", capped_cli, "extract", "eval", "--engines", "keyword",
+         "--limit", "1", "--json", "--data-dir", str(tmp_path / "graph")],
+        cwd=tmp_path, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    score = report["scores"]["keyword"]
+    assert report["sample_size"] == score["documents"] == 1
+    assert score["errors"] == 0
+    assert score["documents_recalled"] == 1  # Only the first ID quotes its title.
+
+
+def test_repeated_sampling_with_an_open_reader(tmp_path):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        import_records(store, [
+            {"id": "a", "content": _description(8001, "\0")},
+            {"id": "b", "content": _description(200, "\0")},
+            {"id": "c", "content": _description(200, "!")},
+        ])
+
+    with closing(Store(config, read_only=True)) as store:
+        reader = store.conn.execute("SELECT id FROM nodes ORDER BY id")
+        assert reader.fetchone()["id"] == "a"
+        for _ in range(2):
+            assert [row["id"] for row in build_sample(store, limit=1)] == ["b"]
+        assert [row["id"] for row in reader] == ["b", "c"]
