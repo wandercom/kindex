@@ -41,8 +41,13 @@ _LIGATURE = re.compile(r"[\u0587\ufb00-\ufb06\ufb13-\ufb17]")
 _SHARP_S = re.compile("[ßẞ]")
 _LIGATURE_WORD = re.compile(rf"[{_WORD_CHAR}][{_WORD_CHAR}{_DIACRITICS}]*")
 _MARKED_WORD = re.compile(rf"\w[\w{_DIACRITICS}]*")
+# Within a span containing both a ligature and sharp s, retain private-use
+# characters between the first and last letters, but allow outer bullets to drop.
+_LIGATURE_CORE = re.compile(rf"\w.*\w[{_DIACRITICS}]*")
+_ADJOINING_SYMBOL = re.compile(rf"[^\x00-\x7f\s{_WORD_CHAR}]")
 _PLAIN_WORD = re.compile(r"\w+")
 _MAX_QUERY_TERMS = 32
+_MAX_QUERY_SPAN = 240  # Maximum length of a cue.
 
 
 class RecallCue(BaseModel):
@@ -227,21 +232,41 @@ def _term_key(word: str) -> str:
                    for char in word)
 
 
+def _intact_word(match: re.Match[str]) -> str:
+    """Let unicode61 decide whether adjoining symbols belong to the word."""
+    text = match.string
+    start, end = match.span()
+    while end - start <= _MAX_QUERY_SPAN:
+        if start and _ADJOINING_SYMBOL.fullmatch(text[start - 1]):
+            start -= 1
+        elif end < len(text) and _ADJOINING_SYMBOL.fullmatch(text[end]):
+            end += 1
+        else:
+            return text[start:end]
+    return match[0]
+
+
 def _mixed_words(query: str):
     """Pair each budgeted word with its intact unicode61 spelling."""
     for match in _LIGATURE_WORD.finditer(query):
         span = match[0]
         if _SHARP_S.search(span):
-            # Keep combining marks, but allow a pasted bullet to be dropped
-            # even when the sharp-s word also contains a ligature.
-            pattern = _MARKED_WORD
+            pattern = _LIGATURE_CORE if _LIGATURE.search(span) else _MARKED_WORD
+            intact = _intact_word(match)
         elif _LIGATURE.search(span):
             yield span, span
             continue
         else:
             pattern = _PLAIN_WORD
+            intact = span
         for part in pattern.finditer(span):
-            yield part[0], span
+            yield part[0], intact
+
+
+def _folded_key(word: str) -> str:
+    # Case folding İ adds a combining dot that unicode61 ignores. It must
+    # not make the same word consume a second slot in the folded search.
+    return word.casefold().replace("i\u0307", "i")
 
 
 def _sharp_s_groups(query: str) -> list[list[str]]:
@@ -251,15 +276,14 @@ def _sharp_s_groups(query: str) -> list[list[str]]:
     intact: dict[str, None] = {}
     expanded_context: dict[str, str] = {}
     for word, span in _mixed_words(query):
-        key = word.casefold()
+        key = _folded_key(word)
         if len(folded) == _MAX_QUERY_TERMS and key not in folded:
             break
         folded.setdefault(key, word)
         if _SHARP_S.search(word):
             if len(exact) < _MAX_QUERY_TERMS:
                 exact.setdefault(_term_key(word), word)
-            # A pasted bullet is part of the indexed token. Its intact and
-            # bullet-free spellings belong to the same slot, even at slot 32.
+            # Keep the intact and bare spellings in the same budget slot.
             if span != word and len(intact) < _MAX_QUERY_TERMS:
                 intact[span] = None
         elif len(key) != len(word) and len(expanded_context) < _MAX_QUERY_TERMS:
@@ -273,25 +297,18 @@ def _sharp_s_groups(query: str) -> list[list[str]]:
     # A context-only hit must not compete with an exact sharp-s hit.
     context = list(expanded_context.values())
     if any(_LIGATURE.search(word) for word in context):
-        expanded = {word.casefold() for word in (*exact.values(), *context)}
+        expanded = {_folded_key(word) for word in (*exact.values(), *context)}
         context.extend(word for key, word in folded.items() if key not in expanded)
     return [list(intact), list(exact.values()), context[:_MAX_QUERY_TERMS],
-            list(folded), list(dict.fromkeys(span.casefold() for span in intact))]
+            list(folded), list(dict.fromkeys(_folded_key(span) for span in intact))]
 
 
 def _cue_searches(query: str) -> list[str]:
     """Prepare disjoint FTS5 expressions in descending spelling priority."""
     has_sharp_s = _SHARP_S.search(query)
     has_ligature = _LIGATURE.search(query)
-    groups = []
-    # A short document matching only a shared word can outrank the complete
-    # span under BM25. The cue length bounds the single quoted phrase.
-    if ((has_sharp_s or has_ligature) and len(query) <= 240
-            and len(_LIGATURE_WORD.findall(query)) > 1):
-        # NUL separates indexed words but terminates the FTS5 MATCH expression.
-        groups.append([query.replace("\x00", " ")])
     if has_sharp_s:
-        groups.extend(_sharp_s_groups(query))
+        groups = _sharp_s_groups(query)
     else:
         words = ((word for word, _ in _mixed_words(query)) if has_ligature else
                  (match[0] for match in _PLAIN_WORD.finditer(query.casefold())))
@@ -303,11 +320,19 @@ def _cue_searches(query: str) -> list[str]:
             if len(distinct) == _MAX_QUERY_TERMS:
                 break
         tokens = list(distinct.values())
-        groups.append(tokens)
+        groups = [tokens]
         if has_ligature:
             normalized = _LIGATURE_WORD.findall(" ".join(tokens).casefold())
             groups.append([term for term in dict.fromkeys(normalized)
                            if _term_key(term) not in distinct][:_MAX_QUERY_TERMS])
+
+    # Prefer the complete phrase over a BM25 hit on a shared word. The
+    # regex can omit indexed symbols even when it finds just one word.
+    if (has_sharp_s or has_ligature) and len(query) <= _MAX_QUERY_SPAN:
+        # NUL separates indexed words but terminates the FTS5 MATCH expression.
+        phrase = [query.replace("\x00", " ")]
+        if phrase not in groups:
+            groups.insert(0, phrase)
 
     searches = []
     previous = []

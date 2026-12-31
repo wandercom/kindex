@@ -301,7 +301,78 @@ def test_filtered_exact_matches_leave_room_for_folded_fallback(weather_config):
         def allowed(node):
             return node["audience"] == "team"
 
+        assert len(ids(store, "Weiß?", limit=100)) == 100
+        with pytest.raises(ValueError):
+            cue_candidates(store, "Weiß", limit=101)
         assert ids(store, "Weiß", node_filter=allowed) == ["plain"]
         assert ids(store, "Weiß?", node_filter=allowed) == ["plain"]
         # The phrase, exact word and folded context all hit the private rows.
         assert ids(store, "Weiß Regen", node_filter=allowed) == ["plain"]
+
+
+def test_plain_query_does_not_expand_to_sharp_s(weather_config):
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiß", node_id="note")
+        build_cues(store)
+        assert ids(store, "Weiss") == []
+        store.update_node("note", title="Weiss")
+        assert ids(store, "Weiß") == []
+        build_cues(store, node_ids=["note"])
+        assert ids(store, "Weiss") == ["note"]
+        assert ids(store, "Weiß") == ["note"]
+
+
+@pytest.mark.parametrize(("title", "plain"), [
+    ("Weiß🤍", "Weiss"),
+    ("🤍Weiß", "Weiss"),
+    ("Weißﬁsch🧊", "Weissfisch"),
+    ("Weiß☀", "Weiss"),
+])
+def test_symbol_next_to_original_spelling(weather_config, title, plain):
+    with closing(Store(weather_config)) as store:
+        store.add_node(plain, node_id="plain")
+        store.add_node(title, node_id="original")
+        build_cues(store)
+        assert ids(store, title, limit=1) == ["original"]
+        assert ids(store, title) == ["original", "plain"]
+        assert ids(store, title, node_filter=lambda node: node["id"] != "original") == ["plain"]
+
+
+@pytest.mark.parametrize("title", ["Weiß🤍", "🤍Weiß", "Weißﬁsch🧊"])
+def test_symbol_stays_with_folded_word_in_context(weather_config, title):
+    with closing(Store(weather_config)) as store:
+        store.add_node(title, node_id="original")
+        store.add_node(title.casefold(), node_id="folded")
+        build_cues(store)
+        prefix = " ".join(f"w{i}" for i in range(31))
+        for query in (title, f"{title} heute", f"{prefix} {title}"):
+            assert ids(store, query) == ["original", "folded"]
+        assert ids(store, f"extra {prefix} {title}") == []
+
+
+def test_dotted_i_context_shares_a_folded_slot(weather_config):
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiß", node_id="original")
+        store.add_node("Weiss", node_id="plain")
+        build_cues(store)
+        terms = " ".join(f"w{i}" for i in range(30))
+        for pair in ("TAKSİ taksi", "taksi TAKSİ"):
+            query = f"{pair} {terms} Weiß"
+            assert ids(store, query) == ["original", "plain"]
+            assert ids(store, f"extra {query}") == []
+
+
+@pytest.mark.parametrize("title", ["ﬁlm\uf0b7Weiß", "Weiß\uf0b7ﬁlm"])
+def test_private_use_inside_ligature_and_sharp_s_word(weather_config, title):
+    with closing(Store(weather_config)) as store:
+        store.add_node(title, node_id="original")
+        store.add_node(title.casefold(), node_id="plain")
+        store.add_node("Nebel", node_id="last")
+        build_cues(store)
+        first_thirty = " ".join(f"w{i}" for i in range(30))
+        prefix = f"{first_thirty} w30"
+        assert ids(store, f"{prefix} {title}") == ["original", "plain"]
+        assert ids(store, f"{prefix} \uf0b7{title}") == ["original", "plain"]
+        assert ids(store, f"extra {prefix} {title}") == []
+        assert "last" in ids(store, f"{title} {first_thirty} Nebel")
+        assert "last" not in ids(store, f"{title} {prefix} Nebel")
