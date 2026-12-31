@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
@@ -70,6 +71,7 @@ class ReviewReceipt(BaseModel):
     result: SavedSim | None = None
     discarded: list[DiscardedReview] = Field(default_factory=list)
     health_pending: bool = True
+    health_failed_at: float | None = None
 
 
 def _put(store, key: str, value) -> None:
@@ -228,31 +230,52 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
 def flush_receipts(store) -> None:
     """Replay terminal health output after an interrupted post-commit handoff."""
     from .supervisor import record_health
+    # Give untried receipts priority, then rotate failures so even a full
+    # batch of rejected scopes cannot indefinitely hide another session.
     rows = store.conn.execute(
-        "SELECT key,value FROM meta WHERE key GLOB 'sim.receipt.*' "
+        "SELECT key,value FROM (SELECT key,value FROM meta WHERE key GLOB 'sim.receipt.*' "
         "AND COALESCE(json_extract(value, '$.health_pending'), 1) "
-        "UNION ALL SELECT key,value FROM meta WHERE key GLOB ? LIMIT ?",
+        "UNION ALL SELECT key,value FROM meta WHERE key GLOB ?) "
+        "ORDER BY json_extract(value, '$.health_failed_at') LIMIT ?",
         (HEALTH_RETRY_PREFIX + "*", HEALTH_BATCH_SIZE),
     ).fetchall()
+    failed_scopes = []
+    started = time.monotonic()
+
+    def emit(scope, **details):
+        if scope in failed_scopes or (failed_scopes and time.monotonic() - started >= 1):
+            return False
+        if record_health(scope, "review", source="worker", **details) is False:
+            failed_scopes.append(scope)
+            return False
+        return True
+
     for row in rows:
         receipt = ReviewReceipt.model_validate_json(row["value"])
         # Older receipts used local wall time without an offset.
         timestamp = datetime.fromisoformat(receipt.completed_at).astimezone(timezone.utc).isoformat()
-        # Stop on the first failed write so a busy health database costs
-        # only one timeout under the worker lock. Event IDs allow partial replay.
+        # Event IDs make partial replay safe across independent scopes.
+        settled = True
         for discarded in receipt.discarded:
-            if record_health(
-                discarded.scope, "review", state="discarded", reason="superseded",
-                source="worker", review_id=discarded.review_id, timestamp=timestamp,
+            if not emit(
+                discarded.scope, state="discarded", reason="superseded",
+                review_id=discarded.review_id, timestamp=timestamp,
                 event_id=discarded.review_id + ":discarded:superseded",
-            ) is False:
-                return
-        if record_health(
-            receipt.scope, "review", state=receipt.health_state, reason=receipt.health_reason,
-            source="worker", review_id=receipt.review_id, timestamp=timestamp,
+            ):
+                settled = False
+        if not emit(
+            receipt.scope, state=receipt.health_state, reason=receipt.health_reason,
+            review_id=receipt.review_id, timestamp=timestamp,
             event_id=str(receipt.review_id or receipt.attempt_id) + ":result",
-        ) is False:
-            return
+        ):
+            settled = False
+        if not settled:
+            receipt.health_failed_at = time.time()
+            store.set_meta(row["key"], receipt.model_dump_json())
+            # Avoid paying repeated database timeouts under the worker lock.
+            if time.monotonic() - started >= 1:
+                return
+            continue
         if row["key"].startswith(HEALTH_RETRY_PREFIX):
             store.conn.execute("DELETE FROM meta WHERE key=?", (row["key"],))
             store.conn.commit()

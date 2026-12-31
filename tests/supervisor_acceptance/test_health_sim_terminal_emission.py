@@ -237,3 +237,45 @@ def test_replay_preserves_completion_order_and_bounds_busy_writes(tmp_path, monk
                 for event in attempts} == expected
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("bad_first", [False, True])
+def test_quiet_result_is_independent_of_other_sessions(tmp_path, monkeypatch, bad_first):
+    from kindex import config, sim, sim_queue, supervisor, supervisor_health
+    from kindex.store import Store
+
+    monkeypatch.setenv("KIN_HEALTH_DIR", str(tmp_path / "health"))
+    monkeypatch.setattr(config, "record_degraded", lambda *args: None)
+    cfg = config.Config(data_dir=str(tmp_path))
+    cfg.sim.enabled = True
+    cfg.sim.triage_banter = False
+    cfg.sim.adaptive.enabled = False
+    store = Store(cfg)
+    recorded = []
+    original = supervisor_health.record_automatic
+
+    def observe(scope, kind, details):
+        result = original(scope, kind, details)
+        if details["state"] == "reviewed_quiet":
+            recorded.append(details["event_id"])
+        return result
+
+    monkeypatch.setattr(supervisor_health, "record_automatic", observe)
+    expected = []
+    try:
+        for conv, sid in (("a", "first\n" if bad_first else "first"), ("b", "second")):
+            scope = {"project_path": str(tmp_path), "session_id": sid, "agent": "unknown"}
+            assert supervisor.session_key(scope)
+            assert sim.enqueue_sim_review(store, cfg, conv, "Check the parser for errors",
+                                          tick=cfg.sim.tick_interval, scope=scope)
+            claim, _ = sim_queue.claim_next(store)
+            if sid == "second" or not bad_first:
+                expected.append(claim.job["review_id"] + ":result")
+            sim_queue.acknowledge(store, claim, state="reviewed_quiet", reason="below_threshold",
+                                  health_state="reviewed_quiet", health_reason="no_findings",
+                                  outcome="quiet")
+            sim_queue.flush_receipts(store)
+        sim_queue.flush_receipts(store)
+        assert recorded == expected
+    finally:
+        store.close()
