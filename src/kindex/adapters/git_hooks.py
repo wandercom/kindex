@@ -161,13 +161,18 @@ def ingest_recent_commits(store: "Store", repo_path: str | Path = ".",
             result = subprocess.run(
                 ["git", "-C", str(repo_path), "log", f"--max-count={limit}",
                  f"--pretty=format:{fields}"],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, timeout=10,
             )
         except (FileNotFoundError, subprocess.TimeoutExpired):
             return []
         if result.returncode != 0:
             return []
-        return result.stdout.strip().split("\n")
+        # Git separates records with LF. Text mode would turn a literal CR
+        # in a subject into another LF before we can check the field count.
+        output = result.stdout
+        if isinstance(output, bytes):
+            output = output.decode("utf-8")
+        return output.split("\n")
 
     separator = "|"
     lines = read_log(separator)

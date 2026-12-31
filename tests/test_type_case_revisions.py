@@ -85,3 +85,46 @@ def test_failed_reread_leaves_even_the_first_revision_unwritten(tmp_path):
         with patch("subprocess.run", side_effect=results):
             assert ingest_recent_commits(store, tmp_path, limit=2) == 0
         assert store.all_nodes() == []
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+@pytest.mark.parametrize("neighbor", ["none", "“Arc”|none"], ids=["plain", "piped"])
+@pytest.mark.parametrize("gap", [" ", "\r"], ids=["space", "carriage-return"])
+def test_mixed_pipe_history_matches_git_bytes(tmp_path, monkeypatch, reverse, neighbor, gap):
+    """Git preserves a lone carriage return within a pipe-delimited subject."""
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "7")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "fixture@example.invalid")
+        monkeypatch.setenv(f"GIT_{role}_DATE", "2024-04-12T03:00:00Z")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    subjects = [neighbor, f"build|none|pending{gap}done"]
+    if reverse:
+        subjects.reverse()
+
+    with (
+        closing(Store(Config(data_dir=str(tmp_path / "staged")))) as staged,
+        closing(Store(Config(data_dir=str(tmp_path / "batch")))) as batch,
+    ):
+        staged_counts = []
+        for subject in subjects:
+            git(repo, "commit", "-q", "--allow-empty", "-m", subject)
+            staged_counts.append(ingest_recent_commits(staged, repo))
+        batch_count = ingest_recent_commits(batch, repo)
+
+        # Read bytes so universal newline translation cannot change Git's %s.
+        raw = subprocess.run(
+            ["git", "log", "--reverse", "--pretty=format:%H%x00%s%x00%an%x00%aI"],
+            cwd=repo, check=True, capture_output=True, timeout=10,
+        ).stdout
+        revisions = [row.split("\0") for row in raw.decode("utf-8").split("\n")]
+        assert [title for _, title, _, _ in revisions] == subjects
+        assert (staged_counts, batch_count) == ([1, 1], 2)
+        expected = [(sha, "context_of", "person", "7") for sha, *_ in revisions]
+        for store in (staged, batch):
+            assert attribution_links(store, revisions) == expected
+            assert ingest_recent_commits(store, repo) == 0
+            assert attribution_links(store, revisions) == expected
