@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 import pytest
 
 from kindex.adapters.understand_anything import adapter
-from kindex.code_map import ingest_understand_anything
+from kindex.code_map import export_understand_anything, ingest_understand_anything
 from kindex.config import Config
 from kindex.locks import lock_node
 from kindex.retrieve import hybrid_search
@@ -726,3 +726,151 @@ def test_refresh_keeps_lock_committed_during_metadata_read(tmp_path, monkeypatch
         assert updates.count(base) == 1
         assert_snapshot(other, incoming, 3)
         assert not store.conn.in_transaction
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_existing_writable_store_needs_no_new_directory_entries(tmp_path, monkeypatch, direct):
+    first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
+    incoming = write_graph(tmp_path / "next", 3, ["leg", "rail"])
+    config = Config(data_dir=str(tmp_path / "data"))
+    with closing(Store(config)) as store:
+        assert ingest_understand_anything(store, first).created == 3
+        entries = set(config.data_path.iterdir())
+        assert store.db_path.with_name(store.db_path.name + "-wal") in entries
+
+        # Model a directory that permits writing existing files but denies
+        # creation of subdirectories, without changing filesystem permissions.
+        mkdir = os.mkdir
+
+        def restricted_mkdir(path, *args, **kwargs):
+            if os.path.dirname(path) == str(config.data_path):
+                raise PermissionError("cannot create a directory in the data directory")
+            return mkdir(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "mkdir", restricted_mkdir)
+            result = adapter.ingest(
+                store, directory=incoming if direct else incoming.parent.parent, since="2024-02-02"
+            )
+        assert not result.errors
+        assert (result.created, result.updated) == (0, 3)
+        assert set(config.data_path.iterdir()) == entries
+        assert_snapshot(store, incoming, 3)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_eligible_empty_export_does_not_initialize_store(tmp_path, legacy):
+    with closing(Store(Config(data_dir=str(tmp_path / "source")))) as source:
+        graph = export_understand_anything(source)
+    assert graph["nodes"] == [] and graph["edges"] == []
+    path = tmp_path / "knowledge-graph.json"
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    stamp = datetime(2024, 2, 3, tzinfo=timezone.utc).timestamp()
+    os.utime(path, (stamp, stamp))
+    kin = tmp_path / ".kin"
+    if legacy:
+        kin.write_text("name: sample\n", encoding="utf-8")
+    data = kin / "local" / "kindex" if legacy else tmp_path / "data"
+    with closing(Store(Config(data_dir=str(data)))) as store:
+        result = adapter.ingest(store, directory=path, since="2024-02-02")
+        assert not result.errors
+        assert (result.created, result.updated, result.skipped) == (0, 0, 0)
+        assert not data.exists()
+        if legacy:
+            assert kin.read_text(encoding="utf-8") == "name: sample\n"
+
+
+def test_interrupted_import_leaves_no_graph_copy_on_disk(tmp_path):
+    path = write_graph(tmp_path / "repo", 3, ["rail", "leg"])
+    config = Config(data_dir=str(tmp_path / "data"))
+    with closing(Store(config)) as store:
+        assert store.all_nodes() == []
+        entries = set(config.data_path.rglob("*"))
+        # Exit immediately after the first committed node, without unwinding
+        # Python context managers, as on abrupt process termination.
+        child = subprocess.run(
+            [sys.executable, "-c", """
+import os
+import sys
+from kindex.adapters.understand_anything import adapter
+from kindex.config import Config
+from kindex.store import Store
+
+class InterruptedStore(Store):
+    def add_node(self, **fields):
+        super().add_node(**fields)
+        os._exit(73)
+
+store = InterruptedStore(Config(data_dir=sys.argv[1]))
+adapter.ingest(store, directory=sys.argv[2], since="2024-02-02")
+""", config.data_dir, str(path)],
+            cwd=tmp_path, capture_output=True, text=True, timeout=15,
+        )
+        assert child.returncode == 73, child.stderr
+        assert [n["title"] for n in store.all_nodes()] == ["base"]
+        assert set(config.data_path.rglob("*")) == entries
+        result = adapter.ingest(store, directory=path, since="2024-02-02")
+        assert not result.errors
+        assert (result.created, result.updated) == (2, 1)
+        assert_snapshot(store, path, 3)
+        assert set(config.data_path.rglob("*")) == entries
+
+
+@pytest.mark.parametrize("since", [None, "2024-02-02"])
+def test_document_refresh_merges_reserved_metadata_via_store(tmp_path, monkeypatch, since):
+    first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
+    incoming = write_graph(tmp_path / "next", 3, ["leg", "rail"])
+    config = Config(data_dir=str(tmp_path / "data"))
+    with closing(Store(config)) as store, closing(Store(config)) as other:
+        assert ingest_understand_anything(store, first).created == 3
+        base = store.get_node_by_title("base")["id"]
+        atomic_update = store.atomic_extra_update
+        refreshed = []
+
+        def acquire_before_merge(node_id, mutator):
+            if node_id == base:
+                lock_node(other, base, "editor")
+            merged = atomic_update(node_id, mutator)
+            assert merged["relative_path"].startswith("v3/")
+            refreshed.append(node_id)
+            return merged
+
+        monkeypatch.setattr(store, "atomic_extra_update", acquire_before_merge)
+        result = adapter.ingest(store, directory=incoming, since=since)
+        assert not result.errors
+        assert (result.created, result.updated) == (0, 3)
+        assert sorted(refreshed) == sorted(n["id"] for n in store.all_nodes())
+        assert other.peek_node(base)["extra"]["lock"]["agent"] == "editor"
+        assert_snapshot(other, incoming, 3)
+
+
+@pytest.mark.parametrize("since", [None, "2024-02-02"])
+def test_refresh_records_access_like_the_path_importer(tmp_path, since):
+    path = write_graph(tmp_path, 3, ["rail", "leg"])
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        assert ingest_understand_anything(store, path).created == 3
+        old = "2000-01-01T00:00:00"
+        with store.conn:
+            store.conn.execute("UPDATE nodes SET last_accessed = ?", (old,))
+        assert adapter.ingest(store, directory=path, since=since).updated == 3
+        assert all(node["last_accessed"] > old for node in store.all_nodes())
+
+
+def test_failed_refresh_preserves_an_existing_writer_transaction(tmp_path):
+    first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
+    incoming = write_graph(tmp_path / "incoming", 3, ["leg", "rail"])
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        assert ingest_understand_anything(store, first).created == 3
+        conn = store.conn
+        conn.execute(
+            "CREATE TEMP TRIGGER reject_refresh BEFORE UPDATE OF extra ON nodes "
+            "BEGIN SELECT RAISE(ABORT, 'refresh rejected'); END"
+        )
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE nodes SET intent = 'pending' WHERE title = 'rail'")
+        with pytest.raises(sqlite3.IntegrityError, match="refresh rejected"):
+            adapter.ingest(store, directory=incoming, since="2024-02-02")
+        assert store.conn is conn and conn.in_transaction
+        assert store.get_node_by_title("rail")["intent"] == "pending"
+        assert_snapshot(store, first, 1)
+        conn.rollback()

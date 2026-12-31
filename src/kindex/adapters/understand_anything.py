@@ -5,10 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
-import sqlite3
 from datetime import date, datetime, time, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from .base import AdapterMeta, AdapterOption, IngestResult
@@ -42,68 +40,47 @@ class UnderstandAnythingAdapter:
         if not directory:
             return IngestResult(errors=["--directory is required"])
 
-        from ..code_map import _resolve_ua_graph, ingest_understand_anything
+        from ..code_map import _resolve_ua_graph
         from ..project_store import content_indexing_refusal
-
-        if since is None:
-            return ingest_understand_anything(
-                _ImportStore(store), Path(directory), limit=limit, verbose=verbose,
-            )
 
         path = _resolve_ua_graph(directory)
         reason = content_indexing_refusal(store.config, source_paths=(Path(directory), path))
         if reason:
             return IngestResult(errors=[reason])
 
-        try:
-            cutoff = datetime.combine(date.fromisoformat(since), time.max, timezone.utc)
-        except ValueError:
-            return IngestResult(errors=[f"Invalid ISO date for --since: {since}"])
+        cutoff = None
+        if since is not None:
+            try:
+                cutoff = datetime.combine(date.fromisoformat(since), time.max, timezone.utc)
+            except ValueError:
+                return IngestResult(errors=[f"Invalid ISO date for --since: {since}"])
 
         try:
-            # Retry an in-place rewrite. A rename leaves the open descriptor
-            # pointing at the original snapshot, including its own mtime.
-            for _ in range(2):
-                with path.open(encoding="utf-8") as source:
-                    before = os.fstat(source.fileno())
-                    data = source.read()
-                    after = os.fstat(source.fileno())
-                if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
-                    after.st_size, after.st_mtime_ns, after.st_ctime_ns
-                ):
-                    break
+            if cutoff is None:
+                graph = json.loads(path.read_text(encoding="utf-8"))
             else:
-                return IngestResult(errors=[f"Graph changed while reading: {path}"])
-            graph = json.loads(data)
+                # A rename keeps the open file's own mtime. Retry an in-place
+                # rewrite so the fallback date belongs to the bytes we read.
+                for _ in range(2):
+                    with path.open(encoding="utf-8") as source:
+                        before = os.fstat(source.fileno())
+                        data = source.read()
+                        after = os.fstat(source.fileno())
+                    if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
+                        after.st_size, after.st_mtime_ns, after.st_ctime_ns
+                    ):
+                        break
+                else:
+                    return IngestResult(errors=[f"Graph changed while reading: {path}"])
+                graph = json.loads(data)
+                if _snapshot_time(graph, after.st_mtime_ns) <= cutoff:
+                    return IngestResult(skipped=len((graph.get("nodes") or [])[:limit]))
         except (FileNotFoundError, NotADirectoryError):
             return IngestResult(errors=[f"Understand-Anything graph not found: {path}"])
         except json.JSONDecodeError as exc:
             return IngestResult(errors=[f"Invalid JSON in {path}: {exc}"])
 
-        if _snapshot_time(graph, after.st_mtime_ns) <= cutoff:
-            return IngestResult(skipped=len((graph.get("nodes") or [])[:limit]))
-
-        # The shared importer accepts only paths and checks their indexing
-        # policy. Stage the exact text we checked under the approved store
-        # so an unrelated TMPDIR cannot veto the import.
-        del graph
-        writer = _ImportStore(store, path)
-        # Let Store prepare the directory, including any legacy .kin upgrade,
-        # only after the snapshot has passed the cutoff.
-        _ = store.conn
-        with TemporaryDirectory(dir=store.config.data_path, prefix=".ua-") as directory:
-            snapshot = Path(directory) / "knowledge-graph.json"
-            snapshot.write_text(data, encoding="utf-8", newline="")
-            result = ingest_understand_anything(writer, snapshot, limit=limit)
-
-        if verbose and not result.errors:
-            from ..privacy import redacting_print
-
-            redacting_print(
-                f"  Imported {result.created} created, {result.updated} updated, "
-                f"{writer.edges_created} edges from {path}"
-            )
-        return result
+        return _import_snapshot(store, graph, path, limit, verbose)
 
 
 def _snapshot_time(graph: dict[str, Any], mtime_ns: int) -> datetime:
@@ -134,78 +111,158 @@ def _snapshot_time(graph: dict[str, Any], mtime_ns: int) -> datetime:
     return datetime.fromtimestamp(mtime_ns // 1_000_000_000, timezone.utc)
 
 
-class _DocumentExtra:
-    """A SQLite parameter that reads reserved keys at statement binding time.
+def _import_snapshot(
+    store: Store, graph: dict[str, Any], path: Path, limit: int, verbose: bool,
+) -> IngestResult:
+    """Apply the decoded snapshot without reopening or staging the source.
 
-    Store.update_node writes the entire document and fires its search trigger.
-    A separate atomic_extra_update would issue a second metadata write.
+    Keep the projection aligned with code_map.ingest_understand_anything, which
+    only accepts filesystem paths. An empty export needs no store connection.
+    """
+    from ..code_map import _ua_kindex_id
+
+    result = IngestResult()
+    ids = {}
+    project = graph.get("project") or {}
+    for item in (graph.get("nodes") or [])[:limit]:
+        source_id = str(item.get("id") or "")
+        if not source_id:
+            result.skipped += 1
+            continue
+        node_id = _ua_kindex_id(source_id)
+        ids[source_id] = node_id
+        tags = ["code", "understand-anything"] + list(item.get("tags") or [])
+        fields = dict(
+            title=item.get("name") or item.get("filePath") or source_id,
+            content=item.get("summary") or "",
+            domains=sorted(set(tags)),
+            extra={
+                "source": "understand-anything",
+                "source_id": source_id,
+                "source_type": item.get("type", ""),
+                "relative_path": item.get("filePath", ""),
+                "complexity": item.get("complexity", 1),
+                "project": project.get("name", ""),
+                "language_notes": item.get("languageNotes", {}),
+            },
+            prov_source=str(path),
+        )
+        if store.peek_node(node_id):
+            _refresh_document(store, node_id, fields)
+            result.updated += 1
+        else:
+            store.add_node(
+                node_id=node_id,
+                node_type="artifact" if item.get("type") in ("file", "module") else "concept",
+                prov_activity="understand-anything-import",
+                **fields,
+            )
+            result.created += 1
+
+    edges_created = 0
+    for edge in graph.get("edges") or []:
+        source = ids.get(str(edge.get("source") or ""))
+        target = ids.get(str(edge.get("target") or ""))
+        if not source or not target:
+            continue
+        kind = edge.get("type") or "related"
+        if kind in ("imports", "depends_on"):
+            relation = "depends_on"
+        elif kind == "contains":
+            relation = "context_of"
+        else:
+            relation = "relates_to"
+        store.add_edge(
+            source, target, edge_type=relation, weight=float(edge.get("weight", 0.5) or 0.5),
+            provenance=f"understand-anything import: {kind}", bidirectional=False,
+        )
+        edges_created += 1
+
+    if verbose:
+        from ..privacy import redacting_print
+
+        redacting_print(
+            f"  Imported {result.created} created, {result.updated} updated, "
+            f"{edges_created} edges from {path}"
+        )
+    return result
+
+
+def _refresh_document(store: Store, node_id: str, fields: dict[str, Any]) -> None:
+    """Commit content, source and merged metadata in a single row update."""
+    connection = store.conn
+    # Keep the normal importer's throttled access write. get_node can commit,
+    # so defer it if the caller already has work in progress.
+    reserved = connection.in_transaction
+    if not reserved and store.get_node(node_id) is None:
+        raise KeyError(f"No node with id '{node_id}'")
+    update = _DocumentUpdate(store, node_id, fields["extra"])
+    try:
+        store._conn = update
+        store.update_node(node_id, **(fields | {"extra": update.extra_parameter}))
+    finally:
+        store._conn = connection
+    if reserved:
+        store.get_node(node_id)
+
+
+class _DocumentUpdate:
+    """Combine Store's two independently committing writers for one document.
+
+    update_node prepares and logs the full document update. atomic_extra_update
+    owns the transaction, fresh metadata read, redaction and rollback. Substitute
+    its merged extra into the prepared update so triggers see just one version.
     """
 
-    def __init__(self, store: Store, node_id: str, imported: dict):
+    def __init__(self, store: Store, node_id: str, extra: dict):
         self.store = store
+        self.connection = store.conn
         self.node_id = node_id
-        self.imported = imported
+        self.extra = extra
+        # Identify the exact parameter without assuming the order of columns
+        # in update_node. SQLite cannot accidentally bind this as stale JSON.
+        self.extra_parameter = object()
+        self.document = None
+        self.savepoint = False
 
-    def __conform__(self, protocol: type) -> str | None:
-        if protocol is not sqlite3.PrepareProtocol:
-            return None
-        from ..privacy import redact
-        from ..store import RESERVED_EXTRA_KEYS
+    def execute(self, sql: str, values=()):
+        if self.extra_parameter in values:
+            from ..store import RESERVED_EXTRA_KEYS
 
-        # Replace document metadata, dropping any old expiry that would
-        # hide the new text. Only Store-owned keys like locks and claims stay.
-        node = self.store.peek_node(self.node_id)
-        if node is None:
-            raise KeyError(f"No node with id '{self.node_id}'")
-        current = node["extra"] if isinstance(node["extra"], dict) else {}
-        reserved = {k: v for k, v in current.items() if k in RESERVED_EXTRA_KEYS}
-        # A bound parameter must return a SQLite scalar. Redact the structured
-        # data before serializing it so nested sensitive fields are protected.
-        return json.dumps(redact(self.imported | reserved))
+            def merge(current: dict) -> dict:
+                # Expiry belongs to the old document. Locks and claims belong
+                # to the node and must come from the serialized read.
+                self.document = sql, list(values)
+                return self.extra | {k: v for k, v in current.items() if k in RESERVED_EXTRA_KEYS}
 
-
-class _ImportStore:
-    """Keep the original provenance and store-owned metadata during an import."""
-
-    def __init__(self, store: Store, source: Path | None = None):
-        self._store = store
-        self._source = str(source) if source else None
-        self.config = store.config
-        self.get_node = store.get_node
-        self.edges_created = 0
-
-    def add_node(self, *, prov_source: str, **fields: Any) -> str:
-        return self._store.add_node(prov_source=self._source or prov_source, **fields)
-
-    def update_node(self, node_id: str, **fields: Any) -> None:
-        if self._source is not None:
-            fields["prov_source"] = self._source
-        # Bind extra inside the same transaction as the document UPDATE, so
-        # a lock acquired after the importer's lookup is included as well.
-        fields["extra"] = _DocumentExtra(self._store, node_id, fields["extra"])
-        conn = self._store.conn
-        if conn.in_transaction:
-            self._store.update_node(node_id, **fields)
+            self.store.atomic_extra_update(self.node_id, merge)
             return
-        with conn:
-            conn.execute("BEGIN")
-            try:
-                self._store.update_node(node_id, **fields)
-            except sqlite3.OperationalError as exc:
-                # A writer can commit between binding extra and the UPDATE.
-                # Retry a stale snapshot once, reserving the writer before
-                # reading again. Python 3.10 exposes only the error text.
-                if not conn.in_transaction or getattr(exc, "sqlite_errorname", str(exc)) not in (
-                    "SQLITE_BUSY", "SQLITE_BUSY_SNAPSHOT", "database is locked",
-                ):
-                    raise
-                conn.rollback()
-                conn.execute("BEGIN IMMEDIATE")
-                self._store.update_node(node_id, **fields)
 
-    def add_edge(self, *args: Any, **kwargs: Any) -> None:
-        self._store.add_edge(*args, **kwargs)
-        self.edges_created += 1
+        if sql == "BEGIN IMMEDIATE" and self.connection.in_transaction:
+            # A caller may already hold the writer. Isolate a failed
+            # refresh without rolling back any of the caller's work.
+            self.savepoint = True
+            return self.connection.execute("SAVEPOINT ua_refresh")
+
+        if self.document is not None:
+            # atomic_extra_update writes its redacted JSON after the callback.
+            if not sql.startswith("UPDATE nodes SET extra = ?") or values[-1] != self.node_id:
+                raise RuntimeError("Unexpected document metadata write")
+            statement, args = self.document
+            args[args.index(self.extra_parameter)] = values[0]
+            self.document = None
+            return self.connection.execute(statement, args)
+        return self.connection.execute(sql, values)
+
+    def rollback(self) -> None:
+        if self.savepoint and self.connection.in_transaction:
+            self.connection.execute("ROLLBACK TO ua_refresh")
+            self.connection.execute("RELEASE ua_refresh")
+        else:
+            self.connection.rollback()
+
+    def __getattr__(self, name: str):
+        return getattr(self.connection, name)
 
 
 adapter = UnderstandAnythingAdapter()
