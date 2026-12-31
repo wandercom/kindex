@@ -61,7 +61,14 @@ _HEADER_START = r"(?<![^\r\n])[^\S\r\n]*"
 _LINE_BREAK = r"(?:\r\n|\r(?!\n)|\n)"
 _SYMBOL_MARKER = r"[^\x00-\x7f\w\s]"
 _LIST_MARKER = rf"(?:[-*+]|{_SYMBOL_MARKER})[^\S\r\n]+"
-_QUOTED_LABEL = r"""(?:'[^'=\\\r\n]+'|"[^"=\\\r\n]+")"""
+_QUOTED_LABEL = (
+    r"""(?:'[^'=\\\r\n]+'|"[^"=\\\r\n]+"|"""
+    r"‘[^’=\\\r\n]+’|“[^”=\\\r\n]+”)"
+)
+# An '=' in a Markdown destination belongs to the URL, whose sensitive
+# parameters are checked separately. Keep checking assignments in the label.
+_INLINE_LINK = r"\*{0,3}!?\[[^\]=\r\n]*\]\([^\r\n)]*\)(?!\*{0,3}[^\S\r\n]*=)"
+_COOKIE_PAIR = r"[^\s=]+[^\S\r\n]*="
 # A flat sequence ends at its first ']', so two annotations separated by
 # prose cannot form one collection. Quotes and nested sequences can contain
 # an inner ']', in which case keep masking through the final bracket.
@@ -73,31 +80,20 @@ _YAML_VALUE = (
     rf"|(?:{_YAML_SEQUENCE}|\{{[^\r\n]*\}})[^\S\r\n]*(?:#|[\r\n]|\Z)"
     r"|[\[{][^\]}\r\n]*=)"
 )
-# Match a standalone empty heading first in both passes. Leave the following
-# paragraph available for independent credential checks. A leading cookie
-# pair, indented scalar or quoted scalar still belongs to the header.
-_EMPTY_COOKIE = (
-    rf"(?P<heading>{_HEADER_START}Cookie:)"
-    rf"(?=(?:[^\S\r\n]*{_LINE_BREAK}){{2,}}"
-    # A pasted YAML list can wrap a scalar or a cookie pair. Always consume
-    # a marker if present so backtracking cannot mistake it for prose.
-    rf"(?![^\S\r\n]+(?:{_LIST_MARKER})?\S+[^\S\r\n]*(?:[\r\n]|\Z))"
-    rf"[^\S\r\n]*(?:{_LIST_MARKER}|(?!{_LIST_MARKER}))"
-    rf"(?!{_YAML_VALUE})"
-    r"""(?:(?![^\s=]+[^\S\r\n]*=)[^\s"']"""
+_QUOTED_PROSE = (
     # Punctuation can join a quoted label to a word or another quoted label.
     # Require it outside the quotes and exclude assignment and escape syntax.
-    rf"""|{_QUOTED_LABEL}[^\w\s='"\\]+(?:\w|{_QUOTED_LABEL}(?![^\S\r\n]*=))"""
+    rf"""(?:{_QUOTED_LABEL}[^\w\s='"\\]+(?:\w|{_QUOTED_LABEL}(?![^\S\r\n]*=))"""
     # Check the first word after a label and any blockquote, list or task markers.
     rf"|{_QUOTED_LABEL}:?[^\S\r\n]*{_LINE_BREAK}[^\S\r\n]*(?:>[^\S\r\n]*)*"
     # A symbol such as an arrow can touch the text on the continuation line.
     rf"(?:{_LIST_MARKER}(?:\[[ x]\][^\S\r\n]+)?|{_SYMBOL_MARKER})?"
-    r"(?![^\s=]+[^\S\r\n]*=)\*{0,3}"
+    rf"(?:{_INLINE_LINK}|(?!{_COOKIE_PAIR})\*{{0,3}}"
     rf"(?:\w|(?:{_QUOTED_LABEL}|`[^`=\r\n]+`)(?![^\S\r\n]*=)"
-    r"|\(\w[^)\r\n]*\)|\[[^\]\r\n]+\]\([^\r\n)]*\))"
+    r"|\(\w[^)\r\n]*\)))"
     # A second word can complete a cookie name ("session id=value").
     # Check both leading tokens for assignment, allowing measurements later.
-    rf"|(?![^\s=]+(?:[^\S\r\n]+|{_LINE_BREAK}[^\S\r\n]*)[^\s=]+[^\S\r\n]*=)"
+    rf"|(?![^\s=]+(?:[^\S\r\n]+|{_LINE_BREAK}[^\S\r\n]*){_COOKIE_PAIR})"
     # A wrap can separate the first two words only inside an open quote.
     r"(?=[^\s=]+[^\S\r\n][^\w=\r\n]*\w"
     rf"""|(?:'[^'\s=]+|"[^"\s=]+){_LINE_BREAK}[^\S\r\n]*\w)"""
@@ -106,7 +102,24 @@ _EMPTY_COOKIE = (
     # Allow a matching quote on a later line of the same paragraph.
     r"""|(?P<quote>['"])"""
     rf"(?:(?!(?P=quote))[^\r\n]|{_LINE_BREAK}(?![^\S\r\n]*(?:{_LINE_BREAK}|\Z)))+"
-    r"(?P=quote)(?![^\S\r\n]*=))))"
+    r"(?P=quote)(?![^\S\r\n]*=)))"
+)
+# Both redaction passes must leave an empty heading's paragraph available
+# for independent credential checks. An inline link can stand alone even
+# when indented, so recognize it before testing for nested YAML values.
+_EMPTY_COOKIE = (
+    rf"(?P<heading>(?P<indent>{_HEADER_START})Cookie:)"
+    rf"(?=(?:[^\S\r\n]*{_LINE_BREAK}){{2,}}"
+    rf"(?:[^\S\r\n]*(?:{_LIST_MARKER})?{_INLINE_LINK}"
+    # A block mapping belongs to Cookie only if its key is indented
+    # further than the heading. A label at the same level starts a paragraph.
+    r"|(?!(?P=indent)[^\S\r\n]+\S[^:\r\n]*:[^\S\r\n]+\S)"
+    # A pasted YAML list can wrap a scalar or a cookie pair. Always consume
+    # a marker if present so backtracking cannot mistake it for prose.
+    rf"(?![^\S\r\n]+(?:{_LIST_MARKER})?\S+[^\S\r\n]*(?:[\r\n]|\Z))"
+    rf"[^\S\r\n]*(?:{_LIST_MARKER}|(?!{_LIST_MARKER}))"
+    rf"(?!{_YAML_VALUE})"
+    rf"""(?:(?!{_COOKIE_PAIR})[^\s"']|{_QUOTED_PROSE})))"""
 )
 _HEADER = re.compile(
     _EMPTY_COOKIE + r"|"

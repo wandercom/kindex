@@ -104,6 +104,12 @@ def check_books(books):
     ("disk", 'Cookie.\n\n"Outward":\n- `disk` pleated along the rim'),
     ("rosette", "Cookie:\r \r'Clockwise':\r- `rosette` folded at the center"),
     ("disk", "Cookie:\n\n- [x] disk pleated outward at angle = 30 degrees"),
+    ("rosette", "Cookie:\r\n\r\n'Clockwise':\r\n  • ‘rosette folded at the center’"),
+    ("rosette", "Cookie:\r\n\r\n'Clockwise':\r\n  - [rosette](fold.svg?side=back) twisted"),
+    ("disk", 'Cookie:\n\n"Outward":\n- **[disk](figure.svg)** pleated along the rim'),
+    ("rosette", "Cookie:\n\n  [clockwise](rosette.svg?view=top)"),
+    ("disk", "Cookie:\n\n  [disk](figure.svg?view=top): pleated outward"),
+    ("disk", "  Cookie:\n\n  Disk: pleated outward"),
 ])
 def test_one_edit(notebooks, label, note):
     store, ids, notes = notebooks[0]
@@ -121,6 +127,8 @@ def test_one_edit(notebooks, label, note):
     "disk pleated outward",
     "[disk] pleated outward [figure 2]",
     '"Outward":\n→disk pleated along the rim',
+    "[disk](figure.svg?view=top) pleated outward",
+    '"Outward":\n- “disk pleated along the rim”',
 ])
 def test_disk_title_lookup_after_edit(notebooks, heading, stored_heading, paragraph):
     store, ids, notes = notebooks[0]
@@ -207,6 +215,11 @@ def check_cookie_edit(notebooks, text, expected):
     ("headers:\n  Cookie:\n\n    ", '["left] and [right", paperfold] # values'),
     ("headers:\n  Cookie:\n\n    ", "- !!str sid=paperfold"),
     ("headers:\n  Cookie:\n\n    ", "{ sid: paperfold }"),
+    ("headers:\n  Cookie:\n\n    ", "sid: paperfold"),
+    ("headers:\r\n  Cookie:\r\n  \r\n    ", '"session id": paperfold'),
+    ("headers:\n  Cookie:\n\n    ", "- session: paperfold"),
+    ("Cookie:\n\n", "[sid=paperfold](figure.svg?view=top)"),
+    ("Cookie:\n\n", "[sid](figure.svg?view=top) =paperfold"),
 ])
 def test_cookie_values_stay_private(notebooks, prefix, value):
     check_cookie_edit(notebooks, prefix + value, prefix + REDACTED)
@@ -240,6 +253,10 @@ def test_cookie_pair_after_blank_line(notebooks, prefix, suffix):
      f'"Outward":\n→disk pleated, password={REDACTED}'),
     ("[disk] pleated outward, password=paperfold [figure 2]",
      f"[disk] pleated outward, password={REDACTED} [figure 2]"),
+    ("[disk](figure.svg?token=paperfold&view=top) pleated outward",
+     f"[disk](figure.svg?token={REDACTED}&view=top) pleated outward"),
+    ('"Outward":\n- “disk pleated along the rim” password=paperfold',
+     f'"Outward":\n- “disk pleated along the rim” password={REDACTED}'),
     ('"Outward":\n→ disk pleated, password=paperfold', f'"Outward":\n→ disk pleated, password={REDACTED}'),
     ("'Twas folded outward at angle=30 degrees.", "'Twas folded outward at angle=30 degrees."),
 ])
