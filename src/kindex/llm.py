@@ -417,16 +417,18 @@ def _extract_openai_text(data: dict) -> str:
         return text
     parts: list[str] = []
     for item in data.get("output") or []:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or item.get("type", "message") != "message":
             continue
         for content in item.get("content") or []:
             if not isinstance(content, dict):
+                continue
+            if content.get("type", "output_text") not in ("output_text", "text"):
                 continue
             value = content.get("text")
             if isinstance(value, str):
                 parts.append(value)
     if parts:
-        return "\n".join(parts)
+        return "".join(parts)
     choices = data.get("choices") or []
     if choices:
         message = choices[0].get("message") or {}
