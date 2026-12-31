@@ -35,7 +35,9 @@ _SOURCE_DEFAULTS = {
 _JSON_FIELDS = {"aka", "domains", "prov_who", "extra", "referent"}
 _RETIRED = {"archived", "superseded"}
 # FTS5 unicode61 includes private-use characters (Co) in words.
-_WORD_CHAR = r"\w\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd"
+_PRIVATE_USE = r"\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd"
+_WORD_CHAR = rf"\w{_PRIVATE_USE}"
+_OUTER_MARKERS = re.compile(rf"^[{_PRIVATE_USE}]+|[{_PRIVATE_USE}]+$")
 # Only these combining marks are ignored within a unicode61 token.
 # Others (e.g. U+0338) separate independent OR terms.
 _DIACRITICS = (r"\u0300-\u0304\u0306-\u030c\u030f\u0311\u031b"
@@ -43,7 +45,12 @@ _DIACRITICS = (r"\u0300-\u0304\u0306-\u030c\u030f\u0311\u031b"
 _LIGATURE = re.compile(r"[\u0587\ufb00-\ufb06\ufb13-\ufb17]")
 _SHARP_S = re.compile("[ßẞ]")
 _LIGATURE_WORD = re.compile(rf"[{_WORD_CHAR}][{_WORD_CHAR}{_DIACRITICS}]*")
-_MARKED_WORD = re.compile(rf"\w[\w{_DIACRITICS}]*")
+# A combining Greek iota becomes a letter on folding. Keep it in the span
+# until we can determine the plain OR terms from the folded spelling.
+_FOLDABLE = r"\w\u0345"
+_FOLDABLE_WORD = re.compile(rf"[{_FOLDABLE}]+")
+_MARKED_WORD = re.compile(rf"[{_FOLDABLE}][{_FOLDABLE}{_DIACRITICS}]*")
+_SHARP_SPAN = re.compile(rf"[{_FOLDABLE}{_PRIVATE_USE}][{_FOLDABLE}{_PRIVATE_USE}{_DIACRITICS}]*")
 # Within a span containing both a ligature and sharp s, retain private-use
 # characters between the first and last letters, but allow outer bullets to drop.
 _LIGATURE_CORE = re.compile(rf"\w.*\w[{_DIACRITICS}]*")
@@ -249,6 +256,17 @@ def _intact_word(match: re.Match[str], adjoining: Callable[[str], bool]) -> str:
 
 
 def _mixed_words(query: str):
+    """Keep unicode61 spans intact only where a ligature needs them."""
+    for match in _LIGATURE_WORD.finditer(query):
+        if _LIGATURE.search(match[0]):
+            yield match[0]
+        else:
+            # Pasted bullets and combining marks still separate ordinary OR terms.
+            for part in _PLAIN_WORD.finditer(match[0]):
+                yield part[0]
+
+
+def _sharp_s_words(query: str):
     """Pair budgeted OR terms with the sharp-s spellings they support."""
     # Python gives 🤍 and 💙 the same category, but unicode61 joins only
     # the former. In an isolated index, "a<symbol>b" matches "a b" exactly
@@ -281,14 +299,18 @@ def _word_parts(query: str, joins_word: Callable[[str], bool]):
     def attached_symbol(char: str) -> bool:
         return not char.isalnum() and unicodedata.category(char) != "Co" and joins_word(char)
 
-    for match in _LIGATURE_WORD.finditer(query):
+    for match in _SHARP_SPAN.finditer(query):
         span = match[0]
         if not _SHARP_S.search(span):
             if _LIGATURE.search(span):
-                yield span, ()
+                yield span, _folded_key(span), ()
             else:
-                for part in _PLAIN_WORD.finditer(span):
-                    yield part[0], ()
+                # Keep the original context word for BM25, even when folding
+                # splits it into multiple ordinary search terms.
+                for part in _FOLDABLE_WORD.finditer(span):
+                    word = part[0]
+                    for term in _PLAIN_WORD.finditer(word.casefold()):
+                        yield word, term[0], ()
             continue
 
         # Keep a symbol between letters, symbols at the word boundary and
@@ -302,7 +324,7 @@ def _word_parts(query: str, joins_word: Callable[[str], bool]):
             tokens = tuple("".join(chars) for keep, chars in groupby(run, joins_word) if keep)
         if _LIGATURE.search(span):
             for core in _LIGATURE_CORE.finditer(span):
-                yield core[0], (tokens, attached, span, core[0])
+                yield core[0], _folded_key(core[0]), (tokens, attached, span, core[0])
             continue
 
         # A combining mark can join several plain OR terms in unicode61.
@@ -310,9 +332,22 @@ def _word_parts(query: str, joins_word: Callable[[str], bool]):
         for core in _MARKED_WORD.finditer(span):
             word = core[0]
             spellings = (tokens, attached, span, word) if _SHARP_S.search(word) else ()
-            for part in _PLAIN_WORD.finditer(word):
-                yield part[0], spellings
+            for part, key in _plain_parts(word):
+                yield part, key, spellings
                 spellings = ()
+
+
+def _plain_parts(word: str):
+    """Pair each folded OR term with the source spelling that produced it."""
+    folded = word.casefold()
+    if _PLAIN_WORD.fullmatch(folded):
+        yield word, folded
+        return
+    # Folding can introduce a separator (İ -> i + combining dot). A folded
+    # offset isn't a source offset, particularly if an earlier ß became ss.
+    offsets = [i for i, char in enumerate(word) for _ in char.casefold()]
+    for part in _PLAIN_WORD.finditer(folded):
+        yield word[offsets[part.start()]:offsets[part.end() - 1] + 1], part[0]
 
 
 def _folded_key(word: str) -> str:
@@ -325,6 +360,7 @@ def _sharp_s_groups(query: str) -> list[list[str]]:
     """Reserve priority for sharp-s hits, counting Weiß and Weiss as one word."""
     folded: dict[str, str] = {}
     runs: dict[str, str] = {}
+    unmarked: dict[str, str] = {}
     attached: dict[str, str] = {}
     intact: dict[str, str] = {}
     marked: dict[str, str] = {}
@@ -335,16 +371,22 @@ def _sharp_s_groups(query: str) -> list[list[str]]:
         if len(group) < _MAX_QUERY_TERMS:
             group.setdefault(_term_key(spelling), spelling)
 
-    for word, spellings in _mixed_words(query):
-        key = _folded_key(word)
+    for word, key, spellings in _sharp_s_words(query):
         if len(folded) == _MAX_QUERY_TERMS and key not in folded:
             break
         folded.setdefault(key, word)
         if spellings:
             tokens, adjacent, span, original = spellings
             for token in tokens:
-                if token != adjacent and _SHARP_S.search(token):
+                if not _SHARP_S.search(token):
+                    continue
+                # A pasted marker can prefix a complete indexed compound.
+                # Keep internal symbols and prefer the source with its marker.
+                bare = _OUTER_MARKERS.sub("", token)
+                if token != adjacent or bare != token:
                     remember(runs, token)
+                if bare != token and bare != original:
+                    remember(unmarked, bare)
             if adjacent != span:
                 remember(attached, adjacent)
             if span != original and len(span) <= _MAX_QUERY_SPAN:
@@ -355,10 +397,11 @@ def _sharp_s_groups(query: str) -> list[list[str]]:
         # when a combining mark also joins it to a neighboring term.
         if _SHARP_S.search(word):
             remember(exact, word)
-        elif len(key) != len(word):
-            # Preserve ligatures and Greek ΐ.
+        elif (len(key) != len(word) and len(expanded_context) < _MAX_QUERY_TERMS
+              and word not in expanded_context.values()):
+            # Several folded terms can share one original context word.
             spelling = _term_key(word)
-            if spelling != key and len(expanded_context) < _MAX_QUERY_TERMS:
+            if spelling != key:
                 expanded_context.setdefault(spelling, word)
 
     # Keep the original ligature search with its surrounding words for BM25.
@@ -366,8 +409,10 @@ def _sharp_s_groups(query: str) -> list[list[str]]:
     context = list(expanded_context.values())
     if any(_LIGATURE.search(word) for word in context):
         expanded = {_folded_key(word) for word in (*exact.values(), *context)}
-        context.extend(word for key, word in folded.items() if key not in expanded)
-    originals = [list(group.values()) for group in (runs, attached, intact, marked, exact)]
+        for key, word in folded.items():
+            if key not in expanded and word not in context:
+                context.append(word)
+    originals = [list(group.values()) for group in (runs, unmarked, attached, intact, marked, exact)]
     fallbacks = []
     seen = set(folded)
     for group in originals:
@@ -384,7 +429,7 @@ def _cue_searches(query: str) -> list[str]:
     if has_sharp_s:
         groups = _sharp_s_groups(query)
     else:
-        words = ((word for word, _ in _mixed_words(query)) if has_ligature else
+        words = (_mixed_words(query) if has_ligature else
                  (match[0] for match in _PLAIN_WORD.finditer(query.casefold())))
         # Send the first spelling to FTS5 unchanged.
         distinct: dict[str, str] = {}
@@ -404,16 +449,17 @@ def _cue_searches(query: str) -> list[str]:
     # regex can omit indexed symbols even when it finds just one word.
     if (has_sharp_s or has_ligature) and len(query) <= _MAX_QUERY_SPAN:
         # NUL separates indexed words but terminates the FTS5 MATCH expression.
-        phrase = [query.replace("\x00", " ")]
-        if phrase in groups:
-            groups.remove(phrase)
-        groups.insert(0, phrase)
+        groups.insert(0, [query.replace("\x00", " ")])
 
     searches = []
     previous = []
+    sent: set[str] = set()
     for terms in groups:
+        # An intact token can also be the phrase or an attached spelling.
+        terms = [term for term in terms if term not in sent]
         if not terms:
             continue
+        sent.update(terms)
         match = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
         # Each earlier search is exhausted before the next one starts. Exclude
         # its matches so rejected rows cannot use the refill budget twice.

@@ -565,3 +565,99 @@ def test_marked_word_keeps_whole_spelling_and_sharp_s_parts(weather_config, word
         store.add_node(f"\uf0b7{word}", node_id="with-bullet")
         build_cues(store)
         assert ids(store, f"\uf0b7{query}") == ["with-bullet", "whole", "part", "plain"]
+
+
+def test_quoted_word_with_two_sharp_s_letters(weather_config):
+    with closing(Store(weather_config)) as store:
+        store.add_node("Fussballstrasse", node_id="plain")
+        store.add_node("Fußballstraße", node_id="original")
+        build_cues(store)
+        assert ids(store, '"Fußballstraße"') == ["original", "plain"]
+        assert ids(store, '"Fussballstrasse"') == ["plain"]
+
+
+@pytest.mark.parametrize("marker", ["", "•", "\uf0b7"], ids=["none", "bullet", "pasted"])
+@pytest.mark.parametrize("title", ["Weiß", "Weiß🤍Blau"], ids=["simple", "compound"])
+def test_symbol_after_list_marker(weather_config, marker, title):
+    query = marker + title
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiss", node_id="plain")
+        store.add_node("Bruma", node_id="fog")
+        build_cues(store)
+        assert ids(store, query) == ["plain"]
+        store.update_node("fog", title=title)
+        assert ids(store, query) == ["plain"]
+        assert build_cues(store, node_ids=["fog"])["built"] == 1
+        assert ids(store, query) == ["fog", "plain"]
+
+    with closing(Store(weather_config, read_only=True)) as reopened:
+        for _ in range(3):
+            assert ids(reopened, query, limit=1) == ["fog"]
+            assert ids(reopened, query) == ["fog", "plain"]
+            assert ids(reopened, query, node_filter=lambda n: n["id"] != "fog") == ["plain"]
+
+
+@pytest.mark.parametrize("suffix", ["ᾳ", "α\u0345"], ids=["composed", "decomposed"])
+def test_folded_fallback_with_iota_subscript(weather_config, suffix):
+    query = "Weiß" + suffix
+    with closing(Store(weather_config)) as store:
+        store.add_node("weissαι", node_id="plain")
+        build_cues(store)
+        assert ids(store, query) == ["plain"]
+        store.add_node(query, node_id="original")
+        build_cues(store)
+        assert ids(store, f"{query} heute") == ["original", "plain"]
+
+
+@pytest.mark.parametrize("prefix", ["TAKSİ", "TAKSI\u0307"], ids=["composed", "decomposed"])
+def test_sharp_s_after_dotted_i(weather_config, prefix):
+    query = prefix + "Weiß"
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiss", node_id="plain")
+        store.add_node("Weiß", node_id="original")
+        build_cues(store)
+        assert [row["id"] for row in store.fts_search(query)] == ["original"]
+        assert ids(store, query, limit=1) == ["original"]
+        assert ids(store, query) == ["original", "plain"]
+        assert ids(store, query, node_filter=lambda n: n["id"] != "original") == ["plain"]
+        terms = " ".join(f"w{i}" for i in range(30))
+        assert ids(store, f"{terms} {query}") == ["original", "plain"]
+        assert ids(store, f"extra {terms} {query}") == []
+
+
+@pytest.mark.parametrize("title", ["Weiß🤍Blau", "Blau🤍Weiß", "Weiß🤍", "🤍Weiß"])
+def test_pasted_marker_keeps_indexed_symbols_and_prefers_full_token(weather_config, title):
+    marked = "\uf0b7" + title
+    with closing(Store(weather_config)) as store:
+        store.add_node(marked, node_id="marked")
+        store.add_node(title, node_id="bare")
+        store.add_node(title.casefold(), node_id="folded")
+        build_cues(store)
+        assert ids(store, f"{marked} heute") == ["marked", "bare", "folded"]
+
+
+def test_expansion_before_dotted_i_keeps_the_last_term(weather_config):
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiß", node_id="original")
+        store.add_node("Weiss", node_id="plain")
+        build_cues(store)
+        terms = " ".join(f"w{i}" for i in range(30))
+        query = f"{terms} GroßİWeiß"
+        assert ids(store, query) == ["original", "plain"]
+        assert ids(store, f"extra {query}") == []
+
+
+@pytest.mark.parametrize(("query", "fallback"), [
+    ("WeißᾷBlau", "weissα"),
+    ("WeißᾷBlau", "ιblau"),
+    ("Weiß α\u0345", "αι"),
+    ("Weiß TAKSİBlau", "Blau"),
+])
+def test_folded_terms_keep_their_own_boundaries(weather_config, query, fallback):
+    with closing(Store(weather_config)) as store:
+        store.add_node(fallback, node_id="fallback")
+        build_cues(store)
+        assert ids(store, query) == ["fallback"]
+        store.add_node(query, node_id="original")
+        build_cues(store)
+        assert ids(store, query) == ["original", "fallback"]
