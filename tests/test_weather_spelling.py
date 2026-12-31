@@ -893,3 +893,93 @@ def test_case_variants_leave_room_for_other_sharp_s_terms(weather_config, letter
         pair = "ᏣᎳᎩWeiß ꮳꮃꭹWeiß"
         assert ids(store, f"{prefix} {terms} {pair}") == ["literal", "folded"]
         assert ids(store, f"{prefix} {terms} extra {pair}") == []
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_source_with_both_spellings_is_returned_once(weather_config, seed):
+    notes = [("plain", "Weiss"), ("both", "Weiß Weiss"), ("rain", "Regen")]
+    random.Random(seed).shuffle(notes)
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiß", node_id="exact", audience="private")
+        build_cues(store)
+        assert ids(store, "Weiss") == []
+        for key, title in notes:
+            store.add_node(title, node_id=key, audience="private")
+        build_cues(store)
+        hits = ids(store, "Weiß")
+        assert sorted(hits[:2]) == ["both", "exact"]
+        assert hits[2:] == ["plain"]
+        assert sorted(ids(store, "Weiss")) == ["both", "plain"]
+        assert ids(store, "Regen") == ["rain"]
+
+
+@pytest.mark.parametrize(("count", "forms"), [
+    (22, ("Großstraße", "Grossstraße", "Großstrasse")),
+    (31, ("ßß", "ssß", "ßss")),
+], ids=["23-terms", "32-terms"])
+def test_compound_variants_leave_room_for_later_spelling(weather_config, count, forms):
+    # Three literal spellings per compound share one folded term.
+    prefix = [f"{form}{i}" for i in range(count) for form in forms]
+    query = " ".join([*prefix, "Weiß"])
+    assert len(set(query.casefold().split())) == count + 1
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiss", node_id="plain")
+        store.add_node("Bruma", node_id="fog")
+        build_cues(store)
+        assert ids(store, query) == ["plain"]
+        store.update_node("fog", title="Weiß")
+        assert [row["id"] for row in store.fts_search(query)] == ["fog"]
+        assert ids(store, query) == ["plain"]
+        assert build_cues(store, node_ids=["fog"])["built"] == 1
+
+    with closing(Store(weather_config, read_only=True)) as reopened:
+        for _ in range(3):
+            assert ids(reopened, query) == ["fog", "plain"]
+            assert ids(reopened, query, limit=1) == ["fog"]
+        padding = " ".join(f"w{i}" for i in range(32 - count))
+        assert ids(reopened, f"{padding} {query}") == []
+
+
+@pytest.mark.parametrize("marker", ["", "\uf0b7"], ids=["bare", "pasted"])
+def test_each_admitted_compound_keeps_its_literal_spellings(weather_config, marker):
+    forms = ("Großstraße", "Grossstraße", "Großstrasse")
+    words = [f"{marker}{form}{i}" for i in range(31) for form in forms]
+    with closing(Store(weather_config)) as store:
+        for word in words:
+            store.add_node(word, node_id=word)
+        store.add_node(words[-1].casefold(), node_id="plain")
+        assert build_cues(store)["built"] == len(words) + 1
+        for context in ("", "ﬁlm "):
+            hits = ids(store, context + " ".join(words), limit=100)
+            assert sorted(hits[:-1]) == sorted(words)
+            assert hits[-1] == "plain"
+
+
+@pytest.mark.parametrize(("word", "term_count"), [("Weißﬁsch", 1), ("Weiß🤍ﬁsch", 2)])
+def test_trailing_separators_keep_marked_alias_at_cue_limit(weather_config, word, term_count):
+    alias = "\uf0b7" + word.ljust(237, "a")
+    assert (len(alias), len(alias.casefold())) == (238, 240)
+    with closing(Store(weather_config)) as store:
+        store.add_node("Bruma", aka=[alias], node_id="exact")
+        store.add_node("Regen", aka=[alias.casefold()], node_id="folded")
+        assert build_cues(store)["built"] == 2
+        for spelling, key in [(alias, "exact"), (alias.casefold(), "folded")]:
+            rows = store.conn.execute(
+                "SELECT source_id FROM recall_cues_fts WHERE recall_cues_fts MATCH ?",
+                (f'"{spelling}___"',),
+            )
+            assert [row[0] for row in rows] == [key]
+
+    with closing(Store(weather_config, read_only=True)) as reopened:
+        # The heart separates two OR terms even though unicode61 indexes
+        # the complete alias as one word. Exercise each side of the cutoff.
+        compounds = [f"ßß{i} ssß{i} ßss{i}" for i in range(32)]
+        prefix = " ".join(compounds[:32 - term_count])
+        last = f"{prefix} {alias}___"
+        for query in (alias, alias + "__", alias + "___", "___" + alias, last):
+            assert ids(reopened, query) == ["exact", "folded"]
+            assert ids(reopened, query, limit=1) == ["exact"]
+            assert ids(reopened, query, node_filter=lambda n: n["id"] != "exact") == ["folded"]
+        assert ids(reopened, f"extra {last}") == []
+        beyond = " ".join(compounds[:33 - term_count])
+        assert ids(reopened, f"{beyond} {alias}___") == []
