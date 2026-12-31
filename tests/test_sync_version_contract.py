@@ -77,7 +77,9 @@ class TestSyncVersion(unittest.TestCase):
         (self.repo / LAUNCHER).chmod(0o755)
         shutil.copyfile(HOOK, self.repo / "scripts/sync-version.sh")
         self.git("add", ".")
-        # A broad git add would also pick up unrelated work.
+        # git add -u picks up tracked edits, while git add . also stages new files.
+        with (self.repo / "CHANGELOG.md").open("ab") as changelog:
+            changelog.write(b"\n- Draft release note\n")
         (self.repo / "notes.txt").write_bytes(b"Local notes\n")
         return self.git("write-tree").decode().strip()
 
