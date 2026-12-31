@@ -85,6 +85,7 @@ class Vault:
 
     def __init__(self, config: Config | None = None, config_path: str | None = None):
         self.config = config or load_config(config_path)
+        self._baseline: dict[Path, TopicNode | SkillNode] = {}
         self.topics: dict[str, TopicNode] = {}
         self.skills: dict[str, SkillNode] = {}
         self.forward: dict[str, list[Edge]] = defaultdict(list)
@@ -107,6 +108,7 @@ class Vault:
         """Load all topics and skills from disk, build indexes."""
         # Never rebuild between file replacement and edge publication.
         with self._write_lock:
+            self._baseline.clear()
             self.topics.clear()
             self.skills.clear()
             self.forward.clear()
@@ -129,6 +131,7 @@ class Vault:
             if not node.topic:
                 node.topic = slug
             self.topics[slug] = node
+            self._baseline[f] = node.model_copy(deep=True)
 
     def _load_skills(self) -> None:
         sd = self.config.skills_dir
@@ -141,6 +144,7 @@ class Vault:
             if not node.skill:
                 node.skill = slug
             self.skills[slug] = node
+            self._baseline[f] = node.model_copy(deep=True)
 
     def _build_indexes(self) -> None:
         for slug, node in self.topics.items():
@@ -186,19 +190,23 @@ class Vault:
             Path(tmp_path).unlink(missing_ok=True)
             raise
 
+    def _save_node(self, node: TopicNode | SkillNode) -> None:
+        # Snapshot before writing so edits during replacement remain pending.
+        snapshot = node.model_copy(deep=True)
+        self._atomic_write(snapshot.path, _serialize_node(snapshot))
+        self._baseline[snapshot.path] = snapshot
+
     def save_topic(self, node: TopicNode) -> None:
         with self._write_lock:
             if node.path is None:
                 node.path = self.config.topics_dir / f"{node.slug}.md"
-            content = _serialize_node(node)
-            self._atomic_write(node.path, content)
+            self._save_node(node)
 
     def save_skill(self, node: SkillNode) -> None:
         with self._write_lock:
             if node.path is None:
                 node.path = self.config.skills_dir / f"{node.slug}.md"
-            content = _serialize_node(node)
-            self._atomic_write(node.path, content)
+            self._save_node(node)
 
     def add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
         # Serialize snapshot creation through index publication so a later
@@ -217,14 +225,28 @@ class Vault:
             current._has_frontmatter = bool(meta)
         else:
             current.skill = current.skill or node.slug
-        if not force and current == node:
+        # Only import fields that the caller hasn't edited since load/save.
+        # Links always follow disk, including when replacement raised after
+        # committing. Keep the baseline independent of mutable live values.
+        previous = self._baseline.get(path)
+        self._baseline[path] = current.model_copy(deep=True)
+        if previous is not None and previous != current:
+            for field in type(node).model_fields:
+                if field != "connects_to" and getattr(node, field) == getattr(previous, field):
+                    setattr(node, field, getattr(current, field))
+            if isinstance(node, TopicNode):
+                node._has_frontmatter = current.has_frontmatter
+                missing = object()
+                for key in previous.model_extra.keys() | current.model_extra.keys():
+                    if node.model_extra.get(key, missing) != previous.model_extra.get(key, missing):
+                        continue
+                    if key in current.model_extra:
+                        node.model_extra[key] = current.model_extra[key]
+                    else:
+                        node.model_extra.pop(key, None)
+        if not force and node.connects_to == current.connects_to:
             return
-        for field in type(node).model_fields:
-            setattr(node, field, getattr(current, field))
-        if isinstance(node, TopicNode):
-            node._has_frontmatter = current.has_frontmatter
-            node.model_extra.clear()
-            node.model_extra.update(current.model_extra)
+        node.connects_to = current.connects_to
         self.forward.clear()
         self.reverse.clear()
         self._build_indexes()

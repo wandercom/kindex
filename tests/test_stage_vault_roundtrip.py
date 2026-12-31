@@ -295,3 +295,56 @@ def test_edge_from_stale_view(tmp_vault, interrupt):
         stale.add_edge("a", "c", *links["a", "c"])
     check(stale, notes, links)
     assert stale.topics["a"] is source
+
+
+@pytest.mark.parametrize("action", ["success", "saved", "failure", "during", "after_replace"])
+def test_edge_preserves_pending_edits(tmp_vault, action):
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    source = tmp_vault.topics["a"]
+    draft = Note("draft", "Edited page", "Edited")
+    links = {}
+    replace = os.replace
+
+    def edit():
+        source.description, source.body, source.excerpt = draft
+
+    def interrupt(src, dst):
+        if action == "after_replace":
+            replace(src, dst)
+        if action in ("during", "after_replace"):
+            edit()
+        raise OSError("interrupted")
+
+    if action in ("success", "saved", "failure"):
+        edit()
+    if action == "saved":
+        tmp_vault.save_topic(source)
+    if action in ("success", "saved"):
+        tmp_vault.add_edge("a", "b", 0.6, "split")
+        notes["a"] = draft
+    else:
+        with patch("kindex.vault.os.replace", interrupt), pytest.raises(OSError):
+            tmp_vault.add_edge("a", "b", 0.6, "split")
+    if action in ("success", "saved", "after_replace"):
+        links["a", "b"] = (0.6, "split")
+    assert tmp_vault.topics["a"] is source
+    assert (source.description, source.body, source.excerpt) == draft
+    check(Vault(tmp_vault.config).load(), notes, links)
+    tmp_vault.save_topic(source)
+    check(tmp_vault, {**notes, "a": draft}, links)
+
+
+def test_stale_view_merges_pending_fields(tmp_vault):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    stale = Vault(tmp_vault.config).load()
+    stale.topics["a"].body = "Local page"
+    stale.topics["a"].description = "Local draft"
+    save(tmp_vault, "a", Note("a", "Page a", "Remote excerpt"))
+    tmp_vault.add_edge("a", "b", 0.6, "first")
+    stale.add_edge("a", "c", 0.7, "second")
+    notes["a"] = Note("Local draft", "Local page", "Remote excerpt")
+    check(stale, notes, {("a", "b"): (0.6, "first"), ("a", "c"): (0.7, "second")})
