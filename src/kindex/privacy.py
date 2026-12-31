@@ -69,10 +69,13 @@ _QUOTED_LABEL = (
 # parameters are checked separately. Keep checking assignments in the label.
 _INLINE_LINK = r"\*{0,3}!?\[[^\]=\r\n]*\]\([^\r\n)]*\)(?!\*{0,3}[^\S\r\n]*=)"
 _COOKIE_PAIR = r"[^\s=]+[^\S\r\n]*="
-# A flat sequence ends at its first ']', so two annotations separated by
-# prose cannot form one collection. Quotes and nested sequences can contain
-# an inner ']', in which case keep masking through the final bracket.
-_YAML_SEQUENCE = r"""\[[^\[\]"'\r\n]*(?:[\["'][^\r\n]*)?\]"""
+# A flat sequence ends at the first ']'. An apostrophe following a word
+# character is literal, so it cannot extend a label across the next one.
+# Nested or quoted items can contain ']' and need the final bracket.
+_YAML_SEQUENCE = (
+    r"""\[(?:[^\[\]"'\r\n]|(?<=\w)')*"""
+    r"""(?:(?:[\["]|(?<!\w)')[^\r\n]*)?\]"""
+)
 # YAML anchors and tags can precede a scalar. Protect a flow collection or
 # a cookie pair inside it, without treating an '=' after a task box as one.
 _YAML_VALUE = (
@@ -84,10 +87,11 @@ _QUOTED_PROSE = (
     # Punctuation can join a quoted label to a word or another quoted label.
     # Require it outside the quotes and exclude assignment and escape syntax.
     rf"""(?:{_QUOTED_LABEL}[^\w\s='"\\]+(?:\w|{_QUOTED_LABEL}(?![^\S\r\n]*=))"""
-    # Check the first word after a label and any blockquote, list or task markers.
+    # Check the first word after a label and any blockquote or list markers.
     rf"|{_QUOTED_LABEL}:?[^\S\r\n]*{_LINE_BREAK}[^\S\r\n]*(?:>[^\S\r\n]*)*"
     # A symbol such as an arrow can touch the text on the continuation line.
-    rf"(?:{_LIST_MARKER}(?:\[[ x]\][^\S\r\n]+)?|{_SYMBOL_MARKER})?"
+    rf"(?:{_LIST_MARKER}|{_SYMBOL_MARKER})?"
+    r"(?:\[[^\[\]=\r\n]+\][^\S\r\n]+)?"  # Task box or bracketed annotation.
     rf"(?:{_INLINE_LINK}|(?!{_COOKIE_PAIR})\*{{0,3}}"
     rf"(?:\w|(?:{_QUOTED_LABEL}|`[^`=\r\n]+`)(?![^\S\r\n]*=)"
     r"|\(\w[^)\r\n]*\)))"
@@ -114,9 +118,9 @@ _EMPTY_COOKIE = (
     # A block mapping belongs to Cookie only if its key is indented
     # further than the heading. A label at the same level starts a paragraph.
     r"|(?!(?P=indent)[^\S\r\n]+\S[^:\r\n]*:[^\S\r\n]+\S)"
-    # A pasted YAML list can wrap a scalar or a cookie pair. Always consume
-    # a marker if present so backtracking cannot mistake it for prose.
-    rf"(?![^\S\r\n]+(?:{_LIST_MARKER})?\S+[^\S\r\n]*(?:[\r\n]|\Z))"
+    # An indented scalar, including a list item, can end in a YAML comment.
+    rf"(?![^\S\r\n]+(?:{_LIST_MARKER})?\S+(?:[^\S\r\n]+#|[^\S\r\n]*(?:[\r\n]|\Z)))"
+    # Always consume a marker so backtracking cannot mistake it for prose.
     rf"[^\S\r\n]*(?:{_LIST_MARKER}|(?!{_LIST_MARKER}))"
     rf"(?!{_YAML_VALUE})"
     rf"""(?:(?!{_COOKIE_PAIR})[^\s"']|{_QUOTED_PROSE})))"""
