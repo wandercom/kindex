@@ -125,9 +125,9 @@ def check_node_referent(node: dict, base_dir: Path | None = None) -> ReferentChe
     if referent.get("digest_scope") != "file" or not referent.get("path"):
         return ReferentCheck("unhashable", expected_digest=expected)
     target = _resolve_path(referent["path"], base_dir)
-    if not target.is_file():
-        return ReferentCheck("missing", expected_digest=expected)
     try:
+        if not target.is_file():
+            return ReferentCheck("missing", expected_digest=expected)
         actual = hash_file(target)
     except OSError:
         return ReferentCheck("missing", expected_digest=expected)
