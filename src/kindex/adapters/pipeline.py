@@ -35,35 +35,43 @@ class IngestConfig:
     domain_overrides: list[str] | None = None
 
 
-def _csv_partial_result(error: Exception) -> IngestResult:
+def _csv_partial_result(adapter: Adapter, error: Exception) -> IngestResult:
     """Prefer an explicit receipt from the adapter that raised the error."""
     partial = getattr(error, "result", None)
     if isinstance(partial, IngestResult):
         return partial
 
-    # Only inspect the direct ingest call, never parser or helper frames.
+    # A CSV subclass may delegate to super().ingest(). Only read counters
+    # from the template implementation running on this adapter instance.
     trace = error.__traceback__
     if trace is None or trace.tb_next is None:
         return IngestResult()
-    frame = trace.tb_next.tb_frame
-    if frame.f_code.co_name != "ingest":
-        return IngestResult()
-    values = frame.f_locals
-    result = values.get("result")
-    if isinstance(result, IngestResult):
-        return result
+    trace = trace.tb_next
+    direct = trace.tb_frame
+    if direct.f_code.co_name == "ingest":
+        result = direct.f_locals.get("result")
+        if isinstance(result, IngestResult):
+            return result
 
-    # The example adapter builds its receipt only on normal return.
-    # Other CSV plugins may use these names for input fields (e.g. timestamps).
-    # Subclasses can inherit the same implementation unchanged.
-    csv_ingest = getattr(frame.f_globals.get("CSVAdapter"), "ingest", None)
-    if (
-        Path(frame.f_code.co_filename).name == "kindex_adapter_csv.py"
-        and getattr(csv_ingest, "__code__", None) is frame.f_code
-        and type(values.get("created")) is int
-        and type(values.get("skipped")) is int
-    ):
-        return IngestResult(created=values["created"], skipped=values["skipped"])
+    while trace:
+        frame = trace.tb_frame
+        trace = trace.tb_next
+        if frame.f_code.co_name != "ingest":
+            continue
+        values = frame.f_locals
+        if values.get("self") is not adapter:
+            continue
+
+        # Other plugins may use these integer names for input timestamps.
+        if Path(frame.f_code.co_filename).name != "kindex_adapter_csv.py":
+            continue
+        csv_ingest = getattr(frame.f_globals.get("CSVAdapter"), "ingest", None)
+        if (
+            getattr(csv_ingest, "__code__", None) is frame.f_code
+            and type(values.get("created")) is int
+            and type(values.get("skipped")) is int
+        ):
+            return IngestResult(created=values["created"], skipped=values["skipped"])
     return IngestResult()
 
 
@@ -130,7 +138,7 @@ def run_adapter(
             print(f"  Error: {msg}", file=sys.stderr)
         # A short row can parse successfully and fail during field handling.
         if name == "csv":
-            partial = _csv_partial_result(e)
+            partial = _csv_partial_result(adapter, e)
             # A plugin can reuse its progress object on retry.
             return replace(partial, errors=[*partial.errors, msg],
                            warnings=list(partial.warnings))

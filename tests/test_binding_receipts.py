@@ -129,18 +129,24 @@ def test_csv_timestamp_fields_are_not_row_counts(tmp_path):
         assert (result.created, result.updated, result.skipped) == (0, 0, 0)
 
 
-def test_inherited_csv_ingest_keeps_completed_rows(tmp_path):
+@pytest.mark.parametrize("delegate", [False, True])
+def test_inherited_csv_ingest_keeps_completed_rows(tmp_path, delegate):
     template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
     csv_adapter = runpy.run_path(str(template / "kindex_adapter_csv.py"))["CSVAdapter"]
 
     class CustomCSV(csv_adapter):
         meta = AdapterMeta(name="csv", description="Custom CSV importer")
 
+    class DelegatingCSV(CustomCSV):
+        def ingest(self, store, **kwargs):
+            return super().ingest(store, **kwargs)
+
+    adapter = DelegatingCSV() if delegate else CustomCSV()
     path = tmp_path / "rows.csv"
     path.write_text("title,content\nPaste,leaf\nPaste,leaf\nGrain," +
                     "x" * (csv.field_size_limit() + 1), encoding="utf-8")
     with closing(Store(Config(data_dir=str(tmp_path)))) as store:
-        result = run_adapter(CustomCSV(), store, path=str(path))
+        result = run_adapter(adapter, store, path=str(path))
         assert {node["title"] for node in store.all_nodes()} == {"Paste"}
         assert (result.created, result.updated, result.skipped) == (1, 0, 1)
         assert len(result.errors) == 1
