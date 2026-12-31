@@ -63,3 +63,20 @@ def test_pasted_bullet_folded_fallback(tmp_path, monkeypatch):
         build_cues(store)
         assert cue_candidates(store, "Weiß") == [("plain", 1.0)]
         assert cue_candidates(store, "\uf0b7Weiß") == [("plain", 1.0)]
+
+
+def test_folded_context_and_term_budget(tmp_path, monkeypatch):
+    for key in ("KIN_PROFILE", "KIN_PROJECT", "KIN_PROJECT_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        store.add_node("Weiß", node_id="exact", audience="private")
+        store.add_node("Weiss Regen Heute", node_id="both", audience="private")
+        store.add_node("Regen", node_id="rain", audience="private")
+        store.add_node("Nebel", node_id="last", audience="private")
+        build_cues(store)
+        assert ids(store, "Weiß Regen", limit=2) == ["exact", "both"]
+        terms = " ".join(f"term{i}" for i in range(30))
+        query = f"Weiß Weiss {terms}"
+        assert "last" in ids(store, f"{query} Nebel")
+        assert "last" not in ids(store, f"{query} extra Nebel")

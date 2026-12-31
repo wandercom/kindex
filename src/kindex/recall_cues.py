@@ -242,7 +242,9 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     # Preserve the entire query when case folding would expand sharp s or a
     # Latin or Armenian ligature. Folding even a neighboring word (ﬁnishing Straße)
     # can give a normalized competitor an equal match in the OR search.
-    has_expansion = _LIGATURE.search(query) or "ß" in query or "ẞ" in query
+    has_sharp_s = "ß" in query or "ẞ" in query
+    has_ligature = _LIGATURE.search(query)
+    has_expansion = has_sharp_s or has_ligature
     words = (_mixed_words(query) if has_expansion else
              (match[0] for match in _PLAIN_WORD.finditer(query.casefold())))
     # Send the first spelling to FTS5 unchanged.
@@ -263,8 +265,24 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     if has_expansion and len(query) <= 240 and tokens != [query]:
         # NUL separates indexed words but terminates the FTS5 MATCH expression.
         searches.append([query.replace("\x00", " ")])
-    searches.append(tokens)
-    if has_expansion:
+    if has_sharp_s:
+        # Reserve priority for original expanding spellings. Score shared
+        # context together with the folded spelling in the next BM25 pass.
+        exact = [word for word in tokens
+                 if "ß" in word or "ẞ" in word or _LIGATURE.search(word)]
+        if exact:
+            searches.append(exact)
+        # Start from the full query: Weiß and Weiss use one folded slot.
+        folded: dict[str, None] = {}
+        for match in _PLAIN_WORD.finditer(query.casefold()):
+            folded[match[0]] = None
+            if len(folded) == 32:
+                break
+        if folded:
+            searches.append(list(folded))
+    else:
+        searches.append(tokens)
+    if has_ligature:
         normalized = _LIGATURE_WORD.findall(" ".join(tokens).casefold())
         fallback = [term for term in dict.fromkeys(normalized) if _term_key(term) not in distinct][:32]
         if fallback:
