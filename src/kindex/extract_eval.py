@@ -123,6 +123,19 @@ def _contains_whole_words(text: str, haystack: str) -> bool:
     return re.search(left + re.escape(text) + right, haystack) is not None
 
 
+def _keyword_grounding_text(title: str, source: str) -> str:
+    """Account for keyword_extract's 60-character display cap when scoring."""
+    if len(title) != 60 or not re.search(r"\w$", title):
+        return title
+    # Only trim a verified source prefix that ends inside a word.
+    left = r"\b" if re.match(r"\w", title) else ""
+    match = re.search(left + re.escape(title) + r"\w+", source)
+    if not match:
+        return title
+    # If the first word alone exceeds the cap, use that whole source word.
+    return re.sub(r"\w+$", "", title).rstrip() or match.group()
+
+
 def _is_grounded(item: str, haystack: str) -> bool:
     """Does this proposed item actually occur in the source text?
 
@@ -173,7 +186,7 @@ def score_engine(engine_name: str, sample: list[dict], *,
                  config: "Config" | None = None,
                  ledger=None) -> EngineScore:
     """Run one engine over the sample and score it."""
-    from .extractors import get_extractor
+    from .extractors import KeywordExtractor, get_extractor
 
     extractor = get_extractor(engine_name, config=config, ledger=ledger)
     score = EngineScore(engine=engine_name)
@@ -188,17 +201,19 @@ def score_engine(engine_name: str, sample: list[dict], *,
             score.per_doc_best.append(0.0)
             continue
 
-        proposed = [
-            str(item.get("title") or item.get("question") or "")
-            for item in (result.concepts + result.decisions + result.questions)
-        ]
-        proposed = [p for p in proposed if p.strip()]
-        score.items_proposed += len(proposed)
-
+        proposed = []
         haystack = row["content"].lower()
-        for item in proposed:
-            if _is_grounded(item, haystack):
+        keyword = engine_name == "keyword" and isinstance(extractor, KeywordExtractor)
+        for item in result.concepts + result.decisions + result.questions:
+            title = str(item.get("title") or item.get("question") or "")
+            if not title.strip():
+                continue
+            proposed.append(title)
+            if keyword and (item.get("content") or item.get("type") == "decision"):
+                title = _keyword_grounding_text(title, row["content"])
+            if _is_grounded(title, haystack):
                 score.items_grounded += 1
+        score.items_proposed += len(proposed)
 
         best = max((_similar(row["title"], p) for p in proposed), default=0.0)
         score.per_doc_best.append(best)
