@@ -5,18 +5,20 @@ import json
 import time
 from collections.abc import Collection
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_serializer, field_validator
 
-from .privacy import redact
+from .privacy import redact, redact_text
 
 CLAIM_META = "sim.claim"
 QUEUE_META = "sim.queue"
 PENDING_META = "sim.pending"
 HEALTH_RETRY_PREFIX = "sim.health_retry."
-HEALTH_BATCH_SIZE = 8  # Maximum unsettled receipts processed per flush.
+_OPAQUE_RETRY_PREFIX = "sim.r."
+HEALTH_BATCH_SIZE = 8  # Maximum failed health writes per flush.
 
 
 class SavedSim(BaseModel):
@@ -214,6 +216,22 @@ def park_claim(store, claim, config):
             raise
 
 
+def _put_receipt(store, receipt: ReviewReceipt) -> None:
+    """Keep unsettled health work when replacing the latest receipt in this transaction."""
+    key = "sim.receipt." + receipt.conversation_id
+    prior = store.get_meta(key)
+    if prior:
+        old = ReviewReceipt.model_validate_json(prior)
+        if old.health_pending:
+            retry_key = HEALTH_RETRY_PREFIX + old.attempt_id
+            if redact_text(retry_key) != retry_key:
+                # Mask scans cannot rewrite identifiers. Use an opaque storage
+                # key and keep the original event identity in the receipt.
+                retry_key = _OPAQUE_RETRY_PREFIX + uuid4().hex
+            _put(store, retry_key, old.model_dump(exclude={"result"}))
+    _put(store, key, receipt.model_dump())
+
+
 def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
                 health_state: str, health_reason: str, config=None, outcome: str = "neutral") -> list[dict]:
     """Commit the exact claim's result, advisory and removal in one transaction."""
@@ -266,14 +284,7 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
                 if health_state in {"completed", "reviewed_quiet"}:
                     updated["reviewed_at"] = receipt.completed_at
                 _put(store, state_key, updated)
-            # Preserve only unsettled health work when replacing the latest receipt.
-            key = "sim.receipt." + conv
-            prior = store.get_meta(key)
-            if prior:
-                old = ReviewReceipt.model_validate_json(prior)
-                if old.health_pending:
-                    _put(store, HEALTH_RETRY_PREFIX + old.attempt_id, old.model_dump(exclude={"result"}))
-            _put(store, key, receipt.model_dump())
+            _put_receipt(store, receipt)
             store.conn.execute("DELETE FROM meta WHERE key=?", (CLAIM_META,))
             store.conn.commit()
         except BaseException:
@@ -282,25 +293,44 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
     return superseded
 
 
+def _retry_group(scope: dict[str, Any] | None) -> dict[str, Any] | str | None:
+    # A scan can replace one project's path across many sessions. Health
+    # rejects a nonabsolute path before it checks the session identity.
+    project = scope.get("project_path") if scope else None
+    if isinstance(project, str) and not Path(project).is_absolute():
+        return project
+    return scope
+
+
 def flush_receipts(store) -> None:
     """Replay terminal health output after an interrupted post-commit handoff."""
     from .supervisor import record_health
-    # Snapshot just the keys before updating or deleting receipts. Try new
-    # work first, then the oldest failures, at most once per flush.
+    # Snapshot the keys before updating or deleting receipts. Try new work
+    # first, then the oldest failures, at most once per flush.
     rows = store.conn.execute(
-        "SELECT key FROM (SELECT key,value FROM meta WHERE key GLOB 'sim.receipt.*' "
-        "AND COALESCE(json_extract(value, '$.health_pending'), 1) "
-        "UNION ALL SELECT key,value FROM meta WHERE key GLOB ?) "
-        "ORDER BY CAST(json_extract(value, '$.health_failed_at') AS REAL)",
-        (HEALTH_RETRY_PREFIX + "*",),
+        """SELECT key, displaced FROM (
+               SELECT key, value, 0 AS displaced FROM meta
+               WHERE key GLOB 'sim.receipt.*' AND COALESCE(json_extract(value, '$.health_pending'), 1)
+               UNION ALL
+               SELECT key, value, 1 FROM meta WHERE key GLOB ? OR key GLOB ?
+           ) ORDER BY CAST(json_extract(value, '$.health_failed_at') AS REAL)""",
+        (HEALTH_RETRY_PREFIX + "*", _OPAQUE_RETRY_PREFIX + "*"),
     ).fetchall()
-    # An empty review queue won't schedule another drain. Only unsettled
-    # receipts consume the retry budget so recovery can finish in one pass.
-    unsettled = 0
-    failed_scopes = []
+    # An empty queue won't schedule another drain. Bound failed writes under
+    # the worker lock, without charging other receipts for a rejected scope.
+    failed_groups = []
     retry_deadline = time.monotonic() + 1
-    for (receipt_key,) in rows:
+
+    def retries_exhausted() -> bool:
+        return len(failed_groups) >= HEALTH_BATCH_SIZE or (
+            bool(failed_groups) and time.monotonic() >= retry_deadline
+        )
+
+    for receipt_key, displaced in rows:
+        if retries_exhausted():
+            return
         receipt = ReviewReceipt.model_validate_json(store.get_meta(receipt_key))
+        needs_timestamp = receipt.health_at is None
         timestamp = receipt.ensure_health_timestamp()
         # Acknowledgment only discards other reviews, so each identity has
         # one event. Append its suffix only when sending it to health.
@@ -313,29 +343,31 @@ def flush_receipts(store) -> None:
         )
         # A discard and its replacement can belong to different scopes. Keep
         # only unfinished IDs, with untried events ahead of slow failures.
+        pending = receipt.health_retry_order(events.keys())
         deferred, failed = [], []
-        for key in receipt.health_retry_order(events.keys()):
+        for key in pending:
             scope, review_id, state, reason, suffix = events[key]
-            if scope in failed_scopes or (failed_scopes and time.monotonic() >= retry_deadline):
+            group = _retry_group(scope)
+            if group in failed_groups or retries_exhausted():
                 deferred.append(key)
             elif record_health(
                 scope, "review", source="worker", state=state, reason=reason,
                 review_id=review_id, timestamp=timestamp, event_id=key + suffix,
             ) is False:
-                failed_scopes.append(scope)
+                failed_groups.append(group)
                 failed.append(key)
-        receipt.pending_health_ids = deferred + failed
-        if receipt.pending_health_ids:
-            receipt.health_failed_at = time.time()
-            store.set_meta(receipt_key, receipt.model_dump_json())
-            # Avoid paying repeated database timeouts under the worker lock.
-            unsettled += 1
-            if unsettled >= HEALTH_BATCH_SIZE or time.monotonic() >= retry_deadline:
-                return
+        # A deferred legacy receipt still needs its first observation pinned.
+        if deferred and deferred == pending and not needs_timestamp:
             continue
-        if receipt_key.startswith(HEALTH_RETRY_PREFIX):
+        receipt.pending_health_ids = deferred + failed
+        receipt.health_pending = bool(receipt.pending_health_ids)
+        if failed:
+            receipt.health_failed_at = time.time()
+        if displaced and not receipt.health_pending:
             store.conn.execute("DELETE FROM meta WHERE key=?", (receipt_key,))
-            store.conn.commit()
         else:
-            receipt.health_pending = False
-            store.set_meta(receipt_key, receipt.model_dump_json())
+            # A newly configured mask can match an existing metadata key.
+            # Update only the redacted value, never reinsert the identifier.
+            store.conn.execute("UPDATE meta SET value=? WHERE key=?",
+                               (json.dumps(redact(receipt.model_dump())), receipt_key))
+        store.conn.commit()
