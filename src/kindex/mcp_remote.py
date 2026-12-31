@@ -158,13 +158,20 @@ def create_server(*, public_host: str, port: int, host: str = _DEFAULT_HOST):
     from mcp.server.transport_security import TransportSecuritySettings
 
     address = _loopback_address(host)
+    # Proxies may still forward the original loopback Host on an alternate bind.
+    local_hosts = [_DEFAULT_HOST, "localhost"]
     if address.version == 6:
         # Clients may compress the IPv6 literal when forming the Host header.
-        local_hosts = [f"[{host}]:{port}"]
+        local_hosts.append(f"[{host}]")
         if host != address.compressed:
-            local_hosts.append(f"[{address.compressed}]:{port}")
-    else:
-        local_hosts = [f"{host}:{port}"]
+            local_hosts.append(f"[{address.compressed}]")
+    elif host != _DEFAULT_HOST:
+        local_hosts.append(host)
+
+    allowed_hosts = [public_host] + [f"{name}:{port}" for name in local_hosts]
+    if port == 80:  # HTTP clients can omit the default port from Host.
+        allowed_hosts.extend(local_hosts)
+
     server = FastMCP(
         "kindex",
         instructions=(
@@ -175,7 +182,7 @@ def create_server(*, public_host: str, port: int, host: str = _DEFAULT_HOST):
         host=host, port=port, stateless_http=True, json_response=True, log_level="WARNING",
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
-            allowed_hosts=[public_host, *local_hosts, f"localhost:{port}"],
+            allowed_hosts=allowed_hosts,
             allowed_origins=[f"https://{public_host}"]),
     )
     for name in REMOTE_TOOLS:

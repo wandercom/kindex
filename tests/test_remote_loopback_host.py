@@ -1,9 +1,37 @@
 """Check the remote listener and HTTP Host settings without opening a socket."""
 
 import unittest
-from unittest.mock import patch
+from contextlib import contextmanager
+from importlib.util import find_spec
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from kindex import mcp_remote
+import kindex
+
+
+@contextmanager
+def remote_module():
+    if find_spec("mcp") is not None:
+        from kindex import mcp_remote
+        yield mcp_remote
+        return
+
+    # Keep the same checks runnable without the optional SDK. Restore both
+    # the import cache and package attributes so other tests see no doubles.
+    mcp = Mock()
+    modules = {
+        "mcp": mcp,
+        "mcp.server": mcp.server,
+        "mcp.server.fastmcp": mcp.server.fastmcp,
+        "mcp.server.transport_security": SimpleNamespace(TransportSecuritySettings=SimpleNamespace),
+        "uvicorn": Mock(),
+    }
+    with (
+        patch.dict("sys.modules", modules),
+        patch.dict(vars(kindex), mcp_lite=SimpleNamespace(LOCAL_TOOLS=()), mcp_server=Mock()),
+    ):
+        from kindex import mcp_remote
+        yield mcp_remote
 
 
 class TestRemoteLoopbackHost(unittest.TestCase):
@@ -18,6 +46,7 @@ class TestRemoteLoopbackHost(unittest.TestCase):
             argv.extend(["--host", host])
 
         with (
+            remote_module() as mcp_remote,
             patch("sys.argv", argv),
             patch.object(mcp_remote, "AccessVerifier"),
             patch("mcp.server.fastmcp.FastMCP") as fast_mcp,
@@ -35,12 +64,12 @@ class TestRemoteLoopbackHost(unittest.TestCase):
         transport = fast_mcp.call_args.kwargs["transport_security"]
         self.assertTrue(transport.enable_dns_rebinding_protection)
         self.assertCountEqual(transport.allowed_hosts, [
-            public_host, *local_hosts, f"localhost:{port}",
+            public_host, f"127.0.0.1:{port}", f"localhost:{port}", *local_hosts,
         ])
         self.assertEqual(transport.allowed_origins, [f"https://{public_host}"])
 
     def test_default_loopback(self):
-        self.check_listener(None, "127.0.0.1:8767")
+        self.check_listener(None)
 
     def test_ipv6_loopback(self):
         self.check_listener("::1", "[::1]:8767")
@@ -54,6 +83,21 @@ class TestRemoteLoopbackHost(unittest.TestCase):
     def test_ipv6_custom_port(self):
         self.check_listener("::1", "[::1]:9001", port=9001)
 
+    def test_ipv6_default_http_port(self):
+        self.check_listener("::1", "[::1]:80", "[::1]", "127.0.0.1", "localhost", port=80)
+
+    def test_expanded_ipv6_default_http_port(self):
+        self.check_listener(
+            "0:0:0:0:0:0:0:1", "[0:0:0:0:0:0:0:1]:80", "[::1]:80",
+            "[0:0:0:0:0:0:0:1]", "[::1]", "127.0.0.1", "localhost", port=80,
+        )
+
+    def test_ipv4_alias_default_http_port(self):
+        self.check_listener("127.0.0.2", "127.0.0.2:80", "127.0.0.2", "127.0.0.1", "localhost", port=80)
+
+    def test_default_loopback_on_http_port(self):
+        self.check_listener(None, "127.0.0.1", "localhost", port=80)
+
     def test_direct_server_rejects_non_loopback(self):
-        with self.assertRaisesRegex(ValueError, "loopback"):
+        with remote_module() as mcp_remote, self.assertRaisesRegex(ValueError, "loopback"):
             mcp_remote.create_server(public_host="graph.example.test", host="::", port=8767)
