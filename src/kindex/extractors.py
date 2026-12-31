@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
@@ -213,6 +214,7 @@ _ORIGIN_PREFIX = "candidate_extractor_origin:"
 _LEGACY_ORIGIN_PREFIX = "extractor_origin:"
 _ORIGIN_LABEL = "Extractor: "
 _ORIGIN_SCHEMA = "extractor_origin_schema_version"
+_ORIGIN_VERSION = "2"
 _ORIGIN_MIGRATION_REQUIRED = "Extractor origin storage needs migration"
 
 
@@ -223,26 +225,39 @@ def get_extractor_origin(
 
     Several proposals can cite the same source. Supply candidate_id to look
     up a specific proposal. After erasure the accepted node retains its ID
-    and origin in extra. Private graph transfers filter custom extra fields
-    but preserve the provenance line for lookup by digest.
+    and origin in extra. Private graph transfers keep the proposing agent
+    in prov_who even when the reviewer replaces the reason.
     """
-    row = store.conn.execute(
-        """SELECT m.value FROM capture_candidates AS c
-             JOIN meta AS m ON m.key = ? || c.id
-            WHERE c.source_digest = ? AND (? IS NULL OR c.id = ?) LIMIT 1""",
-        (_ORIGIN_PREFIX, source_digest, candidate_id, candidate_id),
-    ).fetchone()
-    if row is not None:
-        return ExtractorOrigin.model_validate_json(row[0])
+    if store.get_meta(_ORIGIN_SCHEMA) == _ORIGIN_VERSION:
+        row = store.conn.execute(
+            """SELECT engine, engine_version FROM capture_candidates
+                WHERE source_digest = ? AND (? IS NULL OR id = ?)
+                  AND engine IS NOT NULL LIMIT 1""",
+            (source_digest, candidate_id, candidate_id),
+        ).fetchone()
+        if row is not None:
+            return ExtractorOrigin(engine=row[0], engine_version=row[1])
+    else:
+        # Reading an earlier graph must not require a write or a migration.
+        row = store.conn.execute(
+            """SELECT m.value FROM capture_candidates AS c
+                 JOIN meta AS m ON m.key = ? || c.id
+                WHERE c.source_digest = ? AND (? IS NULL OR c.id = ?) LIMIT 1""",
+            (_ORIGIN_PREFIX, source_digest, candidate_id, candidate_id),
+        ).fetchone()
+        if row is not None:
+            return ExtractorOrigin.model_validate_json(row[0])
     if candidate_id is None:
         # Early snapshots keyed an origin only by source. Keep it available
         # for source lookups without assigning it to any particular receipt.
         legacy = store.get_meta(_LEGACY_ORIGIN_PREFIX + source_digest)
         if legacy is not None:
             return ExtractorOrigin.model_validate_json(legacy)
-    for stored, reason, accepted_id in store.conn.execute(
+    for stored, proposer, reason, accepted_id in store.conn.execute(
         """SELECT CASE WHEN json_valid(extra)
-                       THEN json_extract(extra, '$.extractor_origin') END, prov_why,
+                       THEN json_extract(extra, '$.extractor_origin') END,
+                  CASE WHEN json_valid(prov_who)
+                       THEN json_extract(prov_who, '$[1]') END, prov_why,
                   CASE WHEN json_valid(extra)
                        THEN json_extract(extra, '$.capture_candidate_id') END
              FROM nodes WHERE prov_source = ? AND prov_activity = 'capture-review'""",
@@ -250,10 +265,15 @@ def get_extractor_origin(
     ):
         if candidate_id is not None and accepted_id != candidate_id:
             continue
-        # A reviewer can edit the reason or append notes after the JSON line.
-        transferred = (reason or "").partition("\n" + _ORIGIN_LABEL)[2]
-        for payload in (stored, transferred.partition("\n")[0]):
-            if not payload:
+        # The first actor is always the reviewer. Only a second, explicitly
+        # labelled actor identifies an extractor. Older exports used a line
+        # in the editable review reason instead.
+        agent = None
+        if isinstance(proposer, str) and proposer.startswith(_ORIGIN_LABEL):
+            agent = proposer.removeprefix(_ORIGIN_LABEL)
+        legacy_line = (reason or "").partition("\n" + _ORIGIN_LABEL)[2]
+        for payload in (stored, agent, legacy_line.partition("\n")[0]):
+            if not isinstance(payload, str) or not payload:
                 continue
             try:
                 return ExtractorOrigin.model_validate_json(payload)
@@ -300,8 +320,54 @@ def _migrate_origin_v1(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT INTO meta(key, value) VALUES (?, '1')", (_ORIGIN_SCHEMA,))
 
 
+def _migrate_origin_v2(conn: sqlite3.Connection) -> None:
+    """Expose attribution in the full candidate row shared by CLI and MCP."""
+    conn.execute("ALTER TABLE capture_candidates ADD COLUMN engine TEXT")
+    conn.execute("ALTER TABLE capture_candidates ADD COLUMN engine_version TEXT")
+    # Only candidate-keyed metadata identifies the original proposal. A
+    # manually submitted candidate can legitimately cite the same digest.
+    conn.execute(
+        """UPDATE capture_candidates
+              SET engine = json_extract(meta.value, '$.engine'),
+                  engine_version = json_extract(meta.value, '$.engine_version')
+             FROM meta WHERE meta.key = ? || capture_candidates.id""",
+        (_ORIGIN_PREFIX,),
+    )
+    conn.execute("DROP TRIGGER IF EXISTS main.promote_candidate_extractor_origin")
+    # The reviewer remains the first actor and the only verifier. Private
+    # export retains the actor list. Public and org exports anonymize it.
+    origin = "json_object('engine', NEW.engine, 'engine_version', NEW.engine_version)"
+    conn.execute(f"""
+        CREATE TRIGGER promote_candidate_extractor_origin
+        AFTER UPDATE OF status ON capture_candidates
+        WHEN NEW.status = 'accepted' AND OLD.status IN ('pending', 'conflicted')
+             AND NEW.engine IS NOT NULL
+        BEGIN
+            UPDATE nodes
+               SET extra = json_set(extra, '$.extractor_origin', {origin}),
+                   prov_who = json_insert(prov_who, '$[#]', '{_ORIGIN_LABEL}' || {origin})
+             WHERE id = NEW.created_node_id
+               AND json_extract(extra, '$.capture_candidate_id') = NEW.id
+               AND prov_source = NEW.source_digest
+               AND prov_activity = 'capture-review';
+        END
+    """)
+    conn.execute("UPDATE meta SET value = '2' WHERE key = ?", (_ORIGIN_SCHEMA,))
+
+
+class _PreUpgradeRow(sqlite3.Row):
+    """Keep manual capture mappings stable on a connection spanning the upgrade."""
+
+    def keys(self) -> list[str]:
+        fields = super().keys()
+        if (fields[-2:] == ["engine", "engine_version"] and "payload_digest" in fields
+                and self[-2:] == (None, None)):
+            return fields[:-2]
+        return fields
+
+
 def _migrate_origin_schema(store: "Store") -> None:
-    """Version the optional origin registry separately from the unchanged core tables."""
+    """Upgrade optional capture attribution only on the first new proposal."""
     from .schema import SCHEMA_VERSION
     from .store import SchemaMigrationPending, UnsupportedSchemaVersionError
 
@@ -309,18 +375,39 @@ def _migrate_origin_schema(store: "Store") -> None:
         raise SchemaMigrationPending(_ORIGIN_MIGRATION_REQUIRED)
     with store._schema_migration_lock():
         version = store.get_meta(_ORIGIN_SCHEMA)
-        if version == "1":
+        if version == _ORIGIN_VERSION:
             return  # A concurrent first writer already migrated.
-        if version is not None:
+        if version not in (None, "1"):
             raise UnsupportedSchemaVersionError("Unsupported extractor origin schema")
 
         snapshot, reason = store._snapshot_schema_migration(SCHEMA_VERSION)
-        reason += " (extractor origin v0 to v1)"
+        reason += f" (extractor origin v{version or '0'} to v{_ORIGIN_VERSION})"
         store._record_schema_recovery_metadata(snapshot, reason)
         with store.conn as conn:
             conn.execute("BEGIN IMMEDIATE")
-            _migrate_origin_v1(conn)
+            if version is None:
+                _migrate_origin_v1(conn)
+            _migrate_origin_v2(conn)
         store._record_schema_migration_snapshot(snapshot, reason)
+
+
+@contextmanager
+def _on_candidate_insert(conn: sqlite3.Connection, digest: str, statement: str):
+    """Run only for this call's INSERT, inside Store's staging transaction."""
+    # Trigger definitions cannot bind parameters. SQLite quotes the literals.
+    quoted = conn.execute("SELECT quote(?)", (digest,)).fetchone()[0]
+    conn.execute(f"""
+        CREATE TEMP TRIGGER stage_extractor_origin
+        AFTER INSERT ON main.capture_candidates
+        WHEN NEW.source_digest = {quoted}
+        BEGIN
+            {statement};
+        END
+    """)
+    try:
+        yield
+    finally:
+        conn.execute("DROP TRIGGER temp.stage_extractor_origin")
 
 
 def _stage_candidate(store: "Store", origin: ExtractorOrigin, **payload) -> str:
@@ -332,37 +419,33 @@ def _stage_candidate(store: "Store", origin: ExtractorOrigin, **payload) -> str:
         return store.add_capture_candidate(**payload)
 
     conn = store.conn
-    # SQLite trigger definitions cannot bind parameters. Let SQLite quote both
-    # values and keep them local to this one call, even with an open read cursor.
-    digest, value = conn.execute(
-        "SELECT quote(?), quote(?)",
-        (payload["source_digest"], redact_serialized(origin.model_dump_json())),
-    ).fetchone()
-    conn.execute(f"""
-        CREATE TEMP TRIGGER stage_extractor_origin
-        AFTER INSERT ON main.capture_candidates
-        WHEN NEW.source_digest = {digest}
-        BEGIN
-            SELECT RAISE(ABORT, '{_ORIGIN_MIGRATION_REQUIRED}')
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM meta WHERE key = '{_ORIGIN_SCHEMA}' AND value = '1'
-             );
-            INSERT INTO meta(key, value) VALUES ('{_ORIGIN_PREFIX}' || NEW.id, {value});
-        END
-    """)
-    try:
+    digest = payload["source_digest"]
+    if store.get_meta(_ORIGIN_SCHEMA) != _ORIGIN_VERSION:
+        # Let Store validate and resolve duplicates before taking a snapshot.
+        # Roll back only a real insert, then retry it after the migration.
+        abort = f"SELECT RAISE(ABORT, '{_ORIGIN_MIGRATION_REQUIRED}')"
         try:
-            return store.add_capture_candidate(**payload)
+            with _on_candidate_insert(conn, digest, abort):
+                return store.add_capture_candidate(**payload)
         except sqlite3.IntegrityError as exc:
             if str(exc) != _ORIGIN_MIGRATION_REQUIRED:
                 raise
-        # Only an actual insert needs the registry. Store has rolled back that
-        # first attempt, so migrate under its normal lock and retry once.
-        # Validation failures and live duplicates never request a migration.
         _migrate_origin_schema(store)
+        # Store builds candidate mappings with dict(row). Only a connection
+        # crossing the migration can already have returned the old shape.
+        if conn.row_factory is sqlite3.Row and conn.execute(
+            "SELECT 1 FROM capture_candidates WHERE engine IS NULL LIMIT 1"
+        ).fetchone():
+            conn.row_factory = _PreUpgradeRow
+    value = conn.execute(
+        "SELECT quote(?)", (redact_serialized(origin.model_dump_json()),)
+    ).fetchone()[0]
+    with _on_candidate_insert(conn, digest, f"""
+        UPDATE capture_candidates
+           SET engine = json_extract({value}, '$.engine'),
+               engine_version = json_extract({value}, '$.engine_version')
+         WHERE id = NEW.id"""):
         return store.add_capture_candidate(**payload)
-    finally:
-        conn.execute("DROP TRIGGER temp.stage_extractor_origin")
 
 
 def stage_candidates(store: "Store", result: ExtractionResult, *,
@@ -375,11 +458,12 @@ def stage_candidates(store: "Store", result: ExtractionResult, *,
     an accepted candidate never passes for a human assertion.
 
     Live duplicates return the existing id and retain the first proposal's
-    source digest. Use get_extractor_origin with the digest and candidate_id
-    to resolve the proposing engine before or after review.
+    source digest. The full candidate (including CLI JSON and MCP show)
+    carries engine and engine_version. Use get_extractor_origin with the
+    digest and candidate_id to resolve the proposer before or after review.
 
-    The first new proposal initializes the origin registry with a recovery
-    snapshot. If that migration cannot run, the proposal is left unstaged.
+    The first new proposal takes a recovery snapshot before upgrading the
+    candidate schema. If that migration cannot run, it remains unstaged.
     """
     staged: list[str] = []
     origin = ExtractorOrigin(engine=result.engine, engine_version=result.engine_version)
