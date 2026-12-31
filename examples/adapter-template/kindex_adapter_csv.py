@@ -134,10 +134,16 @@ def _import_id(
     return base
 
 
+def _default_if_blank(value: str | None, default: str) -> str:
+    return default if not value or value.isspace() else value
+
+
 class CSVAdapter:
     """Ingest knowledge nodes from a CSV file.
 
-    Expected CSV columns: title, content, type (optional).
+    Expected CSV columns: title, content (optional), type (optional).
+    Missing, empty, or whitespace-only cells default to "" for content
+    and "concept" for type.
     Any extra columns are stored in the node's extra dict.
     """
 
@@ -186,8 +192,8 @@ class CSVAdapter:
             # Check the range first so DictReader never parses a row past the limit.
             for i, row in zip(range(limit), csv.DictReader(f)):
                 title = row.get("title", f"row-{i}")
-                content = row.get("content", "")
-                node_type = row.get("type", "concept")
+                content = _default_if_blank(row.get("content"), "")
+                node_type = _default_if_blank(row.get("type"), "concept")
 
                 # Extra columns become metadata
                 extra = {k: v for k, v in row.items()
