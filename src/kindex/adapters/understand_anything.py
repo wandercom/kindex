@@ -86,9 +86,10 @@ class UnderstandAnythingAdapter:
         # so an unrelated TMPDIR cannot veto the import.
         del graph
         writer = _ImportStore(store, path)
-        data_dir = store.config.data_path
-        data_dir.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=data_dir, prefix=".ua-") as directory:
+        # Let Store prepare the directory, including any legacy .kin upgrade,
+        # only after the snapshot has passed the cutoff.
+        _ = store.conn
+        with TemporaryDirectory(dir=store.config.data_path, prefix=".ua-") as directory:
             snapshot = Path(directory) / "knowledge-graph.json"
             snapshot.write_text(data, encoding="utf-8", newline="")
             result = ingest_understand_anything(writer, snapshot, limit=limit)
@@ -141,9 +142,15 @@ class _ImportStore:
     def add_node(self, *, prov_source: str, **fields: Any) -> str:
         return self._store.add_node(prov_source=self._source or prov_source, **fields)
 
-    def update_node(self, node_id: str, *, prov_source: str, extra: dict, **fields: Any) -> None:
-        update = _DocumentUpdate(self._store, node_id, extra)
-        update.apply(prov_source=self._source or prov_source, **fields)
+    def update_node(self, node_id: str, **fields: Any) -> None:
+        if self._source is not None:
+            fields["prov_source"] = self._source
+        # Preserve the importer's field list for the changelog even though
+        # extra is merged separately within the same transaction.
+        field_names = list(fields)
+        update = _DocumentUpdate(self._store, node_id, fields.pop("extra"))
+        update.apply(**fields)
+        self._store._log("update_node", node_id, details={"fields": field_names})
 
     def add_edge(self, *args: Any, **kwargs: Any) -> None:
         self._store.add_edge(*args, **kwargs)
@@ -160,11 +167,11 @@ class _DocumentUpdate:
         self.extra = extra
 
     def apply(self, **fields: Any) -> None:
-        # update_node owns field validation, redaction and activity logging,
-        # but normally commits its UPDATE before returning to the caller.
+        # Use update_node for validation and redaction. The caller logs the
+        # complete update once both the document and its metadata commit.
         try:
             self.store._conn = self
-            self.store.update_node(self.node_id, **fields)
+            self.store.update_node(self.node_id, _log_activity=False, **fields)
         finally:
             self.store._conn = self.connection
 

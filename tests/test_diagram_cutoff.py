@@ -478,3 +478,61 @@ def test_malformed_graph_retains_original_path_and_error(tmp_path, direct):
         result = adapter.ingest(store, directory=source, since="2024-02-02")
         assert result == expected
         assert store.conn.total_changes == before
+
+
+@pytest.mark.parametrize("mode", ["shared", "filtered"])
+def test_eligible_import_upgrades_legacy_kin_file(tmp_path, mode):
+    path = write_graph(tmp_path, 3, ["rail", "leg"])
+    kin = tmp_path / ".kin"
+    kin.write_text("name: sample\n", encoding="utf-8")
+    config = Config(data_dir=str(kin / "local" / "kindex"))
+    with closing(Store(config)) as store:
+        if mode == "shared":
+            result = ingest_understand_anything(store, tmp_path)
+        else:
+            result = adapter.ingest(store, directory=tmp_path, since="2024-02-02")
+        assert not result.errors
+        assert (result.created, result.updated) == (3, 0)
+        assert_snapshot(store, path, 3)
+        assert (kin / "config").read_text(encoding="utf-8") == "name: sample\n"
+        assert "local/" in (kin / ".gitignore").read_text(encoding="utf-8").splitlines()
+        assert config.active_profile is None
+        assert store.get_meta("kin_profile") is None
+
+
+@pytest.mark.parametrize("day", [1, 2])
+def test_excluded_import_leaves_legacy_kin_file_untouched(tmp_path, day):
+    path = write_graph(tmp_path, day, ["leg", "rail"])
+    kin = tmp_path / ".kin"
+    kin.write_text("name: sample\n", encoding="utf-8")
+    with closing(Store(Config(data_dir=str(kin / "local" / "kindex")))) as store:
+        result = adapter.ingest(store, directory=path, since="2024-02-02")
+        assert not result.errors
+        assert (result.created, result.updated, result.skipped) == (0, 0, 3)
+        assert kin.read_text(encoding="utf-8") == "name: sample\n"
+
+
+@pytest.mark.parametrize("mode", ["shared", "unfiltered", "filtered"])
+def test_file_path_change_is_logged_on_reimport(tmp_path, mode):
+    path = write_graph(tmp_path, 3, ["rail", "leg"])
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        assert ingest_understand_anything(store, path, limit=1).created == 1
+        graph = json.loads(path.read_text(encoding="utf-8"))
+        graph["nodes"][0]["filePath"] = "moved/base.py"
+        path.write_text(json.dumps(graph), encoding="utf-8")
+
+        if mode == "shared":
+            result = ingest_understand_anything(store, path, limit=1)
+        else:
+            since = "2024-02-02" if mode == "filtered" else None
+            result = adapter.ingest(store, directory=path, limit=1, since=since)
+        assert not result.errors
+        assert (result.created, result.updated) == (0, 1)
+        base = store.get_node_by_title("base")
+        assert base["extra"]["relative_path"] == "moved/base.py"
+        updates = [e for e in store.recent_activity() if e["action"] == "update_node"]
+        assert len(updates) == 1
+        assert updates[0]["target_id"] == base["id"]
+        assert updates[0]["details"]["fields"] == [
+            "title", "content", "domains", "extra", "prov_source",
+        ]
