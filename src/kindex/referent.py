@@ -164,12 +164,12 @@ def _snapshot_current(store: "Store", row: Row) -> bool:
 
 def _same_binding(store: "Store", row: Row) -> Row | None:
     """Refresh a retry's snapshot across unrelated commits, including renames."""
-    # A partial import can fill a legacy binding's NULL clocks without
-    # changing the referent. Require only clocks present at inspection to
-    # match. Explicit rebinds and replacements still invalidate the check.
+    # Imports represent an unknown creation date as empty text and unknown
+    # binding clocks as NULL. Filling them leaves the observed binding intact.
     return store.conn.execute(
         _OBSERVATION + """
-        AND nodes.rowid = ? AND referent = ? AND created_at IS ?
+        AND nodes.rowid = ? AND referent = ?
+        AND created_at IS COALESCE(NULLIF(?, ''), created_at)
         AND asserted_at IS COALESCE(?, asserted_at)
         AND true_of IS COALESCE(?, true_of)
         AND NOT EXISTS (
@@ -242,8 +242,14 @@ def _update_marker(
 def _sweep_node(
     store: "Store", node_id: str, base: Path | None
 ) -> tuple[Row, ReferentCheck, bool] | None:
-    """Retry once, with one final attempt only for a contested marker write."""
-    for attempt in range(3):
+    """Retry interrupted reads and marker writes without blocking later nodes."""
+    pending = None
+    for attempt in range(4):
+        # Reserve the last read for confirming a file change on a stable
+        # binding. A succession of new bindings must not hold up the sweep.
+        if attempt == 3 and pending is None:
+            break
+        previous, pending = pending, None
         row = store.conn.execute(_OBSERVATION, (node_id,)).fetchone()
         if row is None:
             return None
@@ -252,17 +258,29 @@ def _sweep_node(
         check = check_node_referent(node, base)
 
         def validate(observed: Row) -> Row | None:
+            nonlocal pending
             if _snapshot_current(store, observed):
                 return observed
             # Repeat the first interrupted read even for an identical upsert
-            # or rowid reuse. On retries, unrelated edits are safe to cross
-            # if both the active binding and the file are unchanged.
+            # or rowid reuse. On retries, distinguish a new binding from an
+            # unrelated edit, including one made by a concurrent import.
             if not attempt:
                 return None
             current = _same_binding(store, observed)
-            if current is None or before != _file_version(node, base):
+            if current is None:
                 return None
-            return current
+            after = _file_version(node, base)
+            if before == after:
+                return current
+            # A touch and an in-place rewrite can both change the timestamps.
+            # For the same device, inode and size, require matching checks
+            # across the change. The next read runs outside the write lock.
+            identity = before[:3] if before else None
+            evidence = (observed["referent"], identity, check)
+            if after and after[:3] == identity and previous == evidence:
+                return current
+            pending = evidence
+            return None
 
         current = validate(row)
         # A partial import can add a stale marker without changing the binding.
@@ -273,7 +291,7 @@ def _sweep_node(
             check.status == "fresh" and bool((extra or {}).get("referent_stale"))
         )
         if current is None:
-            if attempt and not needs_marker:
+            if attempt and not needs_marker and pending is None:
                 return None
             continue
         if not needs_marker:

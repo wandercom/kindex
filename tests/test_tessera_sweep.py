@@ -1,6 +1,7 @@
 """Inspection failures must leave both branches of an imported diamond intact."""
 
 import errno
+import os
 import subprocess
 import sys
 from contextlib import closing
@@ -959,4 +960,113 @@ def test_fresh_retry_counts_a_partially_dated_sketch(tmp_path, monkeypatch, cloc
         assert report["checked"] == report["fresh"] == 1
         node = store.peek_node("a")
         assert {key: node[key] for key in clocks} == clocks
+        assert "referent_stale" not in node["extra"]
+
+
+@pytest.mark.parametrize("during,initial,replacement", [
+    ("inspection", b"lead", None),
+    ("marker", b"lead", None),
+    ("inspection", b"lead", b"gold"),
+    ("marker", b"lead", b"gold"),
+    ("inspection", b"lead", b"iron"),
+    ("marker", b"lead", b"iron"),
+    ("inspection", b"gold", b"silver"),
+])
+def test_sweep_rechecks_bytes_across_timestamp_changes(
+    tmp_path, monkeypatch, inspection_error, during, initial, replacement
+):
+    from kindex import referent
+
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "changed"
+    sketch.write_bytes(initial)
+    edits = 0
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", tmp_path / "blocked")
+        _add_sketch(store, "z", sketch)
+        writer.add_node("Other", node_id="other", queue_embedding=False)
+        check = referent.check_node_referent
+        update = store.atomic_extra_update
+
+        def refresh():
+            nonlocal edits
+            edits += 1
+            # A touch and a same-size rewrite look alike to stat(). Keep
+            # touching the file on every retry, changing its bytes at most once.
+            if replacement is not None and edits == 2:
+                sketch.write_bytes(replacement)
+            info = sketch.stat()
+            os.utime(sketch, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+            writer.edit_node("other", intent=f"Revision {edits}")
+
+        def inspect(node, base):
+            assert not store.conn.in_transaction
+            result = check(node, base)
+            if during == "inspection" and node["id"] == "z":
+                refresh()
+            return result
+
+        def mark(key, mutate):
+            if during == "marker" and key == "z":
+                refresh()
+            return update(key, mutate)
+
+        monkeypatch.setattr(referent, "check_node_referent", inspect)
+        monkeypatch.setattr(store, "atomic_extra_update", mark)
+        report = stale_sweep(store, tmp_path)
+        assert inspection_error and edits >= 2
+        assert report["checked"] == 2
+        assert [entry["id"] for entry in report["missing"]] == ["a"]
+
+    with closing(Store(config)) as reopened:
+        node = reopened.peek_node("z")
+        assert node["referent"]["content_digest"] == GOLD
+        assert node["content"] == "Note z"
+        assert reopened.peek_node("other")["intent"] == f"Revision {edits}"
+        data = initial if replacement is None else replacement
+        assert sketch.read_bytes() == data
+        if data == b"gold":
+            assert report["fresh"] == 1 and not report["stale"]
+            assert "referent_stale" not in node["extra"]
+        else:
+            assert [entry["id"] for entry in report["stale"]] == ["z"]
+            marker = node["extra"]["referent_stale"]
+            assert marker["reason"] == "digest-mismatch"
+            assert marker["expected_digest"] == GOLD
+            assert marker["actual_digest"] == sha256(data).hexdigest()
+            assert report["stale"][0]["actual_digest"] == marker["actual_digest"]
+
+
+@pytest.mark.parametrize("import_marker", [False, True])
+def test_fresh_retry_accepts_imported_creation_date(tmp_path, monkeypatch, import_marker):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"gold")
+    binding = {"path": sketch.name, "digest_scope": "file", "content_digest": GOLD}
+    created = "2026-01-01T00:00:00Z"
+    stages = [{"id": "a", "intent": "Review"}, {"id": "a", "created_at": created}]
+    if import_marker:
+        stages[-1]["extra"] = {"referent_stale": {"reason": "upstream-stale"}}
+    original = Path.is_file
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        record = {"id": "a", "created_at": "", "referent": binding}
+        assert import_records(store, [record])["created"] == 1
+        assert store.peek_node("a")["created_at"] == ""
+
+        def inspect(path):
+            if path == sketch and stages:
+                assert import_records(writer, [stages.pop(0)])["updated"] == 1
+            return original(path)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        report = stale_sweep(store, tmp_path)
+        assert not stages
+        assert report["checked"] == report["fresh"] == 1
+        assert [entry["id"] for entry in report["cleared"]] == (["a"] if import_marker else [])
+
+    with closing(Store(config)) as reopened:
+        node = reopened.peek_node("a")
+        assert node["created_at"] == created
+        assert node["intent"] == "Review"
+        assert node["referent"] == binding
         assert "referent_stale" not in node["extra"]
