@@ -39,15 +39,62 @@ jobs:
         uses: actions/github-script@v8
         with:
           script: |
-            await exec.exec('ruff', ['check', '.'])
-            // Check a fresh path and one that used to have an F401 exception.
-            for (const filename of ['lint_probe.py', 'src/kindex/adapters/projects.py']) {
-              const probe = await exec.getExecOutput(
-                'ruff', ['check', '--stdin-filename', filename, '-'],
-                { input: Buffer.from('import os\n'), ignoreReturnCode: true }
+            const { existsSync, readFileSync } = require('node:fs')
+            const { relative } = require('node:path')
+            const adapter = 'src/kindex/adapters/projects.py'
+            const fixtureTests = [
+              'tests/test_joinery_windows.py',
+              'tests/test_lighthouse_query_paragraphs.py',
+              'tests/test_manifest_owner_scope.py',
+              'tests/test_tide_pool_paragraphs.py',
+            ]
+            async function diagnostics(args, input) {
+              const { exitCode, stdout, stderr } = await exec.getExecOutput(
+                'ruff', ['check', '--output-format=json', ...args],
+                { input, silent: true, ignoreReturnCode: true }
               )
-              if (probe.exitCode !== 1 || !probe.stdout.includes('F401')) {
-                core.setFailed(`Expected Ruff to reject the unused import in ${filename} with F401`)
+              if (exitCode !== 0 && exitCode !== 1) throw new Error(stderr || 'Ruff failed')
+              const findings = JSON.parse(stdout)
+              if (!Array.isArray(findings) || exitCode !== Number(findings.length > 0)) {
+                throw new Error('Ruff exit code and diagnostics disagree')
               }
+              return findings
+            }
+
+            // The adapter and fixture tests differ between the branch and the merge tree.
+            // Verify each diagnostic before allowing a file-level exception.
+            const present = fixtureTests.filter(existsSync)
+            const strict = ['--config', 'lint.per-file-ignores={}']
+            const exceptions = new Set()
+            const findings = await diagnostics([...strict, adapter, ...present])
+            for (const { filename, code, location, message } of findings) {
+              const file = relative(process.cwd(), filename)
+              const lines = readFileSync(filename, 'utf8').split('\n')
+              const line = lines[location.row - 1].trim()
+              if (file === adapter && code === 'F401' && line === 'from ..store import Store'
+                  && lines[location.row - 2] === 'if TYPE_CHECKING:') continue
+
+              const shadow = message.match(/^Redefinition of unused `env` from line (\d+):/)
+              if (present.includes(file) && code === 'F811' && shadow
+                  && /^from [\w.]+\.conftest import .*\benv\b/.test(lines[shadow[1] - 1])
+                  && /^def \w+\(env[,)]/.test(line)) {
+                exceptions.add(`--extend-per-file-ignores=${file}:F811`)
+                continue
+              }
+              throw new Error(`${file}:${location.row} ${code} ${message}`)
+            }
+            await exec.exec('ruff', ['check', '.', ...exceptions])
+
+            async function probe(filename, source, expected, options = []) {
+              const args = [...options, '--stdin-filename', filename, '-']
+              const results = await diagnostics(args, Buffer.from(source))
+              require('node:assert/strict').deepEqual(results.map(d => d.code), expected, filename)
+            }
+            await probe('lint_probe.py', 'import os\n', ['F401'])
+            await probe('lint_probe.py', 'import os\nprint(os.name)\n', [])
+            await probe('lint_probe.py', 'value =\n', ['invalid-syntax'])
+            await probe(adapter, 'import os\n', ['F401'], strict)
+            for (const filename of fixtureTests) {
+              await probe(filename, 'def test_same(): pass\ndef test_same(): pass\n', ['F811'])
             }
       - run: pytest -n auto --dist loadfile --timeout 300
