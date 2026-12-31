@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import difflib
 import logging
+import re
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import TYPE_CHECKING
@@ -115,24 +116,31 @@ def _similar(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, a.lower().strip(), b.lower().strip()).ratio()
 
 
+def _contains_whole_words(text: str, haystack: str) -> bool:
+    """Require word boundaries only at word characters, preserving punctuation."""
+    left = r"\b" if re.match(r"\w", text[0]) else ""
+    right = r"\b" if re.match(r"\w", text[-1]) else ""
+    return re.search(left + re.escape(text) + right, haystack) is not None
+
+
 def _is_grounded(item: str, haystack: str) -> bool:
     """Does this proposed item actually occur in the source text?
 
     Exact containment first (the common case), then a token-overlap fallback so
     a lightly-reworded phrase still counts — an extractor that says "FTS5 sync
-    triggers" for text containing "the FTS5 sync trigger" found a real thing.
+    triggers" for text containing "the triggers for FTS5 sync" found a real thing.
     Requiring verbatim-only would understate every engine equally, which is a
     different way of being wrong.
     """
     needle = item.lower().strip()
     if not needle:
         return False
-    if needle in haystack:
+    if _contains_whole_words(needle, haystack):
         return True
     tokens = [t for t in needle.split() if len(t) > 3]
     if not tokens:
         return False
-    hits = sum(1 for t in tokens if t in haystack)
+    hits = sum(1 for t in tokens if _contains_whole_words(t, haystack))
     return hits / len(tokens) >= 0.8
 
 
