@@ -191,8 +191,12 @@ def _title_combining(char: str) -> int:
     return _TITLE_MARKS.get(char, unicodedata.combining(char))
 
 
-def _title_key(title: str) -> str:
+def _title_key(title: str | bytes) -> str | bytes:
     text = title.lower().strip()
+    # SQLite can return a YAML !!binary title as bytes. Keep the original
+    # bytewise comparison without guessing an encoding.
+    if isinstance(text, bytes):
+        return text
     if not _TITLE_FALLBACK or text.isascii() or _TITLE_FALLBACK.isdisjoint(text):
         return unicodedata.normalize("NFC", text)
 
@@ -222,7 +226,7 @@ def _title_key(title: str) -> str:
     return "".join(result)
 
 
-def _similar(a: str, b: str) -> float:
+def _similar(a: str | bytes, b: str | bytes) -> float:
     return difflib.SequenceMatcher(None, _title_key(a), _title_key(b)).ratio()
 
 

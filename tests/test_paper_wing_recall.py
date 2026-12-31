@@ -53,7 +53,7 @@ def test_paper_wing_recall(monkeypatch, seed):
     monkeypatch.setattr(extract_eval, "build_sample", build_sample)
     monkeypatch.setattr(extractors, "get_extractor", lambda name, **kwargs: engines[name])
 
-    def check(order, sample, copies, *, gain):
+    def check(order, sample, copies, *, gain, copy_recall=1.0):
         build_sample.return_value = sample
         trial.extract.side_effect = lambda text, existing: copies[text]
         before = deepcopy((sample, copies))
@@ -61,8 +61,11 @@ def test_paper_wing_recall(monkeypatch, seed):
         assert (sample, copies) == before
         for name in order:
             score = report["scores"][name]
-            expected = 0.5 if gain and name == "keyword" else 1.0
+            expected = 0.5 if gain and name == "keyword" else copy_recall
             assert score["errors"] == 0
+            assert score["documents"] == len(sample)
+            assert score["documents_recalled"] == expected * len(sample)
+            assert score["items_proposed"] == score["items_grounded"] == len(sample)
             assert score["grounding_precision"] == 1.0
             assert score["recall"] == expected, (order, sample[0]["title"], name)
             assert score["mean_best_similarity"] == expected
@@ -76,6 +79,34 @@ def test_paper_wing_recall(monkeypatch, seed):
     for order, sample, gain in cases:
         copies = {row["content"]: _composed_copy(row["content"]) for row in sample}
         check(order, sample, copies, gain=gain)
+
+    # Reclassifying a project as a document preserves a YAML !!binary title
+    # as a SQLite BLOB. Decoding it would give a false match, and even
+    # str(b"wing") would cross the similarity threshold for "wing".
+    for order, source in product(orders, ("쌍날개", normalize("NFD", "쌍날개"), "wing")):
+        title = normalize("NFC", source)
+        content = f'"{source}"' + " fold." * 34
+        sample = [
+            {"id": "binary", "title": title.encode("utf-8"), "content": content},
+            {"id": "wing", "title": title, "content": content},
+        ]
+        check(order, sample, {content: _composed_copy(content)}, gain=False, copy_recall=0.5)
+
+    for known, quoted, similarity, recalled in (
+        # Binary titles can also be empty or invalid UTF-8.
+        (b"", "wing", 0.0, 0),
+        (b"\xffwing", "wing", 0.0, 0),
+        # NFC preserves the ffi ligature, keeping this below threshold.
+        ("office", "o\ufb03ce", 0.60, 0),
+        # Exactly 31 matching characters out of 50 still count as recall.
+        ("a" * 31 + "b" * 19, "a" * 31 + "c" * 19, 0.62, 1),
+    ):
+        row = {"id": "boundary", "title": known, "content": f'"{quoted}"' + " fold." * 34}
+        score = extract_eval.score_engine("keyword", [row])
+        assert score.errors == 0
+        assert score.items_proposed == score.items_grounded == 1
+        assert score.per_doc_best == [similarity]
+        assert score.documents_recalled == recalled
 
     # Python 3.12 can compose the macron but lacks these Unicode 16 pairs.
     # Supply the NFC copy independently and include it verbatim for grounding.
