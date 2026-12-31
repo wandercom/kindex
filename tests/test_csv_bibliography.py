@@ -358,3 +358,27 @@ def test_retry_preserves_pending_transaction(tmp_path):
         check_rows(store, {"Ink Map": "pending"})
         store.conn.rollback()
         check_rows(store, {"Ink Map": "leaf"})
+
+
+def test_interrupt_after_begin_releases_csv_transaction(tmp_path, monkeypatch):
+    adapter = load_adapter()
+    path = tmp_path / "books.csv"
+    path.write_text("title,content\nInk Map,leaf\n", encoding="utf-8")
+
+    class InterruptedConnection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            cursor = super().execute(sql, *args)
+            if sql == "BEGIN IMMEDIATE":
+                assert self.in_transaction
+                raise KeyboardInterrupt
+            return cursor
+
+    with closing(Store(Config(data_dir=str(tmp_path)))) as store:
+        check_rows(store, {})
+        with closing(sqlite3.connect(store.db_path, factory=InterruptedConnection)) as conn:
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "_conn", conn)
+                with pytest.raises(KeyboardInterrupt):
+                    adapter.ingest(store, path=str(path))
+            assert not conn.in_transaction
+            assert adapter.ingest(store, path=str(path)).created == 1

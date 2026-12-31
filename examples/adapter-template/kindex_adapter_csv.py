@@ -175,9 +175,9 @@ class CSVAdapter:
                 # A caller-owned transaction permits duplicate checks only.
                 # Even exiting a connection context would commit or roll it back.
                 pending = store.conn.in_transaction
-                if not pending:
-                    store.conn.execute("BEGIN IMMEDIATE")
                 with nullcontext() if pending else store.conn:
+                    if not pending:
+                        store.conn.execute("BEGIN IMMEDIATE")
                     node_id = _import_id(store, title, fallback, archived, previous)
                     if node_id is None:
                         skipped += 1
