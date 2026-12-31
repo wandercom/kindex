@@ -73,9 +73,15 @@ def test_herbarium_word_order(seed):
             choices = [_sheet("a", word), _sheet("b", other)][::step]
             _check(query, choices, ["b", "a"])
 
-            # The two spellings of grass count once on both sides.
-            repeats = [_sheet("a", "Graß GRASS grass"), _sheet("b", f"grass_{word}")][::step]
-            _check(f"GRASS Graß grass {word}", repeats, ["b", "a"])
+            # b matches both words. Repeating grass in the query and in a
+            # leaves a and c tied on one distinct word each, in arrival order.
+            repeats = [
+                _sheet("a", "Graß GRASS grass"),
+                _sheet("b", f"grass_{word}"),
+                _sheet("c", word),
+            ][::step]
+            tied = ["a", "c"][::step]
+            _check(f"GRASS Graß grass {word}", repeats, ["b", *tied])
 
             # Either pair fits alone. Only the pair containing b matches.
             c = _sheet("c", note, link=("a", "contradicts"))
