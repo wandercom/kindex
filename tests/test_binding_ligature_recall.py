@@ -185,3 +185,11 @@ def test_plain_query_keeps_word_boundaries(store, query):
     store.add_node("Binding", content="pump", node_id="source")
     build_cues(store)
     assert ids(store, query) == ["source"]
+
+
+@pytest.mark.parametrize("term", ["\uf0b7pump", "pump\ue000valve", "pump\u0301valve"])
+def test_unrelated_ligature_keeps_plain_or_terms(store, term):
+    store.add_node("Binding", content="pump", node_id="source")
+    build_cues(store)
+    assert ids(store, f"ﬁnishing {term}") == ["source"]
+    assert ids(store, f"{term} ﬂatten") == ["source"]

@@ -37,6 +37,7 @@ _WORD_CHAR = r"\w\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd"
 # Others (e.g. U+0338) separate independent OR terms.
 _DIACRITICS = (r"\u0300-\u0304\u0306-\u030c\u030f\u0311\u031b"
                r"\u0323-\u0328\u032d\u032e\u0330\u0331")
+_LIGATURE = re.compile(r"[\u0587\ufb00-\ufb06\ufb13-\ufb17]")
 _LIGATURE_WORD = re.compile(rf"[{_WORD_CHAR}][{_WORD_CHAR}{_DIACRITICS}]*")
 _PLAIN_WORD = re.compile(r"\w+")
 
@@ -223,6 +224,17 @@ def _term_key(word: str) -> str:
                    for char in word)
 
 
+def _mixed_words(query: str):
+    """Keep unicode61 spans intact only where a ligature needs them."""
+    for match in _LIGATURE_WORD.finditer(query):
+        if _LIGATURE.search(match[0]):
+            yield match[0]
+        else:
+            # Pasted bullets and combining marks still separate ordinary OR terms.
+            for part in _PLAIN_WORD.finditer(match[0]):
+                yield part[0]
+
+
 def cue_candidates(store, query: str, *, limit: int = 20,
                    node_filter: Callable[[dict], bool] | None = None) -> list[tuple[str, float]]:
     """Rank unique current sources, with bounded refill after source admission."""
@@ -230,14 +242,12 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     # Preserve the entire query when case folding would expand a Latin or
     # Armenian ligature. Folding even a neighboring word (ﬁnishing Straße)
     # can give a normalized competitor an equal match in the OR search.
-    has_ligature = re.search(r"[\u0587\ufb00-\ufb06\ufb13-\ufb17]", query)
-    primary = query if has_ligature else query.casefold()
-    # Keep ordinary OR terms separate across pasted bullets and combining marks.
-    pattern = _LIGATURE_WORD if has_ligature else _PLAIN_WORD
+    has_ligature = _LIGATURE.search(query)
+    words = (_mixed_words(query) if has_ligature else
+             (match[0] for match in _PLAIN_WORD.finditer(query.casefold())))
     # Send the first spelling to FTS5 unchanged.
     distinct: dict[str, str] = {}
-    for match in pattern.finditer(primary):
-        word = match[0]
+    for word in words:
         key = _term_key(word) if has_ligature else word
         distinct.setdefault(key, word)
         if len(distinct) == 32:
