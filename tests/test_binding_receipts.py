@@ -4,6 +4,7 @@ import csv
 import random
 import runpy
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -387,3 +388,43 @@ def test_csv_plugin_with_its_own_name_reports_explicit_progress(tmp_path, plugin
     assert (result.created, result.updated, result.skipped) == (1, 0, 1)
     assert len(result.errors) == 1
     assert result.errors[0].startswith(f"{plugin_name}: Error: field larger than field limit")
+
+
+@pytest.mark.parametrize("at_limit", [False, True], ids=["plain", "quoted-at-limit"])
+def test_renamed_csv_reader_matches_staged_import_after_reopen(tmp_path, at_limit):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    csv_adapter = runpy.run_path(str(template / "kindex_adapter_csv.py"))["CSVAdapter"]
+
+    class Catalog(csv_adapter):
+        meta = replace(csv_adapter.meta, name="catalog")
+
+    limit = csv.field_size_limit()
+    content = "leaf\n".ljust(limit, "x") if at_limit else "leaf"
+    rows = [("Paste", content), ("Paste", content), ("Grain", "x" * (limit + 1))]
+
+    def import_batches(directory, batches):
+        config = Config(data_dir=str(directory))
+        path = tmp_path / "catalog.csv"
+        results = []
+        with closing(Store(config)) as store:
+            for batch in batches:
+                with path.open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(["title", "content"])
+                    writer.writerows(batch)
+                results.append(run_adapter(Catalog(), store, path=str(path)))
+        with closing(Store(config)) as reopened:
+            (node,) = reopened.all_nodes()
+            assert (node["title"], node["content"]) == ("Paste", content)
+        return results
+
+    first, repeat, failure = import_batches(tmp_path / "staged", [[row] for row in rows])
+    assert first == IngestResult(created=1)
+    assert repeat == IngestResult(skipped=1)
+    assert len(failure.errors) == 1
+    assert failure.errors[0].startswith("catalog: Error: field larger than field limit")
+    assert failure.created == failure.updated == failure.skipped == 0
+    assert not failure.warnings
+
+    (combined,) = import_batches(tmp_path / "combined", [rows])
+    assert combined == replace(failure, created=first.created, skipped=repeat.skipped)

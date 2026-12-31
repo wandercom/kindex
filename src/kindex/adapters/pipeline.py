@@ -39,9 +39,9 @@ class IngestConfig:
 
 def _error_receipts(
     error: Exception,
-    receipts: _IngestReceipts | None,
+    receipts: _IngestReceipts,
 ) -> Iterator[IngestResult]:
-    """Prefer an explicit receipt from any plugin, then handle legacy CSV imports."""
+    """Prefer an explicit receipt, then recover progress for this import's store."""
     partial = getattr(error, "result", None)
     if isinstance(partial, IngestResult):
         yield partial
@@ -49,7 +49,7 @@ def _error_receipts(
 
     # A reused exception can still carry a previous run_adapter traceback.
     trace = error.__traceback__
-    if receipts is None or trace is None:
+    if trace is None:
         return
     for frame, _ in walk_tb(trace.tb_next):
         if frame.f_code is trace.tb_frame.f_code:
@@ -127,7 +127,8 @@ def run_adapter(
     if config.verbose:
         print(f"Ingesting from {name}...")
 
-    receipts = _IngestReceipts(store) if name == "csv" else None
+    # A plugin can inherit or delegate to a reader under any registered name.
+    receipts = _IngestReceipts(store)
     token = _active_receipts.set(receipts)
     try:
         ingest_kwargs: dict[str, Any] = dict(
