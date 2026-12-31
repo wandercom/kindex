@@ -32,7 +32,7 @@ def test_choir_sequence(seed):
     notes = ModeFingerprint(decisions=["Front row"])
     guides = []
     for step in range(50):
-        action = step % 5
+        action = (0, 1, 3, 2, 4)[step % 5]
         if action < 3:
             raw = (FULL, REVERSED, TRUNCATED)[action]
             name = f"Choir {step}"
@@ -43,8 +43,8 @@ def test_choir_sequence(seed):
                 "permissions": "" if raw == TRUNCATED else "Swap seats.",
                 "version": 1,
             }
-            preparation = build_extraction_input(name, notes)
             snapshot = asdict(notes)
+            preparation = build_extraction_input(name, notes)
             guide = parse_extraction_output(raw, name, notes)
             assert guide.to_export() == expected
             guides.append((guide, dict(expected, fingerprint=snapshot), preparation))
@@ -60,3 +60,19 @@ def test_choir_sequence(seed):
 
         for guide, expected, _ in guides:
             assert json.loads(guide.to_json()) == expected, step
+
+
+def test_overlapping_preparations():
+    notes = ModeFingerprint(decisions=["Front row"], style_observations="Brief")
+    first = build_extraction_input("A", notes)
+    notes.decisions[0] = "Rear row"
+    notes.style_observations = None
+    second = build_extraction_input("B", notes)
+
+    for name, prompt in [("B", second), ("A", first)]:
+        guide = parse_extraction_output(FULL, name, notes)
+        restored = ModeFingerprint(**json.loads(guide.to_json())["fingerprint"])
+        assert build_extraction_input(name, restored) == prompt
+
+    # A standalone parse after completion must see the current notes.
+    assert parse_extraction_output(FULL, "A", notes).fingerprint == notes
