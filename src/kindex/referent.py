@@ -140,18 +140,24 @@ class _BindingChanged(Exception):
     """Roll back a marker update based on a superseded binding."""
 
 
-# add_node can replace a binding before its best-effort activity log write.
-# SQLite's data_version tracks other connections' commits, total_changes()
-# covers this connection. Capture both per observation so our earlier marker
-# writes don't invalidate later nodes. Unrelated writes can also cause a retry.
 _ACTIVE = "referent IS NOT NULL AND status = 'active'"
 
 
 def _binding_current(store: "Store", row) -> bool:
+    # An add_node upsert can replace the claim before its best-effort log.
+    # bind_referent logs in the same transaction, even when the digest and
+    # clocks repeat. Only a new binding for this node invalidates the check.
     return store.conn.execute(
-        """SELECT 1 FROM pragma_data_version
-           WHERE data_version = ? AND total_changes() = ?""",
-        (row["data_version"], row["local_changes"]),
+        f"""SELECT 1 FROM nodes
+            WHERE id = ? AND rowid = ? AND {_ACTIVE} AND referent = ?
+              AND title = ? AND content = ? AND created_at IS ?
+              AND asserted_at IS ? AND true_of IS ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM activity_log
+                  WHERE id > ? AND target_id = nodes.id AND action IN ('bind_referent', 'add_node')
+              )""",
+        (row["id"], row["binding_rowid"], row["referent"], row["title"], row["content"],
+         row["created_at"], row["asserted_at"], row["true_of"], row["last_activity"]),
     ).fetchone() is not None
 
 
@@ -218,8 +224,9 @@ def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
         while attempts_left:
             attempts_left -= 1
             row = store.conn.execute(
-                f"""SELECT nodes.*, data_version, total_changes() AS local_changes
-                    FROM nodes CROSS JOIN pragma_data_version
+                f"""SELECT nodes.*, rowid AS binding_rowid,
+                           (SELECT COALESCE(MAX(id), 0) FROM activity_log) AS last_activity
+                    FROM nodes
                     WHERE id = ? AND {_ACTIVE}""",
                 (node_id,),
             ).fetchone()

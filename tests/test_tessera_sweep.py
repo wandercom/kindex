@@ -269,3 +269,36 @@ def test_sweep_keeps_missing_after_repeated_rebind(tmp_path, monkeypatch):
         assert node["referent"]["content_digest"] == GOLD
         assert node["extra"]["referent_stale"]["reason"] == "referent-missing"
         assert reopened.get_node("z")["extra"]["referent_stale"]["reason"] == "digest-mismatch"
+
+
+def test_sweep_ignores_unrelated_writes(tmp_path, monkeypatch, inspection_error):
+    config = Config(data_dir=str(tmp_path / "library"))
+    changed = tmp_path / "changed"
+    changed.write_bytes(b"changed")
+    original = Path.is_file
+
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        store.add_node("Other", "Unrelated note", node_id="other", queue_embedding=False)
+        for key, path in (("a", "blocked"), ("z", changed.name)):
+            store.add_node(
+                f"Sketch {key}", f"Note {key}", node_id=key, queue_embedding=False,
+                referent={"path": path, "digest_scope": "file", "content_digest": GOLD},
+            )
+
+        def inspect(path):
+            if path == changed:
+                writer.atomic_extra_update(
+                    "other", lambda extra: extra.update(count=extra.get("count", 0) + 1)
+                )
+            return original(path)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        report = stale_sweep(store, tmp_path)
+
+    with closing(Store(config)) as reopened:
+        assert inspection_error
+        assert reopened.get_node("other")["extra"]["count"] >= 1
+        assert reopened.get_node("z")["extra"]["referent_stale"]["reason"] == "digest-mismatch"
+        assert report["checked"] == 2
+        assert [entry["id"] for entry in report["missing"]] == ["a"]
+        assert [entry["id"] for entry in report["stale"]] == ["z"]
