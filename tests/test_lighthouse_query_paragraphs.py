@@ -39,6 +39,12 @@ def test_reef_envelope(env, separator, budget):
     _check(env, "reef", node, "", "reef lantern", budget)
 
 
+def test_mixed_tail(env):
+    prefix = "p" * 300 + "\u2028" * 2 + "a" * 100 + "\x85" * 2 + "." * 1432
+    node = env.source(prefix + "reef", title="Tail")
+    _check(env, "reef", node, prefix, "reef", 1900)
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_overlapping_note_groups(env, seed):
     rng = Random(seed)

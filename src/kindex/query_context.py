@@ -35,6 +35,9 @@ _LINE_END = r"(?:\r\n|\r(?!\n)|[\n\x85\u2028])"
 # Match Unicode whitespace without consuming either surrounding line ending.
 _PARAGRAPH_BREAK = re.compile(rf"{_LINE_END}(?:[^\S\r\n\x85\u2028]*{_LINE_END})+")
 _ASCII_GAP_BREAK = re.compile(rf"{_LINE_END}(?:[ \t]*{_LINE_END})+")
+_PRE_NEL_END = r"(?:\r\n|\r(?!\n)|[\n\u2028])"
+_PRE_NEL_BREAK = re.compile(rf"{_PRE_NEL_END}(?:[^\S\r\n\u2028]*{_PRE_NEL_END})+")
+_PRE_NEL_ASCII_BREAK = re.compile(rf"{_PRE_NEL_END}(?:[ \t]*{_PRE_NEL_END})+")
 _OLD_LINE_END = r"(?:\r\n|\r(?!\n)|\n)"
 _OLD_BREAK = re.compile(rf"{_OLD_LINE_END}(?:[ \t]*{_OLD_LINE_END})+")
 
@@ -447,7 +450,7 @@ def _fallback_windows(text, tokens, breaks):
         cursor = char_start = 0
         while window and window[0] < limit:
             start, end = max(offset, window[0]), min(limit, window[1])
-            if breaks is _OLD_BREAK:
+            if breaks is not _ASCII_GAP_BREAK:
                 # Legacy line-ending cuts must already fit one paragraph.
                 if offset <= window[0] and window[1] <= limit and window[3]:
                     yield window
@@ -552,7 +555,14 @@ def _baseline(store, request, graph, evaluation, scope):
                 for start, end, literal, score in windows if score
             )
             # Legacy cuts are a last resort after all current cuts fail.
-            if not selected and ("\x85" in content or "\u2028" in content):
+            if not selected and "\x85" in content:
+                # Preserve U+2028 resets when NEXT LINE shifts a fitting tail.
+                yield from sorted(
+                    (-score, start, priority, end, literal)
+                    for priority, breaks in enumerate((_PRE_NEL_BREAK, _PRE_NEL_ASCII_BREAK))
+                    for start, end, literal, score in _fallback_windows(content, tokens, breaks)
+                )
+            if not selected and "\u2028" in content:
                 yield from sorted(
                     (-score, start, 0, end, literal)
                     for start, end, literal, score in _fallback_windows(content, tokens, _OLD_BREAK)
