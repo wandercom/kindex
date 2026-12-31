@@ -227,19 +227,21 @@ def _term_key(word: str) -> str:
 
 def _mixed_words(query: str):
     """Keep combining marks within expanding spellings."""
+    variants: dict[str, None] = {}
     for match in _LIGATURE_WORD.finditer(query):
         if _LIGATURE.search(match[0]):
             yield match[0]
         elif "ß" in match[0] or "ẞ" in match[0]:
-            # unicode61 indexes private-use bullets as part of the word.
-            # Also accept bullets pasted only into the query.
-            yield match[0]
-            if not _MARKED_WORD.fullmatch(match[0]):
-                yield from _MARKED_WORD.findall(match[0])
+            # A pasted bullet must not displace a word from the 32-term
+            # budget. Keep unicode61's bullet-inclusive form for spare slots.
+            yield from _MARKED_WORD.findall(match[0])
+            if len(variants) < 32 and not _MARKED_WORD.fullmatch(match[0]):
+                variants[match[0]] = None
         else:
             # Pasted bullets and combining marks still separate ordinary OR terms.
             for part in _PLAIN_WORD.finditer(match[0]):
                 yield part[0]
+    yield from variants
 
 
 def cue_candidates(store, query: str, *, limit: int = 20,

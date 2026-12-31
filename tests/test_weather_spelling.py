@@ -140,3 +140,18 @@ def test_mixed_query_keeps_original_greek_spelling(tmp_path, monkeypatch):
         store.add_node("Weiss", node_id="plain", audience="private")
         build_cues(store)
         assert set(ids(store, "ﬁlm Weiß Μαΐου")) == {"month", "exact", "plain"}
+
+
+@pytest.mark.parametrize("title", ["Weiß", "Weiss"])
+def test_last_word_after_pasted_bullet(tmp_path, monkeypatch, title):
+    for key in ("KIN_PROFILE", "KIN_PROJECT", "KIN_PROJECT_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        store.add_node(title, node_id="note", audience="private")
+        build_cues(store)
+        prefix = " ".join(f"term{i}" for i in range(31))
+        assert ids(store, f"{prefix} Weiß") == ["note"]
+        assert ids(store, "\uf0b7Weiß") == ["note"]
+        assert ids(store, f"{prefix} \uf0b7Weiß") == ["note"]
+        assert ids(store, f"extra {prefix} \uf0b7Weiß") == []
