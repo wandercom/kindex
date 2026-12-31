@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
-from typing import Any
+from typing import Any, Literal
 
 
 ADAPTER_ALIASES = {
@@ -278,8 +278,12 @@ _SHELL_SUBSTITUTIONS = re.compile(
     r"""\\.|'[^']*'|\$\((?P<command>[^()]*)\)|`(?P<backtick>[^`]*)`""", re.DOTALL,
 )
 _PRINTERS = {"echo", "printf"}
-_TEXT_FILTERS = {"cat", "grep"}
+# Filters can pass a script on to a later shell. A counter consumes the
+# same text as data but only sends the counts downstream.
+_TEXT_FILTERS = {"cat", "grep", "head", "tail"}
+_TEXT_COMMANDS = _PRINTERS | _TEXT_FILTERS | {"wc"}
 _SHELLS = {"sh", "ash", "bash", "dash", "ksh", "zsh", "fish"}
+_COMMAND_PREFIXES = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}
 
 
 def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
@@ -289,6 +293,10 @@ def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
     For unknown prefixes, leave the whole command to the write scan.
     """
     idx = 0
+    # A separator can start a branch such as 'then echo ...'. Only leading
+    # reserved words introduce commands, never the arguments of a wrapper.
+    while idx < len(tokens) and tokens[idx] in _COMMAND_PREFIXES:
+        idx += 1
     while idx < len(tokens):
         token = tokens[idx]
         idx += 1
@@ -321,6 +329,19 @@ def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
             elif option not in flags and "=" not in option:
                 return "", []
     return "", []
+
+
+def _shell_command_string(args: list[str]) -> str | None:
+    """Find the script supplied with -c, including grouped flags like -ec."""
+    options = iter(args)
+    for option in options:
+        if option in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}:
+            next(options, None)
+        elif not option.startswith("-") or option in {"-", "--"}:
+            break
+        elif option == "--command" or (option[1:].isalpha() and "c" in option):
+            return next(options, "")
+    return None
 
 
 def _writes_config(tokens: list[str]) -> bool:
@@ -372,15 +393,19 @@ def _after_printed_heredocs(
 
 def is_kindex_config_write(payload: dict[str, Any] | None) -> bool:
     """True when a tool call is trying to mutate Kindex configuration."""
-    return _shell_writes_config(extract_shell_command(payload))
+    return _shell_effect(extract_shell_command(payload)) == "write"
 
 
-def _shell_writes_config(command: str) -> bool:
+def _shell_effect(command: str) -> Literal["write", "run_stdin", "pass_stdin"] | None:
+    """Detect a write, or whether a script executes or forwards its caller's stdin."""
     command += "\n"
+    effect = None
     start = pos = 0
     tokens = []
     redirect = None
-    piped_text = ""
+    # None is inherited stdin. An empty string means an earlier pipeline
+    # stage consumed it without passing on any script text.
+    piped_text: str | None = None
     pipeline_docs = []
     pending = []
     while part := _SHELL_PARTS.search(command, pos):
@@ -390,12 +415,12 @@ def _shell_writes_config(command: str) -> bool:
         chunk = command[start:part.start()]
         if "$(" in chunk or "`" in chunk:
             for sub in _SHELL_SUBSTITUTIONS.finditer(chunk):
-                if sub.lastgroup and _shell_writes_config(sub[sub.lastgroup]):
-                    return True
+                if sub.lastgroup and _shell_effect(sub[sub.lastgroup]) == "write":
+                    return "write"
         try:
             words = shlex.split(chunk)
         except ValueError:
-            return False
+            return effect
         start = pos
         if redirect and words:
             target = words.pop(0)
@@ -408,26 +433,41 @@ def _shell_writes_config(command: str) -> bool:
             continue
 
         name, args = _unwrap_command(tokens)
-        printed = name in _PRINTERS or name in _TEXT_FILTERS
-        if piped_text and name in _SHELLS and _shell_writes_config(piped_text):
-            return True
-        if not printed and _writes_config(tokens):
-            return True
+        stdin_is_data = name in _TEXT_COMMANDS
+        forwards_stdin = name in _TEXT_FILTERS
+        if not stdin_is_data and _writes_config(tokens):
+            return "write"
+        # A shell with -c runs its argument. Its stdin is data unless the
+        # argument itself hands that stream to another shell (e.g. exec sh).
+        if name in _SHELLS:
+            script = _shell_command_string(args)
+            nested = _shell_effect(script) if script is not None else "run_stdin"
+            if nested == "write":
+                return "write"
+            stdin_is_data = nested != "run_stdin"
+            forwards_stdin = nested == "pass_stdin"
+            if nested == "run_stdin":
+                if piped_text and _shell_effect(piped_text) == "write":
+                    return "write"
+                if piped_text is None and not pipeline_docs:
+                    effect = "run_stdin"
         # Quotes around a printed script belong to the outer command. Parse
         # its text as a command only when the pipeline feeds a shell.
         piped = part["separator"] in {"|", "|&"}
         if not piped:
-            piped_text = ""
-        elif name not in _TEXT_FILTERS:
+            if forwards_stdin and piped_text is None and not pipeline_docs and effect is None:
+                effect = "pass_stdin"
+            piped_text = None
+        elif not forwards_stdin:
             piped_text = " ".join(args) if name in _PRINTERS else ""
         tokens.clear()
 
         # Follow the whole pipeline: even filtered text can feed a shell.
         # Bodies start at the newline after all commands on the opening line.
         if pipeline_docs:
-            if not printed:
+            if not stdin_is_data:
                 pending.append(None)  # Later bodies must not hide script input.
-            elif piped:
+            elif piped and forwards_stdin:
                 continue
             else:
                 pending.extend(pipeline_docs)
@@ -435,7 +475,7 @@ def _shell_writes_config(command: str) -> bool:
         if pending and part["separator"] == "\n":
             start = pos = _after_printed_heredocs(command, pos, pending)
             pending.clear()
-    return False
+    return effect
 
 
 def permission_gate_output(

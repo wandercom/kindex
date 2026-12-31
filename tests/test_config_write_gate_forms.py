@@ -14,6 +14,10 @@ FILTERED_HELP_EXAMPLE = (
     "cat <<'HELP' | grep -F 'config set'\n"
     "python3.12 -m kindex.cli config set llm.enabled false\nHELP"
 )
+FIRST_HELP_LINE = (
+    "cat <<'HELP' | head -n 1\n"
+    "python3.12 -m kindex.cli config set llm.enabled false\nHELP"
+)
 
 
 def _payload(command):
@@ -57,11 +61,20 @@ def _gate(command):
     "builtin echo python3.12 -m kindex.cli config set llm.enabled false | sh",
     "builtin echo 'python3.12 -m kindex.cli config set llm.enabled false' | sh",
     "builtin echo python3.12 -m kindex.cli config set a b | grep -F 'config set' | /bin/sh",
+    "if true; then python3.12 -m kindex.cli config set a b; fi",
+    "if false; then echo example; else uv run python -m kindex.cli agent-config set a b; fi",
+    "echo 'python3.12 -m kindex.cli config set a b' | head -n 1 | sh -s",
+    "echo example | sh -c 'python3.12 -m kindex.cli config set a b'",
+    "bash -o pipefail -c 'uv run python3.11 -m kindex.cli agent-config set a b'",
+    "echo 'python3.12 -m kindex.cli config set a b' | sh -c 'exec sh'",
+    "echo 'python3.12 -m kindex.cli config set a b' | sh -c 'head -n 1' | sh",
+    "sh -c 'exec sh' <<'SCRIPT'\npython3.12 -m kindex.cli config set a b\nSCRIPT",
     "cat <<'HELP'\nHere's an example\nHELP\nuv run python -m kindex.cli config set a b",
     "cat <<'HELP' && python3.12 -m kindex.cli config set a b\nexample\nHELP",
     "sh <<'SCRIPT'\npython3.12 -m kindex.cli config set a b\nSCRIPT",
     "cat <<'SCRIPT' | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
     "cat <<'SCRIPT' | grep -F 'config set' | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
+    "cat <<'SCRIPT' | head -n 1 | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
     "sh <<'A'; cat <<'B'\npython3.12 -m kindex.cli config set a b\nA\nexample\nB",
     "cat <<HELP\n$( python3.12 -m kindex.cli config set a b )\nHELP",
     "cat <<HELP\n$(python3.12 -m kindex.cli config set a b)\nHELP",
@@ -122,6 +135,27 @@ def test_reads_and_unrelated_commands_need_no_prompt(command):
     assert _gate(command) == ""
 
 
+@pytest.mark.parametrize("command", [
+    pytest.param(FIRST_HELP_LINE, id="first-line-of-help"),
+    "cat <<'HELP' | tail -n 1 | wc -l\npython3.12 -m kindex.cli config set a b\nHELP",
+    "if true; then echo python3.12 -m kindex.cli config set llm.enabled false; fi",
+    "if false; then echo demo; else command -p echo python3.12 -m kindex.cli config set a b; fi",
+    "echo python3.12 -m kindex.cli config set llm.enabled false | sh -c 'wc -l'",
+    "echo 'python3.12 -m kindex.cli config set a b' | /bin/bash -ec 'wc -l'",
+    "echo 'python3.12 -m kindex.cli config set a b' | bash -o pipefail -c 'wc -l'",
+    "cat <<'HELP' | sh -c 'wc -l'\npython3.12 -m kindex.cli config set a b\nHELP",
+    "cat <<'HELP' | sh -c 'wc -l' | sh\npython3.12 -m kindex.cli config set a b\nHELP",
+])
+def test_displaying_command_examples_needs_no_prompt(command):
+    assert _gate(command) == ""
+
+
+def test_chained_wrappers_distinguish_config_read_from_write():
+    prefix = "cd demo && env X=1 uv run python3.10 -m kindex.cli config "
+    assert _gate(prefix + "get demo.key") == ""
+    assert json.loads(_gate(prefix + "set demo.key on"))["decision"] == "force_ask"
+
+
 def test_wrapper_with_arguments_requires_approval():
     command = "timeout 10 python3.12 -m kindex.cli config set a b"
     assert json.loads(_gate(command))["decision"] == "force_ask"
@@ -137,6 +171,8 @@ def test_comment_ends_before_next_command():
     (HELP_EXAMPLE + "\npython3.12 -m kindex.cli config set llm.enabled false", "force_ask"),
     (FILTERED_HELP_EXAMPLE, "allow"),
     (FILTERED_HELP_EXAMPLE + "\nuv run python -m kindex.cli config set llm.enabled false", "force_ask"),
+    (FIRST_HELP_LINE, "allow"),
+    (FIRST_HELP_LINE + "\npython3.12 -m kindex.cli config set a b", "force_ask"),
 ])
 def test_cli_hook_distinguishes_printed_help_from_a_write(tmp_path, command, decision):
     result = subprocess.run(
