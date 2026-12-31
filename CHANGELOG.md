@@ -42,6 +42,8 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   removes the last live evidence. It also checks existing archives during
   upgrade. Reimporting an older snapshot cannot make those IDs eligible
   for link suggestions again.
+- `kin mask scan` checks both IDs in the archived supersession lookup.
+  It reports matches as identifiers and leaves the pair intact on `--apply`.
 - Older title proposals and rejections retain evidence of their original
   endpoints when part of the activity log expires. A proposal that predates
   its successor cannot authorize a link to that successor.
