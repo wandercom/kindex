@@ -185,7 +185,8 @@ def main() -> int:
                 data = sys.stdin.buffer.readline(MAX_LINE + 2)
             result = response(line, None, "invalid-input")
         else:
-            result = evaluate(rows, line, data.removesuffix(b"\n"))
+            terminator = b"\r\n" if data.endswith(b"\r\n") else b"\n"
+            result = evaluate(rows, line, data.removesuffix(terminator))
         print(json.dumps(result, separators=(",", ":")), flush=True)
     return 0
 
