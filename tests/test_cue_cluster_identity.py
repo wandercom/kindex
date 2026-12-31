@@ -830,3 +830,182 @@ def test_partial_context_links_cannot_suppress_the_whole_cluster(tmp_path, local
         assert sorted(
             e["to_id"] for e in store.edges_from("earlier") if e["type"] == "context_of"
         ) == members[:-1]
+
+
+@pytest.mark.parametrize("fmt", ["json", "jsonl"])
+@pytest.mark.parametrize("with_curtain", [False, True])
+def test_transferred_summary_keeps_manual_context_separate(
+    tmp_path, local_summary, fmt, with_curtain,
+):
+    source = Config(data_dir=str(tmp_path / "source"))
+    with closing(Store(source)) as store:
+        summary = _moon_summary(source, store)
+        store.add_node("Rehearsal log", node_id="log")
+        store.add_edge(summary["id"], "log", "context_of", provenance="Rehearsal notes")
+
+    transfer = tmp_path / f"graph.{fmt}"
+    transfer.write_text(_cli(source.data_dir, "export", "--audience", "private", "--format", fmt))
+    destination = Config(data_dir=str(tmp_path / "destination"))
+    _cli(destination.data_dir, "import", str(transfer))
+    if with_curtain:
+        with closing(Store(destination)) as store:
+            store.add_node("Final beat", "Lower the curtain.", node_id="curtain")
+
+    for _ in range(2):
+        with closing(Store(destination)) as store:
+            assert "cluster_members" not in store.peek_node(summary["id"])["extra"]
+            preview = dream_deep.dream_deep(destination, store, dry_run=True)
+            result = dream_deep.dream_deep(destination, store)
+            assert preview["cluster_summaries"] == result["cluster_summaries"] == 0
+            assert [
+                n["id"] for n in store.all_nodes()
+                if n["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE
+            ] == [summary["id"]]
+            assert {
+                edge["to_id"]: edge["provenance"] for edge in store.edges_from(summary["id"])
+                if edge["type"] == "context_of"
+            } == {
+                **dict.fromkeys(["cue", "light", "moon", "rope"], "dream-cycle cluster summary"),
+                "log": "Rehearsal notes",
+            }
+            if with_curtain:
+                assert store.resolve_node_for_write("Final beat")["id"] == "curtain"
+                assert not store.edges_from("curtain")
+
+
+@pytest.mark.parametrize("provenance", ["", "import"])
+def test_manual_context_after_a_transfer_without_provenance(tmp_path, local_summary, provenance):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        members = _add_moon_cluster(store)
+        # Public exports clear edge provenance. Older records may omit it.
+        store.add_node(
+            "Final beat", node_id="earlier", prov_source=dream_deep.CLUSTER_SUMMARY_SOURCE,
+        )
+        for member in members:
+            store.add_edge("earlier", member, "context_of", provenance=provenance)
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        store.add_node("Rehearsal log", node_id="log")
+        store.add_edge("earlier", "log", "context_of", provenance="Rehearsal notes")
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        assert sorted(e["to_id"] for e in store.edges_from("earlier")) == sorted(members + ["log"])
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+@pytest.mark.parametrize("node_type,other_title", [
+    ("decision", "Final beat take 2"),
+    ("decision", "Final beat take 1!"),
+    ("concept", "Final beat take 2"),
+    ("concept", "Final beat take 1!"),
+])
+def test_distinct_title_preserves_edited_summary(
+    tmp_path, local_summary, reopen, node_type, other_title,
+):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        summary = _moon_summary(config, store)
+        title = "Final beat take 1"
+        store.edit_node(summary["id"], title=title)
+        if reopen:
+            store.close()  # Store opens a fresh connection on the next write.
+        other = store.add_node(other_title, summary["content"], node_type=node_type)
+        assert store.peek_node(summary["id"])["title"] == title
+        assert store.resolve_node_for_write(title)["id"] == summary["id"]
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        assert store.resolve_node_for_write(other_title)["id"] == other
+        assert store.resolve_node_for_write(title)["id"] == summary["id"]
+
+
+def _add_weather_cluster(store, domain):
+    members = [f"{domain}-{name}" for name in ("bell", "chime", "drum", "mist")]
+    for key in members:
+        store.add_node(key, node_id=key, domains=[domain])
+        if key != members[0]:
+            store.add_edge(key, members[0])
+    return members
+
+
+def test_interrupted_generation_keeps_completed_cluster(tmp_path, monkeypatch):
+    config = Config(data_dir=str(tmp_path))
+    calls = []
+
+    def summarise(cluster, *, timeout):
+        calls.append(sorted(node["id"] for node in cluster))
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return {"title": "Final beat", "content": "Finish on the last cue."}
+
+    monkeypatch.setattr(dream_deep, "_llm_summarise_cluster", summarise)
+    with closing(Store(config)) as store:
+        moon = _add_moon_cluster(store)
+        rain = _add_weather_cluster(store, "rain")
+        with pytest.raises(KeyboardInterrupt):
+            dream.dream_cycle(config, store, mode="deep")
+        assert calls == [moon, rain]
+
+    with closing(Store(config)) as store:
+        first, = [
+            n for n in store.all_nodes()
+            if n["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE
+        ]
+        assert sorted(
+            edge["to_id"] for edge in store.edges_from(first["id"]) if edge["type"] == "context_of"
+        ) == moon
+        assert dream.dream_cycle(config, store, mode="deep")["cluster_summaries"] == 1
+        assert dream.dream_cycle(config, store, mode="deep")["cluster_summaries"] == 0
+        assert calls == [moon, rain, rain]
+        memberships = {
+            node["id"]: sorted(
+                edge["to_id"] for edge in store.edges_from(node["id"])
+                if edge["type"] == "context_of"
+            )
+            for node in store.all_nodes()
+            if node["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE
+        }
+        assert memberships[first["id"]] == moon
+        assert sorted(memberships.values()) == [moon, rain]
+
+
+def test_shared_generated_title_is_not_an_alias(tmp_path, local_summary):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        _add_moon_cluster(store)
+        _add_weather_cluster(store, "rain")
+        _add_weather_cluster(store, "wind")
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 3
+        assert store.get_node_by_title("Final beat") is None
+        summaries = [
+            n for n in store.all_nodes() if n["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE
+        ]
+        assert len(summaries) == 3
+        for node in summaries:
+            assert node["title"] == f'{node["extra"]["cluster_signature"][:8]} · Final beat'
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+
+
+@pytest.mark.parametrize("change", ["rename", "lock"])
+def test_first_summary_can_change_during_next_generation(tmp_path, monkeypatch, change):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        moon = _add_moon_cluster(store)
+        rain = _add_weather_cluster(store, "rain")
+
+        def summarise(cluster, *, timeout):
+            if sorted(node["id"] for node in cluster) == rain:
+                with closing(Store(config)) as editor:
+                    first = editor.resolve_node_for_write("Final beat")
+                    assert first is not None
+                    assert sorted(edge["to_id"] for edge in editor.edges_from(first["id"])) == moon
+                    if change == "rename":
+                        editor.edit_node(first["id"], title="Moon finale")
+                    else:
+                        lock_node(editor, first["id"], "editor")
+            return {"title": "Final beat", "content": "Finish on the last cue."}
+
+        monkeypatch.setattr(dream_deep, "_llm_summarise_cluster", summarise)
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 2
+        expected = "Moon finale" if change == "rename" else "Final beat"
+        first = store.resolve_node_for_write(expected)
+        assert first["title"] == expected
+        assert first["extra"]["cluster_members"] == moon
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0

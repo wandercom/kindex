@@ -14,9 +14,7 @@ import json
 import logging
 import sqlite3
 import subprocess
-from collections import Counter
 from copy import copy
-from itertools import chain
 from typing import TYPE_CHECKING, AbstractSet
 
 if TYPE_CHECKING:
@@ -40,16 +38,48 @@ from .store import active_lock
 logger = protect_logger(logging.getLogger(__name__))
 
 DEFAULT_CLUSTER_OVERLAP_THRESHOLD = 0.6
+CLUSTER_LINK_PROVENANCE = "dream-cycle cluster summary"
 
 
 class _SummaryTransaction:
-    """Run update_node inside the note writer's transaction."""
+    """Run update_node inside the caller's transaction."""
 
     def __init__(self, connection: sqlite3.Connection):
         self.execute = connection.execute
 
     def commit(self) -> None:
-        """The writer commits the note, summary and audit row together."""
+        """The writer commits the summary and audit row together."""
+
+
+def _qualify_in_transaction(store: Store, summary: dict) -> None:
+    """Qualify a generated label without claiming the shared title as an alias."""
+    if (active_lock(summary) is not None
+            or edit_class_for("concept", store.config.edit_policy) != "editable"):
+        return
+    nid = summary["id"]
+    extra = summary["extra"]
+    signature = extra.get("cluster_signature") if isinstance(extra, dict) else None
+    candidate = _summary_title(
+        store, signature if isinstance(signature, str) else "", summary["title"],
+    )
+    # As in coordination archival, let update_node share the writer's transaction.
+    writer = copy(store)
+    writer._conn = _SummaryTransaction(store.conn)
+    writer.update_node(nid, title=candidate, _log_activity=False)
+    store._log_in_transaction(
+        store.conn, "update_node", nid, candidate, "dream-cycle",
+        {"fields": ["title"], "diffs": {"title": {"old": summary["title"], "new": candidate}}},
+    )
+
+
+def _qualify_previous_summary(store: Store, node_id: str, title: str) -> None:
+    """Recheck a previous result under the write lock after another LLM call."""
+    store.conn.execute("BEGIN IMMEDIATE")
+    with store.conn:
+        node = store.peek_node(node_id)
+        if (node and node["status"] == "active" and node["type"] == "concept"
+                and node["prov_source"] == CLUSTER_SUMMARY_SOURCE and node["title"] == title):
+            _qualify_in_transaction(store, node)
 
 
 def _reserve_summary_titles(store: Store) -> None:
@@ -64,40 +94,7 @@ def _reserve_summary_titles(store: Store) -> None:
     ).fetchone():
         return
 
-    def relocate(summary: dict, title: str, content: str) -> None:
-        nid = summary["id"]
-        if active_lock(summary) is not None:
-            return
-        current = summary["title"].lower()
-        incoming = title.lower()
-        if current != incoming:
-            # A copy number or signature distinguishes otherwise identical
-            # labels. Never fuzzy-match across that part of a display title.
-            if current.rpartition(" · ")[0] != incoming.rpartition(" · ")[0]:
-                return
-            note = {"title": title, "content": content}
-            score = max(combined_similarity(summary, note), combined_similarity(note, summary))
-            if score < DEFAULT_MERGE_THRESHOLD:
-                return
-
-        extra = summary["extra"]
-        signature = extra.get("cluster_signature") if isinstance(extra, dict) else None
-        candidate = _summary_title(
-            store, signature if isinstance(signature, str) else "", summary["title"],
-        )
-        # The incoming write already holds the SQLite write lock. As in
-        # coordination archival, let update_node share that transaction.
-        writer = copy(store)
-        writer._conn = _SummaryTransaction(store.conn)
-        writer.update_node(nid, title=candidate, _log_activity=False)
-        store._log_in_transaction(
-            store.conn, "update_node", nid, candidate, "dream-cycle",
-            {"fields": ["title"], "diffs": {"title": {"old": summary["title"], "new": candidate}}},
-        )
-
-    def disambiguate(title: str, content: str) -> None:
-        if edit_class_for("concept", store.config.edit_policy) != "editable":
-            return
+    def disambiguate(title: str, content: str, node_type: str) -> None:
         # Look up current labels, including summaries created on later runs.
         # Use the same initial candidate buckets as find_duplicates.
         candidates = [
@@ -108,37 +105,68 @@ def _reserve_summary_titles(store: Store) -> None:
                 (CLUSTER_SUMMARY_SOURCE, title),
             )
         ]
-        exact = [n for n in candidates if n["title"].lower() == title.lower()]
-        for summary in exact or candidates:
-            relocate(summary, title, content)
+        incoming = title.lower()
+        exact = [n for n in candidates if n["title"].lower() == incoming]
+        if exact:
+            for summary in exact:
+                _qualify_in_transaction(store, summary)
+            return
 
-    store.conn.create_function("kindex_disambiguate_summary", 2, disambiguate)
+        # Only consider punctuation variants of an unedited, copied label.
+        # A rename keeps the previous title in aka. Never move a chosen label
+        # or treat a protected node as a fuzzy duplicate.
+        if node_type in PROTECTED_TYPES:
+            return
+        note = {"title": title, "content": content}
+        label = incoming.rstrip(".!?")
+        for summary in candidates:
+            if summary["aka"] or summary["title"].lower().rstrip(".!?") != label:
+                continue
+            score = max(combined_similarity(summary, note), combined_similarity(note, summary))
+            if score >= DEFAULT_MERGE_THRESHOLD:
+                _qualify_in_transaction(store, summary)
+
+    store.conn.create_function("kindex_disambiguate_summary", 3, disambiguate)
     for event, operation in (("insert", "INSERT"), ("edit", "UPDATE OF title, content, status")):
         store.conn.execute(f"""
             CREATE TEMP TRIGGER IF NOT EXISTS kindex_summary_{event}
             AFTER {operation} ON main.nodes
             WHEN NEW.status = 'active' AND NEW.prov_source != '{CLUSTER_SUMMARY_SOURCE}'
             BEGIN
-                SELECT kindex_disambiguate_summary(NEW.title, NEW.content);
+                SELECT kindex_disambiguate_summary(NEW.title, NEW.content, NEW.type);
             END
         """)
 
 
-def _linked_members(store: Store, summary_id: str) -> frozenset[str]:
-    return frozenset(
-        edge["to_id"] for edge in store.edges_from(summary_id)
+def _context_links(store: Store, summary_id: str) -> dict[str, str]:
+    """Keep every existing link for repair, including manually attributed ones."""
+    return {
+        edge["to_id"]: edge["provenance"] for edge in store.edges_from(summary_id)
         if edge["type"] == "context_of"
+    }
+
+
+def _transferred_members(store: Store, summary_id: str) -> frozenset[str]:
+    """Recover membership from Dream's own links when a transfer omitted extra."""
+    links = _context_links(store, summary_id)
+    generated = frozenset(
+        nid for nid, provenance in links.items() if provenance == CLUSTER_LINK_PROVENANCE
+    )
+    # Public exports clear provenance and legacy imports default it to
+    # "import". A separately attributed context link is not a member.
+    return generated or frozenset(
+        nid for nid, provenance in links.items() if not provenance or provenance == "import"
     )
 
 
 def _link_members(store: Store, summary_id: str, members: AbstractSet[str]) -> None:
     """Resume an interrupted series of individually committed edge writes."""
-    for member_id in sorted(members - _linked_members(store, summary_id)):
+    for member_id in sorted(members - _context_links(store, summary_id).keys()):
         store.add_edge(
             summary_id, member_id,
             edge_type="context_of",
             weight=0.5,
-            provenance="dream-cycle cluster summary",
+            provenance=CLUSTER_LINK_PROVENANCE,
         )
 
 
@@ -182,13 +210,13 @@ def dream_deep(
             # edges from a digest without a recorded set of members.
             signatures_without_members.add(signature)
         else:
-            # Graph transfers retain visible edges but omit cluster metadata.
-            # Only an exact match is evidence here: a filtered export can
-            # expose a subset, which must not suppress a larger cluster.
-            linked_only.add(_linked_members(store, row["id"]))
+            # A filtered export may show only a subset. Require an exact match
+            # and never use inferred membership to reconstruct missing links.
+            linked_only.add(_transferred_members(store, row["id"]))
 
     attempts = 0
-    pending: dict[frozenset[str], tuple[str, dict, float]] = {}
+    # A label maps to the first unqualified result, or None once qualified.
+    generated_titles: dict[str, tuple[str, str] | None] = {}
     for cluster in clusters:
         # Failed calls cost too: attempts are bounded, not just successes.
         if summaries_created >= MAX_SUMMARIES or attempts >= MAX_SUMMARY_ATTEMPTS:
@@ -203,7 +231,7 @@ def dream_deep(
         signature = _cluster_signature(cluster)
         if signature in signatures_without_members or any(
             _clusters_overlap(member_ids, existing)
-            for existing in chain(summaries_by_members, pending)
+            for existing in summaries_by_members
         ):
             continue
         if dry_run:
@@ -216,16 +244,10 @@ def dream_deep(
         if not summary:
             continue
 
-        weight = max(n.get("weight", 0.5) for n in cluster)
-        pending[member_ids] = (signature, summary, weight)
-        summaries_created += 1
-
-    # Resolve a shared generated title for both clusters, independent of
-    # generation order. Keep an uncontested title usable for edits by name.
-    title_counts = Counter(summary["title"].lower() for _, summary, _ in pending.values())
-    for member_ids, (signature, summary, weight) in pending.items():
-        shared = title_counts[summary["title"].lower()] > 1
-        title = _summary_title(store, signature, summary["title"], shared=shared)
+        # Commit each result and its links before the next interruptible call.
+        # If a later cluster shares the label, qualify the first one then.
+        label = summary["title"].lower()
+        title = _summary_title(store, signature, summary["title"], shared=label in generated_titles)
         nid = store.add_node(
             title=title,
             content=summary["content"],
@@ -233,17 +255,23 @@ def dream_deep(
             prov_activity="dream-cycle",
             prov_source=CLUSTER_SUMMARY_SOURCE,
             prov_why="Deep Dream grouped these connected members by shared domain.",
-            weight=weight,
+            weight=max(n.get("weight", 0.5) for n in cluster),
             extra={
                 "cluster_signature": signature,
                 "cluster_members": sorted(member_ids),
             },
         )
         _link_members(store, nid, member_ids)
+        summaries_by_members[member_ids] = nid
+        summaries_created += 1
+        previous = generated_titles.get(label)
+        if previous is not None:
+            _qualify_previous_summary(store, *previous)
+        generated_titles[label] = (nid, title) if title == summary["title"] else None
         if verbose:
             print(f"  Cluster summary: {title} ({len(member_ids)} members)")
 
-    if not dry_run and (summaries or pending):
+    if not dry_run and (summaries or summaries_created):
         _reserve_summary_titles(store)
     results["cluster_summaries"] = summaries_created
     return results
