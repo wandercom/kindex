@@ -2472,7 +2472,6 @@ def cmd_compact_hook(args):
     min_len = 50 if is_envelope else 10
     read_state_key = ""
     read_state: dict = {}
-    unstaged: list[dict] = []
     next_offset = 0
     topic = ""
     if is_envelope:
@@ -2495,15 +2494,12 @@ def cmd_compact_hook(args):
         if read_state.get("unstaged"):
             # Notes an earlier run extracted and could not store: its cursor is
             # past the text they came from, so this is what brings them back.
-            _, unstaged, _ = _stage_captured(store, cfg, read_state["unstaged"])
-            read_state["unstaged"] = unstaged
-            _try_save_capture_state(store, cfg, read_state_key, read_state.get("topic", ""), **{
-                k: v for k, v in read_state.items() if k != "topic"})
+            _stage_captured(store, cfg, read_state_key, read_state, read_state.pop("unstaged"))
         start = int(read_state.get("offset", 0) or 0)
         try:
             if Path(tpath).stat().st_size < start:
                 start = 0  # the transcript was replaced
-                read_state = {"unstaged": unstaged}
+                read_state = {"unstaged": read_state.get("unstaged")}
         except OSError:
             start = 0
         text, next_offset, at_end = _extract_session_text_since(Path(tpath), start)
@@ -2518,17 +2514,18 @@ def cmd_compact_hook(args):
             # Too little to extract. Keep it for the next turn unless the
             # read stopped short of the end (a long stretch with no assistant
             # text), which is skipped rather than re-read every turn.
-            if not at_end:
-                _save_capture_state(store, read_state_key, topic, offset=next_offset, unstaged=unstaged)
-            elif topic != read_state.get("topic", ""):
-                _save_capture_state(store, read_state_key, topic, **{
-                    k: v for k, v in read_state.items() if k != "topic"})
+            if not at_end or topic != read_state.get("topic", ""):
+                if not at_end:
+                    read_state["offset"] = next_offset
+                    read_state.pop("digest", None)
+                read_state["topic"] = topic
+                _save_capture_state(store, cfg, read_state_key, read_state)
             _emit_compact_context(store, args, topic)
             store.close()
             return
         if text_digest == read_state.get("digest"):
-            _save_capture_state(store, read_state_key, topic,
-                                offset=next_offset, digest=text_digest, unstaged=unstaged)
+            read_state.update(offset=next_offset, topic=topic)
+            _save_capture_state(store, cfg, read_state_key, read_state)
             _emit_compact_context(store, args, topic)
             store.close()
             return
@@ -2566,26 +2563,11 @@ def cmd_compact_hook(args):
         # The cursor moves past this text now, so what was found in it moves
         # with it until each note is stored. Extracting again instead would be
         # paid for twice and could word the same notes differently.
-        if not _try_save_capture_state(store, cfg, read_state_key, topic, offset=next_offset,
-                                       digest=source_digest, unstaged=unstaged + captured):
-            read_state_key = ""  # The next run reads this text again.
-    staged_ids, waiting, refused = _stage_captured(store, cfg, captured)
-    if read_state_key and captured:
-        # If this fails, staging a note again later finds the one already there.
-        _try_save_capture_state(store, cfg, read_state_key, topic, offset=next_offset,
-                                digest=source_digest, unstaged=unstaged + waiting)
-
-    count = len(staged_ids)
+        read_state.update(offset=next_offset, digest=source_digest, topic=topic)
+        _save_capture_state(store, cfg, read_state_key, read_state, waiting=captured)
+    count = _stage_captured(store, cfg, read_state_key, read_state, captured)
 
     # Output context at executive level for re-injection after compaction
-    if count > 0:
-        print(f"# Kindex: staged {count} capture candidate(s) for review.")
-    if waiting and read_state_key:
-        print(f"# Kindex: {len(waiting)} captured note(s) could not be stored yet; the next run tries again.")
-    elif waiting:
-        refused += len(waiting)
-    if refused:
-        print(f"# Kindex: {refused} captured note(s) were not saved; `kin doctor` says why.")
     _emit_compact_context(store, args, topic, force=count > 0)
 
     store.close()
@@ -2638,27 +2620,46 @@ def _captured_notes(extraction: dict) -> list[dict]:
     return notes
 
 
-def _stage_captured(store, cfg, notes: list[dict]) -> tuple[list[str], list[dict], int]:
-    """Stage each note for review: the ids staged, the notes the store could not
-    take just now, and how many it refused for what they hold.
+def _stage_captured(store, cfg, state_key: str, state: dict, notes: list[dict]) -> int:
+    """Stage ``notes`` for review, say what became of them, and return how many
+    were staged. Those the store could not take stay in ``state["unstaged"]``.
+
+    Each note leaves the saved list in the transaction that stages it. Taken off
+    later, a note could be staged, rejected by its reviewer, and staged again.
 
     Host compaction must continue, and failure must never fall back to durable
     node/edge creation.
     """
-    staged: list[str] = []
+    held = state.get("unstaged") or []
+    staged, refused = 0, 0
     waiting: list[dict] = []
-    refused = 0
     instant = operation_now()
-    for note in notes:
+    for index, note in enumerate(notes, start=1):
+        left = _capture_state(state, held + waiting + notes[index:])
         try:
-            staged.append(store.add_capture_candidate(**note, now=instant))
+            store.add_capture_candidate(**note, now=instant,
+                                        checkpoint=(state_key, left) if state_key else None)
+            staged += 1
         except (OSError, sqlite3.Error) as exc:
             waiting.append(note)
             _record_capture_failure(exc, cfg)
         except Exception as exc:
             refused += 1
             _record_capture_failure(exc, cfg)
-    return staged, waiting, refused
+    if state_key:
+        state["unstaged"] = held + waiting
+        if refused:
+            _save_capture_state(store, cfg, state_key, state)
+    else:
+        refused += len(waiting)
+
+    if staged:
+        print(f"# Kindex: staged {staged} capture candidate(s) for review.")
+    if waiting and state_key:
+        print(f"# Kindex: {len(waiting)} captured note(s) could not be stored yet; the next run tries again.")
+    if refused:
+        print(f"# Kindex: {refused} captured note(s) were not saved; `kin doctor` says why.")
+    return staged
 
 
 def _record_capture_failure(exc: Exception, cfg) -> None:
@@ -2669,21 +2670,16 @@ def _record_capture_failure(exc: Exception, cfg) -> None:
         pass
 
 
-def _save_capture_state(store, key: str, topic: str, **fields) -> None:
-    if topic:
-        fields["topic"] = topic
-    if not fields.get("unstaged"):
-        fields.pop("unstaged", None)
-    store.set_meta(key, json.dumps(fields))
+def _capture_state(state: dict, unstaged: list[dict]) -> str:
+    return json.dumps({key: value for key, value in dict(state, unstaged=unstaged).items() if value})
 
 
-def _try_save_capture_state(store, cfg, key: str, topic: str, **fields) -> bool:
+def _save_capture_state(store, cfg, key: str, state: dict, waiting: list[dict] | None = None) -> None:
+    """Save how far a transcript was read, with the notes still to be stored."""
     try:
-        _save_capture_state(store, key, topic, **fields)
+        store.set_meta(key, _capture_state(state, (state.get("unstaged") or []) + (waiting or [])))
     except (OSError, sqlite3.Error) as exc:
         _record_capture_failure(exc, cfg)
-        return False
-    return True
 
 
 def _topic_line(text: str) -> str:

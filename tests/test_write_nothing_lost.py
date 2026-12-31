@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import sqlite3
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -236,8 +238,11 @@ def test_a_note_the_store_could_not_take_is_staged_by_the_next_run(monkeypatch, 
     assert ids == {kind: row["id"] for kind, row in stop().items()}
 
 
-def test_a_cursor_that_cannot_be_saved_leaves_the_text_for_the_next_run(monkeypatch, stop):
-    real = Store.set_meta
+@pytest.mark.parametrize("staging_fails", [False, True])
+def test_a_cursor_that_cannot_be_saved_loses_nothing(monkeypatch, stop, staging_fails):
+    """The first note staged saves the cursor with it. If none can be, the
+    cursor stays, and the text is read again."""
+    real, stage = Store.set_meta, Store.add_capture_candidate
 
     def refuse(self, key, value):
         if key.startswith("compact_hook.read."):
@@ -245,12 +250,45 @@ def test_a_cursor_that_cannot_be_saved_leaves_the_text_for_the_next_run(monkeypa
         return real(self, key, value)
 
     monkeypatch.setattr(Store, "set_meta", refuse)
+    if staging_fails:
+        monkeypatch.setattr(Store, "add_capture_candidate", Mock(side_effect=OSError("disk full")))
     first = stop()
-    assert set(first) == {"decision", "question"}
+    assert set(first) == (set() if staging_fails else {"decision", "question"})
     monkeypatch.setattr(Store, "set_meta", real)
-    assert {kind: row["id"] for kind, row in stop().items()} == {
-        kind: row["id"] for kind, row in first.items()}
-    assert len(stop.extractions) == 2
+    monkeypatch.setattr(Store, "add_capture_candidate", stage)
+    second = stop()
+    assert set(second) == {"decision", "question"} and len(stop.extractions) == 1 + staging_fails
+    assert staging_fails or second == first
+
+
+@pytest.mark.parametrize("outcome", ["rejected", "erased"])
+def test_a_reviewed_note_is_not_staged_again(tmp_path, monkeypatch, stop, outcome):
+    """However the hook's own saves fail, and with another note still to retry."""
+    save, stage = Store.set_meta, Store.add_capture_candidate
+
+    def only_the_cursor(self, key, value):
+        if key.startswith("compact_hook.read.") and self.get_meta(key):
+            raise sqlite3.OperationalError("database is locked")
+        return save(self, key, value)
+
+    def no_questions(self, **note):
+        if note["node_type"] == "question":
+            raise OSError("disk full")
+        return stage(self, **note)
+
+    monkeypatch.setattr(Store, "set_meta", only_the_cursor)
+    monkeypatch.setattr(Store, "add_capture_candidate", no_questions)
+    decision = stop()["decision"]["id"]
+    with contextlib.closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        store.reject_capture_candidate(decision, reviewed_by="Tester", disposition_code="not_useful")
+        if outcome == "erased":
+            store.erase_capture_candidate(decision)
+        kept = store.get_meta(next(key for (key,) in store.conn.execute(
+            "SELECT key FROM meta WHERE key LIKE 'compact_hook.read.%'")))
+    assert "Keep the old queue" not in kept, "what a person rejected stayed in the hook's own notes"
+    monkeypatch.setattr(Store, "add_capture_candidate", stage)
+    assert {kind for kind, row in stop().items() if row["status"] == "pending"} == {"question"}
+    assert len(stop.extractions) == 1
 
 
 def test_a_note_the_store_refuses_is_reported_and_not_tried_again(monkeypatch, capsys, stop):
@@ -259,6 +297,20 @@ def test_a_note_the_store_refuses_is_reported_and_not_tried_again(monkeypatch, c
     assert "1 captured note(s) were not saved; `kin doctor` says why" in capsys.readouterr().out
     assert set(stop()) == {"question"}
     assert "captured note(s)" not in capsys.readouterr().out
+
+
+def test_a_note_refused_on_a_later_run_is_reported_too(monkeypatch, capsys, stop):
+    """That run has no new text to read."""
+    real = Store.add_capture_candidate
+    monkeypatch.setitem(EXTRACTED, "decisions", [{"title": "Too long", "rationale": "x" * 5000}])
+    monkeypatch.setattr(Store, "add_capture_candidate", Mock(side_effect=OSError("disk full")))
+    assert not stop()
+    assert "2 captured note(s) could not be stored yet" in capsys.readouterr().out
+    monkeypatch.setattr(Store, "add_capture_candidate", real)
+    assert set(stop()) == {"question"}
+    said = capsys.readouterr().out
+    assert "1 captured note(s) were not saved; `kin doctor` says why" in said and "staged 1" in said
+    assert set(stop()) == {"question"} and "Kindex:" not in capsys.readouterr().out
 
 
 def test_a_long_question_over_two_lines_keeps_its_text_and_links(tmp_path, monkeypatch):

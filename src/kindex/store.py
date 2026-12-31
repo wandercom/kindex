@@ -3130,8 +3130,14 @@ class Store:
         source_digest: str,
         now: str | None = None,
         ttl_days: int | None = None,
+        checkpoint: tuple[str, str] | None = None,
     ) -> str:
-        """Atomically stage one automatic extraction for human/agent review."""
+        """Atomically stage one automatic extraction for human/agent review.
+
+        ``checkpoint`` is a meta key and value to save in the same transaction,
+        for a caller that keeps a list of what it has left to stage: the note
+        and the shorter list are both saved, or neither is.
+        """
         from .trust import normalize_rfc3339, parse_rfc3339
 
         clean_title = _clean_capture_text(
@@ -3193,8 +3199,13 @@ class Store:
                     WHERE payload_digest = ? AND status IN ('pending', 'conflicted')""",
                 (payload_digest,),
             ).fetchone()
+            if checkpoint is not None:
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    (checkpoint[0], redact_serialized(checkpoint[1])),
+                )
             if existing is not None:
-                conn.rollback()
+                conn.commit()
                 return existing["id"]
             conn.execute(
                 """INSERT INTO capture_candidates
