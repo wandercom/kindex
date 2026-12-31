@@ -53,6 +53,8 @@ def check_books(books):
     ("disk", 'Cookie:\n\n"Disk"\u00a0pleated outward'),
     ("disk", 'Cookie:\n\n"disk" pleated outward'),
     ("disk", "Cookie:\n\n'Disk' (paper) pleated outward"),
+    ("disk", 'Cookie:\n\n"Disk\npleated outward."'),
+    ("rosette", "Cookie:\r\n\r\n'Rosette\r\n  twisted clockwise.'"),
     ("disk", 'Cookie:\n\n"Disk pleated outward."'),
     ("disk", 'Cookie:\n\n"Disk pleated outward\nalong the rim."'),
     ("rosette", "Cookie:\r\n\r\n'Rosette twisted clockwise\r\nat the center.'"),
@@ -115,6 +117,12 @@ def test_header_value_is_still_redacted(header):
 ])
 def test_quoted_cookie_value_is_redacted(value):
     assert redact_text("Cookie:\n\n" + value) == "Cookie:\n\n" + REDACTED
+
+
+def test_closed_cookie_pair_before_wrapped_text():
+    paragraph = '\npleated outward."'
+    text = 'Cookie:\n\n"sid=paperfold"' + paragraph
+    assert redact_text(text) == "Cookie:\n\n" + REDACTED + paragraph
 
 
 def test_cookie_quote_cannot_close_in_another_paragraph():

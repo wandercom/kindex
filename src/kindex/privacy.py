@@ -71,8 +71,10 @@ _EMPTY_COOKIE = (
     r"(?![^\s=]+[ \t]*=)\w"
     # A second word can complete a cookie name ("session id=value").
     # Check both leading tokens for assignment, allowing measurements later.
-    r"|(?![^\s=]+[^\S\r\n]+[^\s=]+[^\S\r\n]*=)"
-    r"(?=[^\s=]+[^\S\r\n][^\w=\r\n]*\w)"
+    r"|(?![^\s=]+(?:[^\S\r\n]+|\r?\n[ \t]*)[^\s=]+[^\S\r\n]*=)"
+    # A wrap can separate the first two words only inside an open quote.
+    r"(?=[^\s=]+[^\S\r\n][^\w=\r\n]*\w"
+    r"""|(?:'[^'\s=]+|"[^"\s=]+)\r?\n[ \t]*\w)"""
     # Leading apostrophes in elisions and decades need no closing quote.
     r"(?:'(?:[^\W\d_]+|[0-9]0s)[^\S\r\n](?![^'\r\n]*'[^\S\r\n]*=)"
     # Allow a matching quote on a later line of the same paragraph.
