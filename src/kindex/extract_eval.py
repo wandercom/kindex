@@ -25,6 +25,7 @@ import logging
 import unicodedata
 from dataclasses import dataclass, field
 from fractions import Fraction
+from itertools import groupby
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -112,8 +113,121 @@ class EngineScore:
         }
 
 
-def _similar(a: str, b: str) -> float:
-    return difflib.SequenceMatcher(None, a.lower().strip(), b.lower().strip()).ratio()
+# Unicode 16.0 added these canonical pairs (the reverse of UnicodeData.txt's
+# decomposition field). Python 3.10–3.13 otherwise compose only the older
+# parts of a mixed title, which can lower similarity for equivalent text.
+_TITLE_COMPOSITIONS = {
+    # Todhri
+    "\U000105d2\u0307": "\U000105c9",
+    "\U000105da\u0307": "\U000105e4",
+    # Tulu-Tigalari
+    "\U00011382\U000113c9": "\U00011383",
+    "\U00011384\U000113bb": "\U00011385",
+    "\U0001138b\U000113c2": "\U0001138e",
+    "\U00011390\U000113c9": "\U00011391",
+    "\U000113c2\U000113c2": "\U000113c5",
+    "\U000113c2\U000113b8": "\U000113c7",
+    "\U000113c2\U000113c9": "\U000113c8",
+    # Gurung Khema
+    "\U0001611e\U0001611e": "\U00016121",
+    "\U0001611e\U00016129": "\U00016122",
+    "\U0001611e\U0001611f": "\U00016123",
+    "\U00016129\U0001611f": "\U00016124",
+    "\U0001611e\U00016120": "\U00016125",
+    "\U00016121\U0001611f": "\U00016126",
+    "\U00016122\U0001611f": "\U00016127",
+    "\U00016121\U00016120": "\U00016128",
+    # Kirat Rai
+    "\U00016d67\U00016d67": "\U00016d68",
+    "\U00016d63\U00016d67": "\U00016d69",
+    "\U00016d69\U00016d67": "\U00016d6a",
+}
+# Nonzero canonical combining classes added after Unicode 13 (Python 3.10)
+# through Unicode 18, from UnicodeData.txt. Keep only marks the runtime
+# would otherwise mistake for starters, even in titles with no new pairs.
+_TITLE_MARKS = {
+    char: combining
+    for combining, chars in (
+        # Unicode 14–16
+        (7, "\u0c3c"),
+        (9, "\u1715\U00011070\U000113ce\U000113cf\U000113d0\U00011f41\U00011f42\U0001612f"),
+        (218, "\u1dfa"),
+        (220, "\u0899\u089a\u089b\u08cf\u08d0\u08d1\u08d2\u1ac3\u1ac4\u1aca"
+              "\U00010efd\U00010efe\U00010eff\U00010f83\U00010f85\U0001e4ee\U0001e5ef"),
+        (230, "\u0897\u0898\u089c\u089d\u089e\u089f\u08ca\u08cb\u08cc\u08cd\u08ce"
+              "\u1ac1\u1ac2\u1ac5\u1ac6\u1ac7\u1ac8\u1ac9\u1acb\u1acc\u1acd\u1ace"
+              "\U00010d69\U00010d6a\U00010d6b\U00010d6c\U00010d6d\U00010f82\U00010f84"
+              "\U0001e08f\U0001e2ae\U0001e4ef\U0001e5ee"),
+        (232, "\U0001e4ec\U0001e4ed"),
+        # Unicode 17
+        (220, "\u1add\u1ae6\U00010efa\U00010efb"),
+        (230, "\u1acf\u1ad0\u1ad1\u1ad2\u1ad3\u1ad4\u1ad5\u1ad6\u1ad7\u1ad8\u1ad9"
+              "\u1ada\u1adb\u1adc\u1ae0\u1ae1\u1ae2\u1ae3\u1ae4\u1ae5\u1ae7\u1ae8\u1ae9\u1aea"
+              "\U0001e6e3\U0001e6e6\U0001e6ee\U0001e6ef\U0001e6f5"),
+        (234, "\u1aeb"),
+        # Unicode 18
+        (1, "\U0001d25b\U0001d25c"),
+        (10, "\u05c8"),
+        (21, "\u05c9"),
+        (216, "\U0001d250\U0001d251\U0001d252\U0001d25f\U0001d280\U0001d281"),
+        (220, "\u1aee\u1aef\U00010ecc\U00010ecd\U00010ef0\U00010ef1\U00010ef2"
+              "\U00010ef4\U00010ef6\U0001d127\U0001d128"),
+        (230, "\u1ade\u1adf\u1aec\u1aed\u1af0\U00010ecb\U00010ece\U00010ecf"
+              "\U00010ef3\U00010ef5\U00010ef7\U00010ef8\U00010ef9"),
+    )
+    for char in chars
+    if not unicodedata.combining(char)
+}
+_TITLE_DECOMPOSITIONS: dict[int, str] = {}
+_TITLE_FALLBACK = set(_TITLE_MARKS)
+for _pair, _composite in _TITLE_COMPOSITIONS.items():
+    if not unicodedata.decomposition(_composite):
+        # Three-part vowels use earlier pairs as their first component.
+        _TITLE_DECOMPOSITIONS[ord(_composite)] = _pair.translate(_TITLE_DECOMPOSITIONS)
+        _TITLE_FALLBACK.add(_pair[0])
+
+
+def _title_combining(char: str) -> int:
+    return _TITLE_MARKS.get(char, unicodedata.combining(char))
+
+
+def _title_key(title: str | bytes) -> str | bytes:
+    text = title.lower().strip()
+    # SQLite can return a YAML !!binary title as bytes. Keep the original
+    # bytewise comparison without guessing an encoding.
+    if isinstance(text, bytes):
+        return text
+    if not _TITLE_FALLBACK or text.isascii() or _TITLE_FALLBACK.isdisjoint(text):
+        return unicodedata.normalize("NFC", text)
+
+    # Decompose before ordering. A newly recognized mark can let a lower
+    # class move ahead of an accent that Python would compose too early.
+    text = unicodedata.normalize("NFD", text.translate(_TITLE_DECOMPOSITIONS))
+    ordered: list[str] = []
+    for marks, run in groupby(text, key=lambda c: bool(_title_combining(c))):
+        ordered.extend(sorted(run, key=_title_combining) if marks else run)
+
+    result: list[str] = []
+    starter = -1
+    last_class = 0
+    for char in ordered:
+        combining = _title_combining(char)
+        # Both native and new pairs can compose across lower-class marks.
+        if starter >= 0 and (last_class == 0 or last_class < combining):
+            pair = result[starter] + char
+            composite = _TITLE_COMPOSITIONS.get(pair) or unicodedata.normalize("NFC", pair)
+            if len(composite) == 1:
+                result[starter] = composite
+                continue
+        if not combining:
+            starter = len(result)
+        last_class = combining
+        result.append(char)
+    return "".join(result)
+
+
+def _similar(a: str | bytes, b: str | bytes) -> float:
+    return difflib.SequenceMatcher(None, _title_key(a), _title_key(b)).ratio()
 
 
 def _word_char(char: str) -> bool:
