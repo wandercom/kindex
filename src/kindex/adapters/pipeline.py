@@ -9,8 +9,10 @@ from __future__ import annotations
 from ..privacy import redacting_print as print
 
 import sys
-from dataclasses import dataclass, replace
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
+from traceback import walk_tb
 from typing import TYPE_CHECKING, Any
 
 from .base import IngestResult
@@ -35,50 +37,52 @@ class IngestConfig:
     domain_overrides: list[str] | None = None
 
 
-def _csv_partial_result(adapter: Adapter, error: Exception) -> IngestResult:
-    """Prefer an explicit receipt from the adapter that raised the error."""
+def _csv_receipts(store: Store, error: Exception) -> Iterator[IngestResult]:
+    """Yield completed CSV work, preferring an explicit receipt for the whole call."""
     partial = getattr(error, "result", None)
     if isinstance(partial, IngestResult):
-        return partial
+        yield partial
+        return
 
-    # A CSV subclass may delegate to super().ingest(). Only read counters
-    # from the template implementation running on this adapter instance.
+    # A reused exception can still carry a previous run_adapter traceback.
     trace = error.__traceback__
-    if trace is None or trace.tb_next is None:
-        return IngestResult()
-    trace = trace.tb_next
-    # A wrapper can accumulate completed batches in result before calling
-    # super().ingest() for the batch that failed.
-    partial = IngestResult()
-    while trace:
-        frame = trace.tb_frame
-        trace = trace.tb_next
-        if frame.f_code.co_name != "ingest":
+    if trace is None:
+        return
+    seen: set[int] = set()
+    for frame, _ in walk_tb(trace.tb_next):
+        if frame.f_code is trace.tb_frame.f_code:
+            break
+        code = frame.f_code
+        if code.co_name != "ingest":
             continue
+        # A wrapper can delegate to another instance or validate in a scratch
+        # store. Match the store passed to ingest, regardless of argument name.
         values = frame.f_locals
-        if values.get("self") is not adapter:
+        arguments = code.co_varnames[:code.co_argcount]
+        if not any(values.get(arg) is store for arg in arguments):
             continue
 
+        # Nested ingest calls can own separate batches or share one accumulator.
         result = values.get("result")
         if isinstance(result, IngestResult):
-            partial = result
+            if id(result) not in seen:
+                seen.add(id(result))
+                yield result
             continue
 
-        # Other plugins may use these integer names for input timestamps.
-        if Path(frame.f_code.co_filename).name != "kindex_adapter_csv.py":
+        # The template builds its receipt only on normal return. It can run
+        # via super() or a separate reader on the same store. Only its own
+        # implementation uses these integer locals as completed row counts.
+        if Path(code.co_filename).name != "kindex_adapter_csv.py":
             continue
         csv_ingest = getattr(frame.f_globals.get("CSVAdapter"), "ingest", None)
         if (
-            getattr(csv_ingest, "__code__", None) is frame.f_code
+            getattr(csv_ingest, "__code__", None) is code
             and type(values.get("created")) is int
             and type(values.get("skipped")) is int
         ):
-            return replace(
-                partial,
-                created=partial.created + values["created"],
-                skipped=partial.skipped + values["skipped"],
-            )
-    return partial
+            yield IngestResult(created=values["created"], skipped=values["skipped"])
+            return
 
 
 def run_adapter(
@@ -142,13 +146,17 @@ def run_adapter(
         msg = f"{name}: {type(e).__name__}: {e}"
         if config.verbose:
             print(f"  Error: {msg}", file=sys.stderr)
-        # A short row can parse successfully and fail during field handling.
+        # Copy completed work so a plugin can reuse its progress on retry.
+        result = IngestResult()
         if name == "csv":
-            partial = _csv_partial_result(adapter, e)
-            # A plugin can reuse its progress object on retry.
-            return replace(partial, errors=[*partial.errors, msg],
-                           warnings=list(partial.warnings))
-        return IngestResult(errors=[msg])
+            for receipt in _csv_receipts(store, e):
+                result.created += receipt.created
+                result.updated += receipt.updated
+                result.skipped += receipt.skipped
+                result.errors.extend(receipt.errors)
+                result.warnings.extend(receipt.warnings)
+        result.errors.append(msg)
+        return result
 
     if config.verbose:
         print(f"  {name}: {result}")

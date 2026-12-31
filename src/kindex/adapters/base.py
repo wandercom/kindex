@@ -121,8 +121,9 @@ class Adapter(Protocol):
             **kwargs: Adapter-specific options (repo, team, path, etc.).
 
         Returns:
-            IngestResult with created/updated/skipped counts. CSV plugins
-            that propagate an exception can attach an IngestResult as the
-            exception's result attribute to report completed rows.
+            IngestResult with created/updated/skipped counts. A CSV plugin
+            can attach an IngestResult to the exception's result attribute
+            before raising. It should include all completed batches and rows
+            from this call, since the pipeline uses that receipt as given.
         """
         ...

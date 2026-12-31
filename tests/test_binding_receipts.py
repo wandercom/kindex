@@ -207,3 +207,100 @@ def test_csv_completed_batch_survives_later_partial_batch(tmp_path):
         assert (result.created, result.updated, result.skipped) == (2, 0, 2)
         assert len(result.errors) == 1
         assert "field larger than field limit" in result.errors[0]
+
+
+@pytest.mark.parametrize("delegate", ["instance", "super", "shared", "wrapped"])
+def test_csv_nested_batches_keep_each_receipt_once(tmp_path, delegate):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    csv_adapter = runpy.run_path(str(template / "kindex_adapter_csv.py"))["CSVAdapter"]
+
+    class FileCSV(csv_adapter):
+        def ingest(self, store, *, result=None, **kwargs):
+            if result is None:
+                result = IngestResult()
+            batch = super().ingest(store, **kwargs)
+            result.created += batch.created
+            result.skipped += batch.skipped
+            return result
+
+    class BatchCSV(FileCSV):
+        def ingest(self, store, *, first, second, **kwargs):
+            result = super().ingest(store, path=str(first), **kwargs)
+            if delegate == "shared":
+                return super().ingest(store, result=result, path=str(second), **kwargs)
+            reader = csv_adapter() if delegate == "instance" else super()
+            batch = reader.ingest(store, path=str(second), **kwargs)
+            result.created += batch.created
+            result.skipped += batch.skipped
+            return result
+
+    class WrappedCSV(csv_adapter):
+        def ingest(self, store, **kwargs):
+            return BatchCSV().ingest(store, **kwargs)
+
+    adapter = WrappedCSV() if delegate == "wrapped" else BatchCSV()
+    first = tmp_path / "first.csv"
+    second = tmp_path / "second.csv"
+    first.write_text("title,content\nPaste,leaf\nPaste,leaf\n", encoding="utf-8")
+    oversized = "x" * (csv.field_size_limit() + 1)
+    second.write_text(
+        f"title,content\nRoot,stem\nRoot,stem\nPaste,leaf\nGrain,{oversized}\n",
+        encoding="utf-8",
+    )
+    with closing(Store(Config(data_dir=str(tmp_path)))) as store:
+        for counts in [(2, 0, 3), (0, 0, 5)]:
+            result = run_adapter(adapter, store, first=first, second=second)
+            assert sorted(node["title"] for node in store.all_nodes()) == ["Paste", "Root"]
+            assert (result.created, result.updated, result.skipped) == counts
+            assert len(result.errors) == 1
+            assert "field larger than field limit" in result.errors[0]
+
+
+def test_csv_preview_does_not_count_as_saved_rows(tmp_path):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    csv_adapter = runpy.run_path(str(template / "kindex_adapter_csv.py"))["CSVAdapter"]
+
+    class ValidatingCSV(csv_adapter):
+        def ingest(self, store, **kwargs):
+            super().ingest(preview, **kwargs)
+            return super().ingest(store, **kwargs)
+
+    path = tmp_path / "preview.csv"
+    oversized = "x" * (csv.field_size_limit() + 1)
+    path.write_text(f"title,content\nPaste,leaf\nPaste,leaf\nGrain,{oversized}\n", encoding="utf-8")
+    with (
+        closing(Store(Config(data_dir=str(tmp_path / "preview")))) as preview,
+        closing(Store(Config(data_dir=str(tmp_path / "target")))) as store,
+    ):
+        result = run_adapter(ValidatingCSV(), store, path=str(path))
+        assert [node["title"] for node in preview.all_nodes()] == ["Paste"]
+        assert not list(store.all_nodes())
+        assert (result.created, result.updated, result.skipped) == (0, 0, 0)
+        assert len(result.errors) == 1
+        assert "field larger than field limit" in result.errors[0]
+
+
+def test_reused_csv_exception_does_not_replay_previous_import(tmp_path):
+    class RequiredTitleCSV:
+        meta = AdapterMeta(name="csv", description="Require a title on every row")
+        missing_title = csv.Error("missing title")
+
+        def is_available(self):
+            return True
+
+        def ingest(self, destination, *, rows, **kwargs):
+            result = IngestResult()
+            for title, content in csv.reader(rows):
+                if not title:
+                    raise self.missing_title
+                destination.add_node(title, content)
+                result.created += 1
+            return result
+
+    adapter = RequiredTitleCSV()
+    with closing(Store(Config(data_dir=str(tmp_path)))) as store:
+        for rows, created in [(["Paste,leaf", ",grain"], 1), ([",grain"], 0)]:
+            result = run_adapter(adapter, store, rows=rows)
+            assert [node["title"] for node in store.all_nodes()] == ["Paste"]
+            assert (result.created, result.updated, result.skipped) == (created, 0, 0)
+            assert result.errors == ["csv: Error: missing title"]
