@@ -33,6 +33,8 @@ _TOKENS = re.compile(r"[^\W_]+", re.UNICODE)
 # A CRLF must stay one ending even if the regex backtracks.
 _LINE_END = r"(?:\r\n|\r(?!\n)|[\n\u2028])"
 _PARAGRAPH_BREAK = re.compile(rf"{_LINE_END}(?:[ \t]*{_LINE_END})+")
+_OLD_LINE_END = r"(?:\r\n|\r(?!\n)|\n)"
+_OLD_BREAK = re.compile(rf"{_OLD_LINE_END}(?:[ \t]*{_OLD_LINE_END})+")
 
 
 class _Strict(BaseModel):
@@ -371,20 +373,28 @@ def _window_score(paragraph, start, literal, query_tokens):
     return len(query_tokens & complete)
 
 
-def _windows(text, query_tokens):
+def _paragraphs(text, breaks):
     cursor = 0
     byte_cursor = 0
     protect_split_matches = False
-    for boundary in [*list(_PARAGRAPH_BREAK.finditer(text)), None]:
+    for boundary in [*list(breaks.finditer(text)), None]:
         stop = boundary.start() if boundary else len(text)
         paragraph = text[cursor:stop]
         body = paragraph.encode("utf-8")
+        yield byte_cursor, paragraph, body, protect_split_matches
+        if boundary:
+            protect_split_matches = bool(re.search(r"\r(?!\n)|\u2028", boundary.group()))
+            byte_cursor += len(body) + len(boundary.group().encode("utf-8"))
+            cursor = boundary.end()
+
+
+def _windows(text, query_tokens, breaks=_PARAGRAPH_BREAK):
+    for offset, paragraph, body, protect_split_matches in _paragraphs(text, breaks):
         # Only newly recognized breaks can require protecting a match
         # from a shifted cutoff. Keep established windows query-independent.
         words = _TOKENS.finditer(paragraph) if protect_split_matches else iter(())
         word = next(words, None)
         char_start = 0
-        offset = byte_cursor
         start = 0
         fixed_end = 0
         while start < len(body):
@@ -423,10 +433,21 @@ def _windows(text, query_tokens):
                 yield offset + start, offset + end, literal, score
             char_start += len(literal)
             start = end
-        next_cursor = boundary.end() if boundary else len(text)
-        protect_split_matches = bool(boundary and re.search(r"\r(?!\n)|\u2028", boundary.group()))
-        byte_cursor += len(body) + len(text[stop:next_cursor].encode("utf-8"))
-        cursor = next_cursor
+
+
+def _fallback_windows(text, tokens):
+    # A paragraph reset can move a match from a short tail into a full
+    # window. Retry the former cuts only inside a single current paragraph.
+    windows = _windows(text, tokens, _OLD_BREAK)
+    window = next(windows, None)
+    for offset, _, body, _ in _paragraphs(text, _PARAGRAPH_BREAK):
+        limit = offset + len(body)
+        while window and window[0] < limit:
+            if offset <= window[0] and window[1] <= limit and window[3]:
+                yield window
+            window = next(windows, None)
+        if not window:
+            break
 
 
 def _envelope(scope, entries, *, handoff=False, selection=None):
@@ -501,19 +522,21 @@ def _baseline(store, request, graph, evaluation, scope):
             seen.add(whole_key)
             text = candidate
             continue
-        ranked = []
-        for start, end, literal, score in _windows(node["content"], tokens):
-            if score > 0:
-                ranked.append((-score, start, end, literal))
-        ranked.sort(key=lambda value: (value[0], value[1]))
-        if not ranked:
-            _add_omission(omissions, "no_literal_match", node_id=node["id"])
-            continue
+        def ranked_windows():
+            yield from sorted((-score, start, end, literal)
+                              for start, end, literal, score in _windows(node["content"], tokens)
+                              if score)
+            if not selected and "\u2028" in node["content"]:
+                yield from sorted((-score, start, end, literal)
+                                  for start, end, literal, score in _fallback_windows(node["content"], tokens)
+                                  if (start, end) not in attempted)
         # Consider score order with whole-piece backfill. At most two fitting
         # windows are emitted, in document order; their serialization length is
         # independent of that final ordering.
         selected = []
-        for _, start, end, literal in ranked:
+        attempted = set()
+        for _, start, end, literal in ranked_windows():
+            attempted.add((start, end))
             key = (node["id"], snapshot["source_sha256"], snapshot["metadata_sha256"], start, end)
             if key in seen:
                 continue
@@ -528,6 +551,8 @@ def _baseline(store, request, graph, evaluation, scope):
                     break
             else:
                 _add_omission(omissions, "budget", node_id=node["id"])
+        if not attempted:
+            _add_omission(omissions, "no_literal_match", node_id=node["id"])
         entries.extend(selected)
         included.extend(_summary(piece, native_rank=rank) for piece in selected)
     result = _component(text, included, omissions, "native_rrf")
