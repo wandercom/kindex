@@ -32,6 +32,8 @@ pytestmark = requires_tmux
 def isolated_health_registry(tmp_path, monkeypatch):
     root = tmp_path / "health"
     monkeypatch.setenv("KIN_HEALTH_DIR", str(root))
+    # Registration also prepends the source directory on ordinary tmux runs.
+    monkeypatch.setattr(sys, "path", sys.path.copy())
     return root
 
 
@@ -70,8 +72,10 @@ def render_script(source, **values):
     return re.sub(r"__([A-Z_]+)__", lambda match: repr(values[match.group(1)]), source)
 
 
-def expose_executable(executable, monkeypatch):
-    """Make a stand-in discoverable even under a timestamped --basetemp."""
+def install_executable(executable, source, monkeypatch, *, interpreter=sys.executable):
+    """Write a stand-in and expose it even under a timestamped --basetemp."""
+    # Python reads source as UTF-8 even when the runner's locale is ASCII.
+    executable.write_text(f"#!{interpreter}\n{source}", encoding="utf-8")
     executable.chmod(0o755)
     if os.pathsep not in str(executable.parent):
         monkeypatch.setenv("PATH", str(executable.parent), prepend=os.pathsep)
@@ -99,9 +103,7 @@ def install_fake(tmp_path, monkeypatch, *, block=False, first_timeout=False):
     marker = "kindex-transport-child-" + str(uuid4())
     source = render_script(FAKE_CODEX, ROOT=str(receipts), SESSION=session_id,
                            BLOCK=block, FIRST_TIMEOUT=first_timeout, MARKER=marker)
-    executable = binary_dir / "codex"
-    executable.write_text("#!" + sys.executable + "\n" + source)
-    expose_executable(executable, monkeypatch)
+    install_executable(binary_dir / "codex", source, monkeypatch)
     cfg = Config(data_dir=str(tmp_path / "data"), sim={
         "enabled": True, "backend": "codex", "agent_timeout": 1 if block or first_timeout else 10,
         "max_conversation_reviews": 5, "max_daily_reviews": 10,
@@ -268,9 +270,7 @@ sys.exit(subprocess.run([__TMUX__, *sys.argv[1:]]).returncode)
 '''
     shim = render_script(shim, ROOT=str(cfg.data_path / "subscription-review"),
                          FIELD=field, BAD=bad, RECEIPT=str(mutation_receipt), TMUX=actual_tmux)
-    executable = tmp_path / "fake-bin" / "tmux"
-    executable.write_text("#!" + sys.executable + "\n" + shim)
-    expose_executable(executable, monkeypatch)
+    install_executable(tmp_path / "fake-bin" / "tmux", shim, monkeypatch)
     result = native.run_review(cfg, "malformed-worker-job", "Synthetic worker job validation")
     assert mutation_receipt.exists() and json.loads(mutation_receipt.read_text()), \
         "Fixture must mutate the actual saved worker job before tmux starts it"
@@ -308,8 +308,7 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
 '''
     source = render_script(source, ROOT=str(receipts), SESSION=expected_id)
     executable = binary_dir / "claude"
-    executable.write_text("#!" + sys.executable + "\n" + source)
-    expose_executable(executable, monkeypatch)
+    install_executable(executable, source, monkeypatch)
     # The first turn must time out after init (the fixture then sleeps two
     # minutes); a loaded runner can take a second just to start Python, so
     # neither turn is held to one second.
@@ -439,17 +438,24 @@ def check_missing_conversation(tmp_path, monkeypatch, slow_admission=None):
     receipts.mkdir()
     expected_id = str(uuid4())
     source = missing_conversation_source(receipts, expected_id, slow_admission)
+    install_executable(binary_dir / "claude", source, monkeypatch)
     worker = tmp_path / "checkpoint-worker.py"
-    worker.write_text(render_script(CHECKPOINT_WORKER, SOURCE=str(Path(native.__file__).resolve().parents[1]),
-                                    RECEIPTS=str(receipts)))
-    monkeypatch.setattr(native, "__file__", str(worker))
-    executable = binary_dir / "claude"
-    executable.write_text("#!" + sys.executable + "\n" + source)
-    expose_executable(executable, monkeypatch)
+    script = render_script(CHECKPOINT_WORKER, SOURCE=str(Path(native.__file__).resolve().parents[1]),
+                           RECEIPTS=str(receipts))
+    worker.write_text(script, encoding="utf-8")
     cfg = Config(data_dir=str(tmp_path / "data"), sim={
         "enabled": True, "backend": "claude", "agent_timeout": 60,
         "max_conversation_reviews": 5, "max_daily_reviews": 10,
     })
+    # Parent-side registration prepends a directory derived from __file__.
+    # Restore both globals together, including when an admission fails.
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "path", sys.path.copy())
+        patch.setattr(native, "__file__", str(worker))
+        check_admissions(cfg, receipts, expected_id)
+
+
+def check_admissions(cfg, receipts, expected_id):
     # Only the worker owns the child. Its finally block checks and repairs
     # reaping before publishing the result, without a parent-side PID lookup.
     first = native.run_review(cfg, "claude-init-before-flush", "Initial review interrupted before native persistence")

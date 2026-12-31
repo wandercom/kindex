@@ -1,4 +1,6 @@
 """Exercise the missing-conversation contract with slow native startup."""
+from functools import partialmethod
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -8,7 +10,12 @@ import sys
 import pytest
 
 from kindex import subscription_review as native
-import test_subscription_transport_contract as transport
+
+# Importlib collection doesn't add tests/ to sys.path. Scope the lookup to
+# this import so pytest can still rewrite the shared contract's assertions.
+with pytest.MonkeyPatch.context() as _imports:
+    _imports.syspath_prepend(Path(__file__).parent)
+    import test_subscription_transport_contract as transport
 
 
 def prepare_launcher(monkeypatch):
@@ -72,16 +79,26 @@ def direct_worker(tmp_path, monkeypatch):
     prepare_launcher(monkeypatch)
 
 
-@pytest.fixture(params=[".", "job__SESSION__-__SLOW_ADMISSION__2031-12-31T12:34:56"],
-                ids=["plain", "timestamp"])
-def launch_root(tmp_path, request):
+@pytest.fixture(params=[
+    pytest.param(".", id="plain"),
+    pytest.param("job__SESSION__-__SLOW_ADMISSION__2031-12-31T12:34:56", id="timestamp"),
+    # Decode the filename bytes as Python would for a --basetemp argument.
+    pytest.param(os.fsdecode("試験".encode("utf-8")), id="unicode"),
+])
+def launch_root(tmp_path, request, monkeypatch):
+    if not request.param.isascii():
+        # Exercise an ASCII default even on UTF-8 runners, without changing
+        # the process locale. Explicit encodings still take precedence.
+        monkeypatch.setattr(Path, "write_text", partialmethod(Path.write_text, encoding="ascii"))
     root = tmp_path / request.param
     root.mkdir(exist_ok=True)
     return root
 
 
 def test_missing_conversation_without_tmux(launch_root, monkeypatch, utc_calendar, direct_worker):
+    original_path = sys.path.copy()
     transport.check_missing_conversation(launch_root, monkeypatch)
+    assert sys.path == original_path, "Worker registration must not expose temporary directories to imports"
 
 
 def test_direct_worker_teardown_timeout_maps_to_review_failure(launch_root, monkeypatch, direct_worker):
@@ -107,8 +124,7 @@ def test_direct_worker_teardown_timeout_maps_to_review_failure(launch_root, monk
 def test_installed_tmux_keeps_normal_dispatch(launch_root, monkeypatch):
     """A failed socket launch must surface even when a direct worker could run."""
     executable = launch_root / "tmux"
-    executable.write_text("#!/bin/sh\nexit 1\n")
-    transport.expose_executable(executable, monkeypatch)
+    transport.install_executable(executable, "exit 1\n", monkeypatch, interpreter="/bin/sh")
     monkeypatch.setenv("KIN_HEALTH_DIR", str(launch_root / "health"))
     run = subprocess.run
     prepare_launcher(monkeypatch)
