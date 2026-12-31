@@ -253,7 +253,9 @@ sys.exit(subprocess.run([__TMUX__, *sys.argv[1:]]).returncode)
     result = native.run_review(cfg, "malformed-worker-job", "Synthetic worker job validation")
     assert mutation_receipt.exists() and json.loads(mutation_receipt.read_text()), \
         "Fixture must mutate the actual saved worker job before tmux starts it"
-    assert result.get("status") != "ok", "Malformed worker payload must visibly fail closed"
+    # The shim mutates the job before tmux opens its socket. A launch failure
+    # would also leave no provider calls, without ever validating the job.
+    assert result.get("status") == "subscription_provider_failed", result
     assert not (receipts / "calls.jsonl").exists(), "Malformed worker jobs cannot dispatch a native client"
 
 

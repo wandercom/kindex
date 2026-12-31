@@ -73,13 +73,19 @@ def test_missing_conversation_without_tmux(tmp_path, monkeypatch, utc_calendar):
 
 
 def test_installed_tmux_keeps_normal_dispatch(tmp_path, monkeypatch):
+    """A failed socket launch must surface even when a direct worker could run."""
     executable = tmp_path / "tmux"
     executable.write_text("#!/bin/sh\nexit 1\n")
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("KIN_HEALTH_DIR", str(tmp_path / "health"))
     prepare_launcher(monkeypatch)
     assert native.shutil.which("tmux") == str(executable)
     assert native.subprocess.run is subprocess.run
+    cfg, receipts, _, _ = transport.install_fake(tmp_path, monkeypatch)
+    result = native.run_review(cfg, "tmux-launch-failure", "Synthetic review")
+    assert result.get("status") == "subscription_tmux_failed", result
+    assert not (receipts / "calls.jsonl").exists()
 
 
 @pytest.mark.parametrize("slow_admission", [1, 2, 3])
