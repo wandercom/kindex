@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import os
 import re
-from contextlib import nullcontext
+from contextlib import ExitStack
 from datetime import date, datetime, time, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory, gettempdir
 from typing import TYPE_CHECKING, Any
 
 from .base import AdapterMeta, AdapterOption, IngestResult
@@ -41,47 +42,78 @@ class UnderstandAnythingAdapter:
         if not directory:
             return IngestResult(errors=["--directory is required"])
 
-        from ..code_map import _resolve_ua_graph
-        from ..project_store import content_indexing_refusal
+        from ..code_map import _resolve_ua_graph, ingest_understand_anything
+        from ..project_store import content_indexing_refusal, is_transient_workspace
+
+        if since is None:
+            with ExitStack() as stack:
+                writer = _ImportStore(store, stack)
+                return ingest_understand_anything(
+                    writer, Path(directory), limit=limit, verbose=verbose,
+                )
 
         path = _resolve_ua_graph(directory)
         reason = content_indexing_refusal(store.config, source_paths=(Path(directory), path))
         if reason:
             return IngestResult(errors=[reason])
-
-        cutoff = None
-        if since is not None:
-            try:
-                cutoff = datetime.combine(date.fromisoformat(since), time.max, timezone.utc)
-            except ValueError:
-                return IngestResult(errors=[f"Invalid ISO date for --since: {since}"])
+        try:
+            cutoff = datetime.combine(date.fromisoformat(since), time.max, timezone.utc)
+        except ValueError:
+            return IngestResult(errors=[f"Invalid ISO date for --since: {since}"])
 
         try:
-            if cutoff is None:
-                graph = json.loads(path.read_text(encoding="utf-8"))
+            # A rename keeps the open file's own mtime. Retry an in-place
+            # rewrite so the fallback date belongs to the bytes we read.
+            for _ in range(2):
+                with path.open(encoding="utf-8") as source:
+                    before = os.fstat(source.fileno())
+                    data = source.read()
+                    after = os.fstat(source.fileno())
+                if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
+                    after.st_size, after.st_mtime_ns, after.st_ctime_ns
+                ):
+                    break
             else:
-                # A rename keeps the open file's own mtime. Retry an in-place
-                # rewrite so the fallback date belongs to the bytes we read.
-                for _ in range(2):
-                    with path.open(encoding="utf-8") as source:
-                        before = os.fstat(source.fileno())
-                        data = source.read()
-                        after = os.fstat(source.fileno())
-                    if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
-                        after.st_size, after.st_mtime_ns, after.st_ctime_ns
-                    ):
-                        break
-                else:
-                    return IngestResult(errors=[f"Graph changed while reading: {path}"])
-                graph = json.loads(data)
-                if _snapshot_time(graph, after.st_mtime_ns) <= cutoff:
-                    return IngestResult(skipped=len((graph.get("nodes") or [])[:limit]))
+                return IngestResult(errors=[f"Graph changed while reading: {path}"])
+            graph = json.loads(data)
         except (FileNotFoundError, NotADirectoryError):
             return IngestResult(errors=[f"Understand-Anything graph not found: {path}"])
         except json.JSONDecodeError as exc:
             return IngestResult(errors=[f"Invalid JSON in {path}: {exc}"])
 
-        return _import_snapshot(store, graph, path, limit, verbose)
+        nodes = graph.get("nodes") or []
+        if _snapshot_time(graph, after.st_mtime_ns) <= cutoff:
+            return IngestResult(skipped=len(nodes[:limit]))
+
+        # The shared importer accepts only paths. Give it the admitted text
+        # in a private directory and remove it before the first node lookup.
+        with ExitStack() as stack:
+            writer = _ImportStore(store, stack, path)
+            if nodes[:limit]:
+                # An unrelated no-index marker on TMPDIR must not veto the
+                # approved source. Keep any fallback inside approved storage.
+                root = Path(gettempdir())
+                if is_transient_workspace(root):
+                    root = store.config.data_path
+                    if not root.is_dir():
+                        # Store owns initialization, including legacy .kin files.
+                        _ = store.conn
+                scratch = writer.scratch.enter_context(TemporaryDirectory(dir=root))
+                snapshot = Path(scratch) / "knowledge-graph.json"
+                snapshot.write_text(data, encoding="utf-8", newline="")
+                del data, graph, nodes
+                result = ingest_understand_anything(writer, snapshot, limit=limit)
+            else:
+                result = IngestResult()
+
+        if verbose and not result.errors:
+            from ..privacy import redacting_print
+
+            redacting_print(
+                f"  Imported {result.created} created, {result.updated} updated, "
+                f"{writer.edges_created} edges from {path}"
+            )
+        return result
 
 
 def _snapshot_time(graph: dict[str, Any], mtime_ns: int) -> datetime:
@@ -112,101 +144,48 @@ def _snapshot_time(graph: dict[str, Any], mtime_ns: int) -> datetime:
     return datetime.fromtimestamp(mtime_ns // 1_000_000_000, timezone.utc)
 
 
-def _import_snapshot(
-    store: Store, graph: dict[str, Any], path: Path, limit: int, verbose: bool,
-) -> IngestResult:
-    """Apply the decoded snapshot without reopening or staging the source.
+class _ImportStore:
+    """Leave graph projection and counts to the shared path importer."""
 
-    Keep the projection aligned with code_map.ingest_understand_anything, which
-    only accepts filesystem paths. An empty export needs no store connection.
-    """
-    from ..code_map import _ua_kindex_id
+    def __init__(self, store: Store, stack: ExitStack, source: Path | None = None):
+        self.store = store
+        self.config = store.config
+        self.source = source
+        self.edges_created = 0
+        self.scratch = stack.enter_context(ExitStack())
+        self.reservation = stack.enter_context(ExitStack())
 
-    result = IngestResult()
-    ids = {}
-    project = graph.get("project") or {}
-    for item in (graph.get("nodes") or [])[:limit]:
-        source_id = str(item.get("id") or "")
-        if not source_id:
-            result.skipped += 1
-            continue
-        node_id = _ua_kindex_id(source_id)
-        ids[source_id] = node_id
-        tags = ["code", "understand-anything"] + list(item.get("tags") or [])
-        fields = dict(
-            title=item.get("name") or item.get("filePath") or source_id,
-            content=item.get("summary") or "",
-            domains=sorted(set(tags)),
-            extra={
-                "source": "understand-anything",
-                "source_id": source_id,
-                "source_type": item.get("type", ""),
-                "relative_path": item.get("filePath", ""),
-                "complexity": item.get("complexity", 1),
-                "project": project.get("name", ""),
-                "language_notes": item.get("languageNotes", {}),
-            },
-            prov_source=str(path),
-        )
-        node_type = "artifact" if item.get("type") in ("file", "module") else "concept"
-        if _create_if_missing(store, node_id, node_type, fields):
-            result.created += 1
-        else:
-            _refresh_document(store, node_id, fields)
-            result.updated += 1
+    def get_node(self, node_id: str) -> dict | None:
+        # The importer has already decoded the entire graph at this point.
+        self.scratch.close()
+        node = self.store.peek_node(node_id)
+        if node is not None or self.store.conn.in_transaction:
+            return node
 
-    edges_created = 0
-    for edge in graph.get("edges") or []:
-        source = ids.get(str(edge.get("source") or ""))
-        target = ids.get(str(edge.get("target") or ""))
-        if not source or not target:
-            continue
-        kind = edge.get("type") or "related"
-        if kind in ("imports", "depends_on"):
-            relation = "depends_on"
-        elif kind == "contains":
-            relation = "context_of"
-        else:
-            relation = "relates_to"
-        store.add_edge(
-            source, target, edge_type=relation, weight=float(edge.get("weight", 0.5) or 0.5),
-            provenance=f"understand-anything import: {kind}", bidirectional=False,
-        )
-        edges_created += 1
+        # add_node overwrites metadata on conflict. Recheck missing IDs
+        # under the writer reservation and keep it until the insert.
+        conn = self.reservation.enter_context(self.store.conn)
+        conn.execute("BEGIN IMMEDIATE")
+        node = self.store.peek_node(node_id)
+        if node is not None:
+            self.reservation.close()
+        return node
 
-    if verbose:
-        from ..privacy import redacting_print
+    def add_node(self, **fields: Any) -> str:
+        if self.source is not None:
+            fields["prov_source"] = str(self.source)
+        node_id = self.store.add_node(**fields)
+        self.reservation.close()
+        return node_id
 
-        redacting_print(
-            f"  Imported {result.created} created, {result.updated} updated, "
-            f"{edges_created} edges from {path}"
-        )
-    return result
+    def update_node(self, node_id: str, **fields: Any) -> None:
+        if self.source is not None:
+            fields["prov_source"] = str(self.source)
+        _refresh_document(self.store, node_id, fields)
 
-
-def _create_if_missing(
-    store: Store, node_id: str, node_type: str, fields: dict[str, Any],
-) -> bool:
-    """Only call Store.add_node for an ID that is still free under the writer lock."""
-    if store.peek_node(node_id) is not None:
-        return False
-
-    # add_node overwrites metadata on conflict. Hold the write reservation
-    # from the final existence check until add_node commits the insert.
-    conn = store.conn
-    own_transaction = not conn.in_transaction
-    with conn if own_transaction else nullcontext():
-        if own_transaction:
-            conn.execute("BEGIN IMMEDIATE")
-            if store.peek_node(node_id) is not None:
-                return False
-        store.add_node(
-            node_id=node_id,
-            node_type=node_type,
-            prov_activity="understand-anything-import",
-            **fields,
-        )
-    return True
+    def add_edge(self, *args: Any, **kwargs: Any) -> None:
+        self.store.add_edge(*args, **kwargs)
+        self.edges_created += 1
 
 
 def _refresh_document(store: Store, node_id: str, fields: dict[str, Any]) -> None:
@@ -225,6 +204,13 @@ def _refresh_document(store: Store, node_id: str, fields: dict[str, Any]) -> Non
         store._conn = connection
     if reserved:
         store.get_node(node_id)
+
+
+def _replace_document_extra(imported: dict, current: dict) -> dict:
+    """Replace old document fields (including expiry), retaining only Store-owned state."""
+    from ..store import RESERVED_EXTRA_KEYS
+
+    return imported | {key: value for key, value in current.items() if key in RESERVED_EXTRA_KEYS}
 
 
 class _DocumentUpdate:
@@ -248,13 +234,9 @@ class _DocumentUpdate:
 
     def execute(self, sql: str, values=()):
         if self.extra_parameter in values:
-            from ..store import RESERVED_EXTRA_KEYS
-
             def merge(current: dict) -> dict:
-                # Expiry belongs to the old document. Locks and claims belong
-                # to the node and must come from the serialized read.
                 self.document = sql, list(values)
-                return self.extra | {k: v for k, v in current.items() if k in RESERVED_EXTRA_KEYS}
+                return _replace_document_extra(self.extra, current)
 
             self.store.atomic_extra_update(self.node_id, merge)
             return

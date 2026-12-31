@@ -6,6 +6,7 @@ import random
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from contextlib import closing
 from datetime import datetime, timezone
 
@@ -936,3 +937,98 @@ def test_interrupted_creation_releases_only_its_own_writer(tmp_path, monkeypatch
             conn.rollback()
         assert adapter.ingest(other, directory=path, since="2024-02-02").created == 3
         assert_snapshot(store, path, 3)
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_cutoff_protects_a_partial_import_before_creating_the_missing_branch(tmp_path, direct):
+    current = write_graph(tmp_path / "current", 3, ["rail", "leg"])
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        assert ingest_understand_anything(store, current, limit=2).created == 2
+        before = graph_facts(store)
+        changes = store.conn.total_changes
+
+        for day in (1, 2):
+            older = write_graph(tmp_path / str(day), day, ["leg", "rail"])
+            result = adapter.ingest(
+                store, directory=older if direct else older.parent.parent,
+                since="2024-02-02", limit=2,
+            )
+            assert not result.errors
+            assert (result.created, result.updated, result.skipped) == (0, 0, 2)
+            assert store.conn.total_changes == changes
+            assert graph_facts(store) == before
+
+        result = adapter.ingest(
+            store, directory=current if direct else current.parent.parent, since="2024-02-02",
+        )
+        assert not result.errors
+        assert (result.created, result.updated, result.skipped) == (1, 2, 0)
+        assert_snapshot(store, current, 3)
+
+
+@pytest.mark.parametrize("since", [None, "2024-02-02"])
+def test_refresh_replaces_document_metadata_but_keeps_the_live_lock(tmp_path, since):
+    first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
+    incoming = write_graph(tmp_path / "incoming", 3, ["leg", "rail"])
+    with (
+        closing(Store(Config(data_dir=str(tmp_path / "direct")))) as direct,
+        closing(Store(Config(data_dir=str(tmp_path / "adapted")))) as adapted,
+    ):
+        for store in (direct, adapted):
+            assert ingest_understand_anything(store, first).created == 3
+            base = store.get_node_by_title("base")["id"]
+            store.edit_node(base, expires="2024-02-02")
+            store.atomic_extra_update(base, lambda extra: extra.update({"old_annotation": "v1"}))
+
+        lock = lock_node(adapted, base, "editor")
+        expected = ingest_understand_anything(direct, incoming)
+        result = adapter.ingest(adapted, directory=incoming, since=since)
+        assert not result.errors
+        assert result == expected
+        assert (result.created, result.updated, result.skipped) == (0, 3, 0)
+        document = direct.peek_node(base)["extra"]
+        assert "expires" not in document and "old_annotation" not in document
+        assert adapted.peek_node(base)["extra"] == {**document, "lock": lock}
+        hits = hybrid_search(adapted, "base", expand_graph=False, use_vectors=False)
+        assert [(n["id"], n["content"]) for n in hits] == [(base, "base version 3")]
+        assert_snapshot(adapted, incoming, 3)
+
+
+@pytest.mark.parametrize("marked_temp", [False, True])
+def test_only_admitted_snapshots_reach_the_shared_importer(tmp_path, monkeypatch, marked_temp):
+    from kindex import code_map
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    if marked_temp:
+        (scratch / ".kindex-no-index").touch()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    old = write_graph(tmp_path / "old", 2, ["leg", "rail"])
+    current = write_graph(tmp_path / "new", 3, ["rail", "leg"])
+    calls = []
+
+    def record_import(writer, source, **kwargs):
+        calls.append(source)
+        return ingest_understand_anything(writer, source, **kwargs)
+
+    monkeypatch.setattr(code_map, "ingest_understand_anything", record_import)
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        peek = store.peek_node
+
+        def check_before_lookup(node_id):
+            # A process interrupted after this point must leave no staged graph.
+            assert calls
+            assert calls[-1] in (old, current) or not calls[-1].exists()
+            return peek(node_id)
+
+        monkeypatch.setattr(store, "peek_node", check_before_lookup)
+        assert adapter.ingest(store, directory=old, since="2024-02-02").skipped == 3
+        assert not calls
+        assert adapter.ingest(store, directory=old).created == 3
+        assert calls == [old]
+        result = adapter.ingest(store, directory=current.parent.parent, since="2024-02-02")
+        assert not result.errors
+        assert (result.created, result.updated, result.skipped) == (0, 3, 0)
+        assert len(calls) == 2
+        assert old.exists() and current.exists()
+        assert_snapshot(store, current, 3)
