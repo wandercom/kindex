@@ -3130,13 +3130,14 @@ class Store:
         source_digest: str,
         now: str | None = None,
         ttl_days: int | None = None,
-        checkpoint: tuple[str, str] | None = None,
+        waiting_in: tuple[str, str] | None = None,
     ) -> str:
         """Atomically stage one automatic extraction for human/agent review.
 
-        ``checkpoint`` is a meta key and value to save in the same transaction,
-        for a caller that keeps a list of what it has left to stage: the note
-        and the shorter list are both saved, or neither is.
+        ``waiting_in`` is a meta key and a note's id, for a caller that keeps the
+        notes it has yet to stage under ``unstaged`` there. The note leaves that
+        list in the transaction that stages it. If it has left already, another
+        caller dealt with it: nothing is staged and the answer is ``""``.
         """
         from .trust import normalize_rfc3339, parse_rfc3339
 
@@ -3199,10 +3200,17 @@ class Store:
                     WHERE payload_digest = ? AND status IN ('pending', 'conflicted')""",
                 (payload_digest,),
             ).fetchone()
-            if checkpoint is not None:
+            if waiting_in is not None:
+                key, waiting_id = waiting_in
+                state = json.loads(self.get_meta(key) or "{}")
+                waiting = state.get("unstaged", [])
+                state["unstaged"] = [note for note in waiting if note["id"] != waiting_id]
+                if len(state["unstaged"]) == len(waiting):
+                    conn.rollback()
+                    return ""
                 conn.execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                    (checkpoint[0], redact_serialized(checkpoint[1])),
+                    (key, redact_serialized(json.dumps(state))),
                 )
             if existing is not None:
                 conn.commit()

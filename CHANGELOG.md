@@ -24,7 +24,8 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   transcript as read before it staged the notes, so one failed write lost them.
   Now the next run stages the ones that are waiting, without extracting again.
   The hook says how many are waiting or were refused. A note leaves the waiting
-  list as it is staged, so one that was reviewed since is not staged again.
+  list as it is staged, so one that was reviewed since is not staged again, also
+  when two hooks read one transcript at once.
 - A captured title of more than one line no longer gets its note refused.
 
 ## [0.56.0] - 2026-12-29

@@ -238,11 +238,9 @@ def test_a_note_the_store_could_not_take_is_staged_by_the_next_run(monkeypatch, 
     assert ids == {kind: row["id"] for kind, row in stop().items()}
 
 
-@pytest.mark.parametrize("staging_fails", [False, True])
-def test_a_cursor_that_cannot_be_saved_loses_nothing(monkeypatch, stop, staging_fails):
-    """The first note staged saves the cursor with it. If none can be, the
-    cursor stays, and the text is read again."""
-    real, stage = Store.set_meta, Store.add_capture_candidate
+def test_a_cursor_that_cannot_be_saved_loses_nothing(monkeypatch, capsys, stop):
+    """Nothing is staged, and the text is read again."""
+    real = Store.set_meta
 
     def refuse(self, key, value):
         if key.startswith("compact_hook.read."):
@@ -250,15 +248,9 @@ def test_a_cursor_that_cannot_be_saved_loses_nothing(monkeypatch, stop, staging_
         return real(self, key, value)
 
     monkeypatch.setattr(Store, "set_meta", refuse)
-    if staging_fails:
-        monkeypatch.setattr(Store, "add_capture_candidate", Mock(side_effect=OSError("disk full")))
-    first = stop()
-    assert set(first) == (set() if staging_fails else {"decision", "question"})
+    assert not stop() and "2 captured note(s) could not be stored yet" in capsys.readouterr().out
     monkeypatch.setattr(Store, "set_meta", real)
-    monkeypatch.setattr(Store, "add_capture_candidate", stage)
-    second = stop()
-    assert set(second) == {"decision", "question"} and len(stop.extractions) == 1 + staging_fails
-    assert staging_fails or second == first
+    assert set(stop()) == {"decision", "question"} and len(stop.extractions) == 2
 
 
 @pytest.mark.parametrize("outcome", ["rejected", "erased"])
@@ -289,6 +281,46 @@ def test_a_reviewed_note_is_not_staged_again(tmp_path, monkeypatch, stop, outcom
     monkeypatch.setattr(Store, "add_capture_candidate", stage)
     assert {kind for kind, row in stop().items() if row["status"] == "pending"} == {"question"}
     assert len(stop.extractions) == 1
+
+
+@pytest.mark.parametrize("behind", ["the waiting list", "the transcript"])
+@pytest.mark.parametrize("outcome", ["rejected", "erased"])
+def test_a_run_that_fell_behind_stages_nothing_again(tmp_path, monkeypatch, stop, outcome, behind):
+    """A Stop and a PreCompact hook at once: one reads its work, the other does
+    it, and a person turns the decision down before the first goes on."""
+    stage = Store.add_capture_candidate
+    if behind == "the waiting list":
+        monkeypatch.setattr(Store, "add_capture_candidate", Mock(side_effect=OSError("disk full")))
+        assert not stop()
+        monkeypatch.setattr(Store, "add_capture_candidate", stage)
+    # The step before which this run is overtaken.
+    step = "_stage_captured" if behind == "the waiting list" else "_captured_notes"
+    real = getattr(cli, step)
+    after = []
+
+    def overtaken(*args):
+        monkeypatch.setattr(cli, step, real)
+        decision = stop()["decision"]["id"]
+        # The other run went on to a later turn, which this one has not seen.
+        monkeypatch.setitem(EXTRACTED, "concepts", [{"title": "Replay", "content": "Replays are cheap."}])
+        stop.turn("Replays are cheap on the old queue, which is why it stays where it is for now.")
+        assert "concept" in stop()
+        with contextlib.closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+            store.reject_capture_candidate(decision, reviewed_by="Tester", disposition_code="not_useful")
+            if outcome == "erased":
+                store.erase_capture_candidate(decision)
+            after.extend(rows(store))
+        return real(*args)
+
+    def rows(store):
+        return ([row["id"] for row in store.list_capture_candidates(limit=50)],
+                {name: value for name, value in json.loads(store.conn.execute(
+                    "SELECT value FROM meta WHERE key LIKE 'compact_hook.read.%'").fetchone()[0]).items() if value})
+
+    monkeypatch.setattr(cli, step, overtaken)
+    stop()
+    with contextlib.closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        assert rows(store) == tuple(after), "the late run undid what the other had done"
 
 
 def test_a_note_the_store_refuses_is_reported_and_not_tried_again(monkeypatch, capsys, stop):
