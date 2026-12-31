@@ -122,6 +122,10 @@ def check_books(books):
     ("rosette", "Cookie:\n\n- rosette twisted clockwise"),
     ("rosette", "Cookie:\r\n\r\n  - - rosette twisted clockwise"),
     ("rosette", "Cookie:\n\n  [outer rise = 15%] rosette twisted clockwise"),
+    ("rosette", 'Cookie:\r\n\r\n[Detail: "Paper rosette" twisted clockwise (rise = 15%)]'),
+    ("rosette", 'Cookie:\n\n[Detail: rosette "B" twisted clockwise]'),
+    ("rosette", "Cookie:\n\n  • **Rosette**: twisted clockwise"),
+    ("rosette", "Cookie:\n\n  - **Rosette**: twisted clockwise (rise = 15%)"),
 ])
 def test_one_edit(notebooks, label, note):
     store, ids, notes = notebooks[0]
@@ -141,6 +145,12 @@ _CAPTIONS = [
     pytest.param("  > Observation: disk pleated outward.", id="indented-blockquote"),
     pytest.param('[Fig. 2: "Disk pleated outward"]', id="quoted-caption"),
     pytest.param("[Fig. 2: “Disk pleated outward”]", id="curly-quoted-caption"),
+    pytest.param("[Fig. 2: disk pleated outward (angle = 30°)]", id="caption-measurement"),
+    pytest.param('[Fig. 2: "Disk" pleated outward]', id="caption-quoted-name"),
+    pytest.param("[Fig. 2: **Disk** pleated outward]", id="caption-emphasis"),
+    pytest.param("  Disk: pleated outward", id="indented-label"),
+    pytest.param("- Disk: pleated outward", id="list-label"),
+    pytest.param("- **Disk**: pleated outward", id="list-emphasis"),
 ]
 
 
@@ -172,9 +182,10 @@ _CAPTIONS = [
 ])
 def test_disk_title_lookup_after_edit(notebooks, heading, stored_heading, paragraph):
     store, ids, notes = notebooks[0]
-    store.edit_node(ids["disk"], content=f"{heading}\n\n{paragraph}")
+    node = store.edit_node(ids["disk"], content=f"{heading}\n\n{paragraph}")
     notes["disk"] = f"{stored_heading}\n\n{paragraph}"
     check_books(notebooks)
+    assert export_record(node, [], {ids["disk"]}, public=True)["content"] == notes["disk"]
     assert not store.fts_search("paperfold")
 
 
@@ -264,6 +275,11 @@ def check_cookie_edit(notebooks, text, expected):
     ("headers:\n  Cookie:\n\n    ", "sid: paperfold"),
     ("headers:\r\n  Cookie:\r\n  \r\n    ", '"session id": paperfold'),
     ("headers:\n  Cookie:\n\n    ", "- session: paperfold"),
+    ("headers:\n  Cookie:\n\n    ", "- session: paperfold # session cookie"),
+    ("headers:\n  Cookie:\n\n    ", 'session: "paper fold"'),
+    ("headers:\n  Cookie:\n\n    ", "- session: sid = paperfold; other=sample"),
+    ("headers:\n  Cookie:\n\n    ", "- session: saved cookie; sid=paperfold"),
+    ("headers:\n  Cookie:\n\n    ", "- session: saved cookie, sid=paperfold"),
     ("headers:\n  Cookie:\n\n  ", "- session: paperfold"),
     ("headers:\n  Cookie:\n\n  ", '- "session:id": paperfold'),
     ("headers:\n  Cookie:\n\n    ", '- "session:id": paperfold'),
@@ -282,6 +298,11 @@ def check_cookie_edit(notebooks, text, expected):
     ("Cookie:\n\n  ", "> Session: sid=paperfold"),
     ("Cookie:\n\n", '[session id: "paperfold"]'),
     ("Cookie:\n\n", "[Fig. 2: “sid=paperfold”]"),
+    ("Cookie:\n\n", '[Fig. 2: "sid=paperfold" pleated outward]'),
+    ("Cookie:\n\n", "[Fig. 2: **sid=paperfold** pleated outward]"),
+    ("Cookie:\n\n", "[Fig. 2: disk pleated outward (sid = paperfold)]"),
+    ("Cookie:\n\n", "[Fig. 2: disk pleated outward (sid = 4271)]"),
+    ("Cookie:\n\n", "- **Session**: sid=paperfold; theme=blue"),
     ("Cookie:\n\n", "[sid: paperfold]"),
     ("Cookie:\n\n", "[session id = paperfold] disk pleated outward"),
     ("Cookie:\n\n", "[session id = 4271] disk pleated outward"),
@@ -364,6 +385,8 @@ def test_cookie_pair_after_blank_line(notebooks, prefix, suffix):
      f"[fold angle = 30°] disk pleated outward, password={REDACTED}"),
     ("  > Observation: disk pleated outward, password=paperfold",
      f"  > Observation: disk pleated outward, password={REDACTED}"),
+    ("- **Disk**: pleated outward, password=paperfold",
+     f"- **Disk**: pleated outward, password={REDACTED}"),
     ('"Outward":\n- [disk] pleated along the rim, password=paperfold',
      f'"Outward":\n- [disk] pleated along the rim, password={REDACTED}'),
     ("[disk](figure.svg?token=paperfold&view=top) pleated outward",
