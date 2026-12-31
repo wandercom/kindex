@@ -121,14 +121,22 @@ def _word_char(char: str) -> bool:
     return char.isalnum() or char == "_" or unicodedata.category(char).startswith("M")
 
 
+def _ends_in_word(text: str, end: int) -> bool:
+    # Marks inherit their base character's role. A variation selector after
+    # an emoji still leaves a separator, while an accent continues a letter.
+    while end and unicodedata.category(text[end - 1]).startswith("M"):
+        end -= 1
+    return end > 0 and _word_char(text[end - 1])
+
+
 def _contains_whole_words(text: str, haystack: str) -> bool:
     """Accept a literal occurrence unless either edge splits a word."""
     check_left = _word_char(text[0])
-    check_right = _word_char(text[-1])
+    check_right = _ends_in_word(text, len(text))
     start = haystack.find(text)
     while start != -1:
         end = start + len(text)
-        splits_left = check_left and start > 0 and _word_char(haystack[start - 1])
+        splits_left = check_left and _ends_in_word(haystack, start)
         splits_right = check_right and end < len(haystack) and _word_char(haystack[end])
         if not splits_left and not splits_right:
             return True
@@ -144,6 +152,12 @@ def _is_grounded(item: str, haystack: str) -> bool:
     triggers" for text containing "the triggers for FTS5 sync" found a real thing.
     Requiring verbatim-only would understate every engine equally, which is a
     different way of being wrong.
+
+    >>> source = "amber ➡️none. " + "details follow. " * 20
+    >>> _is_grounded("none", source)
+    True
+    >>> _is_grounded("Amber\\nnone", source)
+    True
     """
     needle = unicodedata.normalize("NFC", item.lower().strip())
     haystack = unicodedata.normalize("NFC", haystack)
