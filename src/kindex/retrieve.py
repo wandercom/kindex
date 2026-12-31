@@ -1180,16 +1180,28 @@ def format_context_block(
         if content and heading >= 0 and output.startswith(content, start):
             end = start + len(content)
             tail = output[end:]
-            # Keep the heading and some description before reserving metadata.
-            # Optional sections alone shouldn't displace the former excerpt,
-            # but an active constraint takes priority over a longer excerpt.
-            optional = "\n### Open questions\n" in tail or "\n### Recent decisions\n" in tail
-            minimum = 600 if optional and "\n### Active constraints\n" not in tail else 1
-            excerpt_end = start + min(len(content), minimum)
-            if (
-                excerpt_end + len(tail) <= max_chars
-                and _estimate_tokens(prefix + output[:excerpt_end] + tail + marker) <= budget
-            ):
+            # Reserve provenance and constraints independently of optional
+            # sections. Only rendered headings can occur here (graph text
+            # is escaped). Keep the full tail if it leaves a useful excerpt.
+            def fits(metadata: str, minimum: int) -> bool:
+                excerpt_end = start + min(len(content), minimum)
+                return (
+                    excerpt_end + len(metadata) <= max_chars
+                    and _estimate_tokens(prefix + output[:excerpt_end] + metadata + marker) <= budget
+                )
+
+            if not fits(tail, 600):
+                source = tail.split("\n", 2)[1] if tail.startswith("\n*Provenance: ") else ""
+                required = f"\n{source}" if source else ""
+                _, heading_text, constraints = tail.partition("\n\n### Active constraints\n")
+                if heading_text:
+                    required += heading_text + constraints.partition("\n\n### ")[0].rstrip("\n")
+                tail = required + "\n" if required else ""
+                # With no constraints, a complete description and its source
+                # already precede the optional text. Allow a partial section.
+                if not heading_text and fits(tail, len(content)):
+                    tail = ""
+            if tail and fits(tail, 1):
                 output = output[:end]
                 suffix = tail
                 max_chars -= len(suffix)
