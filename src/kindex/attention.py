@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -25,7 +26,7 @@ from .agent_adapters import (
     extract_tool_call,
 )
 from .budget import BudgetLedger
-from .config import Config
+from .config import Config, record_degraded
 from .privacy import protect_logger, redact, redact_text, safe_error
 from .trust import holds
 
@@ -43,6 +44,7 @@ _ATTENTION_QUEUE_MAX = 50
 _ATTENTION_PENDING_MAX_STALE_TICKS = 3
 _ATTENTION_PENDING_MIN_OVERLAP = 0.18
 _ATTENTION_INFLIGHT_STALE_SECONDS = 60
+_RESERVATION_SECONDS = 60
 _STOP_TRIGGERS = {
     "a", "an", "and", "at", "be", "by", "for", "if", "in", "it", "of", "on",
     "or", "the", "this", "that", "to", "we", "you",
@@ -853,21 +855,20 @@ def _filter_cooldown(
     state: dict[str, Any],
     config: Config,
 ) -> list[AttentionCandidate]:
-    injected = {**(state.get("injected") or {}), **(state.get("reserved") or {})}
     now = _dt.datetime.now()
-    kept: list[AttentionCandidate] = []
-    for candidate in candidates:
-        last = injected.get(candidate.id)
-        if last:
-            try:
-                last_dt = _dt.datetime.fromisoformat(last)
-                age = (now - last_dt).total_seconds()
-                if age < config.attention.cooldown_seconds:
-                    continue
-            except (ValueError, TypeError):
-                pass
-        kept.append(candidate)
-    return kept
+
+    def within(stamps: dict, note_id: str, seconds: float) -> bool:
+        try:
+            return (now - _dt.datetime.fromisoformat(stamps[note_id])).total_seconds() < seconds
+        except (KeyError, ValueError, TypeError):
+            return False
+
+    injected, reserved = state.get("injected") or {}, state.get("reserved") or {}
+    return [
+        candidate for candidate in candidates
+        if not within(injected, candidate.id, config.attention.cooldown_seconds)
+        and not within(reserved, candidate.id, _RESERVATION_SECONDS)
+    ]
 
 
 def build_attention_prompt(snippet: str, candidates: list[AttentionCandidate]) -> str:
@@ -1193,44 +1194,55 @@ def _still_in_force(store: "Store", injections: list[AttentionInjection]) -> lis
     ]
 
 
-def reserve_attention_cooldown(
-    store: "Store", conversation_id: str, injections: list[AttentionInjection],
-) -> None:
-    """Keep the next review off notes this hook is about to deliver.
+class AttentionClaim:
+    """The notes one hook has picked up, from then until it has printed.
 
-    The hook goes on working after it picks a note up, and a review it queues
-    meanwhile must not choose the same note. A reservation is not a delivery:
-    ``settle_attention_delivery`` turns it into one, or drops it.
+    The hook goes on working meanwhile, so each note is reserved: a review
+    queued in that time must not choose it again. A reservation is not a
+    delivery. ``settle`` records what was printed and gives up the rest, and a
+    hook that is killed first loses its reservations after a minute.
     """
-    if injections:
-        state = _load_state(store, conversation_id)
-        state.setdefault("reserved", {}).update({item.id: _now() for item in injections})
-        _save_state(store, conversation_id, state)
 
+    def __init__(self, store: "Store", config: Config, conversation_id: str):
+        self.store, self.config, self.conversation_id = store, config, conversation_id
+        self.items: list[AttentionInjection] = []
+        self.stamps: dict[str, str] = {}
+        #: What reached the output; set it once that is done.
+        self.printed: list[AttentionInjection] = []
 
-def settle_attention_delivery(
-    store: "Store",
-    config: Config,
-    conversation_id: str,
-    injections: list[AttentionInjection],
-) -> list[AttentionInjection]:
-    """What to print of ``injections``: call it last, just before the output.
+    def take(self, items: list[AttentionInjection]) -> None:
+        if not items:
+            return
+        self.items += items
+        state = _load_state(self.store, self.conversation_id)
+        # To the microsecond, so that another hook's reservation is told apart.
+        self.stamps.update(dict.fromkeys((item.id for item in items), _dt.datetime.now().isoformat()))
+        state.setdefault("reserved", {}).update({item.id: self.stamps[item.id] for item in items})
+        _save_state(self.store, self.conversation_id, state)
 
-    A note withdrawn since it was picked up is dropped, and only what is
-    returned is recorded as delivered.
-    """
-    if not injections:
-        return []
-    delivered = _still_in_force(store, injections)
-    state = _load_state(store, conversation_id)
-    reserved = state.get("reserved") or {}
-    for item in injections:
-        reserved.pop(item.id, None)
-    if delivered:
-        _record_attention_delivery(store, config, conversation_id, delivered, state=state)
-    else:
-        _save_state(store, conversation_id, state)
-    return delivered
+    def ready(self) -> list[AttentionInjection]:
+        """What to print, each thing once: ask last, just before the output,
+        because a note can be withdrawn while the hook works."""
+        once = {(item.id, item.message): item for item in reversed(self.items)}
+        return _still_in_force(self.store, list(reversed(once.values())))
+
+    def settle(self) -> None:
+        """Record what was printed and release the rest. Never raises: by now
+        the host has its answer."""
+        items, self.items = self.items, []
+        if not items:
+            return
+        try:
+            state = _load_state(self.store, self.conversation_id)
+            reserved = state.get("reserved") or {}
+            for note_id, stamp in self.stamps.items():
+                if reserved.get(note_id) == stamp:
+                    del reserved[note_id]
+            _save_state(self.store, self.conversation_id, state)
+            _record_attention_delivery(
+                self.store, self.config, self.conversation_id, self.printed, state=state)
+        except (OSError, sqlite3.Error) as exc:
+            record_degraded("attention-delivery", exc, config=self.config)
 
 
 def run_attention_check(
@@ -1268,7 +1280,8 @@ def run_attention_check(
     )
 
     # The judge takes seconds, and a note can be withdrawn while it thinks.
-    injections = settle_attention_delivery(store, config, conversation_id, injections)
+    injections = _still_in_force(store, injections)
+    _record_attention_delivery(store, config, conversation_id, injections)
 
     return {
         "status": judge.get("status", "ok"),

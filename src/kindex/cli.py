@@ -5648,6 +5648,12 @@ def cmd_prompt_check(args):
     Outputs plain text to stdout that Claude Code adds as visible context.
     Designed to be fast (<2s). Outputs nothing if no reminders are due.
     """
+    from contextlib import ExitStack
+    with ExitStack() as on_exit:
+        _prompt_check(args, on_exit)
+
+
+def _prompt_check(args, on_exit):
     import time
 
     # Measured from process start: the host's two seconds include the shell
@@ -5666,18 +5672,20 @@ def cmd_prompt_check(args):
     strict_scope = bool(getattr(args, "conversation_id", None))
 
     # Conversation-attention checks are separate from time-due reminders.
-    attention_items: list = []
+    # A failed section is skipped and recorded once the hook has answered:
+    # one invocation that fails as a whole writes only the catch-all's event.
+    section_failures: list[tuple[str, Exception]] = []
+    claim = None
     try:
         from .attention import (
+            AttentionClaim,
             _load_state,
             extract_conversation_text,
             format_attention_injections,
             pop_pending_attention_injections,
             prepare_async_attention_review,
             read_hook_payload,
-            reserve_attention_cooldown,
             resolve_conversation_id,
-            settle_attention_delivery,
             wait_for_pending_attention,
         )
 
@@ -5708,15 +5716,15 @@ def cmd_prompt_check(args):
             fallback_to_cwd=False,
         )
         if conversation_text and conversation_id:
-            pending = pop_pending_attention_injections(
+            claim = AttentionClaim(store, cfg, conversation_id)
+            on_exit.callback(claim.settle)
+            claim.take(pop_pending_attention_injections(
                 store,
                 cfg,
                 conversation_id,
                 conversation_text,
                 tick=int(_load_state(store, conversation_id).get("ticks", 0)),
-            )
-            reserve_attention_cooldown(store, conversation_id, pending)
-            attention_items.extend(pending)
+            ))
             # The judgement runs in the background drain, which records its
             # own spend; this hook waits only as long as its budget allows. A
             # synchronous call with no deadline was killed by the host
@@ -5734,7 +5742,7 @@ def cmd_prompt_check(args):
             job = prepared.get("job") or {}
             if job and time.monotonic() < deadline:
                 # After the queued items popped above, not instead of them.
-                attention_items += wait_for_pending_attention(
+                claim.take(wait_for_pending_attention(
                     store,
                     cfg,
                     conversation_id,
@@ -5742,9 +5750,10 @@ def cmd_prompt_check(args):
                     tick=int(prepared.get("ticks", 0) or 0),
                     job_id=str(job.get("job_id") or ""),
                     deadline=deadline,
-                )
-    except Exception:
-        attention_items = []
+                ))
+    except Exception as exc:
+        # What is already in hand is still said.
+        section_failures.append(("prompt-check.attention", exc))
 
     # Operator guidance is session-scoped: a new session (SessionStart) clears it
     # and tells you once, so stale steering never silently outlives a restart.
@@ -5765,9 +5774,6 @@ def cmd_prompt_check(args):
 
     # Collab updates: new targeted/broadcast messages since the agent's read
     # cursor + standing inject messages, with a per-conversation cooldown.
-    # A failed section is skipped and recorded once the hook has answered:
-    # one invocation that fails as a whole writes only the catch-all's event.
-    section_failures: list[tuple[str, Exception]] = []
     collab_lines: list[str] = []
     collab_failures: list[Exception] = []
     try:
@@ -5825,26 +5831,18 @@ def cmd_prompt_check(args):
     # Everything above takes time, and a note can be withdrawn meanwhile: what
     # is printed, and recorded as delivered, is decided here.
     attention_lines: list[str] = []
-    if attention_items:
+    attention_ready: list = []
+    if claim is not None:
         try:
+            attention_ready = claim.ready()
             attention_lines = format_attention_injections(
-                {"injections": [
-                    {
-                        "id": item.id,
-                        "title": item.title,
-                        "message": item.message,
-                        "reason": item.reason,
-                        "confidence": item.confidence,
-                    }
-                    for item in settle_attention_delivery(store, cfg, conversation_id, attention_items)
-                ]},
-                display=cfg.attention.display,
-            )
+                {"injections": [vars(item) for item in attention_ready]}, display=cfg.attention.display)
         except Exception as exc:
             section_failures.append(("prompt-check.attention", exc))
 
     if (not due and not attention_lines and not task_lines and not sim_lines
             and not collab_lines):
+        on_exit.close()
         store.close()
         record_section_failures()
         return
@@ -5915,6 +5913,9 @@ def cmd_prompt_check(args):
     )
     if rendered:
         print(rendered)
+        if claim is not None and attention_lines:
+            claim.printed = attention_ready
+    on_exit.close()
     store.close()
     record_section_failures()
 
@@ -5933,16 +5934,15 @@ def cmd_attention_hook(args):
     )
     from .agent_settings import apply_agent_overrides, resolve_agent_instance_key
     from .attention import (
+        AttentionClaim,
         extract_conversation_text,
         format_attention_injections,
         is_background_action,
         pop_pending_attention_injections,
         prepare_async_attention_review,
         read_hook_payload,
-        reserve_attention_cooldown,
         _load_state,
         resolve_conversation_id,
-        settle_attention_delivery,
         wait_for_pending_attention,
     )
 
@@ -5982,6 +5982,7 @@ def cmd_attention_hook(args):
     deadline_ms = max(0, int(getattr(args, "deadline_ms", 3500) or 3500))
     deadline = time.monotonic() + (deadline_ms / 1000.0)
     store = None
+    claim = None
     try:
         cfg = _config(args)
         store = _hook_store(args, cfg)
@@ -6006,61 +6007,49 @@ def cmd_attention_hook(args):
             allow_if_needed()
             return
 
-        delivered = pop_pending_attention_injections(
+        claim = AttentionClaim(store, cfg, conversation_id)
+        pending = pop_pending_attention_injections(
             store,
             cfg,
             conversation_id,
             text,
             tick=int(_load_state(store, conversation_id).get("ticks", 0)),
         )
-        reserve_attention_cooldown(store, conversation_id, delivered)
-
-        prepared = prepare_async_attention_review(
-            store,
-            cfg,
-            text,
-            conversation_id,
-            force=getattr(args, "force", False),
-            adapter=scope_adapter(adapter),
-            client=adapter,
-            agent_instance=agent_instance,
-        )
-        job = prepared.get("job") or {}
-        if job and time.monotonic() < deadline:
-            delivered += wait_for_pending_attention(
+        try:
+            claim.take(pending)
+            prepared = prepare_async_attention_review(
                 store,
                 cfg,
-                conversation_id,
                 text,
-                tick=int(prepared.get("ticks", 0) or 0),
-                job_id=str(job.get("job_id") or ""),
-                deadline=deadline,
+                conversation_id,
+                force=getattr(args, "force", False),
+                adapter=scope_adapter(adapter),
+                client=adapter,
+                agent_instance=agent_instance,
             )
+            job = prepared.get("job") or {}
+            if job and time.monotonic() < deadline:
+                claim.take(wait_for_pending_attention(
+                    store,
+                    cfg,
+                    conversation_id,
+                    text,
+                    tick=int(prepared.get("ticks", 0) or 0),
+                    job_id=str(job.get("job_id") or ""),
+                    deadline=deadline,
+                ))
+        except Exception as exc:
+            # What is already in hand is still said.
+            _record_hook_failure(args, exc)
 
-        deduped: list = []
-        seen = set()
         # The wait above takes time, and a note can be withdrawn meanwhile: what
         # is printed, and recorded as delivered, is decided here.
-        for injection in settle_attention_delivery(store, cfg, conversation_id, delivered):
-            key = (injection.id, injection.message)
-            if key in seen:
-                continue
-            seen.add(key)
-            deduped.append(injection)
-        if not deduped:
+        ready = claim.ready()
+        if not ready:
             allow_if_needed()
             return
 
-        result = {"injections": [
-            {
-                "id": item.id,
-                "title": item.title,
-                "message": item.message,
-                "reason": item.reason,
-                "confidence": item.confidence,
-            }
-            for item in deduped
-        ]}
+        result = {"injections": [vars(item) for item in ready]}
         lines = format_attention_injections(result, display=cfg.attention.display)
         if supervisor_context:
             lines.append(supervisor_context)
@@ -6075,6 +6064,7 @@ def cmd_attention_hook(args):
         )
         if rendered:
             print(rendered)
+            claim.printed = ready
     except Exception as exc:
         # Fail open, but never silently: a refused scope or a broken store
         # used to vanish here (or, as SystemExit, block the host). The same
@@ -6087,6 +6077,8 @@ def cmd_attention_hook(args):
             pass
         allow_if_needed()
     finally:
+        if claim is not None:
+            claim.settle()
         if store is not None:
             try:
                 store.close()

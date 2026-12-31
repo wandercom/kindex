@@ -11,6 +11,7 @@ import re
 import time
 from argparse import Namespace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -168,10 +169,10 @@ def test_a_resumed_session_says_that_its_note_was_lifted(store, ending):
     assert re.search(says, resumed.replace("\\", ""))
 
 
-@pytest.mark.parametrize("hook", ["attention", "prompt"])
-@pytest.mark.parametrize("withdrawn", ["before judgement", "before pickup", "while the hook works"])
-def test_a_hook_does_not_hand_over_a_lifted_rule(tmp_path, monkeypatch, capsys, ending, hook, withdrawn):
-    """Each hook itself, from a judged note to what the agent is told."""
+@pytest.fixture(params=["attention", "prompt"])
+def hook(request, tmp_path, monkeypatch, capsys):
+    """One of the two hooks, on a graph with one rule: ``judge`` queues a review
+    and runs it, ``run`` is the hook, ``state`` what it remembers."""
     import kindex.attention as attention
     import kindex.cli as cli
 
@@ -186,59 +187,125 @@ def test_a_hook_does_not_hand_over_a_lifted_rule(tmp_path, monkeypatch, capsys, 
     rule = store.add_node("Deploy checklist", node_type="directive",
                           extra={"attention_triggers": ["deploy"]})
 
-    def run_hook(conversation):
+    def run(conversation="s", deadline_ms=50):
         payload = {"hook_event_name": "UserPromptSubmit", "session_id": conversation, "prompt": "deploy this"}
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
-        run = {"attention": cli.cmd_attention_hook, "prompt": cli.cmd_prompt_check}[hook]
-        run(Namespace(adapter="claude", event="UserPromptSubmit", deadline_ms=50,
-                      text=None, conversation_id=None, data_dir=cfg.data_dir))
+        command = {"attention": cli.cmd_attention_hook, "prompt": cli.cmd_prompt_check}[request.param]
+        command(Namespace(adapter="claude", event="UserPromptSubmit", deadline_ms=deadline_ms,
+                          text=None, conversation_id=None, data_dir=cfg.data_dir))
         return capsys.readouterr().out
 
-    def judge(conversation):
-        """Queue the review and run it; returns how many notes it picked."""
+    def judge(conversation="s"):
+        """Returns how many notes the review picked."""
         prepared = attention._prepare_attention_job(store, cfg, "deploy this", conversation, force=True)
         if not prepared.get("job"):
             return 0
         attention.enqueue_attention_review(store, cfg, prepared["job"])
         return attention.drain_attention_queue(store, cfg, client=_judge(f"node:{rule}"))["flagged"]
 
-    assert judge("before") == 1 and "Verify the build first" in run_hook("before")
-    told = attention._load_state(store, "before")
-    assert list(told["injected"]) == [f"node:{rule}"] and not told["reserved"]
+    yield SimpleNamespace(store=store, rule=rule, note=f"node:{rule}", run=run, judge=judge,
+                          state=lambda conversation="s": attention._load_state(store, conversation))
+    store.close()
+
+
+SAID = "Verify the build first"
+
+
+@pytest.mark.parametrize("withdrawn", ["before judgement", "before pickup", "while the hook works"])
+def test_a_hook_does_not_hand_over_a_lifted_rule(monkeypatch, ending, hook, withdrawn):
+    """Each hook itself, from a judged note to what the agent is told."""
+    import kindex.attention as attention
+
+    assert hook.judge("before") == 1 and SAID in hook.run("before")
+    told = hook.state("before")
+    assert list(told["injected"]) == [hook.note] and not told["reserved"]
 
     if withdrawn == "before judgement":
-        ending[0](store, rule)
-        assert judge("after") == 0
+        ending[0](hook.store, hook.rule)
+        assert hook.judge() == 0
     else:
-        assert judge("after") == 1
+        assert hook.judge() == 1
         if withdrawn == "before pickup":
-            ending[0](store, rule)
+            ending[0](hook.store, hook.rule)
         else:
             queue_next = attention.prepare_async_attention_review
 
             def withdrawn_meanwhile(*args, **kwargs):
                 # The note is in the hook's hands, and off limits to the review it queues.
-                state = attention._load_state(store, "after")
-                assert list(state["reserved"]) == [f"node:{rule}"] and not state["injected"]
-                ending[0](store, rule)
+                state = hook.state()
+                assert list(state["reserved"]) == [hook.note] and not state["injected"]
+                ending[0](hook.store, hook.rule)
                 return queue_next(*args, **kwargs)
 
             monkeypatch.setattr(attention, "prepare_async_attention_review", withdrawn_meanwhile)
-    assert "Verify the build first" not in run_hook("after")
-    kept_quiet = attention._load_state(store, "after")
+    assert SAID not in hook.run()
+    kept_quiet = hook.state()
     assert not kept_quiet["injected"] and not kept_quiet.get("reserved")
     assert not kept_quiet.get("pheromone_deposits"), "a note nobody was told of was recorded as delivered"
-    store.close()
 
 
-def test_a_note_in_a_hooks_hands_is_not_chosen_again():
-    """The review a hook queues must not pick what the hook is about to say."""
+@pytest.mark.parametrize("step", ["prepare_async_attention_review", "wait_for_pending_attention"])
+def test_a_note_in_hand_is_still_said_when_the_next_review_fails(monkeypatch, hook, step):
     import kindex.attention as attention
 
-    item = SimpleNamespace(id="node:rule")
-    now = attention._now()
-    assert attention._filter_cooldown([item], {}, Config()) == [item]
-    assert attention._filter_cooldown([item], {"reserved": {"node:rule": now}}, Config()) == []
+    assert hook.judge() == 1
+    if step == "wait_for_pending_attention":
+        monkeypatch.setattr(attention, "prepare_async_attention_review",
+                            lambda *args, **kwargs: {"job": {"job_id": "next"}, "ticks": 1})
+    failed = Mock(side_effect=RuntimeError("synthetic failure"))
+    monkeypatch.setattr(attention, step, failed)
+    assert SAID in hook.run(deadline_ms=30_000) and failed.called
+    state = hook.state()
+    assert list(state["injected"]) == [hook.note] and not state["reserved"]
+
+
+@pytest.mark.parametrize("step", ["kindex.attention.format_attention_injections",
+                                  "kindex.attention.AttentionClaim.ready"])
+def test_a_note_that_was_not_said_can_be_chosen_again(monkeypatch, hook, step):
+    assert hook.judge() == 1
+    with monkeypatch.context() as broken:
+        broken.setattr(step, Mock(side_effect=RuntimeError("synthetic failure")))
+        assert SAID not in hook.run()
+    state = hook.state()
+    assert not state["injected"] and not state["reserved"] and not state.get("pheromone_deposits")
+    assert hook.judge() and SAID in hook.run()
+
+
+def test_a_note_picked_up_twice_is_said_once(monkeypatch, hook):
+    import kindex.attention as attention
+
+    assert hook.judge() == 1
+    pop = attention.pop_pending_attention_injections
+    monkeypatch.setattr(attention, "pop_pending_attention_injections",
+                        lambda *args, **kwargs: pop(*args, **kwargs) * 2)
+    laid = []
+    monkeypatch.setattr(attention, "_deposit_injection_pheromone",
+                        lambda store, config, note_id, context: laid.append(note_id) or True)
+    assert hook.run().count(SAID) == 1 and laid == [hook.note]
+
+
+def test_a_note_in_a_hooks_hands_is_not_chosen_again(store):
+    """Until that hook is done, or a minute after it was killed."""
+    import datetime
+
+    import kindex.attention as attention
+
+    item = attention.AttentionInjection(id="node:rule", title="Rule", message="Open the valve first.")
+    first, second = (attention.AttentionClaim(store, Config(), "s") for _ in range(2))
+
+    def eligible(state=None):
+        return attention._filter_cooldown([item], state or attention._load_state(store, "s"), Config()) == [item]
+
+    assert eligible()
+    first.take([item])
+    assert not eligible()
+    second.take([item])
+    first.settle()
+    assert not eligible(), "one hook gave up a note that another still holds"
+    second.settle()
+    assert eligible()
+    killed = datetime.datetime.now() - datetime.timedelta(seconds=attention._RESERVATION_SECONDS + 1)
+    assert eligible({"reserved": {"node:rule": killed.isoformat()}})
 
 
 def test_a_rule_withdrawn_while_the_judge_thinks_is_not_returned(tmp_path, monkeypatch):
