@@ -38,6 +38,19 @@ class CostumeCounts(unittest.TestCase):
         display["label"] = "0"
         self.check_label(self.request("list"), "Capes 0", 1)
 
+    def test_mutating_archive_result_does_not_restore_topic(self):
+        self.create("Capes 1")
+        self.request(
+            "create", id="hat", kind="topic", sourceRef="source-a",
+            classification="restricted", label="Hats 2",
+        )
+        archived = self.request("archive", id="cape", expectedVersion=1)
+        self.assertIs(archived["active"], False)
+        archived["active"] = True
+
+        for _ in range(2):
+            self.assertEqual(self.request("list")["id"], "hat")
+
     def test_reads_and_rename_replay(self):
         display = self.create("Capes missing")
         self.check_label(display, "Capes missing", 1)
