@@ -314,6 +314,9 @@ def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
         if token == "command":
             value_options = set()
             flags = {"-p"}
+        elif base == "time":
+            value_options = {"-f", "--format", "-o", "--output"}
+            flags = {"-p", "--portability", "-a", "--append", "-l", "-v", "--verbose"}
         elif base == "env":
             value_options = {"-u", "--unset", "-C", "--chdir"}
             flags = {"-i", "--ignore-environment", "-"}
@@ -344,17 +347,41 @@ def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
     return "", []
 
 
-def _shell_command_string(args: list[str]) -> str | None:
-    """Find the script supplied with -c, including grouped flags like -ec."""
-    options = iter(args)
-    for option in options:
-        if option in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}:
-            next(options, None)
-        elif not option.startswith("-") or option in {"-", "--"}:
+def _shell_invocation_effect(args: list[str]) -> _ShellEffect:
+    """Determine whether the shell checks syntax, runs a -c script, or reads stdin."""
+    noexec = has_command = False
+    idx = 0
+    while idx < len(args) and args[idx].startswith(("-", "+")):
+        option = args[idx]
+        idx += 1
+        if option in {"-", "--"}:
             break
-        elif option == "--command" or (option[1:].isalpha() and "c" in option):
-            return next(options, "")
-    return None
+        if option in {"--rcfile", "--init-file"}:
+            idx += 1
+        elif option == "--command":
+            has_command = True
+        elif option[1:].isalpha():
+            # Short options may be grouped (-nc) or reversed with +n.
+            enabled = option.startswith("-")
+            for flag in option[1:]:
+                if flag in {"o", "O"}:
+                    if flag == "o" and idx < len(args) and args[idx] == "noexec":
+                        noexec = enabled
+                    idx += 1
+                elif flag == "n":
+                    noexec = enabled
+                elif flag == "c":
+                    has_command = True
+
+    # A syntax check consumes its input without executing or forwarding it.
+    if noexec:
+        return None
+    # A script can forward its positional arguments as a command.
+    if _writes_config(args[idx:]):
+        return "write"
+    if has_command:
+        return _shell_effect(args[idx]) if idx < len(args) else None
+    return "run_stdin"
 
 
 def _writes_config(tokens: list[str]) -> bool:
@@ -417,6 +444,8 @@ def _pipeline_stage(tokens: list[str]) -> tuple[_ShellEffect, str]:
         return None, ""
     if name in _TEXT_FILTERS:
         return "pass_stdin", ""  # Filter arguments are data, too.
+    if name in _SHELLS:
+        return _shell_invocation_effect(args), ""
     if _writes_config(tokens):
         return "write", ""
     # These commands can evaluate input without an explicit shell stage.
@@ -425,19 +454,13 @@ def _pipeline_stage(tokens: list[str]) -> tuple[_ShellEffect, str]:
     ):
         return "run_stdin", ""
 
-    if name not in _SHELLS:
-        # A shell can follow an unfamiliar wrapper. Otherwise the stage
-        # may pass text downstream, but does not itself make it a script.
-        words = args if name else tokens
-        for idx, word in enumerate(words):
-            if word.rsplit("/", 1)[-1] in _SHELLS:
-                args = words[idx + 1:]
-                break
-        else:
-            return "pass_stdin", ""
-    # With -c, the supplied script determines what happens to stdin.
-    script = _shell_command_string(args)
-    return (_shell_effect(script) if script is not None else "run_stdin"), ""
+    # A shell can follow an unfamiliar wrapper. Otherwise the stage
+    # may pass text downstream, but does not itself make it a script.
+    words = args if name else tokens
+    for idx, word in enumerate(words):
+        if word.rsplit("/", 1)[-1] in _SHELLS:
+            return _shell_invocation_effect(words[idx + 1:]), ""
+    return "pass_stdin", ""
 
 
 def _shell_effect(command: str) -> _ShellEffect:
