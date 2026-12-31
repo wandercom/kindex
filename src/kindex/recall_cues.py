@@ -231,8 +231,11 @@ def _mixed_words(query: str):
         if _LIGATURE.search(match[0]):
             yield match[0]
         elif "ß" in match[0] or "ẞ" in match[0]:
-            # Keep pasted private-use bullets separate from sharp-s words.
-            yield from _MARKED_WORD.findall(match[0])
+            # unicode61 indexes private-use bullets as part of the word.
+            # Also accept bullets pasted only into the query.
+            yield match[0]
+            if not _MARKED_WORD.fullmatch(match[0]):
+                yield from _MARKED_WORD.findall(match[0])
         else:
             # Pasted bullets and combining marks still separate ordinary OR terms.
             for part in _PLAIN_WORD.finditer(match[0]):
@@ -272,8 +275,8 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     if has_sharp_s:
         # Reserve priority for original expanding spellings. Score shared
         # context together with the folded spelling in the next BM25 pass.
-        exact = [word for word in tokens
-                 if "ß" in word or "ẞ" in word or _LIGATURE.search(word)]
+        # Other letters such as Greek ΐ also expand into multiple code points.
+        exact = [word for word in tokens if len(word.casefold()) != len(word)]
         if exact:
             searches.append(exact)
         # Start from the full query: Weiß and Weiss use one folded slot.

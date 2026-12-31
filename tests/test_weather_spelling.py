@@ -116,3 +116,27 @@ def test_decomposed_sharp_s_falls_back_to_folded_title(tmp_path, monkeypatch):
         build_cues(store)
         assert ids(store, "Grüsse") == ["plain"]
         assert ids(store, "Gru\u0308ße") == ["plain"]
+
+
+@pytest.mark.parametrize("query", ["\uf0b7Weiß heute", "ﬁnishing \uf0b7Weiß"])
+def test_bullet_in_source_with_context(tmp_path, monkeypatch, query):
+    for key in ("KIN_PROFILE", "KIN_PROJECT", "KIN_PROJECT_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        store.add_node("\uf0b7Weiß", node_id="exact", audience="private")
+        store.add_node("Weiss", node_id="plain", audience="private")
+        build_cues(store)
+        assert ids(store, query) == ["exact", "plain"]
+
+
+def test_mixed_query_keeps_original_greek_spelling(tmp_path, monkeypatch):
+    for key in ("KIN_PROFILE", "KIN_PROJECT", "KIN_PROJECT_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        store.add_node("Μαΐου", node_id="month", audience="private")
+        store.add_node("Weiß", node_id="exact", audience="private")
+        store.add_node("Weiss", node_id="plain", audience="private")
+        build_cues(store)
+        assert set(ids(store, "ﬁlm Weiß Μαΐου")) == {"month", "exact", "plain"}
