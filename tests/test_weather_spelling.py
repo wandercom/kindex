@@ -661,3 +661,90 @@ def test_folded_terms_keep_their_own_boundaries(weather_config, query, fallback)
         store.add_node(query, node_id="original")
         build_cues(store)
         assert ids(store, query) == ["original", "fallback"]
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_complete_phrase_and_last_independent_term(weather_config, seed):
+    rng = random.Random(seed)
+    words = [f"w{i}" for i in range(31)]
+    rng.shuffle(words)
+    prefix = " ".join(words)
+    phrase = f"{prefix} Regen Weiß"
+    notes = [("original", "Weiß"), ("plain", "Weiss"), ("rain", "Regen")]
+    rng.shuffle(notes)
+    with closing(Store(weather_config)) as store:
+        for key, title in notes:
+            store.add_node(title, node_id=key, audience="private")
+        build_cues(store)
+        assert ids(store, f"{prefix} Weiß") == ["original", "plain"]
+        assert ids(store, phrase) == ["rain"]
+        # The complete source phrase can still match beyond the OR limit.
+        store.add_node(phrase, node_id="phrase", audience="private")
+        build_cues(store, node_ids=["phrase"])
+        assert ids(store, phrase) == ["phrase", "rain"]
+
+
+@pytest.mark.parametrize("context", ["İstanbul", "Μαΐου"])
+def test_ligature_query_counts_context_before_folding(weather_config, context):
+    prefix = " ".join(f"w{i}" for i in range(29))
+    query = f"{prefix} ﬁlm {context} Weiß"
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiss", node_id="plain")
+        build_cues(store)
+        assert ids(store, query) == ["plain"]
+        store.add_node("Weiß", node_id="original")
+        build_cues(store)
+        assert ids(store, query) == ["original", "plain"]
+        assert ids(store, f"extra {query}") == []
+        # Without a ligature the ordinary folded search counts both parts.
+        assert ids(store, f"{prefix} film {context} Weiß") == []
+
+
+@pytest.mark.parametrize("context", ["Cafe\u0301", "TAKSİ"])
+def test_identifier_suffix_needs_its_own_term_slot(weather_config, context):
+    prefix = " ".join(f"w{i}" for i in range(30))
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiß", node_id="original")
+        store.add_node("Weiss", node_id="plain")
+        build_cues(store)
+        query = f"{prefix} {context}_Weiß"
+        assert ids(store, query) == ["original", "plain"]
+        assert ids(store, f"extra {query}") == []
+
+
+def test_mixed_query_keeps_distinct_ligature_terms(weather_config):
+    prefix = " ".join(f"w{i}" for i in range(30))
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiß", node_id="original")
+        store.add_node("Weiss", node_id="plain")
+        build_cues(store)
+        assert ids(store, f"{prefix} ﬁlm ﬁLM Weiß") == ["original", "plain"]
+        assert ids(store, f"{prefix} ﬁlm Weiss Weiß") == ["original", "plain"]
+        # FTS5 indexes a ligature and its expansion as different words.
+        assert ids(store, f"{prefix} ﬁlm film Weiß") == []
+        assert ids(store, f"{prefix} film ﬁlm Weiß") == []
+
+
+@pytest.mark.parametrize("middle", ["Cafe\u0301", "TAKSİ"])
+def test_cutoff_inside_identifier_preserves_earlier_sharp_s(weather_config, middle):
+    prefix = " ".join(f"w{i}" for i in range(30))
+    with closing(Store(weather_config)) as store:
+        for title in ("Groß", "Gross", "Weiß", "Weiss"):
+            store.add_node(title, node_id=title)
+        build_cues(store)
+        query = f"{prefix} Groß_{middle}_Weiß"
+        assert set(ids(store, query)) == {"Groß", "Gross", "Weiß", "Weiss"}
+        assert ids(store, f"extra {query}") == ["Groß", "Gross"]
+
+
+@pytest.mark.parametrize(("context", "first"), [("İstanbul", "i"), ("Μαΐου", "μαι")])
+def test_unsplit_context_waits_for_its_last_folded_term(weather_config, context, first):
+    prefix = " ".join(f"w{i}" for i in range(29))
+    with closing(Store(weather_config)) as store:
+        store.add_node(context, node_id="whole")
+        store.add_node(first, node_id="part")
+        build_cues(store)
+        query = f"Weiß {prefix} {context}"
+        assert set(ids(store, query)) == {"whole", "part"}
+        assert ids(store, f"extra {query}") == ["part"]
+        assert ids(store, f"ﬁlm {query}") == ["whole"]
