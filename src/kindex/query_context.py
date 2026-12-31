@@ -450,7 +450,7 @@ def _fallback_windows(text, tokens, breaks):
         cursor = char_start = 0
         while window and window[0] < limit:
             start, end = max(offset, window[0]), min(limit, window[1])
-            if breaks is not _ASCII_GAP_BREAK:
+            if breaks is _OLD_BREAK:
                 # Legacy line-ending cuts must already fit one paragraph.
                 if offset <= window[0] and window[1] <= limit and window[3]:
                     yield window
@@ -549,19 +549,17 @@ def _baseline(store, request, graph, evaluation, scope):
             # Compare shifted cuts only for newly recognized blank lines.
             if re.search(r"[^\S \t\r\n\x85\u2028]", content):
                 cuts.append(_fallback_windows(content, tokens, _ASCII_GAP_BREAK))
+            if "\x85" in content:
+                # A former cut can retain more query terms across a shifted
+                # window edge. Compare only its paragraph-local overlap.
+                cuts.append(_fallback_windows(content, tokens, _PRE_NEL_BREAK))
+                cuts.append(_fallback_windows(content, tokens, _PRE_NEL_ASCII_BREAK))
             yield from sorted(
                 (-score, start, priority, end, literal)
                 for priority, windows in enumerate(cuts)
                 for start, end, literal, score in windows if score
             )
-            # Legacy cuts are a last resort after all current cuts fail.
-            if not selected and "\x85" in content:
-                # Preserve U+2028 resets when NEXT LINE shifts a fitting tail.
-                yield from sorted(
-                    (-score, start, priority, end, literal)
-                    for priority, breaks in enumerate((_PRE_NEL_BREAK, _PRE_NEL_ASCII_BREAK))
-                    for start, end, literal, score in _fallback_windows(content, tokens, breaks)
-                )
+            # Pre-U+2028 cuts are a last resort after all current cuts fail.
             if not selected and "\u2028" in content:
                 yield from sorted(
                     (-score, start, 0, end, literal)

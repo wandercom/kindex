@@ -10,12 +10,16 @@ from kindex.query_context import TrustedClientScope, prepare_query_context
 from query_context.conftest import AT, env, isolated  # noqa: F401
 
 
-def _check(env, query, node, prefix, paragraph, budget):
-    result = prepare_query_context(
+def _retrieve(env, query, budget):
+    return prepare_query_context(
         env.ro(), query=query, top_k=1, project_path=env.project,
         client_scope=TrustedClientScope(mode="unscoped_only"),
         evaluation_time=AT, retrieval_max_bytes=budget,
     )["retrieval"]
+
+
+def _check(env, query, node, prefix, paragraph, budget):
+    result = _retrieve(env, query, budget)
     wire = result["text"].encode()
     assert 0 < len(wire) == result["utf8_bytes"] <= budget
     entry, = json.loads(wire)["entries"]
@@ -39,10 +43,39 @@ def test_reef_envelope(env, separator, budget):
     _check(env, "reef", node, "", "reef lantern", budget)
 
 
+def _window_budget(env, query, body, allowance):
+    # Measure the actual scope and metadata, including the temporary path.
+    whole = _retrieve(env, query, 16384)
+    entry, = json.loads(whole["text"])["entries"]
+    assert entry["text"] == body
+    literal_bytes = len(json.dumps(body, ensure_ascii=True).encode()) - 2
+    return whole["utf8_bytes"] - literal_bytes + allowance
+
+
+def test_clipped_window(env):
+    prefix = "波" * 200 + "\x85" * 2
+    excerpt = "reef" + "." * 160
+    body = prefix + excerpt + "." * 3000
+    node = env.source(body)
+    _check(env, "reef", node, prefix, excerpt, _window_budget(env, "reef", body, 200))
+
+
+def test_two_terms_across_current_cut(env):
+    # The paragraph starts at byte 304. Its first cut at 1072 splits the
+    # two terms, while the former [768, 1536) window contains both.
+    prefix = "p" * 300 + "\x85" * 2 + "." * 464
+    excerpt = "." * 276 + "reef" + "." * 40 + "shoal" + "." * 443
+    body = prefix + excerpt + "." * 3000
+    node = env.source(body)
+    query = "reef shoal"
+    _check(env, query, node, prefix, excerpt, _window_budget(env, query, body, 800))
+
+
 def test_mixed_tail(env):
     prefix = "p" * 300 + "\u2028" * 2 + "a" * 100 + "\x85" * 2 + "." * 1432
-    node = env.source(prefix + "reef", title="Tail")
-    _check(env, "reef", node, prefix, "reef", 1900)
+    body = prefix + "reef"
+    node = env.source(body, title="Tail")
+    _check(env, "reef", node, prefix, "reef", _window_budget(env, "reef", body, 64))
 
 
 @pytest.mark.parametrize("seed", range(10))
