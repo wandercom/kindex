@@ -45,6 +45,8 @@ _MARKED_WORD = re.compile(rf"\w[\w{_DIACRITICS}]*")
 # characters between the first and last letters, but allow outer bullets to drop.
 _LIGATURE_CORE = re.compile(rf"\w.*\w[{_DIACRITICS}]*")
 _ADJOINING_SYMBOL = re.compile(rf"[^\x00-\x7f\s{_WORD_CHAR}]")
+# unicode61 can index a symbol and the letters on both sides as one token.
+_WORD_OR_SYMBOL = re.compile(r"\w|[^\x00-\x7f\s]")
 _PLAIN_WORD = re.compile(r"\w+")
 _MAX_QUERY_TERMS = 32
 _MAX_QUERY_SPAN = 240  # Maximum length of a cue.
@@ -232,14 +234,14 @@ def _term_key(word: str) -> str:
                    for char in word)
 
 
-def _intact_word(match: re.Match[str]) -> str:
+def _intact_word(match: re.Match[str], adjoining: re.Pattern[str]) -> str:
     """Let unicode61 decide whether adjoining symbols belong to the word."""
     text = match.string
     start, end = match.span()
     while end - start <= _MAX_QUERY_SPAN:
-        if start and _ADJOINING_SYMBOL.fullmatch(text[start - 1]):
+        if start and adjoining.fullmatch(text[start - 1]):
             start -= 1
-        elif end < len(text) and _ADJOINING_SYMBOL.fullmatch(text[end]):
+        elif end < len(text) and adjoining.fullmatch(text[end]):
             end += 1
         else:
             return text[start:end]
@@ -247,20 +249,34 @@ def _intact_word(match: re.Match[str]) -> str:
 
 
 def _mixed_words(query: str):
-    """Pair each budgeted word with its intact unicode61 spelling."""
+    """Pair budgeted OR terms with the sharp-s spellings they support."""
     for match in _LIGATURE_WORD.finditer(query):
         span = match[0]
-        if _SHARP_S.search(span):
-            pattern = _LIGATURE_CORE if _LIGATURE.search(span) else _MARKED_WORD
-            intact = _intact_word(match)
-        elif _LIGATURE.search(span):
-            yield span, span
+        if not _SHARP_S.search(span):
+            if _LIGATURE.search(span):
+                yield span, ()
+            else:
+                for part in _PLAIN_WORD.finditer(span):
+                    yield part[0], ()
             continue
-        else:
-            pattern = _PLAIN_WORD
-            intact = span
-        for part in pattern.finditer(span):
-            yield part[0], intact
+
+        # Keep a symbol between letters, symbols at the word boundary and
+        # the original span (including any private-use bullet) independently.
+        run = _intact_word(match, _WORD_OR_SYMBOL)
+        attached = _intact_word(match, _ADJOINING_SYMBOL)
+        if _LIGATURE.search(span):
+            for core in _LIGATURE_CORE.finditer(span):
+                yield core[0], (run, attached, span, core[0])
+            continue
+
+        # Combining marks split the same plain OR terms in either spelling.
+        # Associate the joined spelling with the first term only.
+        for core in _MARKED_WORD.finditer(span):
+            word = core[0]
+            spellings = (run, attached, span, word) if _SHARP_S.search(word) else ()
+            for part in _PLAIN_WORD.finditer(word):
+                yield part[0], spellings
+                spellings = ()
 
 
 def _folded_key(word: str) -> str:
@@ -272,25 +288,35 @@ def _folded_key(word: str) -> str:
 def _sharp_s_groups(query: str) -> list[list[str]]:
     """Reserve priority for sharp-s hits, counting Weiß and Weiss as one word."""
     folded: dict[str, str] = {}
+    runs: dict[str, str] = {}
+    attached: dict[str, str] = {}
+    intact: dict[str, str] = {}
     exact: dict[str, str] = {}
-    intact: dict[str, None] = {}
     expanded_context: dict[str, str] = {}
-    for word, span in _mixed_words(query):
+
+    def remember(group: dict[str, str], spelling: str) -> None:
+        if len(group) < _MAX_QUERY_TERMS:
+            group.setdefault(_term_key(spelling), spelling)
+
+    for word, spellings in _mixed_words(query):
         key = _folded_key(word)
         if len(folded) == _MAX_QUERY_TERMS and key not in folded:
             break
         folded.setdefault(key, word)
-        if _SHARP_S.search(word):
-            if len(exact) < _MAX_QUERY_TERMS:
-                exact.setdefault(_term_key(word), word)
-            # Keep the intact and bare spellings in the same budget slot.
-            if span != word and len(intact) < _MAX_QUERY_TERMS:
-                intact[span] = None
-        elif len(key) != len(word) and len(expanded_context) < _MAX_QUERY_TERMS:
-            # Preserve ligatures and Greek ΐ. A simple lowercase expansion
-            # such as İ already matches its folded form in unicode61.
+        if spellings:
+            run, adjacent, span, original = spellings
+            if run != adjacent:
+                remember(runs, run)
+            if adjacent != span:
+                remember(attached, adjacent)
+            if span != original and len(span) <= _MAX_QUERY_SPAN:
+                remember(intact, span)
+            remember(exact, original)
+        elif len(key) != len(word) and not _SHARP_S.search(word):
+            # Preserve ligatures and Greek ΐ. A sharp-s fragment after a
+            # combining mark already has its original spelling above.
             spelling = _term_key(word)
-            if spelling != key:
+            if spelling != key and len(expanded_context) < _MAX_QUERY_TERMS:
                 expanded_context.setdefault(spelling, word)
 
     # Keep the original ligature search with its surrounding words for BM25.
@@ -299,8 +325,14 @@ def _sharp_s_groups(query: str) -> list[list[str]]:
     if any(_LIGATURE.search(word) for word in context):
         expanded = {_folded_key(word) for word in (*exact.values(), *context)}
         context.extend(word for key, word in folded.items() if key not in expanded)
-    return [list(intact), list(exact.values()), context[:_MAX_QUERY_TERMS],
-            list(folded), list(dict.fromkeys(_folded_key(span) for span in intact))]
+    originals = [list(group.values()) for group in (runs, attached, intact, exact)]
+    fallbacks = []
+    seen = set(folded)
+    for group in originals:
+        keys = dict.fromkeys(_folded_key(term) for term in group)
+        fallbacks.append([key for key in keys if key not in seen])
+        seen.update(keys)
+    return [*originals, context[:_MAX_QUERY_TERMS], list(folded), *fallbacks]
 
 
 def _cue_searches(query: str) -> list[str]:

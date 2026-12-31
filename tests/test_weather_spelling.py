@@ -376,3 +376,68 @@ def test_private_use_inside_ligature_and_sharp_s_word(weather_config, title):
         assert ids(store, f"extra {prefix} {title}") == []
         assert "last" in ids(store, f"{title} {first_thirty} Nebel")
         assert "last" not in ids(store, f"{title} {prefix} Nebel")
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_competing_sources_survive_rebuild_together(weather_config, seed):
+    notes = [("original", "Weiß"), ("plain", "Weiss"), ("fog", "Bruma"), ("rain", "Regen")]
+    random.Random(seed).shuffle(notes)
+    with closing(Store(weather_config)) as store:
+        for key, title in notes:
+            store.add_node(title, node_id=key, audience="private")
+        build_cues(store)
+        assert ids(store, "Weiß") == ["original", "plain"]
+        store.update_node("fog", title="Weiß")
+        assert ids(store, "Bruma") == []
+        assert ids(store, "Weiß") == ["original", "plain"]
+        assert build_cues(store)["built"] == 1
+        assert ids(store, "Weiß") == ["fog", "original", "plain"]
+
+    with closing(Store(weather_config, read_only=True)) as reopened:
+        for _ in range(3):
+            assert ids(reopened, "Weiß", limit=2) == ["fog", "original"]
+            assert ids(reopened, "WEIẞ") == ["fog", "original", "plain"]
+            assert ids(reopened, "Weiss") == ["plain"]
+            assert ids(reopened, "Regen") == ["rain"]
+
+
+@pytest.mark.parametrize(("title", "query"), [
+    ("Weiß🤍Blau", "Weiß🤍Blau"),
+    ("Weiß🤍Blau", "Weiß🤍Blau heute"),
+    ("Blau🤍Weiß", "heute Blau🤍Weiß"),
+    ("Weiß🤍", "Weiß🤍–Blau"),
+])
+def test_symbol_between_letters_keeps_both_spellings(weather_config, title, query):
+    with closing(Store(weather_config)) as store:
+        store.add_node(title.replace("ß", "ss"), node_id="folded")
+        store.add_node(title, node_id="original")
+        build_cues(store)
+        assert ids(store, query) == ["original", "folded"]
+        assert ids(store, query, limit=1) == ["original"]
+        assert ids(store, query, node_filter=lambda node: node["id"] != "original") == ["folded"]
+
+
+def test_trailing_symbol_keeps_bulleted_ligature_spellings(weather_config):
+    with closing(Store(weather_config)) as store:
+        store.add_node("\uf0b7Weißﬁsch", node_id="original")
+        store.add_node("\uf0b7Weissfisch", node_id="folded")
+        build_cues(store)
+        assert ids(store, "\uf0b7Weißﬁsch🧊") == ["original", "folded"]
+        store.add_node("\uf0b7Weißﬁsch🧊", node_id="with-symbol")
+        build_cues(store)
+        assert ids(store, "\uf0b7Weißﬁsch🧊 heute", limit=1) == ["with-symbol"]
+
+
+@pytest.mark.parametrize("pair", ["Gru\u0308ße Gru\u0308sse", "Gru\u0308sse Gru\u0308ße"])
+def test_decomposed_pair_shares_folded_term_budget(weather_config, pair):
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiss", node_id="plain")
+        build_cues(store)
+        # The folded word contributes the two plain terms "gru" and "sse".
+        terms = " ".join(f"w{i}" for i in range(29))
+        query = f"{pair} {terms} Weiß"
+        assert ids(store, query) == ["plain"]
+        store.add_node("Weiß", node_id="exact")
+        build_cues(store)
+        assert ids(store, query) == ["exact", "plain"]
+        assert ids(store, f"extra {query}") == []
