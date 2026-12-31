@@ -30,14 +30,26 @@ _WARNING = (
 )
 _WINDOW_BYTES = 768
 _TOKENS = re.compile(r"[^\W_]+", re.UNICODE)
-# A CRLF must stay one ending even if the regex backtracks.
-_LINE_END = r"(?:\r\n|\r(?!\n)|[\n\x85\u2028])"
-# Match Unicode whitespace without consuming either surrounding line ending.
-_PARAGRAPH_BREAK = re.compile(rf"{_LINE_END}(?:[^\S\r\n\x85\u2028]*{_LINE_END})+")
-_ASCII_GAP_BREAK = re.compile(rf"{_LINE_END}(?:[ \t]*{_LINE_END})+")
-_PRE_NEL_END = r"(?:\r\n|\r(?!\n)|[\n\u2028])"
-_PRE_NEL_BREAK = re.compile(rf"{_PRE_NEL_END}(?:[^\S\r\n\u2028]*{_PRE_NEL_END})+")
-_PRE_NEL_ASCII_BREAK = re.compile(rf"{_PRE_NEL_END}(?:[ \t]*{_PRE_NEL_END})+")
+
+
+def _paragraph_breaks(unicode_endings: str):
+    # Keep CRLF indivisible and exclude every line ending from the whitespace gap.
+    end = rf"(?:\r\n|\r(?!\n)|[\n{unicode_endings}])"
+    gap = rf"[^\S\r\n{unicode_endings}]"
+    return (
+        re.compile(rf"{end}(?:{gap}*{end})+"),
+        re.compile(rf"{end}(?:[ \t]*{end})+"),
+    )
+
+
+_UNICODE_ENDINGS = "\x85\u2028\u2029"
+_PARAGRAPH_BREAK, _ASCII_GAP_BREAK = _paragraph_breaks(_UNICODE_ENDINGS)
+# A new paragraph can shift a 768-byte cut past a match. Keep both earlier
+# gap rules so _fallback_windows can clip their cuts to the current paragraphs.
+_EARLIER_BREAKS = (
+    ("\u2029", _paragraph_breaks("\x85\u2028")),
+    ("\x85", _paragraph_breaks("\u2028")),
+)
 _OLD_LINE_END = r"(?:\r\n|\r(?!\n)|\n)"
 _OLD_BREAK = re.compile(rf"{_OLD_LINE_END}(?:[ \t]*{_OLD_LINE_END})+")
 
@@ -547,13 +559,11 @@ def _baseline(store, request, graph, evaluation, scope):
             content = node["content"]
             cuts = [_windows(content, tokens)]
             # Compare shifted cuts only for newly recognized blank lines.
-            if re.search(r"[^\S \t\r\n\x85\u2028]", content):
+            if re.search(rf"[^\S \t\r\n{_UNICODE_ENDINGS}]", content):
                 cuts.append(_fallback_windows(content, tokens, _ASCII_GAP_BREAK))
-            if "\x85" in content:
-                # A former cut can retain more query terms across a shifted
-                # window edge. Compare only its paragraph-local overlap.
-                cuts.append(_fallback_windows(content, tokens, _PRE_NEL_BREAK))
-                cuts.append(_fallback_windows(content, tokens, _PRE_NEL_ASCII_BREAK))
+            for ending, patterns in _EARLIER_BREAKS:
+                if ending in content:
+                    cuts.extend(_fallback_windows(content, tokens, pattern) for pattern in patterns)
             yield from sorted(
                 (-score, start, priority, end, literal)
                 for priority, windows in enumerate(cuts)
