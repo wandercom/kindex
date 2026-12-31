@@ -35,4 +35,12 @@ jobs:
       # adapter's symbol tests need universal-ctags.
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux universal-ctags
       - run: pip install -e ".[dev,mcp,vectors]"
+      - name: Lint Python with Ruff
+        run: |
+          ruff check .
+          # Verify that a new file with an unused import fails lint.
+          status=0
+          output=$(echo 'import os' | ruff check --stdin-filename src/kindex/lint_probe.py -) || status=$?
+          test "$status" -eq 1
+          grep -q 'F401' <<< "$output"
       - run: pytest -n auto --dist loadfile --timeout 300
