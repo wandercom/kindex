@@ -187,7 +187,9 @@ class CSVAdapter:
             for i, row in zip(range(limit), csv.DictReader(f)):
                 title = row.get("title", f"row-{i}")
                 content = row.get("content") or ""
-                node_type = row.get("type") or "concept"
+                node_type = row.get("type")
+                if not node_type or node_type.isspace():
+                    node_type = "concept"
 
                 # Extra columns become metadata
                 extra = {k: v for k, v in row.items()
