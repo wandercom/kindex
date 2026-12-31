@@ -8,6 +8,7 @@ import re
 import tempfile
 from bisect import bisect_right
 from collections import defaultdict
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from threading import Lock, RLock
@@ -17,7 +18,7 @@ from weakref import WeakSet, WeakValueDictionary
 import yaml
 from pydantic import TypeAdapter, ValidationError
 
-from . import privacy
+from . import budget, privacy
 from .config import Config, load_config
 from .models import Edge, SkillNode, TopicNode
 
@@ -227,8 +228,10 @@ def _align_links(previous: list[Edge], edges: list[Edge]) -> dict[_LinkKey, Edge
 
 
 def _merge_links(
-    previous: list[Edge], pending: list[Edge], saved: list[Edge], *, order_only: bool
-) -> list[Edge]:
+    previous: list[Edge], pending: list[Edge], saved: list[Edge], *,
+    order_only: bool, protect_edits: bool,
+) -> list[Edge] | None:
+    """Merge by link slot, returning None for incompatible edits to one link."""
     if not order_only and saved == previous:
         return pending
 
@@ -249,13 +252,21 @@ def _merge_links(
 
     for key, old in enumerate(previous):
         edit = local.pop(key, None)
+        remote = current.get(key)
+        if protect_edits and edit != old and remote != old and edit != remote:
+            # Deletion versus modification, or two different revisions to
+            # the same field. A weight edit and a reason edit can coexist.
+            if (edit is None or remote is None
+                    or len({old.weight, edit.weight, remote.weight}) == 3
+                    or len({old.reason, edit.reason, remote.reason}) == 3):
+                return None
         if edit is None:
             current.pop(key, None)
-        elif key in current:
+        elif remote is not None:
             if edit.reason != old.reason:
-                current[key].reason = edit.reason
+                remote.reason = edit.reason
             if edit.weight != old.weight:
-                current[key].weight = edit.weight
+                remote.weight = edit.weight
     # Only additions remain. Append unmatched drafts after saved additions.
     current.update(local)
     return list(current.values())
@@ -290,35 +301,70 @@ def _same_yaml_value(left: object, right: object) -> bool:
     return True
 
 
+def _new_draft(saved: _Node) -> _Node:
+    """Keep a draft's merge base even if a caller takes a detached model_copy()."""
+    draft = saved.model_copy(deep=True)
+    # Private attributes follow model_copy but never enter the Markdown.
+    # Only point at snapshots reconstructed from fields, never another draft.
+    draft._vault_base = saved
+    return draft
+
+
+def _draft_base(node: _Node, path: Path, fallback: _Node | None) -> _Node | None:
+    # A Save As copy belongs to a different page from its original.
+    base = vars(node).get("_vault_base")
+    return base if isinstance(base, type(node)) and base.path == path else fallback
+
+
+def _sync_links(node: _Node, links: list[Edge]) -> None:
+    # Callers can retain an edge returned by edge_to(). Update matched
+    # links in place while keeping the saved objects independent.
+    aligned = _align_links(node.connects_to, links)
+    for slot, link in aligned.items():
+        if isinstance(slot, int):
+            existing = node.connects_to[slot]
+            existing.weight, existing.reason = link.weight, link.reason
+            aligned[slot] = existing
+    node.connects_to[:] = aligned.values()
+
+
 def _sync_node(
-    node: _Node, previous: _Node | None, current: _Node, *, force_links: bool = False
-) -> None:
-    """Refresh a draft without sharing mutable values with the saved baseline."""
+    node: _Node, previous: _Node | None, current: _Node, *,
+    force_links: bool = False, protect_edits: bool = False,
+) -> bool:
+    """Refresh a draft. Return False if competing edits need resolution."""
+    if previous is None:
+        # Two splits can independently choose the same new page. Neither
+        # draft was based on the other, so compare both with a blank page.
+        previous = type(node)(slug=current.slug, path=current.path)
+    # Keep the ancestor of conflicting fields only. Receiving a publication
+    # must not turn a conflicting draft into an edit of the new version.
+    base = current
     if node.connects_to != current.connects_to:
         links = deepcopy(current.connects_to)
-        if previous is not None and node.connects_to != previous.connects_to:
+        if node.connects_to != previous.connects_to:
             links = _merge_links(
-                previous.connects_to, node.connects_to, links, order_only=force_links
+                previous.connects_to, node.connects_to, links,
+                order_only=force_links, protect_edits=protect_edits,
             )
-        # Callers can retain an edge returned by edge_to(). Update matched
-        # links in place while keeping the saved objects independent.
-        aligned = _align_links(node.connects_to, links)
-        for slot, link in aligned.items():
-            if isinstance(slot, int):
-                existing = node.connects_to[slot]
-                existing.weight, existing.reason = link.weight, link.reason
-                aligned[slot] = existing
-        node.connects_to[:] = aligned.values()
+        if links is None:
+            base = current.model_copy(update={"connects_to": previous.connects_to})
+        else:
+            _sync_links(node, links)
 
     # Import only fields the caller hasn't edited since the last snapshot.
-    if previous is None:
-        return
     for field in type(node).model_fields:
         if field == "connects_to":
             continue
         old, new = getattr(previous, field), getattr(current, field)
-        if old != new and getattr(node, field) == old:
+        if old == new:
+            continue
+        if getattr(node, field) == old:
             setattr(node, field, deepcopy(new))
+        elif protect_edits and getattr(node, field) != new:
+            if base is current:
+                base = current.model_copy()
+            setattr(base, field, old)
     if isinstance(node, TopicNode):
         node._has_frontmatter = current.has_frontmatter
         missing = object()
@@ -326,18 +372,31 @@ def _sync_node(
             old = previous.model_extra.get(key, missing)
             new = current.model_extra.get(key, missing)
             draft = node.model_extra.get(key, missing)
-            if _same_yaml_value(old, new) or not _same_yaml_value(draft, old):
+            if _same_yaml_value(old, new):
                 continue
-            if new is missing:
-                node.model_extra.pop(key, None)
-            else:
-                node.model_extra[key] = deepcopy(new)
+            if _same_yaml_value(draft, old):
+                if new is missing:
+                    node.model_extra.pop(key, None)
+                else:
+                    node.model_extra[key] = deepcopy(new)
+            elif protect_edits and not _same_yaml_value(draft, new):
+                if base is current:
+                    base = current.model_copy()
+                if old is missing:
+                    base.model_extra.pop(key, None)
+                else:
+                    base.model_extra[key] = old
+    node._vault_base = base
+    return base is current
 
 
 class Vault:
     """A knowledge graph backed by a Markdown directory.
 
     Changes to the configured directory or its symlink take effect on load().
+    Writers coordinate through an advisory .vault.lock file. Edits to
+    different fields merge on save. Divergent edits to the same field raise
+    ValueError and leave the draft available for reconciliation.
     """
 
     def __init__(self, config: Config | None = None, config_path: str | None = None):
@@ -369,6 +428,22 @@ class Vault:
         for d in [self._paths.topics_dir, self._paths.skills_dir,
                   self._paths.inbox_dir, self._paths.tmp_dir]:
             d.mkdir(parents=True, exist_ok=True)
+
+    @contextmanager
+    def _file_lock(self):
+        """Extend the shared in-process write lock across independent processes."""
+        # Replacing a locked Markdown file would leave the lock on the old
+        # inode. Keep the lock file in place for writers already waiting on it.
+        self.data_path.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.data_path / ".vault.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            budget._lock_file(fd)
+            try:
+                yield
+            finally:
+                budget._unlock_file(fd)
+        finally:
+            os.close(fd)
 
     def load(self) -> Vault:
         """Load all topics and skills from disk, build indexes."""
@@ -402,8 +477,8 @@ class Vault:
             return
         for f in sorted(td.glob("*.md")):
             node = _node_from_fields(TopicNode, f, *parse_frontmatter(f))
-            self.topics[node.slug] = node
-            self._baseline[f] = node.model_copy(deep=True)
+            self.topics[node.slug] = _new_draft(node)
+            self._baseline[f] = node
 
     def _load_skills(self) -> None:
         sd = self._paths.skills_dir
@@ -411,8 +486,8 @@ class Vault:
             return
         for f in sorted(sd.glob("*.md")):
             node = _node_from_fields(SkillNode, f, *parse_frontmatter(f))
-            self.skills[node.slug] = node
-            self._baseline[f] = node.model_copy(deep=True)
+            self.skills[node.slug] = _new_draft(node)
+            self._baseline[f] = node
 
     def _build_indexes(self) -> None:
         for node in self._baseline.values():
@@ -470,7 +545,8 @@ class Vault:
                 view._replace_links(node, sibling)
 
     def _observe_node(
-        self, saved: _Node, *, writer: _Node | None = None, force_links: bool = False
+        self, saved: _Node, *, writer: _Node | None = None, force_links: bool = False,
+        protect_edits: bool = True,
     ) -> None:
         """Merge a durable page into this view, including pages created since load."""
         collection = self.topics if isinstance(saved, TopicNode) else self.skills
@@ -478,9 +554,13 @@ class Vault:
         self._baseline[saved.path] = saved
         draft = collection.get(saved.slug)
         if draft is None or draft.path not in (None, saved.path):
-            collection[saved.slug] = writer if writer is not None else saved.model_copy(deep=True)
+            collection[saved.slug] = writer if writer is not None else _new_draft(saved)
         elif draft is not writer:
-            _sync_node(draft, previous, saved, force_links=force_links)
+            base = _draft_base(draft, saved.path, previous)
+            # A recovery scan can rebase other pages, but never clear a
+            # conflict already recorded against an older draft revision.
+            _sync_node(draft, base, saved, force_links=force_links,
+                       protect_edits=protect_edits or base is None or base is not previous)
 
     def _replace_links(self, node: _Node, sibling: list[Edge]) -> None:
         slug = node.slug
@@ -556,7 +636,7 @@ class Vault:
                         registered = True
                     continue
                 if original in view._baseline:
-                    pages[slug] = view._baseline[original].model_copy(deep=True)
+                    pages[slug] = _new_draft(view._baseline[original])
                 else:
                     del pages[slug]
         if not registered or shared:
@@ -565,7 +645,31 @@ class Vault:
             # their caller-held references for in-place synchronization.
             node.connects_to = deepcopy(node.connects_to)
 
-    def _save_node(self, node: _Node, path: Path, *, links: list[Edge] | None = None) -> None:
+    def _refresh_for_write(self, node: _Node, path: Path) -> None:
+        """Merge another writer's durable changes under the directory lock."""
+        previous = _draft_base(node, path, self._baseline.get(path))
+        if previous is None:
+            if not path.exists():
+                return
+            # A case-only rename can leave a known page under a new spelling.
+            # A second, distinct file on a case-sensitive volume is independent.
+            for known, page in self._baseline.items():
+                if known.parent != path.parent or known.name.casefold() != path.name.casefold():
+                    continue
+                if not known.exists() or known.samefile(path):
+                    previous = page.model_copy(update={"slug": path.stem, "path": path})
+                    break
+        try:
+            current = _node_from_fields(type(node), path, *parse_frontmatter(path))
+        except (FileNotFoundError, NotADirectoryError):
+            # Don't recreate a page removed or moved since the draft was read.
+            self._recover_from_disk(path, force_links=False)
+            raise
+        if not _sync_node(node, previous, current, protect_edits=True):
+            self._recover_from_disk(path, force_links=False)
+            raise ValueError(f"Edit conflict for {path.name}. Reload and reconcile the draft.")
+
+    def _save_node(self, node: _Node, path: Path, *, edge: Edge | None = None) -> None:
         directory = self._paths.topics_dir if isinstance(node, TopicNode) else self._paths.skills_dir
         # load() only sees immediate Markdown children. An explicit export
         # must never acquire a graph identity from an unrelated file's stem.
@@ -574,12 +678,20 @@ class Vault:
         )
         if member:
             path = directory / path.name
-        if links is None:
+        if edge is None:
             self._detach_other_names(node, directory, path)
+        if member:
+            self._refresh_for_write(node, path)
 
         # Preserve edits made to the caller's draft during replacement.
         before = node.model_copy(deep=True)
-        draft = before if links is None else before.model_copy(update={"connects_to": links})
+        draft = before
+        if edge is not None:
+            existing = before.edge_to(edge.target) if isinstance(before, TopicNode) else None
+            links = [edge if item is existing else item for item in before.connects_to]
+            if existing is None:
+                links.append(edge)
+            draft = before.model_copy(update={"connects_to": links})
         snapshot, content = _serialize_node(draft, path)
         if not member:
             self._atomic_write(path, content)
@@ -608,7 +720,7 @@ class Vault:
                     persisted = None
                 if persisted == content.encode("utf-8"):
                     self._record_save(node, before, snapshot)
-            self._recover_from_disk(path, force_links=links is not None)
+            self._recover_from_disk(path, force_links=edge is not None)
             raise
 
     def _record_save(self, node: _Node, before: _Node, snapshot: _Node) -> None:
@@ -669,46 +781,32 @@ class Vault:
                 # Only the interrupted add_edge discards its staged links.
                 # All other drafts retain edits relative to their own baseline.
                 restore = view is self and force_links and path == attempted
-                view._observe_node(current, force_links=restore)
+                view._observe_node(current, force_links=restore, protect_edits=path == attempted)
             # A subsequent incremental save mutates these indexes in place.
             view.forward, view.reverse, view._topic_backlink_count = (
                 indexes if view is self else deepcopy(indexes)
             )
 
     def save_topic(self, node: TopicNode) -> None:
-        with self._write_lock:
+        with self._write_lock, self._file_lock():
             if node.path is None:
                 node.path = self._paths.topics_dir / f"{node.slug}.md"
             self._save_node(node, node.path)
 
     def save_skill(self, node: SkillNode) -> None:
-        with self._write_lock:
+        with self._write_lock, self._file_lock():
             if node.path is None:
                 node.path = self._paths.skills_dir / f"{node.slug}.md"
             self._save_node(node, node.path)
 
     def add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
-        # Serialize snapshot creation through index publication so a later
-        # save cannot overwrite a concurrent edge with a stale snapshot.
         with self._write_lock:
-            self._add_edge(source, target, weight, reason)
-
-    def _add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
-        node = self.get(source)
-        if node is None:
-            raise KeyError(f"Node '{source}' not found")
-
-        directory = self._paths.topics_dir if isinstance(node, TopicNode) else self._paths.skills_dir
-        path = node.path or directory / f"{source}.md"
-        if path.exists():
-            current = _node_from_fields(type(node), path, *parse_frontmatter(path))
-            _sync_node(node, self._baseline.get(path), current)
-            self._baseline[path] = current
-
-        existing = node.edge_to(target) if hasattr(node, "edge_to") else None
-        # Stage the write separately to preserve caller references on failure.
-        edge = Edge(target=target, weight=weight, reason=reason)
-        edges = [edge if item is existing else item for item in node.connects_to]
-        if existing is None:
-            edges.append(edge)
-        self._save_node(node, path, links=edges)
+            node = self.get(source)
+            if node is None:
+                raise KeyError(f"Node '{source}' not found")
+            directory = (self._paths.topics_dir if isinstance(node, TopicNode)
+                         else self._paths.skills_dir)
+            path = node.path or directory / f"{source}.md"
+            edge = Edge(target=target, weight=weight, reason=reason)
+            with self._file_lock():
+                self._save_node(node, path, edge=edge)

@@ -1,5 +1,6 @@
 """Offline notebook edits checked against independent note and link records."""
 
+import multiprocessing
 import os
 import random
 from concurrent.futures import ThreadPoolExecutor
@@ -1660,3 +1661,241 @@ def test_case_variant_save_matches_directory_entries(tmp_vault, rename_first):
         assert (replacement.slug, replacement.topic) == (slug, "id-Note")
         assert (replacement.description, replacement.body, replacement.excerpt) == revised
         assert replacement.connects_to == []
+
+
+def _competing_writer(directory, edit_note, notes, links, channel):
+    """Load the old page while the first process is ready to replace it."""
+    from kindex import budget
+    from kindex.config import Config
+
+    vault = Vault(Config(data_dir=str(directory))).load()
+    lock = budget._lock_file
+
+    def observe_lock(fd):
+        # Release the first writer only on real contention. An unlocked
+        # implementation finishes the second write before the first resumes.
+        if budget.fcntl is not None:
+            with pytest.raises(BlockingIOError):
+                budget.fcntl.flock(fd, budget.fcntl.LOCK_EX | budget.fcntl.LOCK_NB)
+        else:
+            with pytest.raises(OSError):
+                budget.msvcrt.locking(fd, budget.msvcrt.LK_NBLCK, 1)
+        channel.send("blocked")
+        lock(fd)
+
+    with channel, patch.object(budget, "_lock_file", observe_lock):
+        if edit_note:
+            save(vault, "a", notes["a"])
+        else:
+            vault.add_edge("a", "b", *links["a", "b"])
+        channel.send("saved")
+        check(vault, notes, links)
+
+
+@pytest.mark.parametrize("first", ["note", "edge"])
+def test_process_writers_merge_under_one_lock(tmp_vault, first):
+    save(tmp_vault, "a", Note("left", "First", "First"))
+    save(tmp_vault, "b", Note("right", "Second", "Second"))
+    notes = {"a": Note("up\nhold---down", "New page", "New"),
+             "b": Note("right", "Second", "Second")}
+    links = {("a", "b"): (0.6, "split")}
+    context = multiprocessing.get_context("spawn")
+    reader, sender = context.Pipe(duplex=False)
+    peer = context.Process(
+        target=_competing_writer, args=(tmp_vault.data_path, first == "edge", notes, links, sender)
+    )
+    write = tmp_vault._atomic_write
+    events = []
+
+    def staged(path, content):
+        peer.start()
+        sender.close()
+        assert reader.poll(10), "second writer neither blocked nor finished"
+        events.append(reader.recv())
+        write(path, content)
+
+    try:
+        with patch.object(tmp_vault, "_atomic_write", staged):
+            if first == "note":
+                save(tmp_vault, "a", notes["a"])
+            else:
+                tmp_vault.add_edge("a", "b", *links["a", "b"])
+    finally:
+        if peer.pid is not None:
+            peer.join(10)
+            if peer.is_alive():
+                peer.terminate()
+                peer.join()
+        reader.close()
+        sender.close()
+    check(tmp_vault.load(), notes, links)
+    assert peer.exitcode == 0
+    assert events == ["blocked"]
+
+
+@pytest.mark.parametrize("operation", ["edge", "save", "copy", "recovery"])
+def test_divergent_note_edit_requires_resolution(tmp_vault, operation):
+    notes = {slug: Note(slug, f"Page {slug}", slug) for slug in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    other = Vault(tmp_vault.config).load()
+    draft = tmp_vault.topics["a"]
+    if operation == "copy":
+        draft = draft.model_copy(deep=True)
+    draft.description = "Unpublished revision"
+    notes["a"] = Note("up---down", "Revised page", "Revised")
+    save(other, "a", notes["a"])
+    links = {("a", "b"): (0.6, "published")}
+    other.add_edge("a", "b", *links["a", "b"])
+    original = draft.path.read_bytes()
+    if operation == "recovery":
+        interrupted_link(tmp_vault, "b", "c")
+
+    for _ in range(2):
+        with pytest.raises(ValueError, match="conflict.*a.md"):
+            if operation == "edge":
+                tmp_vault.add_edge("a", "c", 0.7, "split")
+            else:
+                tmp_vault.save_topic(draft)
+        assert draft.path.read_bytes() == original
+        assert draft.description == "Unpublished revision"
+        assert tmp_vault.edges_from("a") == other.edges_from("a")
+        for slug in notes:
+            assert tmp_vault.edges_to(slug) == other.edges_to(slug)
+        check(other, notes, links)
+
+    tmp_vault.load()
+    links["a", "c"] = (0.7, "split")
+    tmp_vault.add_edge("a", "c", *links["a", "c"])
+    check(tmp_vault, notes, links)
+    check(other, notes, links)
+
+
+@pytest.mark.parametrize("copy", [False, True])
+def test_save_merges_independent_edit_from_older_draft(tmp_vault, copy):
+    notes = {slug: Note(slug, f"Page {slug}", slug) for slug in "ab"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    other = Vault(tmp_vault.config).load()
+    draft = tmp_vault.topics["a"].model_copy(deep=copy)
+    draft.excerpt = "Local excerpt"
+    notes["a"] = Note("up---down", "Revised page", "a")
+    save(other, "a", notes["a"])
+    links = {("a", "b"): (0.6, "published")}
+    other.add_edge("a", "b", *links["a", "b"])
+
+    tmp_vault.save_topic(draft)
+    notes["a"] = notes["a"]._replace(excerpt="Local excerpt")
+    check(tmp_vault, notes, links)
+    check(other, notes, links)
+    assert "_vault_base" not in parse_frontmatter(draft.path)[0]
+    assert "Page a" not in draft.path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("edit", ["reason", "weight", "remove_here", "remove_elsewhere"])
+def test_divergent_link_edits_do_not_overwrite_each_other(tmp_vault, edit):
+    notes = {slug: Note(slug, f"Page {slug}", slug) for slug in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    tmp_vault.add_edge("a", "b", 0.2, "original")
+    other = Vault(tmp_vault.config).load()
+    draft = tmp_vault.topics["a"]
+    if edit == "remove_here":
+        draft.connects_to.clear()
+    elif edit == "weight":
+        draft.edge_to("b").weight = 0.5
+    else:
+        draft.edge_to("b").reason = "draft"
+    pending = [link.model_copy() for link in draft.connects_to]
+    links = {}
+    if edit == "remove_elsewhere":
+        other.topics["a"].connects_to.clear()
+        other.save_topic(other.topics["a"])
+    else:
+        links["a", "b"] = (0.8, "published")
+        other.add_edge("a", "b", *links["a", "b"])
+
+    with pytest.raises(ValueError, match="conflict.*a.md"):
+        tmp_vault.add_edge("a", "c", 0.7, "split")
+    assert draft.connects_to == pending
+    assert tmp_vault.edges_from("a") == other.edges_from("a")
+    assert tmp_vault.edges_to("b") == other.edges_to("b")
+    assert tmp_vault.edges_to("c") == []
+    check(other, notes, links)
+
+
+@pytest.mark.parametrize("action", ["edge", "save"])
+def test_removed_page_is_not_recreated_by_stale_writer(tmp_vault, action):
+    for slug in "ab":
+        save(tmp_vault, slug, Note(slug, f"Page {slug}", slug))
+    tmp_vault.add_edge("a", "b", 0.6, "original")
+    other = Vault(tmp_vault.config).load()
+    source = tmp_vault.topics["a"]
+    source.path.rename(source.path.with_suffix(".bak"))
+    with pytest.raises(FileNotFoundError):
+        if action == "edge":
+            tmp_vault.add_edge("a", "b", 0.7, "revised")
+        else:
+            tmp_vault.save_topic(source)
+    assert not source.path.exists()
+    for view in (tmp_vault, other):
+        assert view.edges_from("a") == []
+        check(view, {"b": Note("b", "Page b", "b")}, {})
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_skill_save_rechecks_the_file_before_writing(tmp_vault, conflict):
+    save(tmp_vault, "b", Note("right", "Second", "Second"))
+    source = SkillNode(slug="a", skill="drawing", body="Original")
+    tmp_vault.save_skill(source)
+    source.body = "Local"
+    body = "Remote" if conflict else "Original"
+    source.path.write_text(
+        "---\nskill: drawing\nlevel: expert\n"
+        f"connects_to: [{{target: b, reason: practice}}]\n---\n{body}\n", encoding="utf-8",
+    )
+    if conflict:
+        with pytest.raises(ValueError, match="conflict.*a.md"):
+            tmp_vault.save_skill(source)
+    else:
+        tmp_vault.save_skill(source)
+    assert source.body == "Local"
+    fresh = Vault(tmp_vault.config).load()
+    assert fresh.skills["a"].body == ("Remote" if conflict else "Local")
+    expected = Edge(target="b", reason="practice")
+    for view in (tmp_vault, fresh):
+        assert view.skills["a"].level == "expert"
+        assert view.skills["a"].connects_to == view.edges_from("a") == [expected]
+        assert view.edges_to("b") == [("a", expected)]
+
+
+@pytest.mark.parametrize("writer", ["view", "editor"])
+def test_two_splits_choose_the_same_new_filename(tmp_vault, writer):
+    notes = {"a": Note("left", "First", "First"), "b": Note("right", "Second", "Second")}
+    save(tmp_vault, "a", notes["a"])
+    draft = TopicNode(slug="b", topic="id-b", title="Notebook", description="draft", body="Third")
+    tmp_vault.topics["b"] = draft
+    path = tmp_vault.config.topics_dir / "b.md"
+    if writer == "view":
+        save(Vault(tmp_vault.config).load(), "b", notes["b"])
+    else:
+        path.write_text(
+            "---\ntopic: id-b\ntitle: Notebook\ndescription: right\nexcerpt: Second\n"
+            "---\nSecond\n", encoding="utf-8",
+        )
+
+    with pytest.raises(ValueError, match="conflict.*b.md"):
+        tmp_vault.add_edge("b", "a", 0.6, "unpublished split")
+    assert (draft.description, draft.body) == ("draft", "Third")
+    assert tmp_vault.edges_from("b") == tmp_vault.edges_to("a") == []
+    check(tmp_vault.load(), notes, {})
+
+
+def test_missing_edge_source_does_not_initialize_a_notebook(tmp_path):
+    from kindex.config import Config
+
+    directory = tmp_path / "absent"
+    vault = Vault(Config(data_dir=str(directory))).load()
+    with pytest.raises(KeyError, match="not found"):
+        vault.add_edge("a", "b", 0.6, "split")
+    assert not directory.exists()
