@@ -64,11 +64,9 @@ def _host_identity(error):
     if not session_id or (codex and claude):
         raise error
     inferred = normalize_adapter("codex") if codex else normalize_adapter("claude") if claude else None
-    declared = normalize_adapter(os.environ["KIN_CLIENT"]) if os.environ.get("KIN_CLIENT") else None
-    if inferred and declared and inferred != declared:
-        raise error
-    client = inferred or declared
-    if client not in ADAPTER_SCOPE_NAMES:
+    declared = os.environ.get("KIN_CLIENT")
+    client = normalize_adapter(declared) if declared is not None else inferred
+    if client not in ADAPTER_SCOPE_NAMES or (inferred is not None and client != inferred):
         raise error
     return session_id, client
 
