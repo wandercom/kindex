@@ -173,7 +173,8 @@ def export_record(node: dict, edges: list[dict], visible_ids: set[str], *, publi
             record["prov_source"] = PureWindowsPath(source).name
         for key in ("intent", "prov_why", "prov_activity"):
             record.pop(key, None)
-        record["extra"].pop("supersede_reason", None)
+        for key in ("supersede_reason", "end_reason"):
+            record["extra"].pop(key, None)
         verification = record["extra"].get("imported_verification")
         if isinstance(verification, dict):
             record["extra"]["imported_verification"] = {
@@ -271,7 +272,7 @@ def _fields(item: dict) -> dict:
             fields["type"] = "concept"
     if "expires" in extra:
         _validate_expires(extra["expires"])
-    for key in ("expired_at", "supersedes", "superseded_by", "supersede_reason"):
+    for key in ("expired_at", "supersedes", "superseded_by", "supersede_reason", "end_reason"):
         if key in extra and not isinstance(extra[key], str):
             raise ValueError(f"{key} must be text")
     for key in ("referent_stale", "imported_verification", "imported_referent"):

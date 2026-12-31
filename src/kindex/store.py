@@ -2392,11 +2392,22 @@ class Store:
         rows = self.conn.execute(q, params).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
-    def recent_nodes(self, n: int = 20) -> list[dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM nodes ORDER BY updated_at DESC LIMIT ?", (n,)
-        ).fetchall()
-        return [self._row_to_dict(r) for r in rows]
+    def recent_nodes(self, n: int = 20,
+                     keep: Callable[[dict], bool] | None = None) -> list[dict]:
+        """The ``n`` nodes changed last, or the last ``n`` that ``keep`` admits."""
+        if keep is None:
+            rows = self.conn.execute(
+                "SELECT * FROM nodes ORDER BY updated_at DESC LIMIT ?", (n,)
+            ).fetchall()
+            return [self._row_to_dict(r) for r in rows]
+        kept: list[dict] = []
+        for row in self.conn.execute("SELECT * FROM nodes ORDER BY updated_at DESC"):
+            if len(kept) >= n:
+                break
+            node = self._row_to_dict(row)
+            if keep(node):
+                kept.append(node)
+        return kept
 
     def nodes_with_expiry(self, status: str = "active",
                           limit: int = 1000) -> list[dict]:

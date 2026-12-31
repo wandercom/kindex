@@ -39,6 +39,11 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 - A withdrawn, replaced or expired task, watch, mode or room is not offered as an
   active one, and a rule lifted after the attention review chose it is not
   handed over.
+- Notes that no longer hold take no place in the keyword, semantic or recent
+  window that current notes compete for. `kin codebook` and predicted notes
+  leave them out.
+- An export for the organisation or the public leaves out the reason a note was
+  withdrawn, as it already did for a replacement.
 - A stored date that no calendar can place (year 1 or 9999 with an offset) no
   longer stops a read. The note counts as ended, or as not begun.
 - Expired notes no longer fill the search window and push live matches out.

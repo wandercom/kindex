@@ -154,7 +154,8 @@ def verdict(read, state, text, ids):
     """"" when the read treats the state correctly, else what is wrong."""
     found = entries(text, state, ids)
     if state in LIVE:
-        if any(re.search(r"\b(ended|not yet|disputed|check):? ", entry.split("zq", 1)[0]) for entry in found):
+        if any(re.search(r"\b(ended|not yet|disputed|check):? ", entry.split("zq", 1)[0])
+               or re.search(r"[\[)\"]:? ?(ended|not yet|disputed|check)\b", entry) for entry in found):
             return "a live rule is marked"
         if read in ANSWERS + LISTS and not found:
             return "a live rule is missing"

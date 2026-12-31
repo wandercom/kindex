@@ -356,31 +356,29 @@ def _bounds(node: dict, extra: dict, now: datetime) -> tuple[str, str]:
     if isinstance(imported, dict):
         starts.append(imported.get("effective_from"))
         ends.append(imported.get("effective_until"))
-    upcoming: list[datetime] = []
+    passed, until, waiting = [], [], []
     for value in filter(None, ends):
         try:
             end = parse_rfc3339(value, field="invalid_at")
         except ValueError:
             return ENDED, ""
-        if end <= now:
-            return ENDED, _day(end)
-        upcoming.append(end)
+        (passed if end <= now else until).append(_day(end))
     expires = extra.get("expires")
     if isinstance(expires, str) and expires:
         # The day itself still counts, by the local calendar the user wrote it in.
-        if expires < _day(now):
-            return ENDED, _last_day(extra)
+        (passed if expires < _day(now) else until).append(_last_day(extra))
+    if passed:  # the first of its ends is when it stopped holding
+        return ENDED, min(filter(None, passed), default="")
     for value in filter(None, starts):
         try:
             start = parse_rfc3339(value, field="valid_at")
         except ValueError:
             return NOT_YET, ""
         if now < start:
-            return NOT_YET, _day(start)
-    until = [_day(end) for end in upcoming]
-    if last_day := _last_day(extra):
-        until.append(last_day)
-    return CURRENT, min(until, default="")
+            waiting.append(_day(start))
+    if waiting:
+        return NOT_YET, max(waiting)
+    return CURRENT, min(filter(None, until), default="")
 
 
 def in_force(node: dict, now: datetime | str | None = None) -> bool:
@@ -472,11 +470,10 @@ def _ended_state(store: Store, node: dict, extra: dict, dated: tuple[str, str], 
             (NodeRef(successor["id"], successor.get("title") or successor["id"]),),
             "" if current else "; that note does not hold now, so there is no current replacement")
     if name == ENDED:
-        if ended_on and ended_on == _last_day(extra):
-            return NoteState(ENDED, "that was its last day", ended_on)
-        withdrawn = node.get("invalid_at")
-        return NoteState(ENDED, "withdrawn" if ended_on else "its end date can't be read", ended_on,
-                         _one_line(_recorded_reason(store, node, extra)) if withdrawn else "")
+        detail = ("its end date can't be read" if not ended_on else
+                  "that was its last day" if ended_on == _last_day(extra) else "withdrawn")
+        return NoteState(ENDED, detail, ended_on,
+                         _one_line(_recorded_reason(store, node, extra)) if node.get("invalid_at") else "")
     return NoteState(ENDED, status)
 
 

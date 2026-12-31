@@ -450,6 +450,12 @@ def hybrid_search(
             return False
         return node_expired(node) if include_archived else not in_force(node)
 
+    def stays_out(node) -> bool:
+        """Dropped from the results below, so it takes no place in a candidate
+        window either. A superseded note does: it leads to its replacement."""
+        return out_of_date(node) or (not include_archived and canonical_status(node)
+                                     in RETIRED_STATUSES - {"superseded"})
+
     admission_time = _operation_time(evaluation_time) if trusted_only else None
     admission_today = admission_time.date().isoformat() if admission_time else None
 
@@ -470,7 +476,7 @@ def hybrid_search(
         # did. Under trusted_only nothing does: unverified rows filled the
         # 3*top_k window and verified matches ranked below it were never seen.
         # A note withdrawn or not yet in force never does: search lists it apart.
-        if not trusted_only and out_of_date(node):
+        if not trusted_only and stays_out(node):
             return False
         if not trusted_only and not imported and node.get("standing", "unruled") == "unruled":
             return True
@@ -541,7 +547,11 @@ def hybrid_search(
                 # Fetch unfiltered, then judge. Judging the full set is what makes
                 # shadow mode possible and what gives the verdict its near-misses:
                 # filtering first would destroy the evidence for the decision.
-                vec_results = vector_search(store, vec_query, top_k=top_k)
+                # Notes that no longer hold are the one exception: they can't be
+                # results, so they don't use up the window.
+                vec_results = vector_search(
+                    store, vec_query, top_k=top_k,
+                    keep=None if trusted_only else lambda node: not stays_out(node))
                 vec_hits = [(r["id"], similarity_from_distance(r.get("vec_distance")))
                             for r in vec_results]
                 try:
@@ -1871,7 +1881,7 @@ def generate_codebook(store: Store, min_weight: float = 0.5) -> tuple[str, str]:
 
     nodes = store.all_nodes(limit=5000)
     eligible = [n for n in nodes
-                if n.get("type") != "session" and not node_retired(n)
+                if n.get("type") != "session" and not node_retired(n) and in_force(n)
                 and (n.get("weight") or 0) >= min_weight]
     eligible.sort(key=lambda n: n["id"])
 
@@ -1928,7 +1938,8 @@ def predict_tier2(
             tid = edge["to_id"]
             if tid not in hit_ids and tid not in predicted:
                 node = store.get_node(tid)
-                if node and node.get("type") != "session" and not node_retired(node):
+                if (node and node.get("type") != "session" and not node_retired(node)
+                        and in_force(node)):
                     predicted[tid] = node
 
     merged = list(search_results[:top_k])

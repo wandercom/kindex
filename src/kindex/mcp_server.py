@@ -1580,13 +1580,15 @@ def _context_hits(stores, topic: str, top_k: int, client: str | None,
                 **({"use_vectors": False} if _request_scope.get() is not None else {}),
             )
         else:
-            recent = store.recent_nodes(n=top_k)
-            expired = [r for r in recent if (node_expired(r, today=evaluation_time[:10])
-                                             if trusted_only else not in_force(r))]
-            inactive = [r for r in recent if r not in expired and node_retired(r)]
-            rows = [r for r in recent if r not in expired and r not in inactive]
-            if trusted_only:
+            if not trusted_only:
+                rows = store.recent_nodes(
+                    n=top_k, keep=lambda node: not node_retired(node) and in_force(node))
+            else:
                 from .trust import filter_trusted_nodes
+                recent = store.recent_nodes(n=top_k)
+                expired = [r for r in recent if node_expired(r, today=evaluation_time[:10])]
+                inactive = [r for r in recent if r not in expired and node_retired(r)]
+                rows = [r for r in recent if r not in expired and r not in inactive]
                 rows, omissions = filter_trusted_nodes(store, rows, at=evaluation_time)
                 omissions["invalidated"] = omissions.get("invalidated", 0) + len(expired)
                 omissions["inactive"] = omissions.get("inactive", 0) + len(inactive)
@@ -1715,6 +1717,8 @@ def _render_evidence_sources(stores, results, warnings, *, budget: int, client: 
             stores[graph], _scope_results(standing_directives(
                 stores[graph], digest=_get_config().ask.digest_directives), client),
             trusted_only=trusted_only, evaluation_time=evaluation_time)
+        for node in directives:
+            node["state_note"] = graph_text(_state(stores[graph], node, graph, admits=admits)[1], single_line=True)
         profiles = (question_profiles(stores[graph], question)
                     if question and not trusted_only and _get_config().ask.profiles else None)
         # The requested total is honoured: what the framing leaves is the evidence budget.
@@ -2400,8 +2404,8 @@ def ask(question: str, graph: str = "auto", answer: bool = False, max_tokens: in
                 lines, ended = _ended(stores, question, results, client)
                 if not results:
                     notes = _embedding_warning_notes(warnings)
-                    return ((f"[{qtype}] No current notes match: {question}\n\n"
-                             f"{ended_section(lines, ended)}" if ended else
+                    return ((with_ended(f"[{qtype}] No current notes match: {question}", lines, ended,
+                                        max_tokens if max_tokens > 0 else MCP_EVIDENCE_TOKENS).rstrip() if ended else
                              f"[{qtype}] No relevant knowledge found for: {question}")
                             + ("\n" + "\n".join(notes) if notes else ""))
                 breadth = needs_breadth(question, intent, complete)
@@ -3297,7 +3301,7 @@ def _orient_one(store, source: str) -> str:
     from .trust import in_force
 
     stats = store_stats(store)
-    recent = [n for n in store.recent_nodes(n=10) if not node_retired(n) and in_force(n)]
+    recent = store.recent_nodes(n=10, keep=lambda n: not node_retired(n) and in_force(n))
     op = store.operational_summary()
 
     lines = [

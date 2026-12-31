@@ -324,6 +324,99 @@ def test_a_small_mcp_budget_keeps_the_current_note(store, server, tool):
         assert "ended" in after or "no longer in force" in after, budget
 
 
+def test_directives_beside_the_evidence_say_their_state(store, server):
+    one = store.add_node("Answer in French", node_type="directive", content="Always answer in French.")
+    two = store.add_node("Answer in Welsh", node_type="directive", content="Always answer in Welsh.")
+    store.add_edge(one, two, edge_type="contradicts")
+    store.add_node("Valve order for the pump", content="Open the valve before the pump starts.")
+    said = server.ask(QUERY)
+    assert re.search(r"answer in French.*\[disputed: contradicts \"Answer in Welsh\"", said, re.S)
+
+
+def test_an_answer_with_only_ended_matches_keeps_to_its_budget(store, server):
+    for number in range(8):
+        withdraw(store, store.add_node(f"Valve order {number} for the pump, with a title that runs on"))
+    assert "Valve order 1" in server.ask(QUERY)
+    short = server.ask(QUERY, max_tokens=40)
+    assert "8 matching notes no longer in force" in short and "Valve order 1" not in short
+
+
+# ── What ended takes no place from what holds ─────────────────────────
+
+
+def test_recent_notes_are_found_behind_a_batch_of_withdrawals(store, server):
+    store.add_node("Pump line three is live")
+    for number in range(40):
+        withdraw(store, store.add_node(f"Lifted order {number}"))
+    said = server.context()
+    assert "Pump line three is live" in said and "Lifted order" not in said
+
+
+@pytest.mark.parametrize("end", ["withdrawn", "deprecated"])
+def test_keyword_matches_are_found_behind_better_ones_that_ended(store, end):
+    from kindex.retrieve import hybrid_search
+
+    live = store.add_node("Notes on the plant", content="Among much else, a word about the valve. " + "x " * 200)
+    for number in range(40):
+        lifted = store.add_node(f"Valve valve {number}")
+        if end == "withdrawn":
+            withdraw(store, lifted)
+        else:
+            store.update_node(lifted, status="deprecated")
+    assert [node["id"] for node in hybrid_search(store, "valve", top_k=5)] == [live]
+
+
+def test_semantic_matches_are_found_behind_nearer_ones_that_ended(store, monkeypatch):
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    from kindex import vectors
+    from kindex.retrieve import hybrid_search
+
+    vectors._load_sqlite_vec(store)
+    store.conn.execute(
+        "CREATE VIRTUAL TABLE node_vectors USING vec0(node_id TEXT PRIMARY KEY, embedding float[2])")
+    vectors._ensure_vector_meta_table(store)
+    monkeypatch.setattr(vectors, "_embedding_index_mismatch", lambda store: False)
+    monkeypatch.setattr(vectors, "ensure_vec_table", lambda store: True)
+    monkeypatch.setattr(vectors, "is_available", lambda: True)
+    monkeypatch.setattr(vectors, "embed_text", lambda *args, **kwargs: [1.0, 0.0])
+
+    def place(title, embedding):
+        node_id = store.add_node(title)
+        store.conn.execute("INSERT INTO node_vectors (node_id, embedding) VALUES (?, ?)",
+                           (node_id, sqlite_vec.serialize_float32(embedding)))
+        store.conn.commit()
+        return node_id
+
+    live = place("Open the seal first", [0.8, 0.6])
+    for number in range(20):
+        withdraw(store, place(f"Lifted order {number}", [1.0, 0.0]))
+    assert [node["id"] for node in hybrid_search(store, "startup sequence", top_k=3)] == [live]
+
+
+def test_the_codebook_and_the_predicted_notes_leave_out_what_ended(store):
+    from kindex.retrieve import generate_codebook, predict_tier2
+
+    hit = store.add_node("Pump order")
+    lifted = store.add_node("Lifted valve order", weight=0.9)
+    store.add_edge(hit, lifted)
+    withdraw(store, lifted)
+    assert "Lifted valve order" not in generate_codebook(store, min_weight=0.1)[0]
+    assert [node["id"] for node in predict_tier2(store, "pump", [store.get_node(hit)])] == [hit]
+
+
+@pytest.mark.parametrize("audience, kept", [("team", True), ("org", False), ("public", False)])
+def test_a_shared_export_leaves_out_the_reason(store, audience, kept, capsys):
+    from kindex.cli import cmd_export
+
+    lifted = store.add_node("Old rule", audience=audience)
+    withdraw(store, lifted, "sam@example.com said so in /home/sam/notes.txt")
+    data_dir = store.config.data_dir
+    cmd_export(Namespace(audience=audience, format="jsonl", current_only=False, include_archived=True,
+                         data_dir=data_dir, config=None, profile=None))
+    [row] = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert row["invalid_at"] and ("end_reason" in row["extra"]) is kept
+
+
 # ── Dates and chains ──────────────────────────────────────────────────
 
 EARLIEST, LATEST = "0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00"
@@ -414,3 +507,13 @@ def test_a_link_alone_retires_nothing(store):
     old, new = store.add_node("Old rule"), store.add_node("New rule")
     store.add_edge(new, old, edge_type="supersedes")
     assert text_of(store, old) == text_of(store, new) == "current"
+
+
+def test_the_first_of_two_ends_and_the_last_of_two_starts_are_the_ones_given(store):
+    both = store.add_node("Old rule", extra={"expires": "2026-06-30"})
+    withdraw(store, both)
+    assert text_of(store, both) == "ended 2026-06-30: that was its last day, reason: the pump was sold"
+    waiting = store.add_node("New rule", extra={"kinbase": {
+        "effective_from": "2098-05-05T12:00:00Z"}})
+    store.conn.execute("UPDATE nodes SET valid_at = ? WHERE id = ?", ("2097-05-05T12:00:00Z", waiting))
+    assert text_of(store, waiting) == "not yet: starts 2098-05-05"
