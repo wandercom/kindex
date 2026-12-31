@@ -5,6 +5,7 @@ import multiprocessing
 import os
 import random
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Event
 from typing import NamedTuple
 from unittest.mock import patch
@@ -1338,6 +1339,16 @@ def test_other_view_body_save_keeps_recovered_markdown_link(tmp_vault, pending_b
     assert draft.body == ("Local revision" if pending_body else "New page")
     assert draft.connects_to == reader.edges_from("c") == tmp_vault.edges_from("c")
     assert reader.edges_to("b") == tmp_vault.edges_to("b")
+    if pending_body:
+        # Both writers changed the body. Accept the editor's version on
+        # this draft before applying the local revision to the new page.
+        with pytest.raises(ValueError, match="conflict.*c.md"):
+            reader.save_topic(draft)
+        assert draft.body == "Local revision"
+        check(tmp_vault, notes, links)
+        draft.body = notes["c"].body
+        reader.save_topic(draft)
+        check(reader, notes, links)
     draft.body = "Local revision"
     reader.save_topic(draft)
     notes["c"] = notes["c"]._replace(body=draft.body)
@@ -2155,3 +2166,179 @@ def test_registered_split_across_notebooks(tmp_vault, mode, outcome):
     tmp_vault.save_topic(original)
     check(tmp_vault, {**notes, "a": revised}, links)
     check(other, notes, expected)
+
+
+@pytest.mark.parametrize("outcome", ["before", "after", "success"])
+@pytest.mark.parametrize("change", ["suffix", "moved", "moved_suffix", "hardlink", "symlink"])
+def test_changed_write_path_after_load(tmp_vault, change, outcome):
+    notes = {"a": Note("up---down", "First", "First"), "b": Note("right", "Second", "Second")}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    reader = Vault(tmp_vault.config).load()
+    source = tmp_vault.topics["a"]
+    indexed = source.path
+    if change in ("moved", "moved_suffix"):
+        backing = tmp_vault.data_path / "backing.md"
+        indexed.rename(backing)
+        indexed.symlink_to(backing)
+        source.path = indexed.resolve()
+        if change == "moved_suffix":
+            source.path = source.path.with_suffix(".MD")
+    elif change == "suffix":
+        # On a case-sensitive volume this is an independent export.
+        source.path = indexed.with_suffix(".MD")
+    else:
+        # Replacing a separate link to the same file only changes that link.
+        source.path = tmp_vault.data_path / "copy.md"
+        if change == "hardlink":
+            source.path.hardlink_to(indexed)
+        else:
+            source.path.symlink_to(indexed)
+    writes_page = change not in ("hardlink", "symlink") and source.path.exists()
+    replace = os.replace
+
+    def interrupt(src, dst):
+        if outcome == "after":
+            replace(src, dst)
+        raise InterruptedError("split")
+
+    if outcome == "success":
+        tmp_vault.add_edge("a", "b", 0.6, "split")
+    else:
+        with patch("kindex.vault.os.replace", interrupt), pytest.raises(InterruptedError):
+            tmp_vault.add_edge("a", "b", 0.6, "split")
+
+    committed = outcome != "before"
+    link = {("a", "b"): (0.6, "split")}
+    for view in (tmp_vault, reader):
+        check(view, notes, link if committed and writes_page else {})
+    if committed:
+        assert parse_frontmatter(source.path)[0]["connects_to"] == [
+            {"target": "b", "weight": 0.6, "reason": "split"}
+        ]
+    if writes_page:
+        assert tmp_vault.topics["a"] is source
+        tmp_vault.add_edge("a", "b", 0.7, "retry")
+        assert indexed.is_symlink() == (change in ("moved", "moved_suffix"))
+        for view in (tmp_vault, reader):
+            check(view, notes, {("a", "b"): (0.7, "retry")})
+
+
+def test_explicit_path_without_slug_uses_the_indexed_spelling(tmp_vault):
+    notes = {"a": Note("left", "First", "First"), "b": Note("right", "Second", "Second")}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    path = tmp_vault.topics["a"].path.with_suffix(".MD")
+    writes_page = path.exists()
+    revised = Note("up\nhold---down", "Revised page", "Revised")
+    tmp_vault.save_topic(TopicNode(
+        path=path, topic="id-a", title="Notebook", **revised._asdict(),
+        connects_to=[Edge(target="b", weight=0.6, reason="split")],
+    ))
+    assert parse_frontmatter(path)[1] == revised.body
+    if writes_page:
+        notes["a"] = revised
+    check(tmp_vault, notes, {("a", "b"): (0.6, "split")} if writes_page else {})
+
+
+def deny_listing(blocked):
+    iterdir = Path.iterdir
+
+    def list_directory(directory):
+        if directory == blocked:
+            raise PermissionError("search only")
+        return iterdir(directory)
+
+    return patch.object(Path, "iterdir", list_directory)
+
+
+@pytest.mark.parametrize("action", ["interrupt_topic", "interrupt_spelling", "save_skill"])
+def test_unlistable_topics_do_not_inherit_skill_spellings(tmp_vault, action):
+    save(tmp_vault, "note", Note("left", "First", "First"))
+    save(tmp_vault, "b", Note("right", "Second", "Second"))
+    topic = Edge(target="b", weight=0.2, reason="topic")
+    skill = Edge(target="b", weight=0.4, reason="skill")
+    tmp_vault.add_edge("note", "b", topic.weight, topic.reason)
+    tmp_vault.save_skill(SkillNode(slug="Note", connects_to=[skill]))
+    reader = Vault(tmp_vault.config).load()
+    with deny_listing(tmp_vault.config.topics_dir):
+        if action == "save_skill":
+            tmp_vault.save_skill(tmp_vault.skills["Note"])
+        else:
+            with (patch("kindex.vault.os.replace", side_effect=PermissionError("denied")),
+                  pytest.raises(PermissionError, match="denied")):
+                if action == "interrupt_topic":
+                    tmp_vault.add_edge("note", "b", 0.6, "split")
+                else:
+                    tmp_vault.save_topic(TopicNode(slug="Note", body="New draft"))
+
+    for view in (tmp_vault, reader, Vault(tmp_vault.config).load()):
+        assert set(view.topics) == {"note", "b"}
+        assert set(view.skills) == {"Note"}
+        assert view.edges_from("note") == [topic]
+        assert view.edges_from("Note") == [skill]
+        assert view.edges_to("b") == [("note", topic), ("Note", skill)]
+
+
+def test_unlistable_directory_keeps_previously_indexed_sibling(tmp_vault):
+    for slug in "ab":
+        save(tmp_vault, slug, Note(slug, "Page", slug))
+    # The editor created a skill after load. Saving its sibling topic has
+    # already indexed the skill's links without opening a draft for it.
+    path = tmp_vault.config.skills_dir / "a.md"
+    path.write_text(
+        "---\nskill: drawing\nconnects_to: [{target: b, reason: skill}]\n---\nPractice\n",
+        encoding="utf-8",
+    )
+    topic = Edge(target="b", weight=0.6, reason="topic")
+    skill = Edge(target="b", reason="skill")
+    tmp_vault.add_edge("a", "b", topic.weight, topic.reason)
+    assert tmp_vault.edges_from("a") == [topic, skill]
+    with deny_listing(path.parent):
+        interrupted_link(tmp_vault, "a", "b")
+    for view in (tmp_vault, Vault(tmp_vault.config).load()):
+        assert view.edges_from("a") == [topic, skill]
+        assert view.edges_to("b") == [("a", topic), ("a", skill)]
+
+
+@pytest.mark.parametrize("other_view", [False, True])
+@pytest.mark.parametrize("field", ["description", "body", "reason", "deleted_link"])
+def test_interruption_keeps_unrelated_editor_conflict(tmp_vault, other_view, field):
+    notes = {slug: Note(slug, f"Page {slug}", slug) for slug in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    tmp_vault.add_edge("c", "b", 0.4, "original")
+    local = Vault(tmp_vault.config).load() if other_view else tmp_vault
+    draft = local.topics["c"]
+    if field in ("description", "body"):
+        setattr(draft, field, "Local revision")
+        notes["c"] = notes["c"]._replace(**{field: "Editor revision"})
+    else:
+        draft.edge_to("b").reason = "Local revision"
+
+    # A Markdown editor bypasses the in-process publication mechanism.
+    reason = "Editor revision" if field == "reason" else "original"
+    header = f"connects_to: [{{target: b, weight: 0.4, reason: {reason}}}]\n"
+    if field == "deleted_link":
+        header = ""
+    editor = (
+        f"---\ntopic: id-c\ntitle: Notebook\ndescription: {notes['c'].description}\n"
+        f"excerpt: c\n{header}---\n{notes['c'].body}\n"
+    )
+    draft.path.write_text(editor, encoding="utf-8")
+    interrupted_link(tmp_vault, "a", "b")
+
+    expected = [] if not header else [Edge(target="b", weight=0.4, reason=reason)]
+    for _ in range(2):
+        assert local.topics["c"] is draft
+        if field in ("description", "body"):
+            assert getattr(draft, field) == "Local revision"
+        else:
+            assert draft.connects_to == [Edge(target="b", weight=0.4, reason="Local revision")]
+        for view in (local, tmp_vault, Vault(tmp_vault.config).load()):
+            assert view.edges_from("a") == []
+            assert view.edges_from("c") == expected
+            assert view.edges_to("b") == [("c", link) for link in expected]
+        with pytest.raises(ValueError, match="conflict.*c.md"):
+            local.save_topic(draft)
+        assert draft.path.read_text(encoding="utf-8") == editor

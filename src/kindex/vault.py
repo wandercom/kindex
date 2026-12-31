@@ -137,15 +137,36 @@ def _node_from_fields(model: type[_Node], path: Path, meta: dict, body: str) -> 
     return node
 
 
-def _listed_pages(directory: Path) -> set[Path] | None:
-    """Return exact Markdown filenames, distinguishing an empty listing from a denied one."""
+def _same_entry(page: Path, destination: Path) -> bool:
+    """Match alternate spellings of one directory entry, excluding separate links."""
+    if page == destination:
+        return True
     try:
-        return {path for path in directory.iterdir() if path.name.endswith(".md")}
-    except (FileNotFoundError, NotADirectoryError):
-        return set()
+        # replace() operates on the final entry, even if it is a symlink.
+        entry = page.lstat()
+        if not os.path.samestat(entry, destination.lstat()):
+            return False
+        if entry.st_nlink == 1:
+            return True
+        # Distinct hard links share an inode but are replaced independently.
+        if not page.parent.samefile(destination.parent):
+            return False
+        if page.name == destination.name:
+            return True
+        return (page.name.casefold() == destination.name.casefold()
+                and not {page.name, destination.name}.issubset(os.listdir(page.parent)))
     except OSError:
-        # A searchable directory may deny listing but allow reads by name.
-        return None
+        return False
+
+
+def _writes_page(page: Path, destination: Path) -> bool:
+    """A client can resolve a page that became a symlink after load."""
+    if _same_entry(page, destination):
+        return True
+    try:
+        return page.is_symlink() and _same_entry(page.resolve(strict=True), destination)
+    except OSError:
+        return False
 
 
 def _redact_frontmatter(meta: dict) -> dict:
@@ -555,6 +576,35 @@ class Vault:
         for node in self._baseline.values():
             self._index_links(node.slug, node.connects_to, skill=isinstance(node, SkillNode))
 
+    def _page_paths(self, directory: Path, attempted: Path | None = None) -> set[Path]:
+        """Use exact Markdown names, even when only reads by name are allowed."""
+        try:
+            return {path for path in directory.iterdir() if path.name.endswith(".md")}
+        except (FileNotFoundError, NotADirectoryError):
+            return set()
+        except OSError:
+            # A searchable directory may deny enumeration.
+            pass
+
+        paths = set()
+        topics = directory == self._paths.topics_dir
+        for view in {self, *self._group.views}:
+            paths.update(p for p in view._baseline if p.parent == directory)
+            # A sibling's links can be indexed before we have its draft.
+            # Only the reverse lists distinguish topic and skill sources.
+            for target, incoming in view.reverse.items():
+                split = view._topic_backlink_count[target]
+                sources = incoming[:split] if topics else incoming[split:]
+                paths.update(directory / f"{slug}.md" for slug, _ in sources)
+        if attempted is not None and attempted.parent == directory:
+            # A failed write under another spelling does not create a page.
+            # Keep the observed name when both still open the same entry.
+            if any(p != attempted and _same_entry(p, attempted) for p in paths):
+                paths.discard(attempted)
+            else:
+                paths.add(attempted)
+        return paths
+
     def _index_links(self, slug: str, links: list[Edge], *, skill: bool) -> None:
         for saved in links:
             # Keep both indexes independent of drafts and the merge baseline.
@@ -595,41 +645,30 @@ class Vault:
         other = self._paths.skills_dir if isinstance(node, TopicNode) else self._paths.topics_dir
         path = other / f"{node.slug}.md"
         sibling = self._saved_links(path)
-        if sibling and path not in self._baseline:
-            # A direct open can match a differently cased sibling on retry.
-            listed = _listed_pages(other)
-            if listed is not None and path not in listed:
-                sibling = []
+        # A direct open can match a differently cased sibling on retry.
+        if sibling and path not in self._baseline and path not in self._page_paths(other):
+            sibling = []
         self._replace_links(node, sibling)
         for view in self._group.views:
             if view is not self:
                 view._observe_node(node)
                 view._replace_links(node, sibling)
 
-    def _is_backing_file(self, alias: Path, destination: Path) -> bool:
-        # replace() follows parent directories, but replaces the final entry.
-        # Neither another symlink nor a hard link to the same inode qualifies.
-        return (alias in self._group.aliases and alias.is_symlink()
-                and alias.resolve() == destination.parent.resolve() / destination.name)
-
     def _observe_node(
         self, saved: _Node, *, writer: _Node | None = None, force_links: bool = False,
-        protect_edits: bool = True,
     ) -> None:
         """Merge a durable page into this view, including pages created since load."""
         collection = self.topics if isinstance(saved, TopicNode) else self.skills
         previous = self._baseline.get(saved.path)
         self._baseline[saved.path] = saved
         draft = collection.get(saved.slug)
-        if draft is None or (draft.path not in (None, saved.path)
-                             and not self._is_backing_file(saved.path, draft.path)):
+        if draft is None or (draft.path is not None and not _writes_page(saved.path, draft.path)):
             collection[saved.slug] = writer if writer is not None else _new_draft(saved)
         elif draft is not writer:
             base = _draft_base(draft, saved.path, previous)
-            # A recovery scan can rebase other pages, but never clear a
-            # conflict already recorded against an older draft revision.
-            _sync_node(draft, base, saved, force_links=force_links,
-                       protect_edits=protect_edits or base is None or base is not previous)
+            # Recovery may be the first observation of an editor's changes
+            # to an unrelated page. Preserve its conflicts just as on save.
+            _sync_node(draft, base, saved, force_links=force_links, protect_edits=True)
 
     def _replace_links(self, node: _Node, sibling: list[Edge]) -> None:
         slug = node.slug
@@ -725,7 +764,7 @@ class Vault:
             for known, page in self._baseline.items():
                 if known.parent != path.parent or known.name.casefold() != path.name.casefold():
                     continue
-                if not known.exists() or known.samefile(path):
+                if not known.exists() or _same_entry(known, path):
                     previous = page.model_copy(update={"slug": path.stem, "path": path})
                     break
             if previous is None and replace_unseen:
@@ -751,14 +790,14 @@ class Vault:
         )
         if member:
             path = directory / path.name
-        # A client may have resolved an indexed symlink on the draft. Keep
-        # its filename for graph identity, but replace the requested file.
+        # A different spelling or a resolved symlink can still write the
+        # indexed page. Retain its graph identity and the requested destination.
         destination = path
-        alias = directory / f"{node.slug}.md"
-        if path != alias and self._is_backing_file(alias, path):
+        alias = directory / f"{node.slug or path.stem}.md"
+        if path != alias and alias.parent == directory and _writes_page(alias, path):
             path = alias
             member = True
-        if edge is None:
+        if edge is None or not member:
             self._detach_other_names(node, directory, path)
         if member:
             self._refresh_for_write(node, path, replace_unseen=edge is None and not self._loaded)
@@ -835,11 +874,7 @@ class Vault:
         ):
             # Trust the listed spellings. After a case-only rename the old
             # path can still be readable but no longer names a second page.
-            paths = _listed_pages(directory)
-            if paths is None:
-                paths = {p for p in missing | {attempted} if p.parent == directory}
-                paths.update(directory / f"{slug}.md" for view in views for slug in view.forward)
-            for path in sorted(paths):
+            for path in sorted(self._page_paths(directory, attempted)):
                 try:
                     current = _node_from_fields(model, path, *parse_frontmatter(path))
                 except (FileNotFoundError, NotADirectoryError):
@@ -865,7 +900,7 @@ class Vault:
                 # Only the interrupted add_edge discards its staged links.
                 # All other drafts retain edits relative to their own baseline.
                 restore = view is self and force_links and path == attempted
-                view._observe_node(current, force_links=restore, protect_edits=path == attempted)
+                view._observe_node(current, force_links=restore)
             # A subsequent incremental save mutates these indexes in place.
             view.forward, view.reverse, view._topic_backlink_count = (
                 indexes if view is self else deepcopy(indexes)
