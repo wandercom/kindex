@@ -74,12 +74,12 @@ class UnderstandAnythingAdapter:
         except json.JSONDecodeError as exc:
             return IngestResult(errors=[f"Invalid JSON in {path}: {exc}"])
 
-        if cutoff is not None and _snapshot_date(graph, after.st_mtime) <= cutoff:
+        if cutoff is not None and _snapshot_date(graph, after.st_mtime_ns) <= cutoff:
             return IngestResult(skipped=len((graph.get("nodes") or [])[:limit]))
         return _import_snapshot(store, graph, path, limit, verbose)
 
 
-def _snapshot_date(graph: dict[str, Any], mtime: float) -> date:
+def _snapshot_date(graph: dict[str, Any], mtime_ns: int) -> date:
     """Prefer the analysis date because copying a graph can change its mtime."""
     analyzed = (graph.get("project") or {}).get("analyzedAt")
     if isinstance(analyzed, str):
@@ -93,7 +93,8 @@ def _snapshot_date(graph: dict[str, Any], mtime: float) -> date:
             return stamp.date()
         except (ValueError, OverflowError):
             pass
-    return datetime.fromtimestamp(mtime, timezone.utc).date()
+    # Float timestamps can round the last nanosecond up to the next day.
+    return datetime.fromtimestamp(mtime_ns // 1_000_000_000, timezone.utc).date()
 
 
 def _import_snapshot(

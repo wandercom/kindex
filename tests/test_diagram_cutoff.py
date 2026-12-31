@@ -86,6 +86,25 @@ def test_diagram_cutoff(tmp_path, seed, direct):
         assert_snapshot(store, paths[1], 1)
 
 
+def test_last_nanosecond_of_cutoff_day_preserves_newer_graph(tmp_path):
+    current = write_graph(tmp_path / "current", 3, ["rail", "leg"])
+    incoming = write_graph(tmp_path / "incoming", 2, ["leg", "rail"])
+    graph = json.loads(incoming.read_text(encoding="utf-8"))
+    del graph["project"]["analyzedAt"]
+    incoming.write_text(json.dumps(graph), encoding="utf-8")
+    midnight = datetime(2024, 2, 3, tzinfo=timezone.utc)
+    last_ns = int(midnight.timestamp()) * 1_000_000_000 - 1
+    os.utime(incoming, ns=(last_ns, last_ns))
+    assert incoming.stat().st_mtime_ns == last_ns
+
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        assert adapter.ingest(store, directory=current).created == 3
+        result = adapter.ingest(store, directory=incoming, since="2024-02-02")
+        assert not result.errors
+        assert (result.created, result.updated, result.skipped) == (0, 0, 3)
+        assert_snapshot(store, current, 3)
+
+
 def test_copied_graph_prefers_analysis_date_then_falls_back_to_mtime(tmp_path):
     path = write_graph(tmp_path, 1, ["rail", "leg"])
     copied = datetime(2024, 2, 3, tzinfo=timezone.utc).timestamp()
