@@ -1,0 +1,74 @@
+"""Bounded health inbox ordering with retained occurrence history."""
+
+import random
+import sqlite3
+from contextlib import closing
+
+import pytest
+
+from kindex import supervisor_notifications as notifications
+
+
+@pytest.fixture
+def inbox():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        notifications.ensure_schema(conn)
+        yield conn
+
+
+def occurrence(scope, created, *, resolved=False, acknowledged=False):
+    payload = notifications._projection({"code": "missing_use", "scope": {"session_id": scope}})
+    end = created + 0.5
+    return (f"{scope}-{created}", scope, created, end if resolved or acknowledged else created,
+            end if acknowledged else None, end if resolved else None, payload)
+
+
+INSERT = "INSERT INTO health_alerts VALUES (?, ?, ?, ?, ?, ?, ?)"
+
+
+@pytest.mark.parametrize("seed", range(10))
+@pytest.mark.parametrize("active,history", [("radish", "pea"), ("pea", "radish")])
+def test_retained_history_boundary(inbox, seed, active, history):
+    unread = occurrence(active, 1)
+    inbox.execute(INSERT, unread)
+    rows = [occurrence(history, i, resolved=True) for i in range(2, 1002)]
+    initial = rows[:-1]
+    random.Random(seed).shuffle(initial)
+    inbox.executemany(INSERT, initial)
+
+    for count in (999, 1000):
+        if count == 1000:
+            inbox.execute(INSERT, rows[-1])
+        snapshot = notifications.inbox_snapshot(inbox)
+        assert snapshot["unread_count"] == 1
+        alerts = snapshot["alerts"]
+        assert alerts[0]["state"] == "unread"
+        assert alerts[0]["scope"]["session_id"] == active
+        assert [a["id"] for a in alerts] == [
+            unread[0], *(row[0] for row in reversed(rows[count - 999:count]))
+        ]
+
+    result = notifications.acknowledge(inbox, alerts[0]["id"], 1002)
+    assert result["alert"]["id"] == unread[0]
+    assert notifications.inbox_snapshot(inbox)["unread_count"] == 0
+
+
+def test_newer_acknowledgments_cannot_displace_unread(inbox):
+    inbox.execute(INSERT, occurrence("radish", 1))
+    inbox.executemany(INSERT, (occurrence(f"pea-{i}", i, acknowledged=True)
+                               for i in range(2, 1002)))
+    snapshot = notifications.inbox_snapshot(inbox)
+    assert snapshot["unread_count"] == 1
+    assert [a["id"] for a in snapshot["alerts"]] == [
+        "radish-1", *(f"pea-{i}-{i}" for i in range(1001, 2, -1))
+    ]
+
+
+def test_unread_count_includes_occurrences_beyond_limit(inbox):
+    inbox.executemany(INSERT, (occurrence(f"radish-{i}", i) for i in range(1, 1002)))
+    snapshot = notifications.inbox_snapshot(inbox)
+    assert snapshot["unread_count"] == 1001
+    assert [a["id"] for a in snapshot["alerts"]] == [
+        f"radish-{i}-{i}" for i in range(1001, 1, -1)
+    ]

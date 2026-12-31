@@ -287,7 +287,12 @@ def _alert(conn, row):
 
 
 def inbox_snapshot(conn):
-    rows = conn.execute("SELECT * FROM health_alerts ORDER BY created_at DESC,id LIMIT 1000").fetchall()
+    rows = conn.execute(
+        """SELECT * FROM health_alerts
+           ORDER BY (acknowledged_at IS NULL AND resolved_at IS NULL) DESC,
+                    created_at DESC, id
+           LIMIT 1000"""
+    ).fetchall()
     unread = conn.execute("SELECT count(*) FROM health_alerts WHERE acknowledged_at IS NULL AND resolved_at IS NULL").fetchone()[0]
     return {"alerts": [_alert(conn, row) for row in rows], "unread_count": unread}
 
