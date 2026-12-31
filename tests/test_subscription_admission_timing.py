@@ -6,6 +6,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -79,19 +80,39 @@ def direct_worker(tmp_path, monkeypatch):
     prepare_launcher(monkeypatch)
 
 
+def unicode_directory(decode):
+    """Use a literal UTF-8 filename only when it survives filesystem decoding."""
+    name = "試験"
+    raw = name.encode("utf-8")
+    # POSIX ASCII decoding produces surrogate escapes. WorkerJob needs valid
+    # Unicode for both the executable and the workspace, even in that locale.
+    return name if decode(raw) == name else raw.hex()
+
+
 @pytest.fixture(params=[
     pytest.param(".", id="plain"),
     pytest.param("job__SESSION__-__SLOW_ADMISSION__2031-12-31T12:34:56", id="timestamp"),
-    # Decode the filename bytes as Python would for a --basetemp argument.
-    pytest.param(os.fsdecode("試験".encode("utf-8")), id="unicode"),
+    pytest.param(unicode_directory(os.fsdecode), id="unicode"),
+    pytest.param(unicode_directory(lambda raw: raw.decode("ascii", "surrogateescape")), id="ascii-filesystem"),
 ])
 def launch_root(tmp_path, request, monkeypatch):
-    if not request.param.isascii():
-        # Exercise an ASCII default even on UTF-8 runners, without changing
-        # the process locale. Explicit encodings still take precedence.
-        monkeypatch.setattr(Path, "write_text", partialmethod(Path.write_text, encoding="ascii"))
+    # Exercise an ASCII write default independently of filename decoding.
+    monkeypatch.setattr(Path, "write_text", partialmethod(Path.write_text, encoding="ascii"))
     root = tmp_path / request.param
     root.mkdir(exist_ok=True)
+
+    # Neither the direct worker nor the failing tmux stand-in opens a socket.
+    # Keep their socket directories in pytest's writable scratch space, leaving
+    # the real tmux tests and the worker's attempt directories alone.
+    temp = native.tempfile
+
+    def mkdtemp(*, prefix, dir):
+        if prefix == "kin-tmux-":
+            dir = root
+        assert Path(dir).is_relative_to(tmp_path), "Launcher must not require system temp access"
+        return temp.mkdtemp(prefix=prefix, dir=dir)
+
+    monkeypatch.setattr(native, "tempfile", Mock(wraps=temp, mkdtemp=mkdtemp))
     return root
 
 
@@ -159,7 +180,7 @@ def test_slow_start_preserves_each_admission(tmp_path, monkeypatch, utc_calendar
 
     monkeypatch.setattr(native, "_run_provider", provider)
     transport.check_missing_conversation(tmp_path, monkeypatch, slow_admission)
-    assert (receipts / "delayed").read_text() == str(slow_admission)
+    assert (receipts / "delayed").read_text(encoding="utf-8") == str(slow_admission)
     assert transport.rows(receipts / "exit-codes") == [1, 1]
     assert len(attempts) == 3
     assert attempts[0] is None
@@ -173,8 +194,8 @@ def test_receipts_path_is_literal(tmp_path, directory):
     source = transport.missing_conversation_source(receipts, "test")
     # Seed the first attempt so the stand-in takes its immediate resume exit.
     calls = receipts / "calls.jsonl"
-    calls.write_text('{"argv": []}\n')
-    result = subprocess.run([sys.executable, "-c", source, "--resume", "test"], input="", text=True,
+    calls.write_text('{"argv": []}\n', encoding="utf-8")
+    result = subprocess.run([sys.executable, "-c", source, "--resume", "test"], input="", encoding="utf-8",
                             capture_output=True, timeout=10)
     assert result.returncode == 1
     assert transport.rows(calls)[1]["argv"] == ["--resume", "test"]

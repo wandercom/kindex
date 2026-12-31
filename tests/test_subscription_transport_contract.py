@@ -112,7 +112,7 @@ def install_fake(tmp_path, monkeypatch, *, block=False, first_timeout=False):
 
 
 def rows(path):
-    return [json.loads(line) for line in path.read_text().splitlines() if line]
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
 
 
 def test_a4_real_tmux_preserves_literal_prompt_filters_environment_and_resumes_exact_id(tmp_path, monkeypatch):
@@ -382,13 +382,13 @@ def run_process(argv, prompt, env, workspace, timeout, backend=None):
         native._register_native = register_init
     try:
         result = bounded(argv, prompt, env, workspace, timeout, backend)
-        with (receipts / "exit-codes").open("a") as log:
+        with (receipts / "exit-codes").open("a", encoding="utf-8") as log:
             print(result[0], file=log)
         return result
     finally:
         pid_file = receipts / "provider.pid"
         if pid_file.exists() and "--resume" not in argv:
-            pid = int(pid_file.read_text())
+            pid = int(pid_file.read_text(encoding="utf-8"))
             try:
                 waited, _ = os.waitpid(pid, os.WNOHANG)
             except ChildProcessError:
@@ -414,15 +414,15 @@ if sys.argv[1:3] == ["auth", "status"]:
     sys.exit(0)
 root = pathlib.Path(__ROOT__)
 calls = root / "calls.jsonl"
-admission = 1 + (len(calls.read_text().splitlines()) if calls.exists() else 0)
+admission = 1 + (len(calls.read_text(encoding="utf-8").splitlines()) if calls.exists() else 0)
 if admission == __SLOW_ADMISSION__:
     time.sleep(5.5)
-    (root / "delayed").write_text(str(admission))
-with calls.open("a") as log:
+    (root / "delayed").write_text(str(admission), encoding="utf-8")
+with calls.open("a", encoding="utf-8") as log:
     log.write(json.dumps({"argv": sys.argv[1:], "env_names": sorted(os.environ)}) + "\n")
 sys.stdin.read()
 if admission == 1:
-    (root / "provider.pid").write_text(str(os.getpid()))
+    (root / "provider.pid").write_text(str(os.getpid()), encoding="utf-8")
     print(json.dumps({"type": "system", "subtype": "init", "session_id": __SESSION__}), flush=True)
     time.sleep(120)
 print("No conversation found with session ID: " + __SESSION__, file=sys.stderr, flush=True)
