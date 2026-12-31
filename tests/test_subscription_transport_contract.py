@@ -14,6 +14,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from uuid import uuid4
 from unittest.mock import Mock
@@ -26,6 +27,28 @@ from kindex import subscription_review as native
 
 requires_tmux = pytest.mark.skipif(shutil.which("tmux") is None, reason="Local transport qualification requires tmux")
 pytestmark = requires_tmux
+
+
+def worker_directory(path, request):
+    """Keep the entire job path representable on disk and in UTF-8 receipts."""
+    # pytest can receive a surrogate-escaped --basetemp. Recover the native
+    # spelling of the same bytes before deriving the executable and workspace.
+    path = os.fsdecode(os.fsencode(path))
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError as error:
+        # On an ASCII filesystem even the native spelling has surrogates.
+        # Use a private sibling of the first unrepresentable directory.
+        parent = os.path.dirname(path[:error.start])
+        scratch = tempfile.TemporaryDirectory(dir=parent)
+        request.addfinalizer(scratch.cleanup)
+        return Path(scratch.name)
+    return Path(path)
+
+
+@pytest.fixture
+def tmp_path(tmp_path, request):
+    return worker_directory(tmp_path, request)
 
 
 @pytest.fixture(autouse=True)
@@ -74,8 +97,12 @@ def render_script(source, **values):
 
 def install_executable(executable, source, monkeypatch, *, interpreter=sys.executable):
     """Write a stand-in and expose it even under a timestamped --basetemp."""
-    # Python reads source as UTF-8 even when the runner's locale is ASCII.
-    executable.write_text(f"#!{interpreter}\n{source}", encoding="utf-8")
+    # Kernels split a shebang at whitespace, even inside quotes. Let sh
+    # exec the exact interpreter, preserving the provider PID, argv and stdin.
+    script = executable.with_name(executable.name + ".script")
+    script.write_text(source, encoding="utf-8")
+    command = shlex.join([str(interpreter), str(script)])
+    executable.write_bytes(os.fsencode(f'#!/bin/sh\nexec {command} "$@"\n'))
     executable.chmod(0o755)
     if os.pathsep not in str(executable.parent):
         monkeypatch.setenv("PATH", str(executable.parent), prepend=os.pathsep)

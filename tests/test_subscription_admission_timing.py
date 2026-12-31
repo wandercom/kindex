@@ -1,5 +1,6 @@
 """Exercise the missing-conversation contract with slow native startup."""
 from functools import partialmethod
+import json
 import os
 from pathlib import Path
 import shlex
@@ -17,6 +18,10 @@ from kindex import subscription_review as native
 with pytest.MonkeyPatch.context() as _imports:
     _imports.syspath_prepend(Path(__file__).parent)
     import test_subscription_transport_contract as transport
+
+
+# Use the same worker-safe pytest directory for both modules.
+tmp_path = transport.tmp_path
 
 
 def prepare_launcher(monkeypatch):
@@ -94,12 +99,17 @@ def unicode_directory(decode):
     pytest.param("job__SESSION__-__SLOW_ADMISSION__2031-12-31T12:34:56", id="timestamp"),
     pytest.param(unicode_directory(os.fsdecode), id="unicode"),
     pytest.param(unicode_directory(lambda raw: raw.decode("ascii", "surrogateescape")), id="ascii-filesystem"),
+    # Exercise both a recoverable --basetemp spelling and a POSIX filename
+    # whose bytes still have no Unicode spelling on a UTF-8 host.
+    pytest.param("job__SLOW_ADMISSION__42-12:30-試験/case".encode("utf-8").decode("ascii", "surrogateescape"),
+                 id="escaped-parent"),
+    pytest.param(os.fsdecode(b"job-\xff/case"), id="undecodable-parent"),
 ])
 def launch_root(tmp_path, request, monkeypatch):
     # Exercise an ASCII write default independently of filename decoding.
     monkeypatch.setattr(Path, "write_text", partialmethod(Path.write_text, encoding="ascii"))
-    root = tmp_path / request.param
-    root.mkdir(exist_ok=True)
+    root = transport.worker_directory(tmp_path / request.param, request)
+    root.mkdir(parents=True, exist_ok=True)
 
     # Neither the direct worker nor the failing tmux stand-in opens a socket.
     # Keep their socket directories in pytest's writable scratch space, leaving
@@ -114,6 +124,32 @@ def launch_root(tmp_path, request, monkeypatch):
 
     monkeypatch.setattr(native, "tempfile", Mock(wraps=temp, mkdtemp=mkdtemp))
     return root
+
+
+@pytest.mark.parametrize("launcher", ["symlink", "forwarder"])
+def test_stand_in_uses_literal_interpreter_path(tmp_path, monkeypatch, launcher):
+    """A virtual environment may live under a directory with shell metacharacters."""
+    interpreter = tmp_path / "venv py's $bin" / "python"
+    interpreter.parent.mkdir()
+    if launcher == "symlink":
+        interpreter.symlink_to(sys.executable)
+    else:
+        interpreter.write_bytes(os.fsencode(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n'))
+        interpreter.chmod(0o700)
+    executable = tmp_path / "provider"
+    source = "import json, sys\nprint(json.dumps([sys.executable, sys.argv[1:], sys.stdin.read()]))"
+    transport.install_executable(executable, source, monkeypatch, interpreter=str(interpreter))
+    args = ["--resume", "two words", "", "$literal"]
+
+    def invoke(argv):
+        result = subprocess.run(argv, input="synthetic prompt", encoding="utf-8",
+                                capture_output=True, timeout=10, check=True)
+        return json.loads(result.stdout)
+
+    # A forwarding launcher can report its target as sys.executable.
+    direct = invoke([interpreter, "-c", source, *args])
+    assert direct[1:] == [args, "synthetic prompt"]
+    assert invoke([executable, *args]) == direct
 
 
 def test_missing_conversation_without_tmux(launch_root, monkeypatch, utc_calendar, direct_worker):
