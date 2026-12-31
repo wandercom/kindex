@@ -28,7 +28,13 @@ def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
 
     Returns (meta_dict, body_text). Handles no-frontmatter, CRLF, bad YAML.
     """
-    content = filepath.read_text(encoding="utf-8").replace("\r\n", "\n")
+    # Vault files use LF framing. Universal newline translation would
+    # consume a body-ending CR together with the appended LF.
+    with filepath.open(encoding="utf-8", newline="") as stream:
+        content = stream.read()
+    if not content.startswith("---\n"):
+        # Preserve historical newline normalization for imported CRLF files.
+        content = content.replace("\r\n", "\n").replace("\r", "\n")
 
     opening = _OPENING.match(content)
     if not opening:
@@ -240,9 +246,18 @@ class Vault:
     def _save_node(self, node: TopicNode | SkillNode) -> None:
         # Snapshot before writing so edits during replacement remain pending.
         snapshot = node.model_copy(deep=True)
-        self._atomic_write(snapshot.path, _serialize_node(snapshot))
-        self._baseline[snapshot.path] = snapshot
-        self._publish_links(snapshot)
+        content = _serialize_node(snapshot)
+        try:
+            self._atomic_write(snapshot.path, content)
+            self._baseline[snapshot.path] = snapshot
+            self._publish_links(snapshot)
+        except BaseException:
+            # Replacement may have completed even if the write raised.
+            # Other nodes may contain drafts or be stale. Read durable links
+            # without replacing those nodes or their merge baselines.
+            saved = Vault(self.config).load()
+            self.forward, self.reverse = saved.forward, saved.reverse
+            raise
 
     def save_topic(self, node: TopicNode) -> None:
         with self._write_lock:
@@ -343,8 +358,4 @@ class Vault:
         except BaseException:
             # Replacement may have succeeded before the interruption.
             self._refresh_source(node, path, force=True)
-            # Other nodes may contain drafts or be stale. Read durable links
-            # without replacing those nodes or their merge baselines.
-            saved = Vault(self.config).load()
-            self.forward, self.reverse = saved.forward, saved.reverse
             raise

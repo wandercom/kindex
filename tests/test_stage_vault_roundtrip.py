@@ -465,3 +465,37 @@ def test_interruption_indexes_only_saved_links(tmp_vault, edit):
 
     tmp_vault.add_edge("c", "b", 0.7, "published")
     check(tmp_vault, notes, {("c", "b"): (0.7, "published")})
+
+
+@pytest.mark.parametrize("body", ["First\r\nSecond", "First\r", "First\rSecond\r\n"])
+def test_body_line_endings(tmp_vault, body):
+    note = Note("lines", body, "First")
+    save(tmp_vault, "a", note)
+    check(tmp_vault, {"a": note}, {})
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_direct_save_interrupted(tmp_vault, committed):
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    source = tmp_vault.topics["a"]
+    source.connects_to.append(Edge(target="b", weight=0.6, reason="split"))
+    replace = os.replace
+
+    def interrupt(src, dst):
+        if committed:
+            replace(src, dst)
+        raise KeyboardInterrupt
+
+    with patch("kindex.vault.os.replace", interrupt), pytest.raises(KeyboardInterrupt):
+        tmp_vault.save_topic(source)
+    links = {("a", "b"): (0.6, "split")}
+    if committed:
+        check(tmp_vault, notes, links)
+    else:
+        assert not tmp_vault.edges_from("a")
+        assert not tmp_vault.edges_to("b")
+        check(Vault(tmp_vault.config).load(), notes, {})
+    tmp_vault.save_topic(source)
+    check(tmp_vault, notes, links)
