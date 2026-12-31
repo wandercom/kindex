@@ -110,3 +110,43 @@ def test_inbox_snapshot_during_receipt_change(tmp_path, seed):
         check_version(following, tied, 4, T + 1)
         check_version(overlapping, tied, 3, T)
         assert overlapping == original
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["read-only", "pinned-across-migration"])
+def test_inbox_snapshot_without_claim_token(tmp_path, pinned):
+    path = tmp_path / "legacy.sqlite"
+    with closing(sqlite3.connect(path, timeout=0)) as writer:
+        if pinned:
+            writer.execute("PRAGMA journal_mode=WAL")
+        notifications.ensure_schema(writer)
+        writer.execute("ALTER TABLE health_alert_transports DROP COLUMN claim_token")
+        writer.execute(
+            "INSERT INTO health_alerts VALUES ('loft-seat', 'issue-loft-seat', ?, ?, NULL, NULL, ?)",
+            (T - 2, T, payload("loft-seat", 3)),
+        )
+        writer.execute(
+            "INSERT INTO health_alert_transports (alert_id, name, attempted_at, accepted_at) "
+            "VALUES ('loft-seat', 'desktop', ?, ?)", (T - 1, T),
+        )
+        writer.commit()
+
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as reader:
+            reader.row_factory = sqlite3.Row
+            if pinned:
+                reader.execute("BEGIN")
+                # The first read pins the legacy schema before the writer migrates it.
+                reader.execute("SELECT * FROM health_alert_transports").fetchone()
+                notifications.ensure_schema(writer)
+                assert writer.execute("SELECT claim_token FROM health_alert_transports").fetchone() == (None,)
+
+            snapshot = notifications.inbox_snapshot(reader)
+            assert reader.in_transaction is pinned
+            assert snapshot["unread_count"] == 1
+            seat, = snapshot["alerts"]
+            assert (seat["id"], seat["state"]) == ("loft-seat", "unread")
+            assert seat["evidence"]["counts"]["review"] == 3
+            assert seat["updated_at"] == iso(T)
+            assert seat["transports"] == {
+                "desktop": {"attempted_at": iso(T - 1), "accepted_at": iso(T), "error": None},
+                "mail": {"attempted_at": None, "accepted_at": None, "error": None},
+            }

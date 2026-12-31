@@ -298,7 +298,10 @@ def _format_alert(record: AlertRecord, transports: dict[str, TransportRecord]):
 
 
 def _joined_record(model, row):
-    return _record(model, {key: row[key] for key in model.model_fields})
+    # A snapshot can predate the claim_token migration. Let the model apply
+    # defaults for absent columns and reject missing required fields.
+    fields = model.model_fields
+    return _record(model, {key: row[key] for key in row.keys() if key in fields})
 
 
 def inbox_snapshot(conn):
