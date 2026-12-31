@@ -384,7 +384,7 @@ def _paragraphs(text, breaks):
         body = paragraph.encode("utf-8")
         yield byte_cursor, paragraph, body, protect_split_matches
         if boundary:
-            protect_split_matches = _OLD_BREAK.fullmatch(boundary.group()) is None
+            protect_split_matches = bool(re.search(r"\r(?!\n)|[^\S \t\r\n]", boundary.group()))
             byte_cursor += len(body) + len(boundary.group().encode("utf-8"))
             cursor = boundary.end()
 

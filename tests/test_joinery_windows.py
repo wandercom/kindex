@@ -2,6 +2,7 @@
 
 import json
 from hashlib import sha256
+from random import Random
 
 import pytest
 
@@ -9,6 +10,7 @@ from kindex import evidence
 from kindex.config import Config, bound_root
 from kindex.query_context import TrustedClientScope, prepare_query_context
 from kindex.store import Store
+from query_context.conftest import AT, env, isolated  # noqa: F401
 
 
 @pytest.mark.parametrize("staged", [False, True], ids=["continuous", "reopened"])
@@ -78,3 +80,57 @@ def test_blank_line_windows(tmp_path, staged, width, tail):
                 check(control, expected if variant else body)
             finally:
                 ro.close()
+
+
+@pytest.mark.parametrize("seed", range(10))
+@pytest.mark.parametrize("staged", [False, True])
+def test_offset_after_wide_prefix(env, seed, staged):
+    rng = Random(seed)
+    prefix = "雪" * rng.randint(1, 8)
+    pending = []
+
+    def check(node, query, start):
+        store = env.ro()
+
+        def retrieve(limit):
+            result = prepare_query_context(
+                store, query=query, project_path=env.project, evaluation_time=AT,
+                client_scope=TrustedClientScope(mode="unscoped_only"),
+                retrieval_max_bytes=limit,
+            )["retrieval"]
+            wire = result["text"].encode()
+            assert len(wire) == result["utf8_bytes"] <= limit
+            return wire
+
+        full = retrieve(16384)
+        whole, = json.loads(full)["entries"]
+        assert whole["text"] == env.source_data[node]
+        assert whole["source"]["node_id"] == node
+        wire = retrieve(len(full) - 1)
+        if start is None:
+            assert not wire
+            return
+        entry, = json.loads(wire)["entries"]
+        assert entry["source"] == whole["source"]
+        assert entry["text"] == query
+        assert entry["span"] == {
+            "start_byte": start, "end_byte": start + len(query.encode()),
+            "sha256": sha256(query.encode()).hexdigest(),
+        }
+        assert retrieve(len(wire)) == wire
+        assert not retrieve(len(wire) - 1)
+
+    for query, gap in [
+        ("cedar", "\r\n \r\n"),
+        ("birch", "\r\n\u00a0\r\n"),
+        ("spruce", "\r\n\t\u202f\u00a0\n"),
+        ("maple", "\r\n\u00a0"),
+    ]:
+        head = prefix + gap
+        node = env.source(head + query)
+        pending.append((node, query, None if query == "maple" else len(head.encode())))
+        if staged and len(pending) == 2:
+            for case in pending:
+                check(*case)
+    for case in pending:
+        check(*case)
