@@ -105,3 +105,14 @@ def test_intact_ligature_fallback_with_sharp_s(tmp_path, monkeypatch):
         assert ids(store, "ﬁance\u0301e") == ["whole"]
         assert ids(store, "ﬁance\u0301e Weiß", limit=1) == ["whole"]
         assert ids(store, "ﬁance\u0301e Weiß") == ["whole"]
+
+
+def test_decomposed_sharp_s_falls_back_to_folded_title(tmp_path, monkeypatch):
+    for key in ("KIN_PROFILE", "KIN_PROJECT", "KIN_PROJECT_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        store.add_node("Gru\u0308sse", node_id="plain", audience="private")
+        build_cues(store)
+        assert ids(store, "Grüsse") == ["plain"]
+        assert ids(store, "Gru\u0308ße") == ["plain"]
