@@ -23,7 +23,9 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from itertools import count
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -144,6 +146,7 @@ class _BindingChanged(Exception):
 
 
 _ACTIVE = "referent IS NOT NULL AND status = 'active'"
+_CLEAR_SETTLE_SECONDS = 0.1
 _OBSERVATION = f"""
     SELECT nodes.*, nodes.rowid AS binding_rowid, data_version,
            total_changes() AS local_changes,
@@ -163,21 +166,26 @@ def _snapshot_current(store: "Store", row: Row) -> bool:
 
 
 def _same_binding(store: "Store", row: Row) -> Row | None:
-    """Refresh a retry's snapshot across unrelated commits, including renames."""
-    # Imports represent an unknown creation date as empty text and unknown
-    # binding clocks as NULL. Filling them leaves the observed binding intact.
+    """Refresh a snapshot across edits that leave the active binding intact."""
+    # A replacement import can correct populated dates without changing the
+    # file or digest. Its log entry commits with the update. Otherwise keep
+    # checking the dates: an upsert can commit before its activity is logged.
     return store.conn.execute(
         _OBSERVATION + """
         AND nodes.rowid = ? AND referent = ?
-        AND created_at IS COALESCE(NULLIF(?, ''), created_at)
-        AND asserted_at IS COALESCE(?, asserted_at)
-        AND true_of IS COALESCE(?, true_of)
+        AND (
+            (created_at, asserted_at, true_of) IS (?, ?, ?)
+            OR EXISTS (
+                SELECT 1 FROM activity_log WHERE id > ? AND target_id = nodes.id
+                AND action = 'import_node'
+            )
+        )
         AND NOT EXISTS (
             SELECT 1 FROM activity_log WHERE id > ? AND target_id = nodes.id
             AND action IN ('bind_referent', 'add_node', 'delete_node')
         )""",
         (row["id"], row["binding_rowid"], row["referent"], row["created_at"],
-         row["asserted_at"], row["true_of"], row["last_activity"]),
+         row["asserted_at"], row["true_of"], row["last_activity"], row["last_activity"]),
     ).fetchone()
 
 
@@ -283,13 +291,12 @@ def _sweep_node(
     store: "Store", node_id: str, base: Path | None
 ) -> tuple[Row, ReferentCheck, bool] | None:
     """Retry interrupted reads and marker writes without blocking later nodes."""
-    # Allow two retries for a new binding. Only a file or marker race on
-    # the same binding gets a further retry and a final confirmation.
+    # Only retry a new binding twice. A burst of touches on the same file
+    # must not exhaust the retries for a pending marker clear.
     binding_attempts = 3
-    max_attempts = binding_attempts + 2
     pending: Row | None = None
-    for attempt in range(max_attempts):
-        confirming = attempt == max_attempts - 1
+    settle_by: float | None = None
+    for attempt in count():
         if attempt < binding_attempts:
             row = store.conn.execute(_OBSERVATION, (node_id,)).fetchone()
         elif pending is not None:
@@ -304,6 +311,16 @@ def _sweep_node(
         before = _file_version(node, base) if attempt or marker else None
         check = check_node_referent(node, base)
         clearing = check.status == "fresh" and bool(marker)
+
+        # A touch and a same-size rewrite look alike to stat(). If a clear
+        # keeps racing the file, allow a short window for a stable re-read
+        # without letting a continuous writer hold up the rest of the sweep.
+        final_attempt = attempt >= binding_attempts + 1
+        if final_attempt and clearing:
+            now = monotonic()
+            if settle_by is None:
+                settle_by = now + _CLEAR_SETTLE_SECONDS
+            final_attempt = now >= settle_by
 
         def validate(observed: Row) -> Row | None:
             nonlocal pending
@@ -325,12 +342,13 @@ def _sweep_node(
                 # Use the latest observation after the last interruption, but
                 # never restore trust unless the file stays stable through
                 # the marker write.
-                if confirming and not clearing:
+                if final_attempt and not clearing:
                     return current
                 after = _file_version(node, base)
                 if before == after and (before is not None or not clearing):
                     return current
-            pending = current
+            if not final_attempt:
+                pending = current
             return None
 
         current = validate(row)
@@ -346,8 +364,6 @@ def _sweep_node(
             return row, check, cleared
         except _BindingChanged:
             continue
-
-    return None
 
 
 def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:

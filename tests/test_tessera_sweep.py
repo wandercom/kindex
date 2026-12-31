@@ -677,6 +677,44 @@ def test_sweep_rechecks_replacement_after_an_edit(
         ).fetchone()
 
 
+def test_sweep_distinguishes_an_upsert_from_an_imported_date_correction(tmp_path, monkeypatch):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"gold")
+    original = Path.is_file
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", sketch)
+        binding = store.peek_node("a")["referent"]
+        update = store.atomic_extra_update
+        inspections = 0
+
+        def inspect(path):
+            nonlocal inspections
+            if path == sketch:
+                inspections += 1
+                if inspections == 1:
+                    writer.edit_node("a", intent="Review")
+                elif inspections == 2:
+                    raise PermissionError(errno.EACCES, "temporary inspection failure")
+            return original(path)
+
+        def replace_before_mark(key, mutate):
+            # add_node commits before its best-effort log. The replacement
+            # keeps the same rowid and referent, but has a new observation.
+            writer.add_node("Replacement", node_id=key, referent=binding,
+                            true_of="2025-01-01T00:00:00Z", queue_embedding=False)
+            return update(key, mutate)
+
+        monkeypatch.setattr(writer, "_log", lambda *args, **kwargs: None)
+        monkeypatch.setattr(Path, "is_file", inspect)
+        monkeypatch.setattr(store, "atomic_extra_update", replace_before_mark)
+        report = stale_sweep(store, tmp_path)
+        assert store.peek_node("a")["title"] == "Replacement"
+        assert report["checked"] == report["fresh"] == 1
+        assert not report["missing"]
+        assert "referent_stale" not in store.peek_node("a")["extra"]
+
+
 @pytest.mark.parametrize("filename", ["x" * 256, "bad\0name"], ids=["long", "nul"])
 def test_inaccessible_path_during_retry(tmp_path, monkeypatch, filename):
     config = Config(data_dir=str(tmp_path / "library"))
@@ -768,11 +806,22 @@ def test_fresh_check_between_unrelated_writes(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("mode", ["staged", "batch"])
 @pytest.mark.parametrize("target", ["a", "z"], ids=["inaccessible", "changed"])
-def test_sweep_during_metadata_imports(tmp_path, monkeypatch, inspection_error, mode, target):
+@pytest.mark.parametrize("replace", [False, True], ids=["merge", "correct-dates"])
+def test_sweep_during_metadata_imports(
+    tmp_path, monkeypatch, inspection_error, mode, target, replace
+):
     config = Config(data_dir=str(tmp_path / "library"))
     paths = {"a": tmp_path / "blocked", "z": tmp_path / "changed"}
     paths["z"].write_bytes(b"changed")
-    metadata = {"intent": "Review", "domains": ["drawing"], "aka": ["Draft"]}
+    if replace:
+        # Correct three populated dates without changing the file binding.
+        metadata = {
+            "created_at": "2025-01-03T00:00:00Z",
+            "asserted_at": "2025-01-02T00:00:00Z",
+            "true_of": "2025-01-01T00:00:00Z",
+        }
+    else:
+        metadata = {"intent": "Review", "domains": ["drawing"], "aka": ["Draft"]}
     records = [{"id": target, key: value} for key, value in metadata.items()]
     stages = [[record] for record in records] if mode == "staged" else [records]
     original = Path.is_file
@@ -784,7 +833,7 @@ def test_sweep_during_metadata_imports(tmp_path, monkeypatch, inspection_error, 
 
         def import_next():
             batch = stages.pop(0)
-            assert import_records(writer, batch)["updated"] == len(batch)
+            assert import_records(writer, batch, replace=replace)["updated"] == len(batch)
 
         def inspect(path):
             # Commit one partial update per inspection, including any retries.
@@ -1479,20 +1528,24 @@ def test_sweep_tracks_growing_sketch(tmp_path, monkeypatch, inspection_error, up
         assert node_trust_decision(reopened, node).reason == "stale_referent"
 
 
-@pytest.mark.parametrize("updates,final", [(3, b"gold"), (4, b"gold"), (4, b"lead")])
+@pytest.mark.parametrize("during", ["inspection", "marker"])
+@pytest.mark.parametrize("updates,final", [
+    (3, b"gold"), (4, b"gold"), (4, b"lead"), (5, b"gold"), (5, b"lead"),
+])
 def test_sweep_rechecks_restored_sketch_across_touches(
-    tmp_path, monkeypatch, updates, final
+    tmp_path, monkeypatch, during, updates, final
 ):
+    from kindex import referent
+
     config = Config(data_dir=str(tmp_path / "library"))
     sketch = tmp_path / "sketch"
     with closing(Store(config)) as store:
         _add_sketch(store, "z", sketch)
         assert stale_sweep(store, tmp_path)["missing"]
         sketch.write_bytes(b"gold")
-        update = store.atomic_extra_update
         touches = 0
 
-        def touch_before_clear(key, mutate):
+        def touch():
             nonlocal touches
             if touches < updates:
                 touches += 1
@@ -1500,9 +1553,25 @@ def test_sweep_rechecks_restored_sketch_across_touches(
                     # A same-size rewrite can look like another touch.
                     sketch.write_bytes(final)
                 _touch(sketch)
-            return update(key, mutate)
 
-        monkeypatch.setattr(store, "atomic_extra_update", touch_before_clear)
+        if during == "inspection":
+            check = referent.check_node_referent
+
+            def inspect(node, base):
+                assert not store.conn.in_transaction
+                result = check(node, base)
+                touch()
+                return result
+
+            monkeypatch.setattr(referent, "check_node_referent", inspect)
+        else:
+            update = store.atomic_extra_update
+
+            def touch_before_clear(key, mutate):
+                touch()
+                return update(key, mutate)
+
+            monkeypatch.setattr(store, "atomic_extra_update", touch_before_clear)
         report = stale_sweep(store, tmp_path)
         assert touches == updates
         assert report["checked"] == 1 and not report["missing"]
@@ -1520,3 +1589,46 @@ def test_sweep_rechecks_restored_sketch_across_touches(
             assert report["fresh"] == 0 and not report["cleared"]
             assert [entry["actual_digest"] for entry in report["stale"]] == [digest]
             assert node["extra"]["referent_stale"]["actual_digest"] == digest
+
+
+@pytest.mark.parametrize("saves", [12, pytest.param(None, id="continuous")])
+def test_contested_clear_does_not_block_later_sketch(tmp_path, monkeypatch, saves):
+    from kindex import referent
+
+    sketch = tmp_path / "restored"
+    changed = tmp_path / "changed"
+    with closing(Store(Config(data_dir=str(tmp_path / "library")))) as store:
+        _add_sketch(store, "a", sketch)
+        assert stale_sweep(store, tmp_path)["missing"]
+        sketch.write_bytes(b"gold")
+        changed.write_bytes(b"lead")
+        _add_sketch(store, "z", changed)
+        update = store.atomic_extra_update
+        writes = 0
+
+        def replace_before_clear(key, mutate):
+            nonlocal writes
+            if key != "a" or writes == saves:
+                return update(key, mutate)
+            # The read matched, but the path points to different bytes
+            # whenever the sweep tries to restore trust.
+            writes += 1
+            _publish(sketch, b"lead")
+            try:
+                return update(key, mutate)
+            finally:
+                _publish(sketch, b"gold")
+
+        # Model five milliseconds per save independently of machine speed.
+        monkeypatch.setattr(referent, "monotonic", lambda: writes * 0.005)
+        monkeypatch.setattr(store, "atomic_extra_update", replace_before_clear)
+        report = stale_sweep(store, tmp_path)
+        assert [row["id"] for row in report["stale"]] == ["z"]
+        assert store.peek_node("z")["extra"]["referent_stale"]["reason"] == "digest-mismatch"
+        if saves is None:
+            assert writes and not report["cleared"]
+            assert store.peek_node("a")["extra"]["referent_stale"]["reason"] == "referent-missing"
+        else:
+            assert writes == saves
+            assert [row["id"] for row in report["cleared"]] == ["a"]
+            assert "referent_stale" not in store.peek_node("a")["extra"]
