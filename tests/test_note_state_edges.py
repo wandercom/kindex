@@ -10,6 +10,7 @@ import json
 import re
 import time
 from argparse import Namespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -167,10 +168,10 @@ def test_a_resumed_session_says_that_its_note_was_lifted(store, ending):
     assert re.search(says, resumed.replace("\\", ""))
 
 
-@pytest.mark.parametrize("ended_after_judgement", [False, True])
-def test_the_attention_hook_does_not_hand_over_a_lifted_rule(
-        tmp_path, monkeypatch, capsys, ending, ended_after_judgement):
-    """The hook itself, from a judged note to what the agent is told."""
+@pytest.mark.parametrize("hook", ["attention", "prompt"])
+@pytest.mark.parametrize("withdrawn", ["before judgement", "before pickup", "while the hook works"])
+def test_a_hook_does_not_hand_over_a_lifted_rule(tmp_path, monkeypatch, capsys, ending, hook, withdrawn):
+    """Each hook itself, from a judged note to what the agent is told."""
     import kindex.attention as attention
     import kindex.cli as cli
 
@@ -185,11 +186,12 @@ def test_the_attention_hook_does_not_hand_over_a_lifted_rule(
     rule = store.add_node("Deploy checklist", node_type="directive",
                           extra={"attention_triggers": ["deploy"]})
 
-    def hook(conversation):
+    def run_hook(conversation):
         payload = {"hook_event_name": "UserPromptSubmit", "session_id": conversation, "prompt": "deploy this"}
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
-        cli.cmd_attention_hook(Namespace(adapter="claude", event="UserPromptSubmit", deadline_ms=50,
-                                         text=None, conversation_id=None, data_dir=cfg.data_dir))
+        run = {"attention": cli.cmd_attention_hook, "prompt": cli.cmd_prompt_check}[hook]
+        run(Namespace(adapter="claude", event="UserPromptSubmit", deadline_ms=50,
+                      text=None, conversation_id=None, data_dir=cfg.data_dir))
         return capsys.readouterr().out
 
     def judge(conversation):
@@ -200,21 +202,68 @@ def test_the_attention_hook_does_not_hand_over_a_lifted_rule(
         attention.enqueue_attention_review(store, cfg, prepared["job"])
         return attention.drain_attention_queue(store, cfg, client=_judge(f"node:{rule}"))["flagged"]
 
-    assert judge("before") == 1 and "Verify the build first" in hook("before")
-    if ended_after_judgement:
-        assert judge("after") == 1
-        ending[0](store, rule)
-    else:
+    assert judge("before") == 1 and "Verify the build first" in run_hook("before")
+    told = attention._load_state(store, "before")
+    assert list(told["injected"]) == [f"node:{rule}"] and not told["reserved"]
+
+    if withdrawn == "before judgement":
         ending[0](store, rule)
         assert judge("after") == 0
-    assert "Verify the build first" not in hook("after")
+    else:
+        assert judge("after") == 1
+        if withdrawn == "before pickup":
+            ending[0](store, rule)
+        else:
+            queue_next = attention.prepare_async_attention_review
+
+            def withdrawn_meanwhile(*args, **kwargs):
+                # The note is in the hook's hands, and off limits to the review it queues.
+                state = attention._load_state(store, "after")
+                assert list(state["reserved"]) == [f"node:{rule}"] and not state["injected"]
+                ending[0](store, rule)
+                return queue_next(*args, **kwargs)
+
+            monkeypatch.setattr(attention, "prepare_async_attention_review", withdrawn_meanwhile)
+    assert "Verify the build first" not in run_hook("after")
+    kept_quiet = attention._load_state(store, "after")
+    assert not kept_quiet["injected"] and not kept_quiet.get("reserved")
+    assert not kept_quiet.get("pheromone_deposits"), "a note nobody was told of was recorded as delivered"
+    store.close()
+
+
+def test_a_note_in_a_hooks_hands_is_not_chosen_again():
+    """The review a hook queues must not pick what the hook is about to say."""
+    import kindex.attention as attention
+
+    item = SimpleNamespace(id="node:rule")
+    now = attention._now()
+    assert attention._filter_cooldown([item], {}, Config()) == [item]
+    assert attention._filter_cooldown([item], {"reserved": {"node:rule": now}}, Config()) == []
+
+
+def test_a_rule_withdrawn_while_the_judge_thinks_is_not_returned(tmp_path, monkeypatch):
+    import kindex.attention as attention
+
+    cfg = Config(data_dir=str(tmp_path / "data"), attention=AttentionConfig(enabled=True))
+    store = Store(cfg)
+    rule = store.add_node("Deploy checklist", node_type="directive")
+    picked = attention.AttentionInjection(id=f"node:{rule}", title="Deploy checklist",
+                                          message="Verify the build first.", reason="", confidence=0.9)
+    monkeypatch.setattr(attention, "_prepare_attention_job",
+                        lambda *args, **kwargs: {"job": {"candidates": [], "snippet": "deploy this"}})
+
+    def judge(*args, **kwargs):
+        store.invalidate_node(rule, invalidated_by="tester", disposition_code="lifted")
+        return [picked], {}
+
+    monkeypatch.setattr(attention, "judge_candidates", judge)
+    assert attention.run_attention_check(store, cfg, None, "deploy this", "c")["injections"] == []
+    assert not attention._load_state(store, "c")["injected"]
     store.close()
 
 
 def _judge(candidate_id):
     """A model that always picks one candidate."""
-    from types import SimpleNamespace
-
     answer = json.dumps({"inject": [{"id": candidate_id, "message": "Verify the build first.",
                                      "reason": "deploying", "confidence": 0.9}]})
     usage = SimpleNamespace(input_tokens=1, output_tokens=1, cache_creation_input_tokens=0,

@@ -37,8 +37,8 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   read shows it. It was only written to the activity log. A reason logged before
   this version is read from there.
 - A withdrawn, replaced or expired task, watch, mode or room is not offered as an
-  active one, and a rule lifted after the attention review chose it is not
-  handed over.
+  active one. A rule lifted after the attention review chose it is not handed
+  over, up to the moment the hook prints, nor recorded as delivered.
 - Notes that no longer hold take no place in the keyword, semantic or recent
   window that current notes compete for. `kin codebook` and predicted notes
   leave them out.

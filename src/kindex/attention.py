@@ -853,7 +853,7 @@ def _filter_cooldown(
     state: dict[str, Any],
     config: Config,
 ) -> list[AttentionCandidate]:
-    injected = state.get("injected") or {}
+    injected = {**(state.get("injected") or {}), **(state.get("reserved") or {})}
     now = _dt.datetime.now()
     kept: list[AttentionCandidate] = []
     for candidate in candidates:
@@ -1141,7 +1141,6 @@ def _prepare_attention_job(
         "candidates": [asdict(c) for c in candidates],
         "runtime": status,
         "ticks": state["ticks"],
-        "_state": state,
         "job": {
             "job_id": uuid.uuid4().hex,
             "conversation_id": conversation_id,
@@ -1185,6 +1184,55 @@ def _record_attention_delivery(
     _save_state(store, conversation_id, state)
 
 
+def _still_in_force(store: "Store", injections: list[AttentionInjection]) -> list[AttentionInjection]:
+    """The injections whose note holds now; one that names no note always stays."""
+    return [
+        item for item in injections
+        if not item.id.startswith("node:")
+        or ((node := store.get_node(item.id.removeprefix("node:"))) and holds(node))
+    ]
+
+
+def reserve_attention_cooldown(
+    store: "Store", conversation_id: str, injections: list[AttentionInjection],
+) -> None:
+    """Keep the next review off notes this hook is about to deliver.
+
+    The hook goes on working after it picks a note up, and a review it queues
+    meanwhile must not choose the same note. A reservation is not a delivery:
+    ``settle_attention_delivery`` turns it into one, or drops it.
+    """
+    if injections:
+        state = _load_state(store, conversation_id)
+        state.setdefault("reserved", {}).update({item.id: _now() for item in injections})
+        _save_state(store, conversation_id, state)
+
+
+def settle_attention_delivery(
+    store: "Store",
+    config: Config,
+    conversation_id: str,
+    injections: list[AttentionInjection],
+) -> list[AttentionInjection]:
+    """What to print of ``injections``: call it last, just before the output.
+
+    A note withdrawn since it was picked up is dropped, and only what is
+    returned is recorded as delivered.
+    """
+    if not injections:
+        return []
+    delivered = _still_in_force(store, injections)
+    state = _load_state(store, conversation_id)
+    reserved = state.get("reserved") or {}
+    for item in injections:
+        reserved.pop(item.id, None)
+    if delivered:
+        _record_attention_delivery(store, config, conversation_id, delivered, state=state)
+    else:
+        _save_state(store, conversation_id, state)
+    return delivered
+
+
 def run_attention_check(
     store: "Store",
     config: Config,
@@ -1207,7 +1255,6 @@ def run_attention_check(
     )
     job = prepared.get("job")
     if not job:
-        prepared.pop("_state", None)
         return prepared
 
     candidates = [AttentionCandidate(**item) for item in job["candidates"]]
@@ -1220,14 +1267,8 @@ def run_attention_check(
         client=client,
     )
 
-    if injections:
-        _record_attention_delivery(
-            store,
-            config,
-            conversation_id,
-            injections,
-            state=prepared.get("_state"),
-        )
+    # The judge takes seconds, and a note can be withdrawn while it thinks.
+    injections = settle_attention_delivery(store, config, conversation_id, injections)
 
     return {
         "status": judge.get("status", "ok"),
@@ -1553,17 +1594,11 @@ def pop_pending_attention_injections(
             store.set_meta(ATTENTION_PENDING_META, json.dumps(keep[-_ATTENTION_QUEUE_MAX:]))
         if not chosen:
             return []
-        injections = [
+        return _still_in_force(store, [
             AttentionInjection(**item)
             for item in chosen.get("injections") or []
             if isinstance(item, dict)
-        ]
-        # A note can be withdrawn between the judgement and its delivery.
-        return [
-            item for item in injections
-            if not item.id.startswith("node:")
-            or ((node := store.get_node(item.id.removeprefix("node:"))) and holds(node))
-        ]
+        ])
     except Exception:
         return []
     finally:

@@ -120,6 +120,8 @@ ANSWERS = ("search", "search include_archived", "ask", "context", "context full"
            "kin search", "kin search --json", "kin ask", "kin context", "kin context json")
 #: Reads that list notes whatever their state.
 LISTS = ("list_nodes", "show", "kin show", "kin list", "kin list --json", "kin recent", "recent resource")
+#: The two smallest tiers run every note together on one line, title first.
+ONE_LINE = ("context index", "context executive")
 
 
 def run_cli(args, data_dir, home):
@@ -133,8 +135,11 @@ def run_cli(args, data_dir, home):
         done.stderr if "--json" in args else "")
 
 
-def entries(text, state, ids):
+def entries(read, text, state, ids):
     """The passages that present a state's rule as their subject."""
+    if read in ONE_LINE:
+        return [note for note in re.split(r"(?=\bzq[a-z]+ valve opens )", text)
+                if note.startswith(f"zq{state} ")]
     found = []
     if re.match(r"\{|\[\s*\{", text):
         document, end = json.JSONDecoder().raw_decode(text)
@@ -152,16 +157,17 @@ def entries(text, state, ids):
 
 def verdict(read, state, text, ids):
     """"" when the read treats the state correctly, else what is wrong."""
-    found = entries(text, state, ids)
+    found = entries(read, text, state, ids)
     if state in LIVE:
         if any(re.search(r"\b(ended|not yet|disputed|check):? ", entry.split("zq", 1)[0])
+               or re.search(r"State:\W*(ended|not yet|disputed|check)\b", entry)
                or re.search(r"[\[)\"]:? ?(ended|not yet|disputed|check)\b", entry) for entry in found):
             return "a live rule is marked"
         if read in ANSWERS + LISTS and not found:
             return "a live rule is missing"
         return ""
-    # The two smallest tiers have room for the word, not the story.
-    says = SAYS[state] if read not in ("context index", "context executive") else SAYS[state].split(":")[0]
+    # On one line there is room for the word, not the story.
+    says = SAYS[state] if read not in ONE_LINE else SAYS[state].split(":")[0]
     unmarked = [entry for entry in found if not re.search(says, entry, re.S)]
     if read == "search trusted_only":
         return "shown as trusted" if found else ""
@@ -169,7 +175,7 @@ def verdict(read, state, text, ids):
         return f"shown without its state: {unmarked[0][:160]!r}"
     if not found and read in LISTS:
         return "missing"
-    if not found and read in ANSWERS and not (state == "replaced" and entries(text, "replacing", ids)):
+    if not found and read in ANSWERS and not (state == "replaced" and entries(read, text, "replacing", ids)):
         # `replaced` may be left out only because its replacement is there.
         return "left out without a word"
     if found and state in ENDED and read in ("prime", "kin prime", "session start", "kin status", "context without a topic"):

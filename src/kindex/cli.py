@@ -5666,17 +5666,18 @@ def cmd_prompt_check(args):
     strict_scope = bool(getattr(args, "conversation_id", None))
 
     # Conversation-attention checks are separate from time-due reminders.
-    attention_lines: list[str] = []
+    attention_items: list = []
     try:
         from .attention import (
             _load_state,
-            _record_attention_delivery,
             extract_conversation_text,
             format_attention_injections,
             pop_pending_attention_injections,
             prepare_async_attention_review,
             read_hook_payload,
+            reserve_attention_cooldown,
             resolve_conversation_id,
+            settle_attention_delivery,
             wait_for_pending_attention,
         )
 
@@ -5714,21 +5715,8 @@ def cmd_prompt_check(args):
                 conversation_text,
                 tick=int(_load_state(store, conversation_id).get("ticks", 0)),
             )
-            if pending:
-                _record_attention_delivery(store, cfg, conversation_id, pending)
-                attention_lines.extend(format_attention_injections(
-                    {"injections": [
-                        {
-                            "id": item.id,
-                            "title": item.title,
-                            "message": item.message,
-                            "reason": item.reason,
-                            "confidence": item.confidence,
-                        }
-                        for item in pending
-                    ]},
-                    display=cfg.attention.display,
-                ))
+            reserve_attention_cooldown(store, conversation_id, pending)
+            attention_items.extend(pending)
             # The judgement runs in the background drain, which records its
             # own spend; this hook waits only as long as its budget allows. A
             # synchronous call with no deadline was killed by the host
@@ -5745,7 +5733,8 @@ def cmd_prompt_check(args):
             )
             job = prepared.get("job") or {}
             if job and time.monotonic() < deadline:
-                judged = wait_for_pending_attention(
+                # After the queued items popped above, not instead of them.
+                attention_items += wait_for_pending_attention(
                     store,
                     cfg,
                     conversation_id,
@@ -5754,24 +5743,8 @@ def cmd_prompt_check(args):
                     job_id=str(job.get("job_id") or ""),
                     deadline=deadline,
                 )
-                if judged:
-                    _record_attention_delivery(store, cfg, conversation_id, judged)
-                    # After the queued lines popped above, not instead of them.
-                    attention_lines += format_attention_injections(
-                        {"injections": [
-                            {
-                                "id": item.id,
-                                "title": item.title,
-                                "message": item.message,
-                                "reason": item.reason,
-                                "confidence": item.confidence,
-                            }
-                            for item in judged
-                        ]},
-                        display=cfg.attention.display,
-                    )
     except Exception:
-        attention_lines = []
+        attention_items = []
 
     # Operator guidance is session-scoped: a new session (SessionStart) clears it
     # and tells you once, so stale steering never silently outlives a restart.
@@ -5848,6 +5821,27 @@ def cmd_prompt_check(args):
         from .hooks import _record_section_degraded
         for section, exc in section_failures:
             _record_section_degraded(section, exc, cfg)
+
+    # Everything above takes time, and a note can be withdrawn meanwhile: what
+    # is printed, and recorded as delivered, is decided here.
+    attention_lines: list[str] = []
+    if attention_items:
+        try:
+            attention_lines = format_attention_injections(
+                {"injections": [
+                    {
+                        "id": item.id,
+                        "title": item.title,
+                        "message": item.message,
+                        "reason": item.reason,
+                        "confidence": item.confidence,
+                    }
+                    for item in settle_attention_delivery(store, cfg, conversation_id, attention_items)
+                ]},
+                display=cfg.attention.display,
+            )
+        except Exception as exc:
+            section_failures.append(("prompt-check.attention", exc))
 
     if (not due and not attention_lines and not task_lines and not sim_lines
             and not collab_lines):
@@ -5945,9 +5939,10 @@ def cmd_attention_hook(args):
         pop_pending_attention_injections,
         prepare_async_attention_review,
         read_hook_payload,
-        _record_attention_delivery,
+        reserve_attention_cooldown,
         _load_state,
         resolve_conversation_id,
+        settle_attention_delivery,
         wait_for_pending_attention,
     )
 
@@ -6018,8 +6013,7 @@ def cmd_attention_hook(args):
             text,
             tick=int(_load_state(store, conversation_id).get("ticks", 0)),
         )
-        if delivered:
-            _record_attention_delivery(store, cfg, conversation_id, delivered)
+        reserve_attention_cooldown(store, conversation_id, delivered)
 
         prepared = prepare_async_attention_review(
             store,
@@ -6033,7 +6027,7 @@ def cmd_attention_hook(args):
         )
         job = prepared.get("job") or {}
         if job and time.monotonic() < deadline:
-            immediate = wait_for_pending_attention(
+            delivered += wait_for_pending_attention(
                 store,
                 cfg,
                 conversation_id,
@@ -6042,13 +6036,12 @@ def cmd_attention_hook(args):
                 job_id=str(job.get("job_id") or ""),
                 deadline=deadline,
             )
-            if immediate:
-                _record_attention_delivery(store, cfg, conversation_id, immediate)
-                delivered.extend(immediate)
 
         deduped: list = []
         seen = set()
-        for injection in delivered:
+        # The wait above takes time, and a note can be withdrawn meanwhile: what
+        # is printed, and recorded as delivered, is decided here.
+        for injection in settle_attention_delivery(store, cfg, conversation_id, delivered):
             key = (injection.id, injection.message)
             if key in seen:
                 continue
