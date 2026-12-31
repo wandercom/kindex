@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -146,39 +147,73 @@ def _listed_pages(directory: Path) -> set[Path] | None:
         return None
 
 
-def _mask_prefixed_assignments(value: object) -> None:
-    """Keep the text policy for prefixed names such as service_password."""
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if isinstance(item, (dict, list, tuple)):
-                _mask_prefixed_assignments(item)
-            elif isinstance(key, str) and not key.isalnum() and item is not None:
-                # Only mask a whole field when its name triggers redaction.
-                # The structured pass already handled assignments within it.
+def _redact_frontmatter(meta: dict) -> dict:
+    """Redact YAML as a graph, including shared and self-referencing aliases."""
+    copies = {}
+    protected = set()
+    pending = []
+
+    def visit(value, sensitive=False):
+        if isinstance(value, tuple):
+            return tuple(visit(item, sensitive) for item in value)
+        if not isinstance(value, (dict, list)):
+            return privacy._redact_field(value) if sensitive else privacy.redact(value)
+
+        # Allocate before following children. If an alias also appears in a
+        # sensitive field, apply the stricter policy to every reference.
+        key = id(value)
+        if key not in copies:
+            copies[key] = {} if isinstance(value, dict) else []
+        elif not sensitive or key in protected:
+            return copies[key]
+        if sensitive:
+            protected.add(key)
+        pending.append(value)
+        return copies[key]
+
+    def mapping(fields, sensitive):
+        # Give the structured redactor all keys and scalar fields together
+        # for collision and digest checks, without recursing into aliases.
+        children = {k: v for k, v in fields.items() if isinstance(v, (dict, list, tuple))}
+        flat = {k: None if k in children else v for k, v in fields.items()}
+        clean = privacy._redact_field(flat) if sensitive else privacy.redact(flat)
+        for key, item in clean.items():
+            if isinstance(key, str) and not key.isalnum() and item is not None:
+                # Retain text masking for prefixed names such as service_password.
                 assignment = f"{key}={json.dumps(str(item))}"
                 if privacy.redact_text(assignment) == f'{key}="{privacy.REDACTED}"':
-                    value[key] = privacy.REDACTED
-    elif _is_yaml_pairs(value):
-        # The structured redactor sees tuples as sequences. Give string
-        # keys the same field-level treatment they get in a normal mapping.
-        for index, (key, item) in enumerate(value):
-            if isinstance(key, str):
-                field = privacy.redact({key: item})
-                _mask_prefixed_assignments(field)
-                value[index] = field.popitem()
-            else:
-                _mask_prefixed_assignments((key, item))
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _mask_prefixed_assignments(item)
+                    clean[key] = privacy.REDACTED
+        for key, item in children.items():
+            name = privacy.redact_text(key) if isinstance(key, str) else key
+            hide = sensitive or (isinstance(key, str) and privacy._field_sensitive(key))
+            clean[name] = visit(item, hide)
+        return clean
+
+    result = visit(meta)
+    while pending:
+        value = pending.pop()
+        clean = copies[id(value)]
+        sensitive = id(value) in protected
+        if isinstance(value, dict):
+            clean.clear()
+            clean.update(mapping(value, sensitive))
+        elif _is_yaml_pairs(value):
+            # Ordered mappings use tuples and can even have collection keys.
+            clean[:] = [
+                mapping({key: item}, sensitive).popitem() if isinstance(key, str)
+                else visit((key, item), sensitive)
+                for key, item in value
+            ]
+        else:
+            clean[:] = [visit(item, sensitive) for item in value]
+    return result
 
 
 def _serialize_node(node: _Node, path: Path) -> tuple[_Node, str]:
     """Build the saved model and Markdown from the same sanitized values."""
     # A header match in serialized YAML can consume the scalar's closing quote.
     # Redact individual values before YAML supplies its own quoting and framing.
-    meta = privacy.redact(node.frontmatter_dict())
-    _mask_prefixed_assignments(meta)
+    meta = _redact_frontmatter(node.frontmatter_dict())
     body = privacy.redact_text(node.body)
     # Both models omit falsy edge fields, but a missing weight reloads as 0.5.
     for record, edge in zip(meta.get("connects_to", []), node.connects_to):
@@ -272,31 +307,41 @@ def _merge_links(
     return list(current.values())
 
 
+def _same_field(left: object, right: object) -> bool:
+    """Two NaNs represent the same saved YAML scalar, despite NaN != NaN."""
+    return left == right or (
+        isinstance(left, float) and isinstance(right, float)
+        and math.isnan(left) and math.isnan(right)
+    )
+
+
 def _same_yaml_value(left: object, right: object) -> bool:
-    """Compare YAML values by type and content, including recursive aliases."""
+    """Compare YAML types, values and which containers are shared."""
     pending = [(left, right)]
-    seen = set()
+    matched = {}
+    used = set()
     while pending:
         left, right = pending.pop()
-        if left is right:
-            continue
         if type(left) is not type(right):
             return False
         if isinstance(left, (dict, list, tuple)):
-            # An alias can refer back to its enclosing list or mapping.
-            pair = id(left), id(right)
-            if pair in seen:
+            # A one-to-one match stops cycles and distinguishes an alias
+            # from two independent containers with identical contents.
+            if id(left) in matched:
+                if matched[id(left)] != id(right):
+                    return False
                 continue
-            seen.add(pair)
-            if len(left) != len(right):
+            if id(right) in used or len(left) != len(right):
                 return False
+            matched[id(left)] = id(right)
+            used.add(id(right))
             pending.extend(zip(left, right))
             if isinstance(left, dict):
                 pending.extend(zip(left.values(), right.values()))
         elif isinstance(left, set):
             if {(type(v), v) for v in left} != {(type(v), v) for v in right}:
                 return False
-        elif left != right:
+        elif not _same_field(left, right):
             return False
     return True
 
@@ -357,35 +402,43 @@ def _sync_node(
         if field == "connects_to":
             continue
         old, new = getattr(previous, field), getattr(current, field)
-        if old == new:
+        if _same_field(old, new):
             continue
-        if getattr(node, field) == old:
+        if _same_field(getattr(node, field), old):
             setattr(node, field, deepcopy(new))
-        elif protect_edits and getattr(node, field) != new:
+        elif protect_edits and not _same_field(getattr(node, field), new):
             if base is current:
                 base = current.model_copy()
             setattr(base, field, old)
     if isinstance(node, TopicNode):
         node._has_frontmatter = current.has_frontmatter
         missing = object()
+        # Compare and copy inherited collections together. A Markdown editor
+        # can add or remove aliases without changing any individual value.
+        inherited = {}
         for key in previous.model_extra.keys() | current.model_extra.keys():
             old = previous.model_extra.get(key, missing)
             new = current.model_extra.get(key, missing)
             draft = node.model_extra.get(key, missing)
-            if _same_yaml_value(old, new):
-                continue
             if _same_yaml_value(draft, old):
                 if new is missing:
                     node.model_extra.pop(key, None)
-                else:
+                elif isinstance(new, (dict, list, tuple)):
+                    inherited[key] = new
+                elif not _same_yaml_value(old, new):
                     node.model_extra[key] = deepcopy(new)
-            elif protect_edits and not _same_yaml_value(draft, new):
+            elif (protect_edits and not _same_yaml_value(old, new)
+                  and not _same_yaml_value(draft, new)):
                 if base is current:
                     base = current.model_copy()
                 if old is missing:
                     base.model_extra.pop(key, None)
                 else:
                     base.model_extra[key] = old
+        if inherited:
+            prior = {key: previous.model_extra.get(key, missing) for key in inherited}
+            if not _same_yaml_value(prior, inherited):
+                node.model_extra.update(deepcopy(inherited))
     node._vault_base = base
     return base is current
 
@@ -544,6 +597,12 @@ class Vault:
                 view._observe_node(node)
                 view._replace_links(node, sibling)
 
+    def _is_backing_file(self, alias: Path, destination: Path) -> bool:
+        # replace() follows parent directories, but replaces the final entry.
+        # Neither another symlink nor a hard link to the same inode qualifies.
+        return (alias in self._group.aliases and alias.is_symlink()
+                and alias.resolve() == destination.parent.resolve() / destination.name)
+
     def _observe_node(
         self, saved: _Node, *, writer: _Node | None = None, force_links: bool = False,
         protect_edits: bool = True,
@@ -553,7 +612,8 @@ class Vault:
         previous = self._baseline.get(saved.path)
         self._baseline[saved.path] = saved
         draft = collection.get(saved.slug)
-        if draft is None or draft.path not in (None, saved.path):
+        if draft is None or (draft.path not in (None, saved.path)
+                             and not self._is_backing_file(saved.path, draft.path)):
             collection[saved.slug] = writer if writer is not None else _new_draft(saved)
         elif draft is not writer:
             base = _draft_base(draft, saved.path, previous)
@@ -678,6 +738,13 @@ class Vault:
         )
         if member:
             path = directory / path.name
+        # A client may have resolved an indexed symlink on the draft. Keep
+        # its filename for graph identity, but replace the requested file.
+        destination = path
+        alias = directory / f"{node.slug}.md"
+        if path != alias and self._is_backing_file(alias, path):
+            path = alias
+            member = True
         if edge is None:
             self._detach_other_names(node, directory, path)
         if member:
@@ -685,6 +752,10 @@ class Vault:
 
         # Preserve edits made to the caller's draft during replacement.
         before = node.model_copy(deep=True)
+        if destination != path:
+            # Compare snapshots by indexed name, leaving the caller's chosen
+            # write destination intact for subsequent saves.
+            before.path = path
         draft = before
         if edge is not None:
             existing = before.edge_to(edge.target) if isinstance(before, TopicNode) else None
@@ -701,9 +772,9 @@ class Vault:
         # An unindexed spelling may already open a page on a case-insensitive
         # filesystem. Only the directory listing after replacement determines
         # which name survives and which backlinks must be removed.
-        reconcile_names = path not in self._baseline and path.exists()
+        reconcile_names = destination != path or (path not in self._baseline and path.exists())
         try:
-            self._atomic_write(path, content)
+            self._atomic_write(destination, content)
             self._record_save(node, before, snapshot)
             if reconcile_names:
                 self._recover_from_disk(path, force_links=False)

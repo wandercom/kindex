@@ -1,5 +1,6 @@
 """Offline notebook edits checked against independent note and link records."""
 
+import math
 import multiprocessing
 import os
 import random
@@ -1476,6 +1477,45 @@ def test_retry_updates_only_aliases_following_replacement(tmp_vault, alias):
         assert view.edges_to("b") == [("a", revised), ("alias", expected)]
 
 
+@pytest.mark.parametrize("outcome", ["before", "after", "success"])
+def test_resolved_topic_symlink_keeps_indexed_name(tmp_vault, outcome):
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    alias = tmp_vault.topics["a"].path
+    backing = tmp_vault.data_path / "backing.md"
+    alias.rename(backing)
+    alias.symlink_to(backing)
+    source = tmp_vault.load().topics["a"]
+    reader = Vault(tmp_vault.config).load()
+    # A client can normalize the editable path before following the link.
+    source.path = source.path.resolve()
+    replace = os.replace
+
+    def interrupt(src, dst):
+        if outcome == "after":
+            replace(src, dst)
+        raise InterruptedError("split")
+
+    if outcome == "success":
+        tmp_vault.add_edge("a", "b", 0.6, "split")
+    else:
+        with patch("kindex.vault.os.replace", interrupt), pytest.raises(InterruptedError):
+            tmp_vault.add_edge("a", "b", 0.6, "split")
+
+    links = {} if outcome == "before" else {("a", "b"): (0.6, "split")}
+    assert alias.is_symlink()
+    for view in (tmp_vault, reader):
+        check(view, notes, links)
+    tmp_vault.add_edge("a", "b", 0.7, "retry")
+    assert alias.is_symlink()
+    assert parse_frontmatter(backing)[0]["connects_to"] == [
+        {"target": "b", "weight": 0.7, "reason": "retry"}
+    ]
+    for view in (tmp_vault, reader):
+        check(view, notes, {("a", "b"): (0.7, "retry")})
+
+
 @pytest.mark.parametrize("action", ["copy", "reuse", "register", "other_view"])
 def test_split_using_second_filename_keeps_source_independent(tmp_vault, action):
     notes = {"a": Note("left", "First", "First"), "b": Note("right", "Second", "Second")}
@@ -1578,6 +1618,109 @@ def test_recursive_yaml_alias_during_recovery(tmp_vault, committed):
         assert type(details["flag"]) is int and details["flag"] == 1
         items = view.topics["c"].items
         assert items[0] is items
+
+
+@pytest.mark.parametrize("write", ["save", "edge"])
+@pytest.mark.parametrize("recursive", [False, True])
+def test_yaml_aliases_survive_write(tmp_vault, write, recursive):
+    path = tmp_vault.config.topics_dir / "a.md"
+    references = "self: *details, " if recursive else ""
+    path.write_text(
+        "---\ntopic: id-a\ntitle: Notebook\ndescription: up---down\nexcerpt: First\n"
+        f"details: &details {{{references}label: First}}\ncopy_of_details: *details\n"
+        + ("items: &items [*items]\n" if recursive else "")
+        + "---\nFirst\n",
+        encoding="utf-8",
+    )
+    notes = {"a": Note("up---down", "First", "First"), "b": Note("right", "Second", "Second")}
+    save(tmp_vault, "b", notes["b"])
+    source = tmp_vault.load().topics["a"]
+    reader = Vault(tmp_vault.config).load()
+    assert source.details is source.copy_of_details
+    source.details["label"] = "Revised"
+    links = {}
+    if write == "save":
+        tmp_vault.save_topic(source)
+    else:
+        links["a", "b"] = (0.6, "split")
+        tmp_vault.add_edge("a", "b", *links["a", "b"])
+
+    check(tmp_vault, notes, links)
+    for view in (tmp_vault, reader, Vault(tmp_vault.config).load()):
+        node = view.topics["a"]
+        assert node.details["label"] == "Revised"
+        assert node.copy_of_details is node.details
+        if recursive:
+            assert node.details["self"] is node.details
+            assert node.items[0] is node.items
+        node.copy_of_details["label"] = "Next"
+        assert node.details["label"] == "Next"
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_editor_changes_only_yaml_aliases(tmp_vault, shared):
+    path = tmp_vault.config.topics_dir / "a.md"
+
+    def edit(share):
+        second = "*first" if share else "{label: First}"
+        path.write_text(
+            f"---\ntopic: id-a\nfirst: &first {{label: First}}\nsecond: {second}\n---\nPage\n",
+            encoding="utf-8",
+        )
+
+    save(tmp_vault, "b", Note("right", "Second", "Second"))
+    edit(not shared)
+    tmp_vault.load()
+    reader = Vault(tmp_vault.config).load()
+    edit(shared)
+    tmp_vault.add_edge("a", "b", 0.6, "split")
+    edge = Edge(target="b", weight=0.6, reason="split")
+    for view in (tmp_vault, reader, Vault(tmp_vault.config).load()):
+        node = view.topics["a"]
+        assert (node.first is node.second) is shared
+        assert node.first == node.second == {"label": "First"}
+        assert view.edges_from("a") == [edge]
+        assert view.edges_to("b") == [("a", edge)]
+
+
+def test_redaction_follows_recursive_and_shared_yaml_fields(tmp_vault):
+    path = tmp_vault.config.topics_dir / "a.md"
+    path.write_text(
+        "---\ntopic: id-a\ndetails: &loop {self: *loop, label: First, sample_secret: pear}\n"
+        "alternate: *loop\nitems: &items [plum, *items]\ncredentials: *items\n---\nPage\n",
+        encoding="utf-8",
+    )
+    source = tmp_vault.load().topics["a"]
+    reader = Vault(tmp_vault.config).load()
+    tmp_vault.save_topic(source)
+    text = path.read_text(encoding="utf-8")
+    assert "pear" not in text and "plum" not in text
+    for view in (tmp_vault, reader, Vault(tmp_vault.config).load()):
+        node = view.topics["a"]
+        assert node.details is node.alternate is node.details["self"]
+        assert node.details["label"] == "First"
+        assert node.details["sample_secret"] == "[REDACTED]"
+        assert node.items is node.credentials is node.items[1]
+        assert node.items[0] == "[REDACTED]"
+
+
+@pytest.mark.parametrize("write", ["save", "edge"])
+def test_unchanged_nan_weight_is_not_an_edit(tmp_vault, write):
+    path = tmp_vault.config.topics_dir / "a.md"
+    path.write_text("---\ntopic: id-a\nweight: .nan\n---\nFirst\n", encoding="utf-8")
+    save(tmp_vault, "b", Note("right", "Second", "Second"))
+    source = tmp_vault.load().topics["a"]
+    source.body = "Revised"
+    if write == "save":
+        tmp_vault.save_topic(source)
+    else:
+        tmp_vault.add_edge("a", "b", 0.6, "split")
+    links = [Edge(target="b", weight=0.6, reason="split")] if write == "edge" else []
+    for view in (tmp_vault, Vault(tmp_vault.config).load()):
+        assert math.isnan(view.topics["a"].weight)
+        assert view.topics["a"].body == "Revised"
+        assert view.edges_from("a") == links
+        assert view.edges_to("b") == [("a", edge) for edge in links]
 
 
 @pytest.mark.parametrize("registered", [False, True])
