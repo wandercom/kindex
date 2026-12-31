@@ -224,3 +224,23 @@ def test_oversized_trigger_keeps_source_and_blocking_rule(store):
     assert "### Active constraints\n- [block] Check ballast" in block
     assert block.endswith("*[truncated to fit token budget]*")
     assert _estimate_tokens(block) <= 300
+
+
+@pytest.mark.parametrize("oversized", ["warnings", "source", "block"])
+def test_full_reserves_block_and_source_independently(store, oversized):
+    rule = "Check ballast" + (" before launch" * 100 if oversized == "block" else "")
+    source = "boat log" + (" entry" * 200 if oversized == "source" else "")
+    store.add_node(rule, node_type="constraint", extra={"action": "block"})
+    for i in range(4):
+        store.add_node(f"Inspect {i} " + "plank " * 30, node_type="constraint",
+                       extra={"action": "warn"})
+    row = {"id": "port", "title": "Port hull", "content": "keel" * 500,
+           "prov_source": source}
+    block = format_context_block(store, [row], level="full", max_tokens_approx=200)
+    if oversized != "block":
+        assert block.count("- [block] Check ballast") == 1
+    if oversized != "source":
+        assert block.count("*Provenance: source: boat log*") == 1
+    assert "constraints omitted" in block
+    assert block.endswith("*[truncated to fit token budget]*")
+    assert _estimate_tokens(block) <= 200

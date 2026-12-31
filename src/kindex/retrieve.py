@@ -1190,6 +1190,7 @@ def format_context_block(
                     and _estimate_tokens(prefix + output[:excerpt_end] + metadata + marker) <= budget
                 )
 
+            heading_text = ""
             if not fits(tail, 600):
                 source = tail.split("\n", 2)[1] if tail.startswith("\n*Provenance: ") else ""
                 _, heading_text, constraints = tail.partition("\n\n### Active constraints\n")
@@ -1199,13 +1200,45 @@ def format_context_block(
                     # Keep actions and titles if verbose triggers consume the budget.
                     if not fits(tail + heading_text + rules + "\n", 1):
                         rules = "\n".join(line for line in rules.splitlines() if line.startswith("- ["))
-                    tail += heading_text + rules
+                    if fits(tail + heading_text + rules + "\n", 0):
+                        tail += heading_text + rules
+                    else:
+                        # A single oversized field must not evict the others.
+                        # Reserve blocking rules first, then provenance, then
+                        # any remaining whole rules before filling the excerpt.
+                        entries = rules.splitlines()
+                        blocking = [line for line in entries if line.startswith("- [block]")]
+                        optional = [line for line in entries if not line.startswith("- [block]")]
+                        def metadata(provenance: str, selected: list[str]) -> str:
+                            section = heading_text + "\n".join(selected) if selected else ""
+                            return provenance + section
+
+                        selected = []
+                        for line in blocking:
+                            if fits(metadata("", selected + [line]) + "\n", 0):
+                                selected.append(line)
+                        provenance = tail if fits(metadata(tail, selected) + "\n", 0) else ""
+                        omitted = []
+                        if source and not provenance:
+                            omitted.append("source")
+                        if len(selected) < len(entries):
+                            omitted.append("constraints")
+                        notice = f"\n*[{' and '.join(omitted)} omitted]*" if omitted else ""
+                        if not fits(metadata(provenance, selected) + notice + "\n", 0):
+                            notice = ""
+                        for line in optional:
+                            candidate = metadata(provenance, selected + [line])
+                            if fits(candidate + notice + "\n", 0):
+                                selected.append(line)
+                        if notice and len(selected) == len(entries):
+                            notice = "\n*[source omitted]*" if source and not provenance else ""
+                        tail = metadata(provenance, selected) + notice
                 tail = tail + "\n" if tail else ""
                 # With no constraints, a complete description and its source
                 # already precede the optional text. Allow a partial section.
                 if not heading_text and fits(tail, len(content)):
                     tail = ""
-            if tail and fits(tail, 1):
+            if tail and fits(tail, 0 if heading_text else 1):
                 output = output[:end]
                 suffix = tail
                 max_chars -= len(suffix)
