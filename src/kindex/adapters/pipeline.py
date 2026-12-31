@@ -9,10 +9,9 @@ from __future__ import annotations
 from ..privacy import redacting_print as print
 
 import sys
-from collections.abc import Iterator
 from contextlib import nullcontext
-from dataclasses import dataclass
-from traceback import walk_tb
+from dataclasses import dataclass, replace
+from types import FrameType
 from typing import TYPE_CHECKING, Any
 
 from .base import IngestResult, _IngestReceipts, _active_receipts
@@ -37,58 +36,69 @@ class IngestConfig:
     domain_overrides: list[str] | None = None
 
 
-def _legacy_receipts(
-    error: Exception,
-    receipts: _IngestReceipts,
-) -> Iterator[IngestResult]:
-    """Recover target progress from adapters without an explicit receipt."""
-    # A reused exception can still carry a previous run_adapter traceback.
-    trace = error.__traceback__
-    if trace is None:
-        return
-    for frame, _ in walk_tb(trace.tb_next):
-        if frame.f_code is trace.tb_frame.f_code:
-            break
-        if not receipts.target(frame):
-            continue
-        # A wrapper targeting this store may still hold a preview's receipt.
-        values = frame.f_locals
-        result = values.get("result")
-        if isinstance(result, IngestResult):
-            if receipts.take(result):
-                yield result
-            continue
+def _legacy_receipt(frame: FrameType, receipts: _IngestReceipts) -> IngestResult | None:
+    """Recover one target batch from an adapter without an explicit receipt."""
+    if not receipts.target(frame):
+        return None
+    values = frame.f_locals
+    result = values.get("result")
+    if isinstance(result, IngestResult):
+        return result if receipts.take(result) else None
 
-        # Older copies of the example construct the receipt only on return.
-        # The method can be inherited or installed under a different filename.
-        # Never treat a column value as more adds than actually committed.
-        code = frame.f_code
-        csv_ingest = getattr(frame.f_globals.get("CSVAdapter"), "ingest", None)
-        if (
-            getattr(csv_ingest, "__code__", None) is code
-            and type(values.get("created")) is int
-            and 0 <= values["created"] <= receipts.writes
-            and type(values.get("skipped")) is int
-            and values["skipped"] >= 0
-        ):
-            yield IngestResult(created=values["created"], skipped=values["skipped"])
-            return
+    # The CSV template builds its receipt only on return. In its zero-based
+    # loop, a failure processing row i leaves i completed rows. A failure
+    # reading the next row leaves i + 1. Unrelated CSV columns named created
+    # and skipped are not evidence that any row was processed.
+    csv_ingest = getattr(frame.f_globals.get("CSVAdapter"), "ingest", None)
+    created, skipped, index = values.get("created"), values.get("skipped"), values.get("i")
+    if (
+        getattr(csv_ingest, "__code__", None) is frame.f_code
+        and type(created) is int and 0 <= created <= receipts.writes
+        and type(skipped) is int and skipped >= 0
+        and type(index) is int and created + skipped in (index, index + 1)
+    ):
+        return IngestResult(created=created, skipped=skipped)
+    return None
 
 
 def _error_result(error: Exception, receipts: _IngestReceipts) -> IngestResult:
-    """Copy the adapter's receipt, excluding failures from validation stores."""
-    partial = getattr(error, "result", None)
-    # Even a failed preview can follow a completed batch in the target.
-    explicit = isinstance(partial, IngestResult) and not receipts.is_preview(partial)
-    batches = (partial,) if explicit else _legacy_receipts(error, receipts)
+    """Prefer the adapter's explicit receipt to any recovered batch counts."""
     result = IngestResult()
-    for batch in batches:
-        result.created += batch.created
-        result.updated += batch.updated
-        result.skipped += batch.skipped
-        result.errors.extend(batch.errors)
-        result.warnings.extend(batch.warnings)
-    return result if explicit else receipts.reconcile(result)
+    seen: set[int] = set()
+    while id(error) not in seen:
+        seen.add(id(error))
+        partial = getattr(error, "result", None)
+        if isinstance(partial, IngestResult) and not receipts.is_preview(partial):
+            return replace(partial, errors=partial.errors.copy(), warnings=partial.warnings.copy())
+
+        # The first frame is run_adapter or the wrapper we just visited.
+        trace = error.__traceback__
+        if trace is None:
+            break
+        while trace.tb_next is not None:
+            trace = trace.tb_next
+            if trace.tb_frame.f_code is run_adapter.__code__:
+                # A reused exception still carries its previous traceback.
+                return receipts.reconcile(result)
+            batch = _legacy_receipt(trace.tb_frame, receipts)
+            if batch is not None:
+                result.created += batch.created
+                result.updated += batch.updated
+                result.skipped += batch.skipped
+                result.errors.extend(batch.errors)
+                result.warnings.extend(batch.warnings)
+
+        # Only follow errors caught in this frame. A plugin may chain an
+        # exception saved from a different import.
+        cause = error.__cause__
+        if cause is None and not error.__suppress_context__:
+            cause = error.__context__
+        if not isinstance(cause, Exception) or cause.__traceback__ is None:
+            break
+        if cause.__traceback__.tb_frame is not trace.tb_frame:
+            break
+        error = cause
+    return receipts.reconcile(result)
 
 
 def run_adapter(

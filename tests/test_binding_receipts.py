@@ -650,12 +650,46 @@ class CSVAdapter:
         return IngestResult(created=1)
 
 
-def test_csv_report_columns_are_not_import_progress(tmp_path):
+@pytest.mark.parametrize("reported_created", [3, 0])
+def test_csv_report_columns_are_not_import_progress(tmp_path, reported_created):
     path = tmp_path / "report.csv"
-    path.write_text("title,created,skipped,failed\nBatch,3,2,\n", encoding="utf-8")
+    path.write_text(
+        f"title,created,skipped,failed\nBatch,{reported_created},2,\n", encoding="utf-8"
+    )
     with closing(Store(Config(data_dir=str(tmp_path / "target")))) as store:
         result = run_adapter(CSVAdapter(), store, path=path)
         assert store.all_nodes() == []
     assert (result.created, result.updated, result.skipped) == (0, 0, 0)
     assert len(result.errors) == 1
     assert result.errors[0].startswith("reports: ValueError:")
+
+
+@pytest.mark.parametrize("chained", [True, False], ids=["cause", "context"])
+def test_csv_wrapped_parse_error_keeps_completed_rows(tmp_path, chained):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    reader = runpy.run_path(str(template / "kindex_adapter_csv.py"))["CSVAdapter"]
+
+    class Catalog(reader):
+        meta = replace(reader.meta, name="catalog")
+
+        def ingest(self, store, **kwargs):
+            try:
+                return super().ingest(store, **kwargs)
+            except csv.Error as error:
+                failure = ValueError(f"Invalid catalog: {error}")
+                if chained:
+                    raise failure from error
+                raise failure
+
+    path = tmp_path / "catalog.csv"
+    oversized = "x" * (csv.field_size_limit() + 1)
+    path.write_text(f"title,content\nPaste,leaf\nPaste,leaf\nGrain,{oversized}\n", encoding="utf-8")
+    config = Config(data_dir=str(tmp_path / "target"))
+    for created, skipped in [(1, 1), (0, 2)]:
+        with closing(Store(config)) as store:
+            receipt = run_adapter(Catalog(), store, path=str(path))
+        with closing(Store(config)) as reopened:
+            assert [node["title"] for node in reopened.all_nodes()] == ["Paste"]
+        assert (receipt.created, receipt.updated, receipt.skipped) == (created, 0, skipped)
+        assert len(receipt.errors) == 1
+        assert receipt.errors[0].startswith("catalog: ValueError: Invalid catalog: field larger")
