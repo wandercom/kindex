@@ -29,7 +29,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypedDict
+from typing import TYPE_CHECKING, Any, Callable, Protocol, TypedDict
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -2120,12 +2120,14 @@ def _vector_row_node(store: Store, vector_id: str) -> tuple[str, int | None]:
 
 
 def vector_search(store: Store, query: str, top_k: int = 10,
-                  min_similarity: float | None = None) -> list[dict]:
+                  min_similarity: float | None = None,
+                  keep: Callable[[dict], bool] | None = None) -> list[dict]:
     """Return nearest distinct live nodes, scanning at most 4096 chunks.
 
     The supplied similarity floor applies to each node's nearest chunk. A
     bounded scan can return fewer than top_k nodes if duplicate or stale chunks
     consume the ceiling; it does not establish completeness beyond that scan.
+    A node that ``keep`` turns down takes no place in top_k.
     """
     if top_k <= 0:
         return []
@@ -2205,6 +2207,8 @@ def vector_search(store: Store, query: str, top_k: int = 10,
             for node_id, match in sorted(best.items(), key=lambda item: item[1]["distance"]):
                 node = nodes.get(node_id)
                 if node is None or node.get("status") in {"superseded", "archived"}:
+                    continue
+                if keep is not None and not keep(node):
                     continue
                 node = dict(node)
                 node["vec_distance"] = match["distance"]

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .privacy import redact_text, safe_error
+from .trust import state_of
 
 if TYPE_CHECKING:
     from .config import Config
@@ -475,7 +476,8 @@ def _compose_agent_prompt(reminder: dict, fields: dict, store: Store) -> str:
         node = store.get_node(related_id)
         if node:
             content = (node.get("content") or "")[:500]
-            parts.append(f"\n## Related Knowledge\n**{node['title']}**: {content}")
+            parts.append(f"\n## Related Knowledge\n**{node['title']}**"
+                         f"{state_of(store, node).mark()}: {content}")
 
     return redact_text("\n".join(parts))
 

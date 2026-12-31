@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from .trust import state_mark
+
 if TYPE_CHECKING:
     from .store import Store
 
@@ -744,6 +746,8 @@ def format_task(task: dict) -> str:
         lines.append(
             f"    Claimed by: {claim.get('agent', '?')} until {claim.get('expires_at', '?')}"
         )
+    if ts not in ("done", "cancelled") and (mark := state_mark(task)):
+        lines.append(f"    State:{mark}")
     copy = extra.get("copy_of")
     if copy:
         lines.append(f"    Copy of {copy['source']} task {copy['id']}, version {copy['version']}, "
@@ -782,5 +786,7 @@ def format_task_list(tasks: list[dict]) -> str:
                 f"  w={t.get('weight', 0):.2f}  {task_ref}")
         if t.get("_graph_source"):
             line += f"  graph:{t['_graph_source']}"
+        if ts not in ("done", "cancelled"):
+            line += state_mark(t)
         lines.append(line)
     return "\n".join(lines)

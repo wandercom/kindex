@@ -186,8 +186,8 @@ describes so staleness becomes measurable instead of guessed:
 
 Use `stale_check()` periodically (or before trusting recalled claims about
 code): it re-hashes every bound node. A moved or missing referent records a
-demotion marker — the node drops out of `trusted_only` recall, shows
-`[stale-referent]` in search/context output, and is listed as a
+demotion marker — the node drops out of `trusted_only` recall, says
+`check: the file it describes has changed since` wherever it is read, and is listed as a
 re-verification candidate. Content is never deleted or rewritten, and a fresh
 re-hash clears the marker by itself.
 

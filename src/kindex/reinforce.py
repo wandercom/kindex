@@ -343,11 +343,6 @@ def _load_state(store: "Store", conversation_id: str) -> dict[str, Any]:
     return _ls(store, conversation_id)
 
 
-def _save_state(store: "Store", conversation_id: str, state: dict[str, Any]) -> None:
-    from .attention import _save_state as _ss
-    _ss(store, conversation_id, state)
-
-
 def _injected_nodes(store: "Store", state: dict[str, Any]) -> list[dict]:
     """Resolve the graph nodes injected this session (deduped, bare ids)."""
     ids: list[str] = []
@@ -452,12 +447,12 @@ def reinforce_session(
         return {"status": "in_flight", "outcomes": []}
     try:
         return _reinforce_claimed(store, config, conversation_id, trace, injected,
-                                  state, client, ledger)
+                                  client, ledger)
     finally:
         _release_inflight(store, conversation_id)
 
 
-def _reinforce_claimed(store, config, conversation_id, trace, injected, state,
+def _reinforce_claimed(store, config, conversation_id, trace, injected,
                        client, ledger) -> dict:
     """reinforce_session's paid part, run while the conversation is claimed."""
     # A grader that finished while this one waited for the claim leaves the
@@ -559,13 +554,15 @@ def _reinforce_claimed(store, config, conversation_id, trace, injected, state,
     # together, so there is no co-activation to observe.
     coactivated = _deposit_coactivation(store, config, outcomes, ctx)
 
-    state["reinforced_at"] = _now()
-    state["reinforce_counts"] = {
-        "observed": sum(1 for o in outcomes if o.injected),
-        "counterfactual": sum(1 for o in outcomes if not o.injected),
-        "gaps": len(gaps),
-    }
-    _save_state(store, conversation_id, state)
+    from .attention import changing_state
+    # Read afresh: the grader took seconds, and the session may have gone on.
+    with changing_state(store, conversation_id) as state:
+        state["reinforced_at"] = _now()
+        state["reinforce_counts"] = {
+            "observed": sum(1 for o in outcomes if o.injected),
+            "counterfactual": sum(1 for o in outcomes if not o.injected),
+            "gaps": len(gaps),
+        }
 
     # New signal just landed — re-evaluate maturity and ramp the ranking weight.
     ramp = auto_ramp_pheromone_weight(store, config)

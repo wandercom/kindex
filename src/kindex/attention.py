@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import fnmatch
 import hashlib
@@ -10,10 +11,12 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -25,8 +28,9 @@ from .agent_adapters import (
     extract_tool_call,
 )
 from .budget import BudgetLedger
-from .config import Config
+from .config import Config, record_degraded
 from .privacy import protect_logger, redact, redact_text, safe_error
+from .trust import holds
 
 if False:  # pragma: no cover - type checking without runtime imports
     from .store import Store
@@ -42,6 +46,7 @@ _ATTENTION_QUEUE_MAX = 50
 _ATTENTION_PENDING_MAX_STALE_TICKS = 3
 _ATTENTION_PENDING_MIN_OVERLAP = 0.18
 _ATTENTION_INFLIGHT_STALE_SECONDS = 60
+_RESERVATION_SECONDS = 60
 _STOP_TRIGGERS = {
     "a", "an", "and", "at", "be", "by", "for", "if", "in", "it", "of", "on",
     "or", "the", "this", "that", "to", "we", "you",
@@ -114,6 +119,24 @@ def _save_state(store: "Store", conversation_id: str, state: dict[str, Any]) -> 
     store.set_meta(_state_key(conversation_id), json.dumps(state, sort_keys=True))
 
 
+@contextlib.contextmanager
+def changing_state(store: "Store", conversation_id: str) -> Iterator[dict[str, Any]]:
+    """Change a conversation's state: read and written back in one transaction.
+
+    Hooks and reviews of one conversation run side by side, and the state is one
+    value. Saving a copy that was read earlier undoes what another process wrote
+    since. Keep slow work, and anything that commits, outside the block.
+    """
+    store.conn.execute("BEGIN IMMEDIATE")
+    try:
+        state = _load_state(store, conversation_id)
+        yield state
+        _save_state(store, conversation_id, state)
+    except BaseException:
+        store.conn.rollback()
+        raise
+
+
 def _attention_lock_path(config: Config) -> Path:
     return config.data_path / "attention.lock"
 
@@ -172,10 +195,9 @@ def set_runtime_enabled(
 ) -> None:
     """Set a runtime attention override globally or for one conversation."""
     if conversation_id:
-        state = _load_state(store, conversation_id)
-        state["enabled"] = enabled
-        state["updated_at"] = _now()
-        _save_state(store, conversation_id, state)
+        with changing_state(store, conversation_id) as state:
+            state["enabled"] = enabled
+            state["updated_at"] = _now()
         return
     store.set_meta("attention.enabled", "true" if enabled else "false")
 
@@ -187,10 +209,9 @@ def clear_runtime_enabled(
 ) -> None:
     """Clear a runtime override by setting it to inherit."""
     if conversation_id:
-        state = _load_state(store, conversation_id)
-        state.pop("enabled", None)
-        state["updated_at"] = _now()
-        _save_state(store, conversation_id, state)
+        with changing_state(store, conversation_id) as state:
+            state.pop("enabled", None)
+            state["updated_at"] = _now()
         return
     store.set_meta("attention.enabled", "")
 
@@ -774,7 +795,7 @@ def select_candidates(
 
     from .reminders import reminder_matches_conversation
     from .scoping import item_matches_conversation
-    from .store import node_expired, unconfirmed_digest_directive
+    from .store import unconfirmed_digest_directive
 
     by_id: dict[str, AttentionCandidate] = {}
     include_legacy_scoped_items = conversation_id is None
@@ -782,7 +803,7 @@ def select_candidates(
     for node in store.fts_search(snippet, limit=max(12, config.attention.max_candidates * 3)):
         if node.get("type") not in {"constraint", "directive", "checkpoint", "watch", "task"}:
             continue
-        if node_expired(node) or unconfirmed_digest_directive(node):
+        if not holds(node) or unconfirmed_digest_directive(node):
             continue
         if adapter_scoped_out(node.get("tags"), adapter):
             continue
@@ -799,7 +820,7 @@ def select_candidates(
 
     for node_type in ("constraint", "directive", "checkpoint", "task"):
         for node in store.all_nodes(node_type=node_type, status="active", limit=100):
-            if node_expired(node) or unconfirmed_digest_directive(node):
+            if not holds(node) or unconfirmed_digest_directive(node):
                 continue
             if adapter_scoped_out(node.get("tags"), adapter):
                 continue
@@ -817,8 +838,6 @@ def select_candidates(
                 by_id[candidate.id] = candidate
 
     for node in store.active_watches()[:100]:
-        if node_expired(node):  # active_watches already filters; keep the invariant local
-            continue
         if adapter_scoped_out(node.get("tags"), adapter):
             continue
         candidate = _node_to_candidate(node, snippet, config)
@@ -849,26 +868,34 @@ def select_candidates(
     ]
 
 
+def _within(stamp: Any, seconds: float) -> bool:
+    """Whether a stored time is less than that many seconds ago."""
+    try:
+        return (_dt.datetime.now() - _dt.datetime.fromisoformat(stamp)).total_seconds() < seconds
+    except (ValueError, TypeError):
+        return False
+
+
+def _live_claims(state: dict[str, Any]) -> dict[str, dict]:
+    """The hooks that hold notes now, by claim id: ``{"at": time, "notes": [ids]}``."""
+    return {
+        claim_id: claim for claim_id, claim in (state.get("claims") or {}).items()
+        if _within(claim["at"], _RESERVATION_SECONDS)
+    }
+
+
 def _filter_cooldown(
     candidates: list[AttentionCandidate],
     state: dict[str, Any],
     config: Config,
 ) -> list[AttentionCandidate]:
     injected = state.get("injected") or {}
-    now = _dt.datetime.now()
-    kept: list[AttentionCandidate] = []
-    for candidate in candidates:
-        last = injected.get(candidate.id)
-        if last:
-            try:
-                last_dt = _dt.datetime.fromisoformat(last)
-                age = (now - last_dt).total_seconds()
-                if age < config.attention.cooldown_seconds:
-                    continue
-            except (ValueError, TypeError):
-                pass
-        kept.append(candidate)
-    return kept
+    reserved = {note_id for claim in _live_claims(state).values() for note_id in claim["notes"]}
+    return [
+        candidate for candidate in candidates
+        if candidate.id not in reserved
+        and not _within(injected.get(candidate.id), config.attention.cooldown_seconds)
+    ]
 
 
 def build_attention_prompt(snippet: str, candidates: list[AttentionCandidate]) -> str:
@@ -1106,14 +1133,16 @@ def _prepare_attention_job(
     if not status["llm_configured"]:
         return {"status": "llm_not_configured", "injections": [], "runtime": status}
 
-    state = _load_state(store, conversation_id)
-    state["ticks"] = int(state.get("ticks", 0)) + 1
-    state["last_tick_at"] = _now()
+    def tick(state: dict[str, Any]) -> None:
+        state["ticks"] = int(state.get("ticks", 0)) + 1
+        state["last_tick_at"] = _now()
 
     interval = max(1, int(config.attention.tick_interval or 1))
-    should_run = force or state["ticks"] % interval == 0
+    with changing_state(store, conversation_id) as state:
+        should_run = force or (int(state.get("ticks", 0)) + 1) % interval == 0
+        if not should_run:
+            tick(state)
     if not should_run:
-        _save_state(store, conversation_id, state)
         return {
             "status": "waiting_for_tick",
             "injections": [],
@@ -1124,8 +1153,10 @@ def _prepare_attention_job(
     candidates = select_candidates(
         store, snippet, config, conversation_id=conversation_id, adapter=adapter
     )
-    candidates = _filter_cooldown(candidates, state, config)
-    _save_state(store, conversation_id, state)
+    # Counted only now, so that a selection that fails is retried on this tick.
+    with changing_state(store, conversation_id) as state:
+        tick(state)
+        candidates = _filter_cooldown(candidates, state, config)
 
     if not candidates:
         return {
@@ -1142,7 +1173,6 @@ def _prepare_attention_job(
         "candidates": [asdict(c) for c in candidates],
         "runtime": status,
         "ticks": state["ticks"],
-        "_state": state,
         "job": {
             "job_id": uuid.uuid4().hex,
             "conversation_id": conversation_id,
@@ -1163,27 +1193,82 @@ def _record_attention_delivery(
     conversation_id: str,
     injections: list[AttentionInjection],
     *,
-    state: dict[str, Any] | None = None,
+    claim_id: str = "",
 ) -> None:
-    if not injections:
+    """Record what was delivered, and end the claim it was delivered under."""
+    if not injections and not claim_id:
         return
-    state = state or _load_state(store, conversation_id)
-    injected = state.setdefault("injected", {})
     now = _now()
     ctx = pheromone_context(config)
-    deposit = state.setdefault("pheromone_deposits", {})
-    for injection in injections:
-        injected[injection.id] = now
-        # Stigmergic trace: the injection itself is the deposit. Lay on both
-        # the coarse global trail and the context-conditioned trail. Record the
-        # deposit in state ONLY if the store took it — state that claims a
-        # deposit the store refused is how the missing-column defect stayed
-        # invisible, and Phase 2 reinforcement reads this map as ground truth.
-        if config.attention.pheromone_enabled:
-            if _deposit_injection_pheromone(store, config, injection.id, ctx):
-                deposit[injection.id] = {"at": now, "context": ctx}
-    state["last_injection_at"] = now
-    _save_state(store, conversation_id, state)
+    # Stigmergic trace: the injection itself is the deposit. Lay on both
+    # the coarse global trail and the context-conditioned trail. Record the
+    # deposit in state ONLY if the store took it — state that claims a
+    # deposit the store refused is how the missing-column defect stayed
+    # invisible, and Phase 2 reinforcement reads this map as ground truth.
+    deposits = {
+        injection.id: {"at": now, "context": ctx} for injection in injections
+        if config.attention.pheromone_enabled
+        and _deposit_injection_pheromone(store, config, injection.id, ctx)
+    }
+    with changing_state(store, conversation_id) as state:
+        state.get("claims", {}).pop(claim_id, None)
+        if injections:
+            state.setdefault("injected", {}).update({injection.id: now for injection in injections})
+            state.setdefault("pheromone_deposits", {}).update(deposits)
+            state["last_injection_at"] = now
+
+
+def _still_in_force(store: "Store", injections: list[AttentionInjection]) -> list[AttentionInjection]:
+    """The injections whose note holds now; one that names no note always stays."""
+    return [
+        item for item in injections
+        if not item.id.startswith("node:")
+        or ((node := store.get_node(item.id.removeprefix("node:"))) and holds(node))
+    ]
+
+
+class AttentionClaim:
+    """The notes one hook has picked up, from then until it has printed.
+
+    The hook goes on working meanwhile, so its notes are reserved: a review
+    queued in that time must not choose them again. A reservation is not a
+    delivery. ``settle`` records what was printed and ends the claim, and a hook
+    that is killed first loses it after a minute. Each claim has its own entry
+    in the state, so ending one leaves another hook's in place.
+    """
+
+    def __init__(self, store: "Store", config: Config, conversation_id: str):
+        self.store, self.config, self.conversation_id = store, config, conversation_id
+        self.id = uuid.uuid4().hex
+        self.items: list[AttentionInjection] = []
+        #: What reached the output; set it once that is done.
+        self.printed: list[AttentionInjection] = []
+
+    def take(self, items: list[AttentionInjection]) -> None:
+        if not items:
+            return
+        self.items += items
+        with changing_state(self.store, self.conversation_id) as state:
+            claim = {"at": _now(), "notes": [item.id for item in self.items]}
+            state["claims"] = {**_live_claims(state), self.id: claim}
+
+    def ready(self) -> list[AttentionInjection]:
+        """What to print, each thing once: ask last, just before the output,
+        because a note can be withdrawn while the hook works."""
+        once = {(item.id, item.message): item for item in reversed(self.items)}
+        return _still_in_force(self.store, list(reversed(once.values())))
+
+    def settle(self) -> None:
+        """Record what was printed and give up the rest. Never raises: by now
+        the host has its answer."""
+        items, self.items = self.items, []
+        if not items:
+            return
+        try:
+            _record_attention_delivery(
+                self.store, self.config, self.conversation_id, self.printed, claim_id=self.id)
+        except (OSError, sqlite3.Error) as exc:
+            record_degraded("attention-delivery", exc, config=self.config)
 
 
 def run_attention_check(
@@ -1208,7 +1293,6 @@ def run_attention_check(
     )
     job = prepared.get("job")
     if not job:
-        prepared.pop("_state", None)
         return prepared
 
     candidates = [AttentionCandidate(**item) for item in job["candidates"]]
@@ -1221,14 +1305,9 @@ def run_attention_check(
         client=client,
     )
 
-    if injections:
-        _record_attention_delivery(
-            store,
-            config,
-            conversation_id,
-            injections,
-            state=prepared.get("_state"),
-        )
+    # The judge takes seconds, and a note can be withdrawn while it thinks.
+    injections = _still_in_force(store, injections)
+    _record_attention_delivery(store, config, conversation_id, injections)
 
     return {
         "status": judge.get("status", "ok"),
@@ -1554,11 +1633,11 @@ def pop_pending_attention_injections(
             store.set_meta(ATTENTION_PENDING_META, json.dumps(keep[-_ATTENTION_QUEUE_MAX:]))
         if not chosen:
             return []
-        return [
+        return _still_in_force(store, [
             AttentionInjection(**item)
             for item in chosen.get("injections") or []
             if isinstance(item, dict)
-        ]
+        ])
     except Exception:
         return []
     finally:
