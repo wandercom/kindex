@@ -134,3 +134,45 @@ def test_offset_after_wide_prefix(env, seed, staged):
                 check(*case)
     for case in pending:
         check(*case)
+
+
+@pytest.mark.parametrize("second_match", [False, True])
+def test_shifted_cutoff_backfill(env, second_match):
+    gap = "\n\u00a0\n"
+    # A paragraph reset at byte 12 puts the next cutoff at 780.
+    prefix = "a" * 8 + gap + "." * 756
+    assert len(prefix.encode()) == 768
+    literal = "oak" if not second_match else "oak " + "." * 10 + " elm"
+    body = prefix + literal + ("" if second_match else gap + "elm")
+    node = env.source(body)
+    store = env.ro()
+
+    def retrieve(limit):
+        result = prepare_query_context(
+            store, query="oak elm" if second_match else "oak",
+            project_path=env.project, evaluation_time=AT,
+            client_scope=TrustedClientScope(mode="unscoped_only"),
+            retrieval_max_bytes=limit,
+        )["retrieval"]
+        wire = result["text"].encode()
+        assert len(wire) == result["utf8_bytes"] <= limit
+        return wire
+
+    full = retrieve(8192)
+    envelope = json.loads(full)
+    entry, = envelope["entries"]
+    assert entry["source"]["node_id"] == node
+    assert entry["text"] == body
+    entry["text"] = literal
+    entry["span"] = {
+        "start_byte": 768, "end_byte": 768 + len(literal.encode()),
+        "sha256": sha256(literal.encode()).hexdigest(),
+    }
+    # Both end offsets have three digits. The start grows from 0 to 768.
+    budget = len(full) - len(json.dumps(body)) + len(json.dumps(literal)) + 2
+    assert json.loads(retrieve(budget) or b"{}") == envelope
+    smaller = retrieve(budget - 1)
+    if second_match:
+        assert json.loads(smaller)["entries"][0]["text"] == ".. elm"
+    else:
+        assert not smaller

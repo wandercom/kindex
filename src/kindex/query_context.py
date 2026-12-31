@@ -441,11 +441,23 @@ def _fallback_windows(text, tokens):
     # window. Retry the former cuts only inside a single current paragraph.
     windows = _windows(text, tokens, _OLD_BREAK)
     window = next(windows, None)
-    for offset, _, body, _ in _paragraphs(text, _PARAGRAPH_BREAK):
+    for offset, paragraph, body, _ in _paragraphs(text, _PARAGRAPH_BREAK):
         limit = offset + len(body)
+        cursor = char_start = 0
         while window and window[0] < limit:
-            if offset <= window[0] and window[1] <= limit and window[3]:
-                yield window
+            start, end = max(offset, window[0]), min(limit, window[1])
+            if start < end:
+                # Legacy cuts and paragraph edges are both UTF-8 boundaries.
+                # Track character offsets incrementally for whole-token scoring.
+                char_start += len(body[cursor:start - offset].decode("utf-8"))
+                literal = body[start - offset:end - offset].decode("utf-8")
+                score = _window_score(paragraph, char_start, literal, tokens)
+                if score:
+                    yield start, end, literal, score
+                cursor = end - offset
+                char_start += len(literal)
+            if window[1] > limit:
+                break  # The same window may also cover the next paragraph.
             window = next(windows, None)
         if not window:
             break
@@ -523,20 +535,27 @@ def _baseline(store, request, graph, evaluation, scope):
             seen.add(whole_key)
             text = candidate
             continue
-        def ranked_windows():
-            yield from sorted((-score, start, end, literal)
-                              for start, end, literal, score in _windows(node["content"], tokens)
-                              if score)
-            if not selected and re.search(r"[^\S \t\r\n]", node["content"]):
-                yield from sorted((-score, start, end, literal)
-                                  for start, end, literal, score in _fallback_windows(node["content"], tokens)
-                                  if (start, end) not in attempted)
+        # Prefer the current paragraph cuts on equal scores. Former cuts
+        # can recover a stronger match or backfill an over-budget window.
+        cuts = [_windows(node["content"], tokens)]
+        if re.search(r"[^\S \t\r\n]", node["content"]):
+            cuts.append(_fallback_windows(node["content"], tokens))
+        ranked = sorted(
+            (-score, priority, start, end, literal)
+            for priority, windows in enumerate(cuts)
+            for start, end, literal, score in windows if score
+        )
         # Consider score order with whole-piece backfill. At most two fitting
         # windows are emitted, in document order; their serialization length is
         # independent of that final ordering.
         selected = []
         attempted = set()
-        for _, start, end, literal in ranked_windows():
+        for _, _, start, end, literal in ranked:
+            if (start, end) in attempted or any(
+                start < piece["span"]["end_byte"] and end > piece["span"]["start_byte"]
+                for piece in selected
+            ):
+                continue
             attempted.add((start, end))
             key = (node["id"], snapshot["source_sha256"], snapshot["metadata_sha256"], start, end)
             if key in seen:
