@@ -82,3 +82,16 @@ def test_gate_requires_grounding(store, monkeypatch, word, passes):
     assert report["gate"]["trial"]["beats_title_recall"]
     assert report["gate"]["trial"]["clears_grounding_floor"] is passes
     assert report["passes_gate"] is passes
+
+
+def test_keyword_recall_uses_original_decision_title():
+    decision = "adopt " + "x" * 80
+    source = "We decided to " + decision + ". " + "More details. " * 20
+    title = extractors.KeywordExtractor().extract(source, []).decisions[0]["title"]
+    assert title == decision[:60]
+
+    sample = [{"id": "a", "title": title, "content": source}]
+    score = extract_eval.score_engine("keyword", sample)
+    assert score.per_doc_best == [1.0]
+    assert score.recall == 1.0
+    assert score.items_grounded == score.items_proposed

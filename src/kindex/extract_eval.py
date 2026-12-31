@@ -257,12 +257,13 @@ def score_engine(engine_name: str, sample: list[dict], *,
             for item in (result.concepts + result.decisions + result.questions)
         ]
         proposed = [p for p in proposed if p.strip()]
-        if isinstance(extractor, KeywordExtractor):
-            proposed = [_keyword_title(p, row["content"]) for p in proposed]
         score.items_proposed += len(proposed)
 
         haystack = row["content"].lower()
         for item in proposed:
+            # Only grounding compensates for display cuts. Recall scores the emitted title.
+            if isinstance(extractor, KeywordExtractor):
+                item = _keyword_title(item, row["content"])
             if _is_grounded(item, haystack):
                 score.items_grounded += 1
 
