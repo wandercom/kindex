@@ -4,7 +4,7 @@ import json
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -77,12 +77,40 @@ class TestMaskScanReport(TestCase):
             "notes\u301c", "cp932",
         )
 
-    def _check_cli_skipped_table(self, schema, skipped, limited_encoding):
+    def test_cli_cp864_escapes_percent_in_plain_and_quoted_table_names(self):
+        # CP864 cannot encode ASCII '%', even inside a JSON string.
+        with self._cli_scan("""
+            CREATE TABLE "100%" (id TEXT PRIMARY KEY) WITHOUT ROWID;
+            CREATE TABLE "notes, 50%" (id TEXT PRIMARY KEY) WITHOUT ROWID;
+        """) as run_scan:
+            report = json.loads(run_scan("utf-8", "--json"))
+            self.assertEqual(report["skipped_tables"], ["100%", "notes, 50%"])
+            self.assertEqual(run_scan("cp864").splitlines()[1:], [
+                "No stored occurrences of known secret values in scanned tables.",
+                r'Skipped tables: "100\u0025", "notes, 50\u0025"',
+            ])
+            self.assertEqual(
+                run_scan("utf-8").splitlines()[-1],
+                'Skipped tables: 100%, "notes, 50%"',
+            )
+
+    def test_cli_masks_known_value_before_escaping_percent(self):
+        with self._cli_scan(
+            'CREATE TABLE "notes, Example%ForScan42" (id TEXT PRIMARY KEY) WITHOUT ROWID;',
+            value="Example%ForScan42",
+        ) as run_scan:
+            self.assertEqual(
+                run_scan("cp864").splitlines()[-1],
+                'Skipped tables: "notes, $MADE_UP_KEY"',
+            )
+
+    @contextmanager
+    def _cli_scan(self, schema, *, value="ExampleValueForScan42"):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             config = root / "kin.yaml"
             config.write_text("secret_mask:\n  files: [fake.env]\n", encoding="utf-8")
-            (root / "fake.env").write_text("MADE_UP_KEY=ExampleValueForScan42\n", encoding="utf-8")
+            (root / "fake.env").write_text(f"MADE_UP_KEY={value}\n", encoding="utf-8")
             with closing(sqlite3.connect(root / "kindex.db")) as conn:
                 conn.executescript(schema)
 
@@ -103,6 +131,10 @@ class TestMaskScanReport(TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 return result.stdout
 
+            yield run_scan
+
+    def _check_cli_skipped_table(self, schema, skipped, limited_encoding):
+        with self._cli_scan(schema) as run_scan:
             report = json.loads(run_scan(limited_encoding, "--json"))
             self.assertEqual(report["names"], ["MADE_UP_KEY"])
             self.assertEqual(report["rows"], 0)

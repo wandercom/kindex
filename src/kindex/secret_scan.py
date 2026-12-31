@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, Field
 
 from .secret_mask import SecretMask
+from .secret_mask import mask as mask_known_secrets
 
 if TYPE_CHECKING:
     from .store import Store
@@ -210,16 +211,26 @@ def _apply_archive(path: Path, mask: SecretMask, report: MaskScanReport) -> None
 
 def _display_table(name: str) -> str:
     """Quote ambiguous labels and escape names that cannot round-trip on stdout."""
-    if not name or name != name.strip() or ',' in name or '"' in name or not name.isprintable():
-        return json.dumps(name)
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-    try:
-        # Some codecs, including CP932, encode distinct names to the same bytes.
-        if name.encode(encoding).decode(encoding) == name:
-            return name
-    except UnicodeError:
-        pass
-    return json.dumps(name)
+
+    def round_trips(text: str) -> bool:
+        try:
+            # Some codecs, including CP932, encode distinct names to the same bytes.
+            return text.encode(encoding).decode(encoding) == text
+        except UnicodeError:
+            return False
+
+    if (name and name == name.strip() and ',' not in name and '"' not in name
+            and name.isprintable() and round_trips(name)):
+        return name
+
+    # Mask first so custom escapes cannot hide a known value from output redaction.
+    quoted = json.dumps(mask_known_secrets(name))
+    # JSON escapes non-ASCII, but even ASCII can be unavailable (e.g. '%' on CP864).
+    for char in set(quoted):
+        if not round_trips(char):
+            quoted = quoted.replace(char, f"\\u{ord(char):04x}")
+    return quoted
 
 
 def format_report(report: MaskScanReport) -> str:
