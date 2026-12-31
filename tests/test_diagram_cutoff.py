@@ -95,6 +95,36 @@ def test_diagram_cutoff(tmp_path, seed, direct):
         assert_snapshot(store, paths[1], 1)
 
 
+def test_equal_date_cannot_add_a_node_or_reverse_existing_dependencies(tmp_path):
+    current = write_graph(tmp_path / "current", 3, ["rail", "leg"])
+    incoming = write_graph(tmp_path / "incoming", 2, ["leg", "rail", "brace"])
+    stamp = incoming.stat().st_mtime_ns
+    graph = json.loads(incoming.read_text(encoding="utf-8"))
+    for edge in graph["edges"]:
+        edge["source"], edge["target"] = edge["target"], edge["source"]
+    incoming.write_text(json.dumps(graph), encoding="utf-8")
+    os.utime(incoming, ns=(stamp, stamp))
+
+    config = Config(data_dir=str(tmp_path / "data"))
+    with closing(Store(config)) as store:
+        assert ingest_understand_anything(store, current).created == 3
+        before = store.conn.total_changes
+        result = adapter.ingest(store, directory=incoming.parent.parent, since="2024-02-02")
+        assert not result.errors
+        assert (result.created, result.updated, result.skipped) == (0, 0, 4)
+        assert store.conn.total_changes == before
+        assert_snapshot(store, current, 3)
+
+    for name in ("base", "rail", "leg"):
+        shown = subprocess.run(
+            [sys.executable, "-m", "kindex.cli", "show", name, "--data-dir", config.data_dir],
+            cwd=tmp_path, capture_output=True, text=True, timeout=15,
+        )
+        assert shown.returncode == 0, shown.stderr
+        assert f"**Source:** {current.resolve()}" in shown.stdout
+        assert f"{name} version 3" in shown.stdout
+
+
 def test_last_nanosecond_of_cutoff_day_preserves_newer_graph(tmp_path):
     current = write_graph(tmp_path / "current", 3, ["rail", "leg"])
     incoming = write_graph(tmp_path / "incoming", 2, ["leg", "rail"])
@@ -179,6 +209,11 @@ def test_cutoff_preserves_missing_graph_error_when_parent_is_file(tmp_path):
         ("2024-02-02T23:30:00-00:60", 1, False),
         ("2024-02-02T24:00:00Z", 1, True),
         ("2024-02", 3, True),
+        ("2024-W06", 1, False),
+        ("2024-W05-6", 1, True),
+        ("2024-02-03+00:00", 1, False),
+        ("2024-02-01/00:00:00Z", 3, True),
+        ("2024-02-03 00:30:00+01:00", 3, False),
         ("0001-01-01T00:30:00+01:00", 3, False),
         ("2024-02-01T00:00:00.123456789Z", 3, False),
         ("2024-02-02T23:59:59.999999999Z", 3, False),
@@ -271,7 +306,8 @@ def graph_facts(store):
 
 
 @pytest.mark.parametrize("since", [None, "2024-02-02"])
-def test_adapter_matches_direct_import_on_existing_nodes_and_edges(tmp_path, since):
+@pytest.mark.parametrize("file_input", [False, True])
+def test_adapter_matches_direct_import_on_existing_nodes_and_edges(tmp_path, since, file_input):
     first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
     path = write_graph(tmp_path / "next", 3, ["leg", "rail"])
     graph = json.loads(path.read_text(encoding="utf-8"))
@@ -292,7 +328,8 @@ def test_adapter_matches_direct_import_on_existing_nodes_and_edges(tmp_path, sin
         for store in (direct, adapted):
             assert ingest_understand_anything(store, first, limit=2).created == 2
         expected = ingest_understand_anything(direct, path)
-        actual = adapter.ingest(adapted, directory=path.parent.parent, since=since)
+        source = path if file_input else path.parent.parent
+        actual = adapter.ingest(adapted, directory=source, since=since)
         assert actual == expected
         assert (actual.created, actual.updated, actual.skipped) == (1, 2, 1)
         assert graph_facts(adapted) == graph_facts(direct)

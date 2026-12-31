@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -106,21 +107,24 @@ class UnderstandAnythingAdapter:
 
 def _snapshot_time(graph: dict[str, Any], mtime_ns: int) -> datetime:
     """Prefer the analysis time because copying a graph can change its mtime."""
-    from dateutil.parser import isoparse
+    from dateutil.parser import isoparser
 
     analyzed = (graph.get("project") or {}).get("analyzedAt")
-    analyzed = analyzed.strip() if isinstance(analyzed, str) else ""
-    # isoparse also accepts a bare year or year-month, which lacks a day.
-    if len(analyzed) >= 8:
+    # The default parser treats any separator (even the sign of a bare
+    # offset) as the start of a time. Accept ISO T/t and local wall times.
+    analyzed = analyzed.strip().upper().replace(" ", "T") if isinstance(analyzed, str) else ""
+    day, separator, _ = analyzed.partition("T")
+    # A year, month or week alone would silently acquire its first day.
+    if day and not re.fullmatch(r"\d{4}(?:-?W?\d{2})?", day):
         try:
-            stamp = isoparse(analyzed)
+            stamp = isoparser(sep="T").isoparse(analyzed)
             # Compare aware instants directly. Converting to a UTC calendar
             # date first can overflow for valid offsets at the year limits.
             if stamp.tzinfo is not None:
                 return stamp
             # The exporter falls back to Store's local wall clock when no
             # git commit time is available. A date alone stays a UTC day.
-            if "T" in analyzed.upper() or " " in analyzed:
+            if separator:
                 return stamp.astimezone()
             return stamp.replace(tzinfo=timezone.utc)
         except (ValueError, OverflowError, OSError):
