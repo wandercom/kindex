@@ -1229,3 +1229,191 @@ def test_overlapping_sweeps_agree_on_changed_sketch(tmp_path, monkeypatch):
         assert store.conn.execute(
             "SELECT COUNT(*) FROM activity_log WHERE action = 'referent_stale' AND target_id = 'z'"
         ).fetchone()[0] == 1
+
+
+def _publish(sketch, data):
+    pending = sketch.with_suffix(".tmp")
+    pending.write_bytes(data)
+    pending.replace(sketch)
+
+
+def _touch(sketch):
+    info = sketch.stat()
+    os.utime(sketch, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+
+
+@pytest.mark.parametrize("during", ["inspection", "marker"])
+def test_sweep_keeps_mismatch_across_mixed_saves(
+    tmp_path, monkeypatch, inspection_error, during
+):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"lead")
+    digest = sha256(b"lead").hexdigest()
+    saves = 0
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", tmp_path / "blocked")
+        _add_sketch(store, "z", sketch)
+        store.verify_node("z", verified_by="reviewer", prov_method="source-check")
+        assert node_trust_decision(store, store.peek_node("z")).eligible
+        writer.add_node("Other", node_id="other", queue_embedding=False)
+        original = Path.is_file
+        update = store.atomic_extra_update
+
+        def save():
+            nonlocal saves
+            assert not store.conn.in_transaction
+            saves += 1
+            if saves % 2:
+                _touch(sketch)
+            else:
+                _publish(sketch, b"lead")
+            writer.edit_node("other", intent=f"Revision {saves}")
+
+        def inspect(path):
+            if during == "inspection" and path == sketch:
+                save()
+            return original(path)
+
+        def mark(key, mutate):
+            if during == "marker" and key == "z":
+                save()
+            return update(key, mutate)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        monkeypatch.setattr(store, "atomic_extra_update", mark)
+        report = stale_sweep(store, tmp_path)
+        assert inspection_error and saves >= 2
+        assert [entry["id"] for entry in report["missing"]] == ["a"]
+        assert [(entry["id"], entry["actual_digest"]) for entry in report["stale"]] == [
+            ("z", digest)
+        ]
+        assert report["checked"] == 2
+
+    with closing(Store(config)) as reopened:
+        node = reopened.peek_node("z")
+        assert reopened.peek_node("other")["intent"] == f"Revision {saves}"
+        assert node["content"] == "Note z" and node["referent"]["content_digest"] == GOLD
+        assert node["extra"]["referent_stale"]["actual_digest"] == digest
+        assert node_trust_decision(reopened, node).reason == "stale_referent"
+
+
+@pytest.mark.parametrize("initial,final", [(b"gold", b"lead"), (b"lead", b"iron")])
+def test_mixed_saves_can_also_change_the_digest(tmp_path, monkeypatch, initial, final):
+    from kindex import referent
+
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(initial)
+    check = referent.check_node_referent
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "z", sketch)
+        writer.add_node("Other", node_id="other", queue_embedding=False)
+        edits = 0
+
+        def inspect(node, base):
+            nonlocal edits
+            result = check(node, base)
+            if edits < 3:
+                edits += 1
+                if edits == 3:
+                    _publish(sketch, final)
+                else:
+                    _touch(sketch)
+                writer.edit_node("other", intent=f"Revision {edits}")
+            return result
+
+        monkeypatch.setattr(referent, "check_node_referent", inspect)
+        report = stale_sweep(store, tmp_path)
+        assert sketch.read_bytes() == final
+        digest = sha256(final).hexdigest()
+        assert [entry["actual_digest"] for entry in report["stale"]] == [digest]
+        assert store.peek_node("z")["extra"]["referent_stale"]["actual_digest"] == digest
+
+
+@pytest.mark.parametrize("confirm_at", [1, 2, 3, 4])
+def test_older_sweep_preserves_a_reconfirmed_mismatch(tmp_path, monkeypatch, confirm_at):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"lead")
+    digest = sha256(b"lead").hexdigest()
+    with (
+        closing(Store(config)) as older,
+        closing(Store(config)) as newer,
+        closing(Store(config)) as writer,
+    ):
+        _add_sketch(older, "z", sketch)
+        older.verify_node("z", verified_by="reviewer", prov_method="source-check")
+        writer.add_node("Other", node_id="other", queue_embedding=False)
+        assert stale_sweep(older, tmp_path)["stale"][0]["actual_digest"] == digest
+        _publish(sketch, b"gold")
+        update = older.atomic_extra_update
+        attempts = 0
+        confirmations = []
+
+        def mark(key, mutate):
+            nonlocal attempts
+            attempts += 1
+            if attempts < confirm_at:
+                _publish(sketch, b"gold")
+                writer.edit_node("other", intent=f"Revision {attempts}")
+            elif attempts == confirm_at:
+                # A concurrent edit makes the newer sweep retry and recognize
+                # the existing marker without changing its value or logging it.
+                _publish(sketch, b"lead")
+                original = Path.is_file
+
+                def inspect(path):
+                    if path == sketch:
+                        writer.edit_node("other", intent="During confirmation")
+                    return original(path)
+
+                with monkeypatch.context() as nested:
+                    nested.setattr(Path, "is_file", inspect)
+                    confirmations.append(stale_sweep(newer, tmp_path))
+            return update(key, mutate)
+
+        monkeypatch.setattr(older, "atomic_extra_update", mark)
+        report = stale_sweep(older, tmp_path)
+        assert len(confirmations) == 1
+        assert confirmations[0]["stale"][0]["actual_digest"] == digest
+        assert report["cleared"] == [] and report["fresh"] == 0
+        assert report == confirmations[0]
+
+    with closing(Store(config)) as reopened:
+        node = reopened.peek_node("z")
+        assert node["extra"]["referent_stale"]["actual_digest"] == digest
+        assert node_trust_decision(reopened, node).reason == "stale_referent"
+        actions = reopened.conn.execute(
+            "SELECT action FROM activity_log WHERE target_id = 'z' "
+            "AND action IN ('referent_stale', 'referent_fresh')"
+        )
+        assert [action for (action,) in actions] == ["referent_stale"]
+
+
+def test_file_replacement_alone_invalidates_a_pending_clear(tmp_path, monkeypatch):
+    sketch = tmp_path / "sketch"
+    with closing(Store(Config(data_dir=str(tmp_path / "library")))) as store:
+        _add_sketch(store, "z", sketch)
+        assert stale_sweep(store, tmp_path)["missing"]
+        sketch.write_bytes(b"gold")
+        update = store.atomic_extra_update
+
+        def replace_before_clear(key, mutate):
+            # No graph writer changes SQLite's data_version in this window.
+            if sketch.read_bytes() == b"gold":
+                _publish(sketch, b"lead")
+            return update(key, mutate)
+
+        with monkeypatch.context() as racing:
+            racing.setattr(store, "atomic_extra_update", replace_before_clear)
+            report = stale_sweep(store, tmp_path)
+
+        digest = sha256(b"lead").hexdigest()
+        assert report["cleared"] == [] and report["fresh"] == 0
+        assert [entry["actual_digest"] for entry in report["stale"]] == [digest]
+        assert store.peek_node("z")["extra"]["referent_stale"]["actual_digest"] == digest
+
+        _publish(sketch, b"gold")
+        assert [entry["id"] for entry in stale_sweep(store, tmp_path)["cleared"]] == ["z"]
+        assert "referent_stale" not in store.peek_node("z")["extra"]

@@ -222,7 +222,7 @@ def _marker_conflict(
 
 
 def _file_version(node: dict, base: Path | None) -> tuple[int, ...] | None:
-    """Detect file replacement during a retry, even before an upsert is logged."""
+    """Detect replacements and in-place edits across a check or marker write."""
     binding = node.get("referent")
     if not isinstance(binding, dict) or binding.get("digest_scope") != "file":
         return None
@@ -284,10 +284,12 @@ def _sweep_node(
 ) -> tuple[Row, ReferentCheck, bool] | None:
     """Retry interrupted reads and marker writes without blocking later nodes."""
     pending = None
-    for attempt in range(4):
+    max_attempts = 4
+    for attempt in range(max_attempts):
         # Reserve the last read for a file or marker change on a stable
         # binding. A succession of new bindings must not hold up the sweep.
-        if attempt == 3 and pending is None:
+        final_attempt = attempt == max_attempts - 1
+        if final_attempt and pending is None:
             break
         previous, pending = pending, None
         row = store.conn.execute(_OBSERVATION, (node_id,)).fetchone()
@@ -295,44 +297,48 @@ def _sweep_node(
             return None
         node = store._row_to_dict(row)
         marker = _stale_marker(node)
-        before = _file_version(node, base) if attempt else None
+        before = _file_version(node, base) if attempt or marker else None
         check = check_node_referent(node, base)
+        clearing = check.status == "fresh" and bool(marker)
 
         def validate(observed: Row) -> Row | None:
             nonlocal pending
-            if _snapshot_current(store, observed):
+            current = observed
+            if not _snapshot_current(store, observed):
+                # Repeat the first interrupted read even for an identical upsert
+                # or rowid reuse. On retries, distinguish a new binding from an
+                # unrelated edit, including one made by a concurrent import.
+                if not attempt:
+                    return None
+                current = _same_binding(store, observed)
+                if current is None:
+                    return None
+            elif not clearing:
                 return observed
-            # Repeat the first interrupted read even for an identical upsert
-            # or rowid reuse. On retries, distinguish a new binding from an
-            # unrelated edit, including one made by a concurrent import.
-            if not attempt:
-                return None
-            current = _same_binding(store, observed)
-            if current is None:
-                return None
-            # Never clear a marker using a read that predates it. Repeat
-            # the check outside the write lock against the new marker.
+
+            # A replacement can race a clear without changing SQLite. Check
+            # both the marker and the file version before restoring trust.
             conflict = _marker_conflict(store, observed, current, marker, check)
             after = _file_version(node, base)
-            if not conflict and before == after:
+            stable = before == after and (before is not None or not clearing)
+            if not conflict and stable:
                 return current
-            # A touch can only confirm another read of that inode. Atomic
-            # saves replace it each time, so require matching digests across
-            # successive replacements of the same size.
+            # Prefer a new read. On the last retry, matching digests count
+            # across touches and atomic saves. Never use this fallback to
+            # clear a marker that another sweep may have silently confirmed.
             size = before[2] if before else None
-            inode = before[:2] if before and after and before[:2] == after[:2] else None
-            evidence = (observed["binding_rowid"], observed["referent"], marker, inode, size)
-            comparable = not conflict and after is not None and after[2] == size
-            if comparable and previous == (evidence, check):
+            evidence = (observed["binding_rowid"], observed["referent"], marker, size)
+            comparable = (
+                not clearing and not conflict and after is not None and after[2] == size
+            )
+            if final_attempt and comparable and previous == (evidence, check):
                 return current
             # Retry even when this read cannot corroborate the next one.
             pending = (evidence, check if comparable else None)
             return None
 
         current = validate(row)
-        needs_marker = check.status in ("stale", "missing") or (
-            check.status == "fresh" and bool(marker)
-        )
+        needs_marker = check.status in ("stale", "missing") or clearing
         if current is None:
             if attempt and not needs_marker and pending is None:
                 return None
@@ -344,6 +350,17 @@ def _sweep_node(
             return row, check, cleared
         except _BindingChanged:
             continue
+
+    # The last attempted clear can also race a newer sweep. After releasing
+    # the write lock, only report a finding the file and retained marker
+    # agree on. This final observation must never authorize another write.
+    if pending is not None and clearing:
+        check = check_node_referent(node, base)
+        current = _same_binding(store, row)
+        if current is not None:
+            latest = _stale_marker(store._row_to_dict(current))
+            if _same_finding(latest, check):
+                return current, check, False
     return None
 
 
