@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import nullcontext
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -147,17 +148,12 @@ def _import_snapshot(
             },
             prov_source=str(path),
         )
-        if store.peek_node(node_id):
+        node_type = "artifact" if item.get("type") in ("file", "module") else "concept"
+        if _create_if_missing(store, node_id, node_type, fields):
+            result.created += 1
+        else:
             _refresh_document(store, node_id, fields)
             result.updated += 1
-        else:
-            store.add_node(
-                node_id=node_id,
-                node_type="artifact" if item.get("type") in ("file", "module") else "concept",
-                prov_activity="understand-anything-import",
-                **fields,
-            )
-            result.created += 1
 
     edges_created = 0
     for edge in graph.get("edges") or []:
@@ -186,6 +182,31 @@ def _import_snapshot(
             f"{edges_created} edges from {path}"
         )
     return result
+
+
+def _create_if_missing(
+    store: Store, node_id: str, node_type: str, fields: dict[str, Any],
+) -> bool:
+    """Only call Store.add_node for an ID that is still free under the writer lock."""
+    if store.peek_node(node_id) is not None:
+        return False
+
+    # add_node overwrites metadata on conflict. Hold the write reservation
+    # from the final existence check until add_node commits the insert.
+    conn = store.conn
+    own_transaction = not conn.in_transaction
+    with conn if own_transaction else nullcontext():
+        if own_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+            if store.peek_node(node_id) is not None:
+                return False
+        store.add_node(
+            node_id=node_id,
+            node_type=node_type,
+            prov_activity="understand-anything-import",
+            **fields,
+        )
+    return True
 
 
 def _refresh_document(store: Store, node_id: str, fields: dict[str, Any]) -> None:

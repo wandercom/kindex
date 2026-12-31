@@ -874,3 +874,65 @@ def test_failed_refresh_preserves_an_existing_writer_transaction(tmp_path):
         assert store.get_node_by_title("rail")["intent"] == "pending"
         assert_snapshot(store, first, 1)
         conn.rollback()
+
+
+@pytest.mark.parametrize("since", [None, "2024-02-02"])
+def test_eligible_import_keeps_lock_if_another_writer_creates_base_first(
+    tmp_path, monkeypatch, since,
+):
+    first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
+    incoming = write_graph(tmp_path / "incoming", 3, ["leg", "rail"])
+    config = Config(data_dir=str(tmp_path / "data"))
+    with closing(Store(config)) as store, closing(Store(config)) as other:
+        peek = store.peek_node
+        lock = None
+
+        def peek_then_create(node_id):
+            nonlocal lock
+            node = peek(node_id)
+            if lock is None:
+                # A second importer commits base after the first lookup misses.
+                assert node is None
+                assert adapter.ingest(other, directory=first, limit=1).created == 1
+                lock = lock_node(other, node_id, "editor")
+            return node
+
+        monkeypatch.setattr(store, "peek_node", peek_then_create)
+        result = adapter.ingest(store, directory=incoming, since=since)
+        assert not result.errors
+        base = other.get_node_by_title("base")
+        assert lock and base["extra"]["lock"] == lock
+        assert (result.created, result.updated, result.skipped) == (2, 1, 0)
+        actions = [e["action"] for e in other.recent_activity() if e["target_id"] == base["id"]]
+        assert actions.count("add_node") == actions.count("update_node") == 1
+        assert_snapshot(other, incoming, 3)
+        assert not store.conn.in_transaction
+
+
+@pytest.mark.parametrize("reserved_writer", [False, True])
+def test_interrupted_creation_releases_only_its_own_writer(tmp_path, monkeypatch, reserved_writer):
+    path = write_graph(tmp_path, 3, ["rail", "leg"])
+    config = Config(data_dir=str(tmp_path / "data"))
+    with closing(Store(config)) as store, closing(Store(config, sqlite_timeout=0)) as other:
+        conn = store.conn
+        assert other.all_nodes() == []
+        if reserved_writer:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("INSERT INTO meta (key, value) VALUES ('caller', 'pending')")
+
+        def interrupt_insert(**fields):
+            # A second writer cannot slip in after the final absence check.
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                other.conn.execute("BEGIN IMMEDIATE")
+            raise InterruptedError("before insert")
+
+        monkeypatch.setattr(store, "add_node", interrupt_insert)
+        with pytest.raises(InterruptedError, match="before insert"):
+            adapter.ingest(store, directory=path, since="2024-02-02")
+        assert conn.in_transaction is reserved_writer
+        if reserved_writer:
+            assert store.get_meta("caller") == "pending"
+            assert other.get_meta("caller") is None
+            conn.rollback()
+        assert adapter.ingest(other, directory=path, since="2024-02-02").created == 3
+        assert_snapshot(store, path, 3)
