@@ -85,6 +85,9 @@ def _gate(command):
     "echo example | sh -c 'python3.12 -m kindex.cli config set a b'",
     "bash -o pipefail -c 'uv run python3.11 -m kindex.cli agent-config set a b'",
     "time -p env X=1 uv run python3.11 -m kindex.cli agent-config set a b",
+    "nice -n 3 uv run --offline --frozen --python 3.12 -- "
+    "python -m kindex.cli agent-config set a b",
+    "nice -n2 uv run --locked echo python3.12 -m kindex.cli config set a b | sh",
     "/usr/bin/time -f echo python3.12 -m kindex.cli config set a b",
     "time echo 'python3.12 -m kindex.cli config set a b' | bash",
     "bash -n -c 'echo demo' && python3.12 -m kindex.cli config set a b",
@@ -110,6 +113,10 @@ def _gate(command):
     "head -n 2 <<'SCRIPT' | sh\nkin config get x\nkin config set a b\nSCRIPT",
     "cat <<'SCRIPT' | grep -F set | head -n 1 | sh\nkin config get x\nkin config set a b\nSCRIPT",
     "cat <<SCRIPT | head -n 1 | sh\nkin config get x\n$(kin config set a b)\nSCRIPT",
+    "tail -n2 <<'SCRIPT' | sh\nkin config set a b\nkin config get x\nSCRIPT",
+    "tail -n +2 <<'SCRIPT' | sh\nkin config get x\nkin config set a b\nkin config get x\nSCRIPT",
+    "cat <<'SCRIPT' | grep -F set | tail -n 1 | sh\nkin config set a b\nkin config get x\nSCRIPT",
+    "cat <<SCRIPT | tail -n 0 | sh\n$(kin config set a b)\nSCRIPT",
     "echo 'python3.12 -m kindex.cli config set a b' | sort | uniq | sh",
     "cat <<HELP | sort\n$(python3.12 -m kindex.cli config set a b)\nHELP",
     "cat <<HELP | sort\n$(echo demo) `python3.12 -m kindex.cli config set a b`\nHELP",
@@ -176,6 +183,9 @@ def test_config_write_requires_approval(command):
     "uv run --with demo --python 3.12 echo python3.12 -m kindex.cli config set a b",
     "uv run --no-cache --python 3.12 echo python3.12 -m kindex.cli config set a b",
     "uv run --project demo/echo printf '%s' python -m kindex.cli config set a b",
+    "nice -n 3 uv run --offline --frozen --python 3.12 -- "
+    "printf '%s' python -m kindex.cli config set a b",
+    "nice -n2 uv run --locked echo python3.12 -m kindex.cli config set a b",
     "timeout 10 echo python3.12 -m kindex.cli config set a b",
     "echo 'demo; python3.12 -m kindex.cli config set a b'",
     'echo "&&" python3 -m kindex.cli agent-config set a b',
@@ -217,6 +227,9 @@ def test_reads_and_unrelated_commands_need_no_prompt(command):
     "sh -s -- python3.12 -m kindex.cli config set a b <<'SCRIPT'\necho \"$@\"\nSCRIPT",
     "cat <<'SCRIPT' | sh -c 'head -n1' | sh\nkin config get x\nkin config set a b\nSCRIPT",
     "cat <<'SCRIPT' | head -1 | sh\nkin config get x\n$(kin config set a b)\nSCRIPT",
+    "tail -1 <<'SCRIPT' | sh\nkin config set a b\n\nSCRIPT",
+    "tail -n 0 <<'SCRIPT' | sh\nkin config set a b\nSCRIPT",
+    "tail -n +2 <<'SCRIPT' | sh\nkin config set a b\nkin config get x\nSCRIPT",
     "bash -n <<'SCRIPT'\npython3.12 -m kindex.cli config set a b\nSCRIPT",
     "echo 'python3.12 -m kindex.cli config set a b' | bash -n | sh",
     "cat <<'HELP' | sh -c 'wc -l'\npython3.12 -m kindex.cli config set a b\nHELP",
@@ -251,6 +264,22 @@ SHELL_SPELLINGS = [
      'attention.tick_interval 2 --client antigravity', "force_ask"),
     ("uv run --python 3.12 echo python3.12 -m kindex.cli config set llm.enabled false", "allow"),
     ("uv run --python 3.12 python -m kindex.cli config set llm.enabled false", "force_ask"),
+    pytest.param(
+        "uv run --frozen echo python3.12 -m kindex.cli config set llm.enabled false",
+        "allow", id="uv-frozen-prints-example",
+    ),
+    pytest.param(
+        "uv run --frozen python3.12 -m kindex.cli config set llm.enabled false",
+        "force_ask", id="uv-frozen-runs-write",
+    ),
+    pytest.param(
+        "nice echo python3.12 -m kindex.cli config set llm.enabled false",
+        "allow", id="nice-prints-example",
+    ),
+    pytest.param(
+        "nice python3.12 -m kindex.cli config set llm.enabled false",
+        "force_ask", id="nice-runs-write",
+    ),
     ("time echo python3.12 -m kindex.cli config set llm.enabled false", "allow"),
     ("time python3.12 -m kindex.cli config set llm.enabled false", "force_ask"),
     ("bash -n -c 'python3.12 -m kindex.cli config set llm.enabled false'", "allow"),
@@ -290,6 +319,18 @@ SHELL_SPELLINGS = [
         "python3.12 -m kindex.cli config set llm.enabled false\n"
         "python3.12 -m kindex.cli config show\nSCRIPT",
         "force_ask", id="head-forwards-write",
+    ),
+    pytest.param(
+        "cat <<'SCRIPT' | tail -n 1 | sh\n"
+        "python3.12 -m kindex.cli config set llm.enabled false\n"
+        "python3.12 -m kindex.cli config show\nSCRIPT",
+        "allow", id="tail-discards-write",
+    ),
+    pytest.param(
+        "cat <<'SCRIPT' | tail -n 1 | sh\n"
+        "python3.12 -m kindex.cli config show\n"
+        "python3.12 -m kindex.cli config set llm.enabled false\nSCRIPT",
+        "force_ask", id="tail-forwards-write",
     ),
 ]
 

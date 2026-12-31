@@ -321,13 +321,19 @@ def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
         elif base == "time":
             value_options = {"-f", "--format", "-o", "--output"}
             flags = {"-p", "--portability", "-a", "--append", "-l", "-v", "--verbose"}
+        elif base == "nice":
+            value_options = {"-n", "--adjustment"}
+            flags = set()
         elif base == "env":
             value_options = {"-u", "--unset", "-C", "--chdir"}
             flags = {"-i", "--ignore-environment", "-"}
         elif base == "uv" and tokens[idx:idx + 1] == ["run"]:
             idx += 1
             value_options = {"--project", "--directory", "--python", "-p", "--with"}
-            flags = {"--no-project", "--no-sync", "--isolated", "--no-cache"}
+            flags = {
+                "--no-project", "--no-sync", "--isolated", "--no-cache",
+                "--frozen", "--locked", "--offline",
+            }
         elif base == "timeout" and idx < len(tokens) and not tokens[idx].startswith("-"):
             idx += 1  # duration
             continue
@@ -341,6 +347,8 @@ def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
                 break
             if option in value_options:
                 idx += 1
+            elif base == "nice" and re.fullmatch(r"-(?:n[+-]?|-?)[0-9]+", option):
+                continue  # Attached adjustment, e.g. -n5 or -5.
             elif option not in flags and "=" not in option:
                 return "", []
         # Unlike a shell assignment, env's NAME=VALUE is an argument.
@@ -463,26 +471,46 @@ def _read_heredoc(
     return ("literal", body), end + 1
 
 
-def _head_output(args: list[str], text: str) -> _ShellOutput:
-    """Restrict literal input to the lines forwarded by a simple head command."""
+def _line_filter_output(name: str, args: list[str], text: str) -> _ShellOutput:
+    """Restrict literal input to the lines forwarded by head or tail."""
+    from_start = False
     if not args or args == ["-"]:
         count = 10
-    elif match := re.fullmatch(r"(?:-n ?|--lines[= ]|-)([0-9]+)(?: -)?", " ".join(args)):
-        digits = match[1].lstrip("0") or "0"
-        # A count larger than the input cannot truncate it. Avoid converting
-        # arbitrarily long decimal arguments to integers.
-        if len(digits) > len(str(len(text))):
-            return "literal", text
-        count = int(digits)
     else:
-        return "filtered", text
+        match = re.fullmatch(
+            r"(?:(?:-n ?|--lines[= ])(?P<sign>[+-]?)|-)(?P<count>[0-9]+)(?: -)?",
+            " ".join(args),
+        )
+        if not match or (name == "head" and match["sign"]):
+            return "filtered", text
+        from_start = match["sign"] == "+"
+        digits = match["count"].lstrip("0") or "0"
+        # Avoid converting arbitrarily long counts to integers.
+        if len(digits) > len(str(len(text))):
+            return _EMPTY if from_start else ("literal", text)
+        count = int(digits)
+
+    if name == "tail" and not from_start:
+        start = len(text)
+        for _ in range(count):
+            # A trailing newline terminates the current line. Find the one
+            # before it, so the last line counts even without a terminator.
+            start = text.rfind("\n", 0, start - 1) + 1
+            if not start:
+                break
+        return "literal", text[start:]
+
+    # head keeps the first N lines. tail -n +N drops the first N-1 lines.
+    if from_start:
+        count = max(0, count - 1)
     end = 0
     for _ in range(count):
         newline = text.find("\n", end)
         if newline < 0:
-            return "literal", text
+            end = len(text)
+            break
         end = newline + 1
-    return "literal", text[:end]
+    return "literal", text[end:] if from_start else text[:end]
 
 
 def is_kindex_config_write(payload: dict[str, Any] | None) -> bool:
@@ -502,8 +530,8 @@ def _pipeline_stage(tokens: list[str], stdin: _ShellOutput) -> _ShellOutput:
         return _EMPTY
     if name == "cat" and (not args or args == ["-"]):
         return stdin
-    if name == "head" and kind == "literal":
-        return _head_output(args, text)
+    if name in {"head", "tail"} and kind == "literal":
+        return _line_filter_output(name, args, text)
     if name in _TEXT_FILTERS:
         return "filtered", text
     if name in _SHELLS:
