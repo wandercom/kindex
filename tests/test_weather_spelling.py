@@ -209,3 +209,99 @@ def test_mixed_ligature_and_sharp_s_rank_with_context(tmp_path, monkeypatch, rev
             config.recall_cues.enabled = enabled
             hits = hybrid_search(reopened, query, top_k=1, use_vectors=False)
             assert [hit["id"] for hit in hits] == ["exact"]
+
+
+@pytest.fixture
+def weather_config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    return Config(data_dir=str(tmp_path / "data"))
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_selective_rebuild_and_read_only_reopen(weather_config, seed):
+    rng = random.Random(seed)
+    exact = rng.choice(["Weiß", "Straße", "Grüße", "Maß"])
+    plain = exact.replace("ß", "ss")
+    notes = [("fog", "Bruma"), ("plain", plain), ("rain", "Regen")]
+    rng.shuffle(notes)
+    with closing(Store(weather_config)) as store:
+        for key, title in notes:
+            store.add_node(title, node_id=key, audience="private")
+        build_cues(store)
+        assert ids(store, exact) == ["plain"]
+        store.update_node("fog", title=exact)
+        assert [row["id"] for row in store.fts_search(exact)] == ["fog"]
+        assert ids(store, "Bruma") == []
+        assert ids(store, exact) == ["plain"]
+        assert build_cues(store, node_ids=["fog"])["built"] == 1
+        assert ids(store, exact) == ["fog", "plain"]
+
+    with closing(Store(weather_config, read_only=True)) as reopened:
+        for _ in range(3):
+            assert ids(reopened, exact, limit=1) == ["fog"]
+            assert ids(reopened, plain) == ["plain"]
+            assert ids(reopened, "Regen") == ["rain"]
+
+
+def test_expanding_context_does_not_outrank_sharp_s(weather_config):
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiß", node_id="exact", content=(
+            "Die Wetterstation meldet nach einer langen Nacht mit Regen und Wind "
+            "am frühen Morgen zum ersten Mal seit vielen Tagen wieder klare Sicht "
+            "über İstanbul."
+        ))
+        store.add_node("Weiss İstanbul", node_id="plain")
+        build_cues(store)
+        assert ids(store, "Weiß Istanbul", limit=1) == ["exact"]
+        assert ids(store, "Weiß İstanbul", limit=1) == ["exact"]
+        assert ids(store, "Weiß İstanbul") == ["exact", "plain"]
+        assert ids(store, "Weiß İstanbul ﬁlm", limit=1) == ["exact"]
+
+
+def test_pasted_bullet_keeps_exact_source_at_word_limit(weather_config):
+    with closing(Store(weather_config)) as store:
+        store.add_node("\uf0b7Weiß", node_id="exact")
+        store.add_node("Weiss", node_id="plain")
+        store.add_node("Nebel", node_id="last")
+        build_cues(store)
+        first_thirty = " ".join(f"w{i}" for i in range(30))
+        terms = f"{first_thirty} w30"
+        query = f"\uf0b7Weiß {terms}"
+        assert ids(store, query) == ["exact", "plain"]
+        assert ids(store, f"{query} Nebel") == ["exact", "plain"]
+        assert ids(store, f"{terms} \uf0b7Weiß", limit=1) == ["exact"]
+        assert ids(store, f"{terms} Nebel \uf0b7Weiß") == ["last"]
+        assert "last" in ids(store, f"\uf0b7Weiß {first_thirty} Nebel")
+
+        store.update_node("plain", title="\uf0b7Weiss")
+        build_cues(store, node_ids=["plain"])
+        assert ids(store, query) == ["exact", "plain"]
+
+
+def test_pasted_sharp_s_and_ligature_in_one_word(weather_config):
+    with closing(Store(weather_config)) as store:
+        store.add_node("\uf0b7Weißﬁsch", node_id="pasted")
+        store.add_node("Weißﬁsch", node_id="bare")
+        store.add_node("Weissfisch", node_id="plain")
+        build_cues(store)
+        assert ids(store, "\uf0b7Weißﬁsch heute") == ["pasted", "bare", "plain"]
+
+
+def test_filtered_exact_matches_leave_room_for_folded_fallback(weather_config):
+    with closing(Store(weather_config)) as store:
+        private = [f"private-{i}" for i in range(2048)]
+        for key in private:
+            store.add_node("Weiß", content="Regen", node_id=key, audience="private")
+        store.add_node("Weiss", content="Regen", node_id="plain", audience="team")
+        for start in range(0, len(private), 1000):
+            batch = private[start:start + 1000]
+            assert build_cues(store, node_ids=batch, limit=1000)["built"] == len(batch)
+        assert build_cues(store, node_ids=["plain"])["built"] == 1
+
+        def allowed(node):
+            return node["audience"] == "team"
+
+        assert ids(store, "Weiß", node_filter=allowed) == ["plain"]
+        assert ids(store, "Weiß?", node_filter=allowed) == ["plain"]
+        # The phrase, exact word and folded context all hit the private rows.
+        assert ids(store, "Weiß Regen", node_filter=allowed) == ["plain"]

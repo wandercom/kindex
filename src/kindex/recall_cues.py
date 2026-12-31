@@ -38,9 +38,11 @@ _WORD_CHAR = r"\w\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd"
 _DIACRITICS = (r"\u0300-\u0304\u0306-\u030c\u030f\u0311\u031b"
                r"\u0323-\u0328\u032d\u032e\u0330\u0331")
 _LIGATURE = re.compile(r"[\u0587\ufb00-\ufb06\ufb13-\ufb17]")
+_SHARP_S = re.compile("[ßẞ]")
 _LIGATURE_WORD = re.compile(rf"[{_WORD_CHAR}][{_WORD_CHAR}{_DIACRITICS}]*")
 _MARKED_WORD = re.compile(rf"\w[\w{_DIACRITICS}]*")
 _PLAIN_WORD = re.compile(r"\w+")
+_MAX_QUERY_TERMS = 32
 
 
 class RecallCue(BaseModel):
@@ -226,84 +228,107 @@ def _term_key(word: str) -> str:
 
 
 def _mixed_words(query: str):
-    """Keep combining marks within expanding spellings."""
-    variants: dict[str, None] = {}
+    """Pair each budgeted word with its intact unicode61 spelling."""
     for match in _LIGATURE_WORD.finditer(query):
-        if _LIGATURE.search(match[0]):
-            yield match[0]
-        elif "ß" in match[0] or "ẞ" in match[0]:
-            # A pasted bullet must not displace a word from the 32-term
-            # budget. Keep unicode61's bullet-inclusive form for spare slots.
-            yield from _MARKED_WORD.findall(match[0])
-            if len(variants) < 32 and not _MARKED_WORD.fullmatch(match[0]):
-                variants[match[0]] = None
+        span = match[0]
+        if _SHARP_S.search(span):
+            # Keep combining marks, but allow a pasted bullet to be dropped
+            # even when the sharp-s word also contains a ligature.
+            pattern = _MARKED_WORD
+        elif _LIGATURE.search(span):
+            yield span, span
+            continue
         else:
-            # Pasted bullets and combining marks still separate ordinary OR terms.
-            for part in _PLAIN_WORD.finditer(match[0]):
-                yield part[0]
-    yield from variants
+            pattern = _PLAIN_WORD
+        for part in pattern.finditer(span):
+            yield part[0], span
+
+
+def _sharp_s_groups(query: str) -> list[list[str]]:
+    """Reserve priority for sharp-s hits, counting Weiß and Weiss as one word."""
+    folded: dict[str, str] = {}
+    exact: dict[str, str] = {}
+    intact: dict[str, None] = {}
+    expanded_context: dict[str, str] = {}
+    for word, span in _mixed_words(query):
+        key = word.casefold()
+        if len(folded) == _MAX_QUERY_TERMS and key not in folded:
+            break
+        folded.setdefault(key, word)
+        if _SHARP_S.search(word):
+            if len(exact) < _MAX_QUERY_TERMS:
+                exact.setdefault(_term_key(word), word)
+            # A pasted bullet is part of the indexed token. Its intact and
+            # bullet-free spellings belong to the same slot, even at slot 32.
+            if span != word and len(intact) < _MAX_QUERY_TERMS:
+                intact[span] = None
+        elif len(key) != len(word) and len(expanded_context) < _MAX_QUERY_TERMS:
+            # Preserve ligatures and Greek ΐ. A simple lowercase expansion
+            # such as İ already matches its folded form in unicode61.
+            spelling = _term_key(word)
+            if spelling != key:
+                expanded_context.setdefault(spelling, word)
+
+    # Keep the original ligature search with its surrounding words for BM25.
+    # A context-only hit must not compete with an exact sharp-s hit.
+    context = list(expanded_context.values())
+    if any(_LIGATURE.search(word) for word in context):
+        expanded = {word.casefold() for word in (*exact.values(), *context)}
+        context.extend(word for key, word in folded.items() if key not in expanded)
+    return [list(intact), list(exact.values()), context[:_MAX_QUERY_TERMS],
+            list(folded), list(dict.fromkeys(span.casefold() for span in intact))]
+
+
+def _cue_searches(query: str) -> list[str]:
+    """Prepare disjoint FTS5 expressions in descending spelling priority."""
+    has_sharp_s = _SHARP_S.search(query)
+    has_ligature = _LIGATURE.search(query)
+    groups = []
+    # A short document matching only a shared word can outrank the complete
+    # span under BM25. The cue length bounds the single quoted phrase.
+    if ((has_sharp_s or has_ligature) and len(query) <= 240
+            and len(_LIGATURE_WORD.findall(query)) > 1):
+        # NUL separates indexed words but terminates the FTS5 MATCH expression.
+        groups.append([query.replace("\x00", " ")])
+    if has_sharp_s:
+        groups.extend(_sharp_s_groups(query))
+    else:
+        words = ((word for word, _ in _mixed_words(query)) if has_ligature else
+                 (match[0] for match in _PLAIN_WORD.finditer(query.casefold())))
+        # Send the first spelling to FTS5 unchanged.
+        distinct: dict[str, str] = {}
+        for word in words:
+            key = _term_key(word) if has_ligature else word
+            distinct.setdefault(key, word)
+            if len(distinct) == _MAX_QUERY_TERMS:
+                break
+        tokens = list(distinct.values())
+        groups.append(tokens)
+        if has_ligature:
+            normalized = _LIGATURE_WORD.findall(" ".join(tokens).casefold())
+            groups.append([term for term in dict.fromkeys(normalized)
+                           if _term_key(term) not in distinct][:_MAX_QUERY_TERMS])
+
+    searches = []
+    previous = []
+    for terms in groups:
+        if not terms:
+            continue
+        match = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+        # Each earlier search is exhausted before the next one starts. Exclude
+        # its matches so rejected rows cannot use the refill budget twice.
+        searches.append(f"({match}) NOT ({' OR '.join(previous)})" if previous else match)
+        previous.append(match)
+    return searches
 
 
 def cue_candidates(store, query: str, *, limit: int = 20,
                    node_filter: Callable[[dict], bool] | None = None) -> list[tuple[str, float]]:
     """Rank unique current sources, with bounded refill after source admission."""
     _limit(limit, 100)
-    # Preserve the entire query when case folding would expand sharp s or a
-    # Latin or Armenian ligature. Folding even a neighboring word (ﬁnishing Straße)
-    # can give a normalized competitor an equal match in the OR search.
-    has_sharp_s = "ß" in query or "ẞ" in query
-    has_ligature = _LIGATURE.search(query)
-    has_expansion = has_sharp_s or has_ligature
-    words = (_mixed_words(query) if has_expansion else
-             (match[0] for match in _PLAIN_WORD.finditer(query.casefold())))
-    # Count Weiß and Weiss once for both searches. Keep expanding originals
-    # separately so even a plain spelling seen first cannot hide an exact hit.
-    distinct: dict[str, str] = {}
-    exact: dict[str, str] = {}
-    for word in words:
-        if has_sharp_s:
-            key = word.casefold()
-            if len(distinct) == 32 and key not in distinct:
-                break
-            if len(key) != len(word) and len(exact) < 32:
-                exact.setdefault(_term_key(word), word)
-        else:
-            key = _term_key(word) if has_ligature else word
-        distinct.setdefault(key, word)
-        if not has_sharp_s and len(distinct) == 32:
-            break
-    tokens = list(distinct.values())
-    if not tokens:
-        return []
+    searches = _cue_searches(query)
 
-    # A short document matching only a shared word can outrank the complete
-    # span under BM25. The cue length bounds the single quoted phrase.
-    # Only the OR searches need the 32-term cap.
-    searches = []
-    if has_expansion and len(query) <= 240 and tokens != [query]:
-        # NUL separates indexed words but terminates the FTS5 MATCH expression.
-        searches.append([query.replace("\x00", " ")])
-    if has_sharp_s:
-        if exact:
-            originals = list(exact.values())
-            if has_ligature:
-                # BM25 needs the surrounding words in the original ligature
-                # search. Reserve any equivalent plain spellings for fallback.
-                folded_keys = {word.casefold() for word in originals}
-                originals.extend(word for key, word in distinct.items() if key not in folded_keys)
-            searches.append(originals[:32])
-        # Score shared context together with the folded fallback.
-        searches.append(list(distinct))
-    else:
-        searches.append(tokens)
-    if has_ligature and not has_sharp_s:
-        normalized = _LIGATURE_WORD.findall(" ".join(tokens).casefold())
-        fallback = [term for term in dict.fromkeys(normalized) if _term_key(term) not in distinct][:32]
-        if fallback:
-            searches.append(fallback)
-
-    def matching_rows(tokens: list[str], budget: int):
-        expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
+    def matching_rows(expression: str, budget: int):
         return store.conn.execute(
             "SELECT f.source_id, s.source_hash, s.generator_version, bm25(recall_cues_fts) AS score "
             "FROM recall_cues_fts AS f JOIN recall_cue_sets AS s ON s.source_id=f.source_id "
@@ -314,10 +339,10 @@ def cue_candidates(store, query: str, *, limit: int = 20,
         found: list[tuple[str, float]] = []
         seen: set[str] = set()
         budget = 4096
-        for terms in searches:
+        for expression in searches:
             if not budget:
                 break
-            for row in matching_rows(terms, budget):
+            for row in matching_rows(expression, budget):
                 budget -= 1
                 source_id = row["source_id"]
                 if source_id in seen:
