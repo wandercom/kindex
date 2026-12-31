@@ -279,16 +279,27 @@ def test_retry_after_legacy_slug_owner_edit(tmp_path):
 
 
 @pytest.mark.parametrize("archived", [False, True])
-def test_renamed_owner_cannot_hide_new_csv_title(tmp_path, archived):
+@pytest.mark.parametrize("owner", ["current", "csv-ink-map", "csv-ink-map-2"])
+@pytest.mark.parametrize("expired", [False, True])
+def test_renamed_owner_cannot_hide_new_csv_title(tmp_path, archived, owner, expired):
     adapter = load_adapter()
     config = Config(data_dir=str(tmp_path))
     path = tmp_path / "books.csv"
     path.write_text("title,content\nInk Map,first\n", encoding="utf-8")
     with closing(Store(config)) as store:
-        assert adapter.ingest(store, path=str(path)).created == 1
-        store.edit_node("csv-ink-map", title="Ink-Map")
+        if owner == "current":
+            assert adapter.ingest(store, path=str(path)).created == 1
+            node_id = "csv-ink-map"
+        else:
+            # Legacy imports stored the source and activity without a title digest.
+            node_id = owner
+            store.add_node("Ink Map", "first", node_id=node_id,
+                           prov_activity="csv-ingest", prov_source=str(path))
+        store.edit_node(node_id, title="Ink-Map")
+        if expired:
+            assert store.prune_activity(older_than_days=-1) > 0
         if archived:
-            assert archive_nodes(config, store, ["csv-ink-map"]) == 1
+            assert archive_nodes(config, store, [node_id]) == 1
 
     path.write_text("title,content\nInk Map,revised\nInk-Map,second\n", encoding="utf-8")
     with closing(Store(config)) as store:
@@ -297,7 +308,7 @@ def test_renamed_owner_cannot_hide_new_csv_title(tmp_path, archived):
             assert not result.errors
             assert (result.created, result.updated, result.skipped) == counts
         if archived:
-            assert restore_node(config, store, "csv-ink-map")
+            assert restore_node(config, store, node_id)
         assert sorted((n["title"], n["content"]) for n in store.all_nodes()) == [
             ("Ink-Map", "first"), ("Ink-Map", "second")
         ]

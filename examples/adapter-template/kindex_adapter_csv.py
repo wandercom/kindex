@@ -15,7 +15,9 @@ from __future__ import annotations
 import csv
 import json
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing, nullcontext
+from functools import cache
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
@@ -26,8 +28,37 @@ if TYPE_CHECKING:
     from kindex.store import Store
 
 
+LegacyTitle = Callable[[str, str, str | None], str]
+
+
+def _legacy_resolver(store: Store) -> LegacyTitle:
+    """Recover one original spelling per pre-digest CSV node."""
+    @cache
+    def additions() -> dict[str, str]:
+        # Read once per import, only if a legacy row needs resolving.
+        return dict(store.conn.execute(
+            "SELECT target_id, target_title FROM activity_log "
+            "WHERE action = 'add_node' AND target_id GLOB 'csv-*' ORDER BY id"
+        ))
+
+    def resolve(node_id: str, title: str, aliases: str | None) -> str:
+        original = additions().get(node_id)
+        if original is not None:
+            return original
+        # Activity can expire. CSV imports started with no aliases and
+        # edit_node appends prior titles in rename order.
+        for alias in json.loads(aliases or "[]"):
+            if isinstance(alias, str):
+                slug = "csv-" + alias.lower().replace(" ", "-")[:40]
+                if node_id == slug or node_id.rpartition("-")[0] == slug:
+                    return alias
+        return title
+
+    return resolve
+
+
 def _archived_titles(
-    store: Store, previous: set[tuple[str, str]]
+    store: Store, previous: set[tuple[str, str]], legacy_title: LegacyTitle
 ) -> dict[str, tuple[str, str]]:
     """Keep IDs available for restoration from current and rotated archives."""
     titles = {}
@@ -47,16 +78,13 @@ def _archived_titles(
                 f"SELECT id, title, prov_why, prov_activity, {payload} "
                 "FROM archived_nodes WHERE id GLOB 'csv-*'"
             ):
-                titles[node_id] = (title, why)
                 if not why and activity == "csv-ingest":
-                    # The full archive row stores aka as SQLite JSON text.
                     aliases = json.loads(raw or "{}").get("aka")
+                    title = legacy_title(node_id, title, aliases)
                     base, _, suffix = node_id.rpartition("-")
-                    for spelling in (title, *json.loads(aliases or "[]")):
-                        if isinstance(spelling, str):
-                            previous.add((node_id, spelling))
-                            if suffix.isdigit():
-                                previous.add((base, spelling))
+                    if suffix.isdigit():
+                        previous.add((base, title))
+                titles[node_id] = (title, why)
     return titles
 
 
@@ -69,7 +97,8 @@ def _matches_title(name: str, why: str, display: str, fallback: str) -> bool:
 
 def _import_id(
     store: Store, title: str, fallback: str,
-    archived: dict[str, tuple[str, str]], previous: set[tuple[str, str]]
+    archived: dict[str, tuple[str, str]], previous: set[tuple[str, str]],
+    legacy_title: LegacyTitle,
 ) -> str | None:
     """Resolve an exact title in the current transaction."""
     base = f"csv-{title.lower().replace(' ', '-')[:40]}"
@@ -88,10 +117,9 @@ def _import_id(
     # Slug owners keep the original title digest in provenance across edits.
     if base in rows:
         name, why, aliases, activity = rows[base]
+        if not why and activity == "csv-ingest":
+            name = legacy_title(base, name, aliases)
         if _matches_title(name, why, display, fallback):
-            return None
-        # Older imports predate the digest. Store preserves renamed titles as aliases.
-        if not why and activity == "csv-ingest" and display in json.loads(aliases or "[]"):
             return None
     if base in archived:
         name, why = archived[base]
@@ -142,18 +170,17 @@ class CSVAdapter:
         skipped = 0
         # Recognize imports from the numeric-suffix adapter, even across gaps.
         # Index them once rather than walking the same suffix chain per row.
+        legacy_title = _legacy_resolver(store)
         previous = {
-            (node_id.rsplit("-", 1)[0], spelling)
+            (node_id.rsplit("-", 1)[0], legacy_title(node_id, title, aliases))
             for node_id, title, aliases in store.conn.execute(
                 "SELECT id, title, aka FROM nodes WHERE id GLOB 'csv-*-[0-9]*' "
                 "AND prov_activity = 'csv-ingest' AND COALESCE(prov_why, '') = ''"
             )
             if node_id.rsplit("-", 1)[1].isdigit()
-            for spelling in (title, *json.loads(aliases or "[]"))
-            if isinstance(spelling, str)
         }
 
-        archived = _archived_titles(store, previous)
+        archived = _archived_titles(store, previous, legacy_title)
 
         with open(path, newline="", encoding="utf-8") as f:
             # Check the range first so DictReader never parses a row past the limit.
@@ -178,7 +205,7 @@ class CSVAdapter:
                 with nullcontext() if pending else store.conn:
                     if not pending:
                         store.conn.execute("BEGIN IMMEDIATE")
-                    node_id = _import_id(store, title, fallback, archived, previous)
+                    node_id = _import_id(store, title, fallback, archived, previous, legacy_title)
                     if node_id is None:
                         skipped += 1
                         continue
