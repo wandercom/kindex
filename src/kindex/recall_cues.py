@@ -277,16 +277,22 @@ def cue_candidates(store, query: str, *, limit: int = 20,
         if exact:
             searches.append(exact)
         # Start from the full query: Weiß and Weiss use one folded slot.
+        # Identify ligature words before folding erases their boundaries
+        # around combining marks and private-use characters.
+        if has_ligature:
+            folded_words = (word.casefold() for word in _mixed_words(query))
+        else:
+            folded_words = (match[0] for match in _PLAIN_WORD.finditer(query.casefold()))
         folded: dict[str, None] = {}
-        for match in _PLAIN_WORD.finditer(query.casefold()):
-            folded[match[0]] = None
+        for word in folded_words:
+            folded[word] = None
             if len(folded) == 32:
                 break
         if folded:
             searches.append(list(folded))
     else:
         searches.append(tokens)
-    if has_ligature:
+    if has_ligature and not has_sharp_s:
         normalized = _LIGATURE_WORD.findall(" ".join(tokens).casefold())
         fallback = [term for term in dict.fromkeys(normalized) if _term_key(term) not in distinct][:32]
         if fallback:

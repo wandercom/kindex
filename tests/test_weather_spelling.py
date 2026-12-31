@@ -92,3 +92,16 @@ def test_sharp_s_with_combining_mark_and_extra_context(tmp_path, monkeypatch):
         build_cues(store)
         assert ids(store, title) == ["exact"]
         assert ids(store, f"{title} heute") == ["exact"]
+
+
+def test_intact_ligature_fallback_with_sharp_s(tmp_path, monkeypatch):
+    for key in ("KIN_PROFILE", "KIN_PROJECT", "KIN_PROJECT_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        store.add_node("fiance\u0301e", node_id="whole", audience="private")
+        store.add_node("e", node_id="fragment", audience="private")
+        build_cues(store)
+        assert ids(store, "ﬁance\u0301e") == ["whole"]
+        assert ids(store, "ﬁance\u0301e Weiß", limit=1) == ["whole"]
+        assert ids(store, "ﬁance\u0301e Weiß") == ["whole"]
