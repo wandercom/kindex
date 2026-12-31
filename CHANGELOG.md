@@ -4,6 +4,21 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+- `add` takes `expires`, the last day a note holds, over MCP as `edit` and
+  `supersede` already did. On the command line `kin add --expires` works for
+  every type of note. It saves the text as written, without extraction.
+
+### Changed
+- The tools that change notes (`add`, `edit`, `supersede`, `invalidate`,
+  `verify`, `link`, `learn`) refuse a field they don't have, name it and list
+  the ones they take. They used to ignore it and report success.
+- `kin add --expires` refuses a date that isn't YYYY-MM-DD.
+
+### Fixed
+- The compact hook stages decisions and open questions for review along with
+  concepts. It found all three and kept only the concepts.
+
 ## [0.56.0] - 2026-12-29
 
 ### Added

@@ -267,6 +267,44 @@ def _tool(*dargs, **dkwargs):
     return decorate
 
 
+#: Tools that change notes. An argument they don't know is refused, because
+#: dropping it loses what the caller meant to record.
+NOTE_WRITE_TOOLS = ("add", "edit", "supersede", "invalidate", "verify", "link", "learn")
+
+
+def refuse_unknown_fields(server, name: str) -> None:
+    """Make one registered tool refuse arguments it doesn't take.
+
+    FastMCP ignores them, so a misspelled field looked saved and wasn't. The
+    check runs before validation and names only the fields, never their values.
+    """
+    from mcp.server.fastmcp.utilities.func_metadata import FuncMetadata
+    from pydantic import ConfigDict
+
+    tool = server._tool_manager.get_tool(name)
+    previous = tool.fn_metadata
+
+    class KnownArguments(previous.arg_model):
+        model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
+
+    accepted = list(KnownArguments.model_json_schema(by_alias=True).get("properties", {}))
+
+    class KnownMetadata(FuncMetadata):
+        async def call_fn_with_arg_validation(self, fn, fn_is_async, arguments, *rest):
+            unknown = sorted(set(arguments) - set(accepted))
+            if unknown:
+                from .privacy import redact_text
+                named = redact_text(", ".join(repr(str(field)[:40]) for field in unknown[:5]))
+                raise ValueError(f"nothing was saved: {name} has no field {named}. "
+                                 f"It takes: {', '.join(accepted)}.")
+            return await super().call_fn_with_arg_validation(fn, fn_is_async, arguments, *rest)
+
+    tool.fn_metadata = KnownMetadata(
+        arg_model=KnownArguments, output_schema=previous.output_schema,
+        output_model=previous.output_model, wrap_output=previous.wrap_output)
+    tool.parameters = KnownArguments.model_json_schema(by_alias=True)
+
+
 def _get_store():
     """Lazy-init Store and Config singletons.
 
@@ -1281,6 +1319,7 @@ def add(
     true_of: str = "",
     graph: str = "",
     source_refs: str = "",
+    expires: str = "",
 ) -> str:
     """Add a knowledge node to the graph. `search` first: when a matching node
     already exists, change it with `edit` or `supersede` instead of adding a duplicate.
@@ -1316,8 +1355,12 @@ def add(
         graph: project (selected graph) or global (configured outer graph).
         source_refs: Comma-separated graph-qualified result IDs used as evidence.
             A global source routes this new node to the global graph.
+        expires: Last day the note holds (YYYY-MM-DD). It stops surfacing after that.
     """
+    from .store import _validate_expires
     try:
+        if expires:
+            _validate_expires(expires)
         store, config, graph = _derived_write_store(graph, source_refs)
         evidence_refs = _durable_source_refs(source_refs)
     except ValueError as exc:
@@ -1372,7 +1415,8 @@ def add(
             audience=audience,
             prov_activity="mcp-add",
             prov_why=f"Derived from {source_refs}" if source_refs else "",
-            extra={"source_refs": evidence_refs} if evidence_refs else {},
+            extra={**({"source_refs": evidence_refs} if evidence_refs else {}),
+                   **({"expires": expires} if expires else {})},
             **binding,
         )
     except ValueError as e:
@@ -1392,7 +1436,7 @@ def add(
     display_id = _display_ref(graph, nid)
     return f"Created node: {display_id} ({node_type})" + (
         f" with {link_count} auto-link(s)" if link_count else ""
-    )
+    ) + (f", holds until {expires}" if expires else "")
 
 
 @_tool()
@@ -4826,6 +4870,10 @@ def mode_seed() -> str:
 
 
 # ── Entry point ───────────────────────────────────────────────────────
+
+
+for _name in NOTE_WRITE_TOOLS:
+    refuse_unknown_fields(mcp, _name)
 
 
 def main():

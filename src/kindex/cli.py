@@ -713,8 +713,16 @@ def cmd_add(args):
     creates the node directly with metadata from flags.
     For knowledge types, runs the extraction pipeline — unless a referent
     binding is supplied, which implies direct creation (extraction would
-    rewrite the claim and decouple it from what it was bound to).
+    rewrite the claim and decouple it from what it was bound to) or an end
+    date is, for the same reason.
     """
+    if args.expires:
+        from .store import _validate_expires
+        try:
+            _validate_expires(args.expires)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(2)
     store = _store(args)
     ledger, cfg = _ledger(args)
     content = " ".join(args.note)
@@ -768,9 +776,9 @@ def cmd_add(args):
         store.close()
         return
 
-    # A referent-bound claim is created directly: extraction would rewrite
-    # the text and decouple the claim from the state it was bound to.
-    if binding:
+    # A bound or dated claim is created directly: extraction would rewrite the
+    # text, decoupling the claim from the state or the end date it was given.
+    if binding or args.expires:
         nid = store.add_node(
             title=content[:60].strip() or content,
             content=content,
@@ -780,11 +788,14 @@ def cmd_add(args):
             prov_activity="manual-add",
             prov_source="cli",
             prov_who=[current_user],
+            extra={"expires": args.expires} if args.expires else {},
             **binding,
         )
         ref = binding.get("referent") or {}
-        bound = ref.get("path") or ref.get("url") or "clocks only"
-        print(f"  Added (bound to {bound}): {content[:60]} ({nid})")
+        notes = [f"bound to {ref.get('path') or ref.get('url') or 'clocks only'}"] if binding else []
+        if args.expires:
+            notes.append(f"holds until {args.expires}")
+        print(f"  Added ({', '.join(notes)}): {content[:60]} ({nid})")
         store.close()
         return
 
@@ -2549,11 +2560,9 @@ def cmd_compact_hook(args):
     proposals = extraction.get("connections", [])
     if not isinstance(proposals, list):
         proposals = []
-    concepts = extraction.get("concepts", [])
-    if not isinstance(concepts, list):
-        concepts = []
+    captured = _captured_notes(extraction)
     capture_instant = operation_now()
-    for concept in concepts:
+    for concept in captured:
         if not isinstance(concept, dict):
             continue
         # Keyword fallback emits title-only concepts (useful for linking,
@@ -2600,6 +2609,32 @@ def cmd_compact_hook(args):
     _emit_compact_context(store, args, topic, force=count > 0)
 
     store.close()
+
+
+def _captured_notes(extraction: dict) -> list:
+    """Everything the extraction found, in the shape a concept has. A decision
+    or question often is its own whole text, so that stands in for a missing
+    rationale or context."""
+    def found(kind: str) -> list:
+        items = extraction.get(kind, [])
+        return items if isinstance(items, list) else []
+
+    notes = list(found("concepts"))
+    for item in found("decisions"):
+        if isinstance(item, dict):
+            title = item.get("title") or ""
+            notes.append({"title": title, "type": "decision", "domains": item.get("domains", []),
+                          "content": item.get("statement") or item.get("rationale") or title})
+    for item in found("questions"):
+        if isinstance(item, dict):
+            # Capture titles are limited, so a long question is whole in the content.
+            question = item.get("question") or ""
+            notes.append({"title": question[:200] if isinstance(question, str) else "",
+                          "type": "question", "domains": item.get("domains", []),
+                          "content": "\n\n".join(
+                              part for part in (question, item.get("context"))
+                              if isinstance(part, str) and part.strip())})
+    return notes
 
 
 def _save_capture_state(store, key: str, topic: str, **fields) -> None:
@@ -7854,7 +7889,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--action", choices=["verify", "warn", "block"], help="Constraint action")
     s.add_argument("--scope", help="Directive scope (e.g. customer-communications)")
     s.add_argument("--owner", help="Person responsible (for watches/directives)")
-    s.add_argument("--expires", help="Expiry date YYYY-MM-DD (for watches)")
+    s.add_argument("--expires", help="Last day the note holds, YYYY-MM-DD (saved as written, no extraction)")
     s.add_argument("--resets", help="Reset schedule (e.g. monday, monthly)")
     s.add_argument("--attention-trigger",
                    help="Comma-separated conversation trigger terms for attention injection")
