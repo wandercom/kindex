@@ -400,7 +400,7 @@ def _read_stream(response, on_text) -> dict:
             raise RuntimeError("OpenAI API stream ended without a response")
     if buffer:
         on_text(buffer)
-    if final is None:
+    if not isinstance(final, dict):
         raise RuntimeError("OpenAI API stream ended without a response")
     return final
 

@@ -9,7 +9,11 @@ import pytest
 from kindex import llm
 
 
-@pytest.mark.parametrize("fields", [{}, {"response": None}], ids=["omitted", "null"])
+@pytest.mark.parametrize(
+    "fields",
+    [{}, {"response": None}, {"response": False}, {"response": []}],
+    ids=["omitted", "null", "false", "empty-array"],
+)
 def test_completion_requires_response_document(fields):
     event = {"type": "response.completed", **fields}
     stream = BytesIO(f"data: {json.dumps(event)}\n\n".encode())
