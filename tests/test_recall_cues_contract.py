@@ -343,7 +343,7 @@ def test_v15_upgrade_and_required_columns(store):
     store.close()
     upgraded = Store(config)
     try:
-        assert upgraded.get_meta('schema_version') == '22'
+        assert upgraded.get_meta('schema_version') == '23'
         assert upgraded.peek_node('source') == before
         assert cues.build_cues(upgraded)['built'] == 1
         assert cues.cue_status(upgraded)['sets'] == 1

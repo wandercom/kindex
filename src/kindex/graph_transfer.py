@@ -540,6 +540,10 @@ def _import_edges(store, bindings, *, replace: bool) -> int:
             "SELECT weight, provenance, supersedes_reverse FROM edges "
             "WHERE from_id = ? AND to_id = ? AND type = ?", key,
         ).fetchone()
+        if replace and existing and fields["supersedes_reverse"] and not existing["supersedes_reverse"]:
+            # As with an implicit reverse below, replaying a generated arc
+            # cannot revoke an independent declaration in this graph.
+            continue
         values = {"weight": 0.5, "provenance": "import", **(dict(existing) if existing else {}), **fields}
         declared[key] = values
         if existing and dict(existing) == values:

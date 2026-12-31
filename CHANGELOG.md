@@ -38,6 +38,17 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   now fails and asks for the current list.
 - Link suggestions leave a caller's open transaction intact when they cannot
   acquire their own write lock. Cron reports failed suggestion runs.
+- Schema version 23 keeps the IDs of superseded nodes when an archive move
+  removes the last live evidence. It also checks existing archives during
+  upgrade. Reimporting an older snapshot cannot make those IDs eligible
+  for link suggestions again.
+- Older title proposals and rejections retain evidence of their original
+  endpoints when part of the activity log expires. A proposal that predates
+  its successor cannot authorize a link to that successor.
+- Archive restoration, graph import and duplicate merging distinguish
+  generated reverse links from independent `supersedes` declarations.
+  Failed manual links preserve unrelated edits in the caller's transaction.
+  Opening an interrupted database creation completes the edge schema.
 
 ## [0.57.0] - 2026-12-31
 

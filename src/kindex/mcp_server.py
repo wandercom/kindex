@@ -3017,22 +3017,7 @@ def graph_merge(source_id: str, target_id: str, keep: str = "target",
         return (f"Error: pre-merge DB snapshot failed ({exc}); merge refused "
                 f"(fail-closed). Free the snapshot directory and retry.")
 
-    # Move edges from source to target
-    moved = 0
-    for edge in store.edges_from(source_id, semantic_only=True):
-        if edge["to_id"] != target_id:
-            store.add_edge(target_id, edge["to_id"],
-                           edge_type=edge.get("type", "relates_to"),
-                           weight=edge.get("weight", 0.3),
-                           provenance=f"merged from {source['title']}")
-            moved += 1
-    for edge in store.edges_to(source_id, semantic_only=True):
-        if edge["from_id"] != target_id:
-            store.add_edge(edge["from_id"], target_id,
-                           edge_type=edge.get("type", "relates_to"),
-                           weight=edge.get("weight", 0.3),
-                           provenance=f"merged from {source['title']}")
-            moved += 1
+    moved = store.copy_merge_edges(source_id, target_id, f"merged from {source['title']}")
 
     # Merge content if source has content the target lacks
     source_content = source.get("content", "")

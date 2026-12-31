@@ -44,6 +44,7 @@ from .config import Config
 from .schema import (
     SEARCH_FENCE,
     ALL_NODE_TYPES,
+    ARCHIVED_SUPERSESSIONS_SCHEMA,
     BIND_CRON_IDS,
     BIND_CRON_IDS_TRIGGER,
     BIND_SUGGESTION_PAIRS,
@@ -80,6 +81,7 @@ logger = protect_logger(logging.getLogger(__name__))
 
 SCHEMA_RECOVERY_PATH_META = "schema_recovery_snapshot_path"
 SCHEMA_RECOVERY_REASON_META = "schema_recovery_snapshot_reason"
+_V23_DIRECTION_ORIGIN = "schema_v23_direction_origin"
 
 _SEMANTIC_NODE_PLACEHOLDERS = ",".join(
     "?" for _ in SEMANTIC_GRAPH_EXCLUDED_NODE_TYPES
@@ -674,17 +676,21 @@ class Store:
         transaction, so rows a half-created store already held are
         searchable, and a trigger an earlier build left is narrowed.
         """
-        try:
-            self._conn.executescript(
+        with self._conn as conn:
+            conn.executescript(
                 "BEGIN IMMEDIATE;\n"
                 + CREATE_TABLES
                 + "\nINSERT INTO nodes_fts(nodes_fts) VALUES('rebuild');"
-                + "\nINSERT OR REPLACE INTO meta (key, value) "
-                + f"VALUES ('schema_version', '{int(SCHEMA_VERSION)}');\nCOMMIT;"
             )
-        except BaseException:
-            self._conn.rollback()
-            raise
+            # CREATE TABLE IF NOT EXISTS cannot extend an edges table that
+            # an earlier build created before it stopped short of the stamp.
+            self._ensure_edge_directions()
+            if (self.config.data_path / "archive").is_dir():
+                from .archive import index_archived_supersessions
+
+                index_archived_supersessions(self.config, conn)
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
+                         (str(SCHEMA_VERSION),))
         self._narrow_fts_update_trigger()
 
     def _narrow_fts_update_trigger(self) -> None:
@@ -839,6 +845,15 @@ class Store:
     ) -> None:
         """Persist the apology path before applying any schema mutation."""
         try:
+            if reason.startswith("schema-v22-to-"):
+                # If the activity log expired, the prior recovery reason
+                # may be the only evidence that v22 inferred arc directions.
+                # Preserve it across retries until v23 commits its repair.
+                self._conn.execute("""
+                    INSERT OR IGNORE INTO meta (key, value)
+                    SELECT ?, value FROM meta WHERE key = ?
+                      AND value GLOB 'schema-v*-to-v*' AND value NOT GLOB 'schema-v22-to-v*'
+                """, (_V23_DIRECTION_ORIGIN, SCHEMA_RECOVERY_REASON_META))
             self._conn.executemany(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                 (
@@ -1067,6 +1082,9 @@ class Store:
 
         if current_version < 22:
             self._migrate_v22()
+
+        if current_version < 23:
+            self._migrate_v23(legacy_directions=current_version < 22)
 
     def _migrate_v8(self) -> None:
         """Atomically upgrade a version-7 store to the state-resilience schema.
@@ -1876,6 +1894,45 @@ class Store:
                 owners[titles[target]].add(target)
         return proposals, supersessions
 
+    def _ensure_edge_directions(self) -> None:
+        """Finish interrupted creates, including ones already stamped by v22."""
+        conn = self._conn
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(edges)")}
+        if columns and "supersedes_reverse" not in columns:
+            conn.execute("ALTER TABLE edges ADD COLUMN supersedes_reverse INTEGER NOT NULL DEFAULT 0")
+            activity = {r["name"] for r in conn.execute("PRAGMA table_info(activity_log)")}
+            if {"action", "target_id", "details"} <= activity:
+                conn.execute(RECOVER_SUPERSEDES_DIRECTION)
+
+    def _migrate_v23(self, *, legacy_directions: bool = False) -> None:
+        """Recover supersessions and displaced title owners before accepting links."""
+        from .archive import index_archived_supersessions
+        from .suggestion_history import recover_edge_directions, recover_title_history
+
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            # Rollback also restores this evidence for a retry.
+            if conn.execute("DELETE FROM meta WHERE key = ?", (_V23_DIRECTION_ORIGIN,)).rowcount:
+                legacy_directions = True
+            self._ensure_edge_directions()
+            conn.execute(ARCHIVED_SUPERSESSIONS_SCHEMA)
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(edges)")}
+            if {"id", "from_id", "to_id", "type", "updated_at"} <= columns:
+                arcs = [dict(r) for r in conn.execute(
+                    "SELECT id, from_id, to_id, updated_at, supersedes_reverse "
+                    "FROM edges WHERE type = 'supersedes'"
+                )]
+                recover_edge_directions(conn, arcs, legacy_directions=legacy_directions)
+                conn.executemany(
+                    "UPDATE edges SET supersedes_reverse = ? WHERE id = ? AND supersedes_reverse != ?",
+                    ((e["supersedes_reverse"], e["id"], e["supersedes_reverse"]) for e in arcs),
+                )
+            index_archived_supersessions(self.config, conn, legacy_directions=legacy_directions)
+            recover_title_history(conn)
+            conn.execute(RETIRE_REJECTED_DUPLICATES.format(scope=""))
+            conn.execute("UPDATE meta SET value = '23' WHERE key = 'schema_version'")
+
     # Columns each table must carry for the code that queries it to work.
     # Checked by `kin doctor`, which is the only place that catches the failure
     # class v10 repairs: a table that exists with the right name and the wrong
@@ -1891,6 +1948,7 @@ class Store:
             "audience", "referent", "asserted_at", "true_of", "standing",
         },
         "edges": {"from_id", "to_id", "type", "weight", "supersedes_reverse"},
+        "archived_supersessions": {"predecessor", "successor"},
         "capture_candidates": {"payload_digest", "status"},
         "suggestion_pairs": {"suggestion_id", "node_a", "node_b"},
         "suggestions": {"concept_a", "concept_b", "identity_kind"},
@@ -2500,6 +2558,8 @@ class Store:
             SELECT predecessor FROM (
                 SELECT from_id AS successor, to_id AS predecessor FROM edges
                 WHERE type = 'supersedes' AND supersedes_reverse = 0
+                UNION ALL
+                SELECT successor, predecessor FROM archived_supersessions
                 UNION ALL
                 {SUPERSESSION_MARKERS}
             )
@@ -4396,15 +4456,27 @@ class Store:
 
     def add_edge(self, from_id: str, to_id: str, edge_type: str = "relates_to",
                  weight: float = 0.5, provenance: str = "",
-                 bidirectional: bool = True) -> None:
-        """Add an edge. Bidirectional by default (enforces graph invariant)."""
-        with self.conn:
-            self._insert_edge(from_id, to_id, edge_type, weight, provenance, bidirectional)
+                 bidirectional: bool = True, *, reverse_weight: float | None = None) -> None:
+        """Commit a manual link immediately, rolling back only this link on failure."""
+        conn = self.conn
+        # A connection context would roll back unrelated pending edits on
+        # either insert failure. Success retains the usual commit boundary.
+        conn.execute("SAVEPOINT kindex_add_edge")
+        try:
+            self._insert_edge(from_id, to_id, edge_type, weight, provenance, bidirectional,
+                              reverse_weight=reverse_weight)
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK TO kindex_add_edge")
+                conn.execute("RELEASE kindex_add_edge")
+            raise
         self._log("add_edge", f"{from_id}->{to_id}", "",
                   details={"type": edge_type, "weight": weight})
 
     def _insert_edge(self, from_id: str, to_id: str, edge_type: str,
-                     weight: float, provenance: str, bidirectional: bool) -> None:
+                     weight: float, provenance: str, bidirectional: bool, *,
+                     reverse_weight: float | None = None) -> None:
         """Write both directions without committing the caller's transaction."""
         provenance = redact_text(provenance)
         now = _utc_now()
@@ -4419,8 +4491,33 @@ class Store:
                 """INSERT OR IGNORE INTO edges
                    (from_id, to_id, type, weight, provenance, updated_at, supersedes_reverse)
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (to_id, from_id, edge_type, weight * 0.8, provenance, now, edge_type == "supersedes"),
+                (to_id, from_id, edge_type, weight * 0.8 if reverse_weight is None else reverse_weight,
+                 provenance, now, edge_type == "supersedes"),
             )
+
+    def copy_merge_edges(self, source_id: str, target_id: str, provenance: str) -> int:
+        """Copy semantic relationships without turning a reciprocal into a declaration."""
+        edges = self.edges_from(source_id, semantic_only=True) + self.edges_to(
+            source_id, semantic_only=True)
+        # A reverse may have kept its original weight across a reweight of
+        # the declaration. Copy it with that declaration, in either direction.
+        reverse = {
+            (e["to_id"], e["from_id"]): e["weight"] for e in edges if e["supersedes_reverse"]
+        }
+        moved = 0
+        for edge in edges:
+            a, b = edge["from_id"], edge["to_id"]
+            if target_id in (a, b) or edge["supersedes_reverse"]:
+                continue
+            reverse_weight = reverse.get((a, b)) if edge["type"] == "supersedes" else None
+            self.add_edge(
+                target_id if a == source_id else a, target_id if b == source_id else b,
+                edge["type"], edge["weight"], provenance,
+                bidirectional=edge["type"] != "supersedes" or reverse_weight is not None,
+                reverse_weight=reverse_weight,
+            )
+            moved += 1 + int(reverse_weight is not None)
+        return moved
 
     def expand_multihop(
         self,

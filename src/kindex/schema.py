@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 # Legacy imports can carry the successor marker without a status change.
 # Match canonical_status before ranking. SQLite returns false as numeric
@@ -601,3 +601,15 @@ BEGIN
 END;
 """
 CREATE_TABLES += BIND_CRON_IDS_TRIGGER + REJECT_CRON_PAIR_TRIGGER
+
+# Archived identities intentionally outlive their rows in the live graph.
+# Keep only the directed IDs here, so checking a pair under the write lock
+# never needs a filesystem scan or a cross-database transaction.
+ARCHIVED_SUPERSESSIONS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS archived_supersessions (
+    predecessor TEXT NOT NULL,
+    successor TEXT NOT NULL,
+    PRIMARY KEY (predecessor, successor)
+) WITHOUT ROWID;
+"""
+CREATE_TABLES += ARCHIVED_SUPERSESSIONS_SCHEMA

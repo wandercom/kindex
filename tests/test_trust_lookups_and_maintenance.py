@@ -1097,7 +1097,7 @@ def test_v21_recovers_declared_direction_independently_of_weights(store, opposit
     store.close()
 
     with closing(Store(store.config)) as upgraded:
-        assert upgraded.get_meta("schema_version") == "22"
+        assert upgraded.get_meta("schema_version") == "23"
         # The next maintenance pass can prune the audit log.
         upgraded.conn.execute("UPDATE activity_log SET timestamp = '2000-01-01'")
         upgraded.conn.commit()
@@ -1152,7 +1152,7 @@ def test_v22_rollback_preserves_the_pre_upgrade_graph_and_receipts(store):
         ).fetchone()
         db.execute("DROP TRIGGER interrupt_v22")
     with closing(Store(store.config)) as upgraded:
-        assert upgraded.get_meta("schema_version") == "22"
+        assert upgraded.get_meta("schema_version") == "23"
         assert upgraded.pending_suggestions() == [proposal]
         assert [tuple(row) for row in upgraded.conn.execute(
             "SELECT suggestion_id, node_a, node_b FROM suggestion_pairs"
@@ -1597,7 +1597,7 @@ def test_v20_alias_recovery_rolls_back_and_preserves_both_candidate_pairs(store)
 
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "22"
+        assert upgraded.get_meta("schema_version") == "23"
         assert {tuple(r) for r in upgraded.conn.execute(pairs, (sid,))} == {
             wrong_pair, tuple(sorted((old, peer))),
         }
@@ -1622,7 +1622,7 @@ def test_v16_legacy_rejection_after_both_titles_change(store):
     store.close()
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "22"
+        assert upgraded.get_meta("schema_version") == "23"
         upgraded.update_node(first, title=TITLE + " v2")
         upgraded.update_node(second, title=TITLE + " v3")
         upgraded.update_suggestion(legacy, "rejected")
@@ -1745,7 +1745,7 @@ def test_v18_pending_suggestion_bound_before_title_reuse(store):
 
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "22"
+        assert upgraded.get_meta("schema_version") == "23"
         upgraded.delete_node(original)
         replacement = upgraded.add_node("Schedule")
         with pytest.raises(ValueError, match="endpoints changed"):
@@ -1811,7 +1811,7 @@ def test_v19_ambiguous_alias_cannot_bind_on_a_later_rename(store):
 
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "22"
+        assert upgraded.get_meta("schema_version") == "23"
         new = upgraded.supersede_node(old, "Schedule")
         upgraded.update_node(peer, title="Other notes")
         upgraded.update_node(peer, title="Schedule notes")
@@ -1857,7 +1857,7 @@ def test_v19_alias_upgrade_rolls_back_trigger_and_version_on_failure(store):
 
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "22"
+        assert upgraded.get_meta("schema_version") == "23"
         assert upgraded.pending_suggestions() == [proposal]
         upgraded.accept_suggestion(proposal["id"], first, peer)
         assert [e["to_id"] for e in upgraded.edges_from(first)] == [peer]
@@ -1885,7 +1885,7 @@ def test_v17_accumulated_pairs_cannot_authorize_acceptance(store):
 
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "22"
+        assert upgraded.get_meta("schema_version") == "23"
         with pytest.raises(ValueError, match="endpoints changed"):
             upgraded.accept_suggestion(legacy, newcomer, peer)
         assert not upgraded.edges_from(newcomer)

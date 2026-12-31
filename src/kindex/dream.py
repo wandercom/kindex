@@ -329,23 +329,7 @@ def merge_nodes(store: Store, source_id: str, target_id: str) -> bool:
         )
         return False
 
-    # Move edges from source to target
-    for edge in store.edges_from(source_id, semantic_only=True):
-        if edge["to_id"] != target_id:
-            store.add_edge(
-                target_id, edge["to_id"],
-                edge_type=edge.get("type", "relates_to"),
-                weight=edge.get("weight", 0.3),
-                provenance="dream-cycle merge",
-            )
-    for edge in store.edges_to(source_id, semantic_only=True):
-        if edge["from_id"] != target_id:
-            store.add_edge(
-                edge["from_id"], target_id,
-                edge_type=edge.get("type", "relates_to"),
-                weight=edge.get("weight", 0.3),
-                provenance="dream-cycle merge",
-            )
+    store.copy_merge_edges(source_id, target_id, "dream-cycle merge")
 
     # Merge content if source has unique content
     if source_content and source_content not in target_content:
