@@ -218,7 +218,17 @@ class Vault:
         self, node: TopicNode | SkillNode, path: Path, *, force: bool = False
     ) -> None:
         """Refresh the caller's node in place, including links saved by other views."""
-        meta, body = parse_frontmatter(path)
+        try:
+            meta, body = parse_frontmatter(path)
+        except FileNotFoundError:
+            if not force:
+                raise
+            # A previously saved source may have moved out of the vault.
+            if self._baseline.pop(path, None) is not None:
+                collection = self.topics if isinstance(node, TopicNode) else self.skills
+                collection.pop(node.slug, None)
+                self._rebuild_indexes()
+            return
         current = type(node)(slug=node.slug, path=path, body=body, **meta)
         if isinstance(current, TopicNode):
             current.topic = current.topic or node.slug
@@ -226,8 +236,7 @@ class Vault:
         else:
             current.skill = current.skill or node.slug
         # Only import fields that the caller hasn't edited since load/save.
-        # Links always follow disk, including when replacement raised after
-        # committing. Keep the baseline independent of mutable live values.
+        # Keep the baseline independent of mutable live values.
         previous = self._baseline.get(path)
         self._baseline[path] = current.model_copy(deep=True)
         if previous is not None and previous != current:
@@ -244,9 +253,27 @@ class Vault:
                         node.model_extra[key] = current.model_extra[key]
                     else:
                         node.model_extra.pop(key, None)
-        if not force and node.connects_to == current.connects_to:
-            return
+        if not force:
+            # Merge pending annotations onto the latest links. During failure
+            # recovery both indexes must instead reflect exactly what persisted.
+            if previous is not None and node.connects_to != previous.connects_to:
+                baseline = {e.target: e for e in previous.connects_to}
+                local = {e.target: e for e in node.connects_to}
+                for edge in current.connects_to:
+                    old = baseline.get(edge.target)
+                    edit = local.get(edge.target)
+                    if old is None or edit is None:
+                        continue
+                    if edit.reason != old.reason:
+                        edge.reason = edit.reason
+                    if edit.weight != old.weight:
+                        edge.weight = edit.weight
+            if node.connects_to == current.connects_to:
+                return
         node.connects_to = current.connects_to
+        self._rebuild_indexes()
+
+    def _rebuild_indexes(self) -> None:
         self.forward.clear()
         self.reverse.clear()
         self._build_indexes()
@@ -285,7 +312,5 @@ class Vault:
                 self.reverse[target].append((source, edge))
         except BaseException:
             # Replacement may have succeeded before the interruption.
-            if path.exists():
-                # Force an index rebuild even if only publication was interrupted.
-                self._refresh_source(node, path, force=True)
+            self._refresh_source(node, path, force=True)
             raise

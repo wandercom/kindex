@@ -348,3 +348,37 @@ def test_stale_view_merges_pending_fields(tmp_vault):
     stale.add_edge("a", "c", 0.7, "second")
     notes["a"] = Note("Local draft", "Local page", "Remote excerpt")
     check(stale, notes, {("a", "b"): (0.6, "first"), ("a", "c"): (0.7, "second")})
+
+
+@pytest.mark.parametrize("other_writer", [False, True])
+def test_pending_edge_reason_survives_new_link(tmp_vault, other_writer):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    tmp_vault.add_edge("a", "b", 0.3, "original")
+    tmp_vault.topics["a"].edge_to("b").reason = "revised"
+    if other_writer:
+        Vault(tmp_vault.config).load().add_edge("a", "b", 0.8, "original")
+    tmp_vault.add_edge("a", "c", 0.7, "second")
+    check(tmp_vault, notes, {
+        ("a", "b"): (0.8 if other_writer else 0.3, "revised"),
+        ("a", "c"): (0.7, "second"),
+    })
+
+
+def test_source_moved_during_replace(tmp_vault):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    tmp_vault.add_edge("a", "b", 0.3, "original")
+    tmp_vault.add_edge("c", "b", 0.4, "unaffected")
+
+    def move_source(src, dst):
+        dst.rename(dst.with_suffix(".bak"))
+        raise OSError("source moved")
+
+    with patch("kindex.vault.os.replace", move_source), pytest.raises(OSError, match="source moved"):
+        tmp_vault.add_edge("a", "c", 0.7, "second")
+    del notes["a"]
+    check(tmp_vault, notes, {("c", "b"): (0.4, "unaffected")})
+    assert tmp_vault.edges_from("a") == []
