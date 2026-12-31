@@ -3,6 +3,7 @@
 import json
 import os
 import random
+import sqlite3
 import subprocess
 import sys
 from contextlib import closing
@@ -369,3 +370,111 @@ def test_cli_cutoff_for_local_export_times(tmp_path, zone, analyzed, eligible):
     shown = cli("show", base)
     assert f"**Source:** {path.resolve()}" in shown
     assert f"base version {day}" in shown
+
+
+@pytest.mark.parametrize("mode", ["shared", "unfiltered", "filtered"])
+def test_overlapping_imports_keep_content_and_file_path_together(tmp_path, monkeypatch, mode):
+    paths = {day: write_graph(tmp_path / str(day), day, ["rail", "leg"]) for day in (1, 3, 4)}
+    config = Config(data_dir=str(tmp_path / "data"))
+
+    def ingest(store, day):
+        if mode == "shared":
+            return ingest_understand_anything(store, paths[day], limit=1)
+        since = "2024-02-02" if mode == "filtered" else None
+        return adapter.ingest(store, directory=paths[day], limit=1, since=since)
+
+    with closing(Store(config)) as first, closing(Store(config)) as second:
+        assert ingest_understand_anything(first, paths[1], limit=1).created == 1
+        base = first.get_node_by_title("base")["id"]
+        update = first.update_node
+        visible = None
+
+        def update_then_reimport(node_id, **fields):
+            nonlocal visible
+            update(node_id, **fields)
+            # The other connection can write as soon as this update commits.
+            visible = second.peek_node(node_id)
+            result = ingest(second, 4)
+            assert not result.errors
+            assert (result.created, result.updated) == (0, 1)
+
+        monkeypatch.setattr(first, "update_node", update_then_reimport)
+        result = ingest(first, 3)
+        assert not result.errors
+        assert (result.created, result.updated) == (0, 1)
+        for node, day in [(first.peek_node(base), 4), (visible, 3)]:
+            assert node["content"] == f"base version {day}"
+            assert node["prov_source"] == str(paths[day].resolve())
+            assert node["extra"]["relative_path"] == f"v{day}/base.py"
+
+
+def test_cli_cutoff_ignores_unrelated_marked_temp_directory(tmp_path):
+    path = write_graph(tmp_path / "repo", 3, ["rail", "leg"])
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / ".kindex-no-index").touch()
+    config = Config(data_dir=str(tmp_path / "data"))
+
+    for options, counts in [([], "3 created"), (["--since", "2024-02-02"], "3 updated")]:
+        result = subprocess.run(
+            [sys.executable, "-m", "kindex.cli", "ingest", "understand-anything",
+             "--directory", str(path.parent.parent), "--data-dir", config.data_dir, *options],
+            cwd=tmp_path, env={**os.environ, "TMPDIR": str(scratch)},
+            capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == 0, result.stderr
+        assert counts in result.stdout
+        assert str(path.resolve()) in result.stdout
+        with closing(Store(config)) as store:
+            assert_snapshot(store, path, 3)
+        assert not list(config.data_path.rglob("knowledge-graph.json"))
+
+
+@pytest.mark.parametrize("marked", ["repo", "data"])
+def test_cutoff_still_refuses_marked_source_or_store(tmp_path, marked):
+    path = write_graph(tmp_path / "repo", 3, ["rail", "leg"])
+    config = Config(data_dir=str(tmp_path / "data"))
+    with closing(Store(config)) as store:
+        before = store.conn.total_changes
+        (tmp_path / marked / ".kindex-no-index").touch()
+        result = adapter.ingest(store, directory=path, since="2024-02-02")
+        assert result.errors and "Content indexing is disabled" in result.errors[0]
+        assert result.total == 0
+        assert store.conn.total_changes == before
+
+
+@pytest.mark.parametrize("since", [None, "2024-02-02"])
+def test_failed_metadata_write_rolls_back_document(tmp_path, since):
+    first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
+    incoming = write_graph(tmp_path / "next", 3, ["leg", "rail"])
+    config = Config(data_dir=str(tmp_path / "data"))
+    with closing(Store(config)) as store, closing(Store(config)) as reader:
+        assert adapter.ingest(store, directory=first).created == 3
+        before = graph_facts(reader)
+        store.conn.execute(
+            "CREATE TEMP TRIGGER reject_metadata BEFORE UPDATE OF extra ON nodes "
+            "BEGIN SELECT RAISE(ABORT, 'metadata rejected'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="metadata rejected"):
+            adapter.ingest(store, directory=incoming, since=since)
+        assert not store.conn.in_transaction
+        assert graph_facts(reader) == before
+        assert graph_facts(store) == before
+        assert not list(config.data_path.rglob("knowledge-graph.json"))
+        store.conn.execute("DROP TRIGGER reject_metadata")
+        assert adapter.ingest(store, directory=incoming, since=since).updated == 3
+        assert_snapshot(reader, incoming, 3)
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_malformed_graph_retains_original_path_and_error(tmp_path, direct):
+    path = write_graph(tmp_path / "repo", 3, ["rail", "leg"])
+    path.write_text('{"nodes": [', encoding="utf-8")
+    source = path if direct else path.parent.parent
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        before = store.conn.total_changes
+        expected = ingest_understand_anything(store, source)
+        assert expected.errors[0].startswith(f"Invalid JSON in {path.resolve()}:")
+        result = adapter.ingest(store, directory=source, since="2024-02-02")
+        assert result == expected
+        assert store.conn.total_changes == before

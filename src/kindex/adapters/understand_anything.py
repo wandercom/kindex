@@ -81,11 +81,14 @@ class UnderstandAnythingAdapter:
         if _snapshot_time(graph, after.st_mtime_ns) <= cutoff:
             return IngestResult(skipped=len((graph.get("nodes") or [])[:limit]))
 
-        # The shared importer accepts only paths. Give it the exact text we
-        # checked in a private directory, never a second read of the source.
+        # The shared importer accepts only paths and checks their indexing
+        # policy. Stage the exact text we checked under the approved store
+        # so an unrelated TMPDIR cannot veto the import.
         del graph
         writer = _ImportStore(store, path)
-        with TemporaryDirectory() as directory:
+        data_dir = store.config.data_path
+        data_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=data_dir, prefix=".ua-") as directory:
             snapshot = Path(directory) / "knowledge-graph.json"
             snapshot.write_text(data, encoding="utf-8", newline="")
             result = ingest_understand_anything(writer, snapshot, limit=limit)
@@ -139,13 +142,42 @@ class _ImportStore:
         return self._store.add_node(prov_source=self._source or prov_source, **fields)
 
     def update_node(self, node_id: str, *, prov_source: str, extra: dict, **fields: Any) -> None:
-        self._store.update_node(node_id, prov_source=self._source or prov_source, **fields)
-        # A lock or claim may have changed since the importer looked up the node.
-        self._store.atomic_extra_update(node_id, lambda current: current.update(extra))
+        update = _DocumentUpdate(self._store, node_id, extra)
+        update.apply(prov_source=self._source or prov_source, **fields)
 
     def add_edge(self, *args: Any, **kwargs: Any) -> None:
         self._store.add_edge(*args, **kwargs)
         self.edges_created += 1
+
+
+class _DocumentUpdate:
+    """Run update_node's statement and the metadata merge in one transaction."""
+
+    def __init__(self, store: Store, node_id: str, extra: dict):
+        self.store = store
+        self.connection = store.conn
+        self.node_id = node_id
+        self.extra = extra
+
+    def apply(self, **fields: Any) -> None:
+        # update_node owns field validation, redaction and activity logging,
+        # but normally commits its UPDATE before returning to the caller.
+        try:
+            self.store._conn = self
+            self.store.update_node(self.node_id, **fields)
+        finally:
+            self.store._conn = self.connection
+
+    def execute(self, statement: str, values: list) -> None:
+        # Restore the connection before taking the writer lock. Merge into
+        # fresh metadata so a lock or claim acquired after lookup survives.
+        self.store._conn = self.connection
+
+        def write(current: dict) -> None:
+            self.connection.execute(statement, values)
+            current.update(self.extra)
+
+        self.store.atomic_extra_update(self.node_id, write)
 
 
 adapter = UnderstandAnythingAdapter()
