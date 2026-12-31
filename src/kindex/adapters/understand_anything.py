@@ -39,45 +39,61 @@ class UnderstandAnythingAdapter:
         if not directory:
             return IngestResult(errors=["--directory is required"])
 
-        from ..code_map import _resolve_ua_graph, ingest_understand_anything
+        from ..code_map import _resolve_ua_graph
+        from ..project_store import content_indexing_refusal
 
-        if since:
-            from ..project_store import content_indexing_refusal
+        path = _resolve_ua_graph(directory)
+        reason = content_indexing_refusal(store.config, source_paths=(Path(directory), path))
+        if reason:
+            return IngestResult(errors=[reason])
 
-            path = _resolve_ua_graph(directory)
-            reason = content_indexing_refusal(store.config, source_paths=(Path(directory), path))
-            if reason:
-                return IngestResult(errors=[reason])
+        cutoff = None
+        if since is not None:
             try:
                 cutoff = date.fromisoformat(since)
             except ValueError:
                 return IngestResult(errors=[f"Invalid ISO date for --since: {since}"])
 
-            try:
+        try:
+            # Retry an in-place rewrite. A rename leaves the open descriptor
+            # pointing at the original snapshot, including its own mtime.
+            for _ in range(2):
                 with path.open(encoding="utf-8") as source:
-                    mtime = os.fstat(source.fileno()).st_mtime
-                    graph = json.loads(source.read())
-            except (FileNotFoundError, NotADirectoryError):
-                return IngestResult(errors=[f"Understand-Anything graph not found: {path}"])
-            except json.JSONDecodeError as exc:
-                return IngestResult(errors=[f"Invalid JSON in {path}: {exc}"])
+                    before = os.fstat(source.fileno())
+                    data = source.read()
+                    after = os.fstat(source.fileno())
+                if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
+                    after.st_size, after.st_mtime_ns, after.st_ctime_ns
+                ):
+                    break
+            else:
+                return IngestResult(errors=[f"Graph changed while reading: {path}"])
+            graph = json.loads(data)
+        except (FileNotFoundError, NotADirectoryError):
+            return IngestResult(errors=[f"Understand-Anything graph not found: {path}"])
+        except json.JSONDecodeError as exc:
+            return IngestResult(errors=[f"Invalid JSON in {path}: {exc}"])
 
-            # Copying an old graph can give it a newer modification time.
-            analyzed = (graph.get("project") or {}).get("analyzedAt")
-            try:
-                snapshot_date = date.fromisoformat(str(analyzed)[:10])
-            except ValueError:
-                snapshot_date = datetime.fromtimestamp(mtime, timezone.utc).date()
-            if snapshot_date <= cutoff:
-                return IngestResult(skipped=len((graph.get("nodes") or [])[:limit]))
-            return _import_snapshot(store, graph, path, limit, verbose)
+        if cutoff is not None and _snapshot_date(graph, after.st_mtime) <= cutoff:
+            return IngestResult(skipped=len((graph.get("nodes") or [])[:limit]))
+        return _import_snapshot(store, graph, path, limit, verbose)
 
-        return ingest_understand_anything(
-            store,
-            Path(directory),
-            limit=limit,
-            verbose=verbose,
-        )
+
+def _snapshot_date(graph: dict[str, Any], mtime: float) -> date:
+    """Prefer the analysis date because copying a graph can change its mtime."""
+    analyzed = (graph.get("project") or {}).get("analyzedAt")
+    if isinstance(analyzed, str):
+        try:
+            # Python 3.10 requires an explicit offset for UTC.
+            if analyzed.endswith("Z"):
+                analyzed = analyzed[:-1] + "+00:00"
+            stamp = datetime.fromisoformat(analyzed)
+            if stamp.tzinfo is not None:
+                stamp = stamp.astimezone(timezone.utc)
+            return stamp.date()
+        except (ValueError, OverflowError):
+            pass
+    return datetime.fromtimestamp(mtime, timezone.utc).date()
 
 
 def _import_snapshot(

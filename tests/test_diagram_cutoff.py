@@ -140,3 +140,66 @@ def test_cutoff_preserves_missing_graph_error_when_parent_is_file(tmp_path):
         filtered = adapter.ingest(store, directory=tmp_path, since="2024-02-02")
         assert filtered.errors == baseline.errors
         assert store.all_nodes() == []
+
+
+@pytest.mark.parametrize(
+    "analyzed, day, eligible",
+    [
+        ("2024-02-03T25:00:00Z", 1, False),
+        ("2024-02-01Tinvalid", 3, True),
+        ("2024-02-03T00:30:00+01:00", 3, False),
+        ("2024-02-02T23:30:00Z", 3, False),
+        ("2024-02-02T23:30:00-01:00", 1, True),
+    ],
+)
+def test_analysis_timestamp_uses_utc_or_file_date(tmp_path, analyzed, day, eligible):
+    current = write_graph(tmp_path / "current", 3, ["rail", "leg"])
+    path = write_graph(tmp_path / "incoming", day, ["leg", "rail"])
+    stamp = path.stat().st_mtime
+    graph = json.loads(path.read_text(encoding="utf-8"))
+    graph["project"]["analyzedAt"] = analyzed
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    os.utime(path, (stamp, stamp))
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        assert adapter.ingest(store, directory=current).created == 3
+        result = adapter.ingest(store, directory=path, since="2024-02-02")
+        assert not result.errors
+        assert (result.created, result.updated) == (0, 3 if eligible else 0)
+        assert_snapshot(store, path if eligible else current, day if eligible else 3)
+
+
+def test_empty_cutoff_is_an_error(tmp_path):
+    path = write_graph(tmp_path, 1, ["rail", "leg"])
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        result = adapter.ingest(store, directory=path, since="")
+        assert result.errors and "--since" in result.errors[0]
+        assert store.all_nodes() == []
+
+
+def test_in_place_refresh_during_read(tmp_path, monkeypatch):
+    path = write_graph(tmp_path / "current", 3, ["rail", "leg"])
+    older = write_graph(tmp_path / "incoming", 1, ["leg", "rail"])
+    graph = json.loads(older.read_text(encoding="utf-8"))
+    del graph["project"]["analyzedAt"]
+    stamp = older.stat().st_mtime
+    fstat = os.fstat
+    refreshed = False
+
+    def refresh_after_stat(fd):
+        nonlocal refreshed
+        info = fstat(fd)
+        if not refreshed and os.path.samestat(info, path.stat()):
+            refreshed = True
+            path.write_text(json.dumps(graph), encoding="utf-8")
+            os.utime(path, (stamp, stamp))
+        return info
+
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        assert adapter.ingest(store, directory=path).created == 3
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fstat", refresh_after_stat)
+            result = adapter.ingest(store, directory=path, since="2024-02-02")
+        assert refreshed
+        assert not result.errors
+        assert (result.created, result.updated) == (0, 0)
+        assert_snapshot(store, path, 3)
