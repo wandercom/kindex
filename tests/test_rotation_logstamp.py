@@ -221,6 +221,15 @@ def test_text_wrapper_keeps_fragments_buffered_until_flush():
         assert raw.getvalue().decode() == single_batch("pq")
 
 
+class WriteOnlySink:
+    def __init__(self):
+        self.chunks = []
+
+    def write(self, text):
+        self.chunks.append(text)
+        return len(text)
+
+
 class NonseekableBuffer(BytesIO):
     def seekable(self):
         return False
@@ -234,7 +243,9 @@ class RedirectedText(TextIOWrapper):
         super().__init__(NonseekableBuffer(), encoding="utf-8")
 
 
-@pytest.mark.parametrize("backend", [StringIO, TextIOWrapper, Pipe, BufferedPipe, RedirectedText])
+@pytest.mark.parametrize(
+    "backend", [StringIO, TextIOWrapper, Pipe, BufferedPipe, RedirectedText, WriteOnlySink]
+)
 def test_writer_can_continue_line_before_first_write_returns(backend):
     accepted = Event()
     release = Event()
@@ -264,6 +275,8 @@ def test_writer_can_continue_line_before_first_write_returns(backend):
     if backend is TextIOWrapper:
         buffer.seek(0)
         assert buffer.read() == single_batch("pq\nr")
+    elif backend is WriteOnlySink:
+        assert "".join(buffer.chunks) == single_batch("pq\nr")
     elif backend is RedirectedText:
         stream.flush()
         assert buffer.buffer.getvalue().decode() == single_batch("pq\nr")
@@ -271,7 +284,9 @@ def test_writer_can_continue_line_before_first_write_returns(backend):
         assert buffer.getvalue() == single_batch("pq\nr")
 
 
-@pytest.mark.parametrize("backend", [StringIO, TextIOWrapper, Pipe, BufferedPipe])
+@pytest.mark.parametrize(
+    "backend", [StringIO, TextIOWrapper, Pipe, BufferedPipe, RedirectedText, WriteOnlySink]
+)
 @pytest.mark.parametrize("rejected", ["p\n", "p"])
 def test_rejection_preserves_intervening_successful_write(backend, rejected):
     pending = Event()
@@ -295,6 +310,9 @@ def test_rejection_preserves_intervening_successful_write(backend, rejected):
         try:
             assert pending.wait(timeout=5)
             assert stream.write("q") == 1
+            if backend is RedirectedText:
+                stream.flush()
+                assert buffer.buffer.getvalue().decode() == single_batch("q")
         finally:
             release.set()
         with pytest.raises(OSError, match="write rejected"):
@@ -303,6 +321,11 @@ def test_rejection_preserves_intervening_successful_write(backend, rejected):
     if backend is TextIOWrapper:
         buffer.seek(0)
         output = buffer.read()
+    elif backend is WriteOnlySink:
+        output = "".join(buffer.chunks)
+    elif backend is RedirectedText:
+        stream.flush()
+        output = buffer.buffer.getvalue().decode()
     else:
         output = buffer.getvalue()
     assert output == "2040-03-04T05:06:07+00:00 qp\n"

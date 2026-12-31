@@ -51,6 +51,7 @@ class TimestampedStream:
         self._accepted_chars = 0
         self._text_origin: int | None = None
         self._callbacks = local()
+        self._opaque_deferred: list[str] | None = None
 
     def _position(self, *, observe_overlap: bool = False) -> int | None:
         stream = self._stream
@@ -96,9 +97,18 @@ class TimestampedStream:
         if (
             isinstance(stream, TextIOWrapper)
             and isinstance(stream.buffer, BytesIO)
-            and stream.write_through
         ):
-            return len(stream.buffer.getvalue())
+            if stream.write_through:
+                return len(stream.buffer.getvalue())
+            if not observe_overlap:
+                return self._accepted_chars
+            # A redirected wrapper may expose only its byte sink. Drain
+            # buffered text on overlap and compare characters, not bytes.
+            try:
+                stream.flush()
+                return len(stream.buffer.getvalue().decode(stream.encoding))
+            except (OSError, UnicodeError):
+                return None
         return None
 
     def _correct_tail(self, start: int, rendered: str, prefix: str) -> None:
@@ -164,12 +174,13 @@ class TimestampedStream:
         with self._state_lock:
             at_line_start = self._at_line_start
             position = self._position(observe_overlap=bool(self._pending))
-            # With no observable cursor (e.g. redirected stdout), retain
-            # call order even when the next writer is on another thread.
+            # A write-only sink gives no evidence of acceptance until
+            # write returns. Buffer overlaps alongside reentrant callbacks
+            # so the pending writer can finish without blocking its caller.
+            if self._opaque_deferred is not None:
+                self._opaque_deferred.append(text)
+                return
             for start, line_end in reversed(self._pending.values()):
-                if start is None and position is None:
-                    at_line_start = line_end
-                    break
                 if start is not None and position is not None and position > start:
                     at_line_start = line_end
                     break
@@ -183,12 +194,16 @@ class TimestampedStream:
             rendered = "".join(out)
             token = next(self._sequence)
             self._pending[token] = (position, at_line_start)
+            if position is None:
+                self._opaque_deferred = self._callbacks.deferred
         succeeded = False
         try:
             self._stream.write(rendered)
             succeeded = True
         finally:
             with self._state_lock:
+                if position is None:
+                    self._opaque_deferred = None
                 if succeeded:
                     self._accepted_chars += len(rendered)
                 pending = self._pending.pop(token, None)
