@@ -44,9 +44,40 @@ jobs:
             const { existsSync, readFileSync } = require('node:fs')
             const { relative } = require('node:path')
             const rules = JSON.parse(execFileSync('python', ['-c', `
-            import json, tomllib
+            import tomllib
+            from pydantic import BaseModel, Field, ValidationError
+
+            class Rule(BaseModel, strict=True, extra="forbid", str_min_length=1):
+                files: list[str] = Field(min_length=1)
+
+            class GuardedImport(Rule):
+                guard: str
+                statement: str
+
+            class FixtureShadow(Rule):
+                module: str
+                fixture: str = Field(pattern="^[A-Za-z_][A-Za-z0-9_]*$")
+
+            class LintRules(BaseModel, extra="forbid"):
+                F401: GuardedImport
+                F811: FixtureShadow
+
             with open("pyproject.toml", "rb") as project:
-                print(json.dumps(tomllib.load(project)["tool"]["ci-lint"]))
+                rules = LintRules.model_validate(tomllib.load(project)["tool"]["ci-lint"])
+
+            # TOML accepts arrays and integers even when the matcher needs a name.
+            for invalid in (["item"], 7):
+                sample = rules.model_dump()
+                sample["F811"]["fixture"] = invalid
+                try:
+                    LintRules.model_validate(sample)
+                except ValidationError as error:
+                    if error.errors()[0]["loc"] != ("F811", "fixture"):
+                        raise
+                else:
+                    raise AssertionError(f"Accepted invalid F811.fixture {invalid!r}")
+
+            print(rules.model_dump_json())
             `]))
 
             async function diagnostics(args, input) {
@@ -102,6 +133,9 @@ jobs:
             }
             await probe('lint_probe.py', 'import os\n', ['F401'])
             await probe('lint_probe.py', 'import os\nprint(os.name)\n', [])
+            const alias = 'from math import pi as unused_pi\n'
+            await probe('lint_probe.py', alias, ['F401'])
+            await probe('lint_probe.py', alias + 'print(unused_pi)\n', [])
             await probe('lint_probe.py', 'value =\n', ['invalid-syntax'])
             for (const filename of rules.F401.files) {
               await probe(filename, 'import os\n', ['F401'], strict)
