@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from contextlib import ExitStack
 from contextvars import ContextVar
 from uuid import uuid4
@@ -61,16 +62,29 @@ class ProjectsAdapter:
                     END
                 """)
                 cleanup.callback(conn.execute, f"DROP TRIGGER temp.{trigger}")
-            caller_transaction = conn.in_transaction
+            # Store writes can commit the caller's transaction mid-scan.
+            # A savepoint identifies it even if a later write starts another.
+            marker = None
+            if conn.in_transaction:
+                marker = f"project_scan_{uuid4().hex}"
+                conn.execute(f"SAVEPOINT {marker}")
+            completed = False
             try:
                 scan_projects(cfg, store, verbose=verbose)
                 scan_kin_files(cfg, store, verbose=verbose)
-            except Exception:
-                # A failed write can leave a transaction open. Dropping the
-                # triggers inside it would let a later rollback restore them.
-                if not caller_transaction and conn.in_transaction:
+                completed = True
+            finally:
+                if marker and conn.in_transaction:
+                    try:
+                        conn.execute(f"RELEASE SAVEPOINT {marker}")
+                    except sqlite3.OperationalError as exc:
+                        if str(exc) != f"no such savepoint: {marker}":
+                            raise
+                        marker = None
+                # End a failed scan's own transaction before dropping triggers,
+                # or a subsequent rollback could restore them.
+                if not completed and marker is None and conn.in_transaction:
                     conn.rollback()
-                raise
             created = sum(writes.values())
             return IngestResult(created=created, updated=len(writes) - created)
 

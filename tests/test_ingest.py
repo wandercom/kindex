@@ -1,6 +1,7 @@
 """Tests for ingestion — project scanning, .conv files, session learning."""
 
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -123,9 +124,10 @@ def test_project_adapter_with_active_reader(tmp_path, shadow_function_list):
         store.close()
 
 
-def test_project_adapter_rollback_does_not_restore_triggers(store_with_projects):
-    import sqlite3
-
+@pytest.mark.parametrize("caller_transaction", [False, True])
+def test_project_adapter_rollback_does_not_restore_triggers(
+    store_with_projects, caller_transaction
+):
     from kindex.adapters.projects import adapter
 
     store, cfg, root = store_with_projects
@@ -135,6 +137,8 @@ def test_project_adapter_rollback_does_not_restore_triggers(store_with_projects)
     conn = store.conn
     triggers = "SELECT name FROM sqlite_temp_master WHERE type='trigger' ORDER BY name"
     before = conn.execute(triggers).fetchall()
+    if caller_transaction:
+        conn.execute("BEGIN")
 
     with pytest.raises(sqlite3.IntegrityError, match="nodes.audience"):
         adapter.ingest(store, _config=cfg)
@@ -144,6 +148,29 @@ def test_project_adapter_rollback_does_not_restore_triggers(store_with_projects)
     config.write_text("audience: team\n")
     retry = adapter.ingest(store, _config=cfg)
     assert (retry.created, retry.updated) == (0, 1)
+
+
+def test_project_adapter_preserves_uncommitted_caller_work(tmp_path):
+    from kindex.adapters.projects import adapter
+
+    root = tmp_path / "projects"
+    project = _canonical_checkout(root / "iris")
+    (project / ".kin").mkdir()
+    (project / ".kin/config").write_text("audience: null\n")
+    cfg = Config(data_dir=str(tmp_path / "data"), project_dirs=[str(root)])
+    store = Store(cfg)
+    try:
+        conn = store.conn
+        conn.execute("CREATE TEMP TABLE pending (value INTEGER)")
+        conn.execute("INSERT INTO pending VALUES (1)")
+        assert conn.in_transaction
+        with pytest.raises(sqlite3.IntegrityError, match="nodes.audience"):
+            adapter.ingest(store, _config=cfg)
+        assert conn.execute("SELECT value FROM pending").fetchone()[0] == 1
+        conn.rollback()
+        assert conn.execute("SELECT value FROM pending").fetchone() is None
+    finally:
+        store.close()
 
 
 def test_project_adapter_preserves_caller_trigger(store_with_projects):
