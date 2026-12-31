@@ -54,6 +54,7 @@ class TestSyncVersion(unittest.TestCase):
             "HOME": str(self.repo),
             "PATH": os.environ["PATH"],
             "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_ATTR_NOSYSTEM": "1",
             "TMPDIR": str(self.repo),
         }
         self.git("init", "-q")
