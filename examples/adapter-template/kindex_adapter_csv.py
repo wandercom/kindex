@@ -186,8 +186,8 @@ class CSVAdapter:
             # Check the range first so DictReader never parses a row past the limit.
             for i, row in zip(range(limit), csv.DictReader(f)):
                 title = row.get("title", f"row-{i}")
-                content = row.get("content", "")
-                node_type = row.get("type", "concept")
+                content = row.get("content") or ""
+                node_type = row.get("type") or "concept"
 
                 # Extra columns become metadata
                 extra = {k: v for k, v in row.items()
