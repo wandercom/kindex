@@ -40,6 +40,8 @@ def check_books(books):
 
 @pytest.mark.parametrize("label,note", [
     ("disk", "Cookie:\n\ndisk pleated outward"),
+    ("disk", "Cookie:\n\n'90s disk pleated outward"),
+    ("disk", 'Cookie:\n\n"Disk"\u00a0pleated outward'),
     ("disk", 'Cookie:\n\n"disk" pleated outward'),
     ("disk", "Cookie:\n\n'Disk' (paper) pleated outward"),
     ("disk", 'Cookie:\n\n"Disk pleated outward."'),
@@ -94,6 +96,8 @@ def test_header_value_is_still_redacted(header):
 @pytest.mark.parametrize("value", [
     '"paperfold"', '"sid=paperfold" extra text', "'sid' =paperfold", "'session id' =paperfold",
     '"sid = paperfold; other=sample"',
+    "'90s' =paperfold", "'90s =paperfold", "'90s disk' =paperfold",
+    '"session id"\u00a0=paperfold',
     '"sid=paperfold"—outward.', '"paperfold—sample"',
     '"sid=paperfold"→outward.', '"paperfold→sample"', '"sid"=paperfold',
     r'"paper\"→sample"',

@@ -62,18 +62,20 @@ _EMPTY_COOKIE = (
     r"(?P<heading>(?m:^[ \t]*Cookie:))"
     r"(?=(?:[^\S\r\n]*\r?\n){2,}"
     r"(?![ \t]+\S+[ \t]*(?:[\r\n]|\Z))[ \t]*"
-    r"""(?:(?![^\s=]+[ \t]*=)[^\s"']"""
+    r"""(?:(?![^\s=]+[^\S\r\n]*=)[^\s"']"""
     # Punctuation can join a quoted label to a word or another quoted label.
     # Require it outside the quotes and exclude assignment and escape syntax.
-    rf"""|{_QUOTED_LABEL}[^\w\s='"\\]+(?:\w|{_QUOTED_LABEL}(?![ \t]*=))"""
+    rf"""|{_QUOTED_LABEL}[^\w\s='"\\]+(?:\w|{_QUOTED_LABEL}(?![^\S\r\n]*=))"""
     # Require a second word before any "=" so a leading cookie pair stays
     # sensitive. Later prose may contain measurements such as "angle = 30".
     # A quoted name followed by "=" is still a cookie assignment.
-    r"|(?=[^\s=]+[ \t][^\w=\r\n]*\w)"
+    r"|(?=[^\s=]+[^\S\r\n][^\w=\r\n]*\w)"
+    # A decade abbreviation starts with an apostrophe but has no closing quote.
+    r"(?:'[0-9]0s[^\S\r\n](?![^'\r\n]*'[^\S\r\n]*=)"
     # Allow a matching quote on a later line of the same paragraph.
-    r"""(?P<quote>['"])"""
+    r"""|(?P<quote>['"])"""
     r"(?:(?!(?P=quote))[^\r\n]|\r?\n(?![^\S\r\n]*(?:\r?\n|\Z)))+"
-    r"(?P=quote)(?![ \t]*=)))"
+    r"(?P=quote)(?![^\S\r\n]*=))))"
 )
 _HEADER = re.compile(
     _EMPTY_COOKIE + r"|"
