@@ -45,6 +45,8 @@ def inventory(request, tmp_path, monkeypatch):
 @pytest.mark.parametrize("operation", ["reference", "expand"])
 @pytest.mark.parametrize("mode,incoming_later", [
     ("none", True),
+    ("dream", True),
+    ("dream", False),
     ("direct", 1),
     ("direct", "false"),
     ("none", False),
@@ -65,7 +67,7 @@ def test_history_read_options(inventory, operation, mode, incoming_later):
 
     with patch.object(Store, "__init__", autospec=True, side_effect=Store.__init__) as construct, \
             patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
-        if type(incoming_later) is not bool or (mode == "none" and incoming_later):
+        if type(incoming_later) is not bool or (incoming_later and mode != "direct"):
             with pytest.raises(references.ReferenceError) as error:
                 read()
             assert error.value.code == "invalid_request"
