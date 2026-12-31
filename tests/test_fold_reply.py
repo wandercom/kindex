@@ -87,7 +87,7 @@ def test_score_split_reply(tmp_path, monkeypatch):
     assert score.per_doc_best == [1.0]
 
 
-@pytest.mark.parametrize("seed", range(10))
+@pytest.mark.parametrize("seed", [*range(10), 19])  # Seed 19 reads the initial empty reply.
 def test_fold_reply(seed, tmp_path):
     rng = random.Random(seed)
     path = tmp_path / "reply.json"
