@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_serializer, field_validator
 
 from .privacy import redact
 
@@ -77,6 +77,18 @@ class ReviewReceipt(BaseModel):
     health_failed_at: float | None = None
     # Review IDs (or the fallback attempt ID) in retry order. None means all.
     pending_health_ids: list[str] | None = None
+
+    @field_serializer("health_at", "health_failed_at", when_used="unless-none")
+    def _serialize_health_time(self, value: float) -> str:
+        # A mask scan replaces matching digits with $NAME in the raw JSON.
+        # Quote Unix times so even a partial replacement leaves valid JSON.
+        return str(value)
+
+    @field_validator("health_at", "health_failed_at", mode="before")
+    @classmethod
+    def _read_health_time(cls, value: Any) -> Any:
+        # Treat masked times as absent. Older receipts can still hold numbers.
+        return None if isinstance(value, str) and "$" in value else value
 
     def health_retry_order(self, identities: Collection[str]) -> list[str]:
         """Resolve outstanding reviews, including receipts with masked event IDs."""
@@ -279,7 +291,7 @@ def flush_receipts(store) -> None:
         "SELECT key,value FROM (SELECT key,value FROM meta WHERE key GLOB 'sim.receipt.*' "
         "AND COALESCE(json_extract(value, '$.health_pending'), 1) "
         "UNION ALL SELECT key,value FROM meta WHERE key GLOB ?) "
-        "ORDER BY json_extract(value, '$.health_failed_at') LIMIT ?",
+        "ORDER BY CAST(json_extract(value, '$.health_failed_at') AS REAL) LIMIT ?",
         (HEALTH_RETRY_PREFIX + "*", HEALTH_BATCH_SIZE),
     ).fetchall()
     failed_scopes = []

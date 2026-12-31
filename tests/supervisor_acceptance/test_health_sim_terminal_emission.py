@@ -143,6 +143,18 @@ def test_real_sim_replacement_settles_older_work_before_delivering_newest(b, ini
     assert summary["value"] == "unverified"
 
 
+def complete_quiet_review(store, conversation_id, review_id):
+    from kindex import sim_queue
+
+    job = {"conversation_id": conversation_id, "review_id": review_id, "scope": {}}
+    store.set_meta(sim_queue.QUEUE_META, json.dumps([job]))
+    claim, recovered = sim_queue.claim_next(store)
+    assert claim is not None and not recovered
+    sim_queue.acknowledge(store, claim, state="reviewed_quiet", reason="below_threshold",
+                          health_state="reviewed_quiet", health_reason="no_findings",
+                          outcome="quiet")
+
+
 def test_quiet_reviews_survive_health_outage_for_same_conversation(tmp_path, monkeypatch):
     from kindex import sim_queue, supervisor
     from kindex.config import Config
@@ -163,13 +175,7 @@ def test_quiet_reviews_survive_health_outage_for_same_conversation(tmp_path, mon
     try:
         for review_id in ("r1", "r2"):
             sim_queue.flush_receipts(store)
-            job = {"conversation_id": "c", "review_id": review_id, "scope": {}}
-            store.set_meta(sim_queue.QUEUE_META, json.dumps([job]))
-            claim, recovered = sim_queue.claim_next(store)
-            assert claim is not None and not recovered
-            sim_queue.acknowledge(store, claim, state="reviewed_quiet", reason="below_threshold",
-                                  health_state="reviewed_quiet", health_reason="no_findings",
-                                  outcome="quiet")
+            complete_quiet_review(store, "c", review_id)
             sim_queue.flush_receipts(store)
     finally:
         store.close()
@@ -615,3 +621,87 @@ def test_fully_masked_legacy_id_recovers_discard_without_counting_result_twice(b
     report = b.check(offset=901)
     assert not issues(report, "undelivered_review")
     assert session(report)["completed_reviews"] == 2
+
+
+@pytest.mark.parametrize("match", ["settled", "r1", "r2", "retry"])
+@pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
+def test_masking_unix_expiry_does_not_block_quiet_receipts(tmp_path, monkeypatch, match, apply):
+    """A token expiry can match a completion or the time of a failed retry."""
+    from contextlib import closing
+    from datetime import datetime, timedelta, timezone
+    from time import monotonic
+    from types import SimpleNamespace
+
+    from kindex import sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.secret_mask import SecretMask
+    from kindex.secret_scan import scan
+    from kindex.store import Store
+
+    start = datetime(2030, 1, 1, microsecond=123456, tzinfo=timezone.utc)
+    times = {"settled": start, "r1": start + timedelta(seconds=1), "r2": start + timedelta(seconds=2)}
+    failed_at = start.timestamp() + 60
+    recorded = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return completed.astimezone(tz)
+
+    def record(scope, kind, **details):
+        if not available:
+            return False
+        recorded.append((details["event_id"], details["timestamp"]))
+        return True
+
+    monkeypatch.setattr(sim_queue, "datetime", Clock)
+    monkeypatch.setattr(sim_queue, "time", SimpleNamespace(time=lambda: failed_at, monotonic=monotonic))
+    monkeypatch.setattr(supervisor, "record_health", record)
+    cfg = Config(data_dir=str(tmp_path / "store"))
+    with closing(Store(cfg)) as store:
+        for review_id, completed in times.items():
+            available = review_id == "settled"
+            sim_queue.flush_receipts(store)
+            complete_quiet_review(store, "other" if available else "c", review_id)
+            sim_queue.flush_receipts(store)
+        assert recorded == [("settled:result", start.isoformat())]
+
+        expiry = failed_at if match == "retry" else times[match].timestamp()
+        profile = tmp_path / "synthetic.env"
+        profile.write_text(f"API_TOKEN_EXPIRES_AT={int(expiry)}\n")
+        report = scan(store, SecretMask([profile]), apply=apply)
+        assert report.by_location["meta.value"] > 0
+        assert report.applied is apply
+
+    available = True
+    with closing(Store(cfg)) as store:
+        sim_queue.flush_receipts(store)
+        assert sorted(recorded) == sorted((key + ":result", stamp.isoformat()) for key, stamp in times.items())
+        sim_queue.flush_receipts(store)
+        assert len(recorded) == 3
+        assert sim_queue.claim_next(store) == (None, False)
+
+
+def test_retry_order_compares_quoted_and_legacy_numeric_times(tmp_path, monkeypatch):
+    """SQLite would otherwise put every numeric retry ahead of every text retry."""
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    from kindex import sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.store import Store
+
+    record = Mock(return_value=False)
+    monkeypatch.setattr(supervisor, "record_health", record)
+    with closing(Store(Config(data_dir=str(tmp_path)))) as store:
+        complete_quiet_review(store, "other", "first")
+        sim_queue.flush_receipts(store)
+        first = json.loads(store.get_meta("sim.receipt.other"))
+        store.set_meta("sim.receipt.c", pending_quiet_receipt(
+            {}, first["completed_at"], health_failed_at=float(first["health_failed_at"]) + 1,
+        ))
+
+        record.reset_mock()
+        record.return_value = True
+        sim_queue.flush_receipts(store)
+        assert [call.kwargs["event_id"] for call in record.call_args_list] == ["first:result", "r1:result"]
