@@ -664,7 +664,7 @@ def test_csv_report_columns_are_not_import_progress(tmp_path, reported_created):
     assert result.errors[0].startswith("reports: ValueError:")
 
 
-@pytest.mark.parametrize("chained", [True, False], ids=["cause", "context"])
+@pytest.mark.parametrize("chained", [True, False, None], ids=["cause", "context", "suppressed"])
 def test_csv_wrapped_parse_error_keeps_completed_rows(tmp_path, chained):
     template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
     reader = runpy.run_path(str(template / "kindex_adapter_csv.py"))["CSVAdapter"]
@@ -679,6 +679,8 @@ def test_csv_wrapped_parse_error_keeps_completed_rows(tmp_path, chained):
                 failure = ValueError(f"Invalid catalog: {error}")
                 if chained:
                     raise failure from error
+                if chained is None:
+                    raise failure from None
                 raise failure
 
     path = tmp_path / "catalog.csv"
@@ -693,3 +695,29 @@ def test_csv_wrapped_parse_error_keeps_completed_rows(tmp_path, chained):
         assert (receipt.created, receipt.updated, receipt.skipped) == (created, 0, skipped)
         assert len(receipt.errors) == 1
         assert receipt.errors[0].startswith("catalog: ValueError: Invalid catalog: field larger")
+
+
+def test_csv_receipt_through_an_instrumented_store(tmp_path):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    reader = runpy.run_path(str(template / "kindex_adapter_csv.py"))["adapter"]
+    operations = []
+
+    class TrackedStore(Store):
+        def get_node(self, node_id):
+            operations.append("lookup")
+            return super().get_node(node_id)
+
+        def add_node(self, *args, **kwargs):
+            operations.append("write")
+            return super().add_node(*args, **kwargs)
+
+    path = tmp_path / "rows.csv"
+    oversized = "x" * (csv.field_size_limit() + 1)
+    path.write_text(f"title,content\nPaste,leaf\nPaste,leaf\nGrain,{oversized}\n", encoding="utf-8")
+    with closing(TrackedStore(Config(data_dir=str(tmp_path / "target")))) as store:
+        receipt = run_adapter(reader, store, path=str(path))
+        assert [node["title"] for node in store.all_nodes()] == ["Paste"]
+    assert operations == ["lookup", "write", "lookup"]
+    assert (receipt.created, receipt.updated, receipt.skipped) == (1, 0, 1)
+    assert len(receipt.errors) == 1
+    assert "field larger than field limit" in receipt.errors[0]

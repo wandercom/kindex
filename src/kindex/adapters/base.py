@@ -30,9 +30,10 @@ Example::
 from __future__ import annotations
 
 import sys
+from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from types import FrameType
+from types import CodeType, FrameType
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from weakref import WeakValueDictionary
 
@@ -72,7 +73,8 @@ class _IngestReceipts:
 
     def __init__(self, store: Store) -> None:
         self.store = store
-        self.writes = 0
+        self.writes: Counter[CodeType] = Counter()
+        self.matches: Counter[CodeType] = Counter()
         self._conflicts = 0
         self._live: WeakValueDictionary[int, IngestResult] = WeakValueDictionary()
         self._previews: WeakValueDictionary[int, IngestResult] = WeakValueDictionary()
@@ -93,7 +95,14 @@ class _IngestReceipts:
                 return False
         return None
 
-    def record(self, result: IngestResult, *, target: bool) -> None:
+    def record(
+        self, result: IngestResult, *, target: bool, reader: CodeType | None = None,
+    ) -> None:
+        if target and reader is not None:
+            # A completed batch has its own receipt. Its operations cannot
+            # substantiate scalar counters in a later call to the same reader.
+            self.writes.pop(reader, None)
+            self.matches.pop(reader, None)
         receipts = self._live if target else self._previews
         receipts[id(result)] = result
 
@@ -105,10 +114,25 @@ class _IngestReceipts:
         """Count a shared accumulator at most once."""
         return self._live.pop(id(result), None) is result
 
+    @staticmethod
+    def _observe(counts: Counter[CodeType]) -> None:
+        """Attribute a store operation to the innermost reader in this run."""
+        # Store subclasses can add frames between the observer and ingest.
+        # Keep only the code object, never a frame or its input data.
+        frame = sys._getframe(2)
+        while frame is not None and frame.f_code.co_name != "run_adapter":
+            if frame.f_code.co_name == "ingest":
+                counts[frame.f_code] += 1
+                return
+            frame = frame.f_back
+
     def record_write(self, replaced: bool) -> None:
-        self.writes += 1
+        self._observe(self.writes)
         if replaced:
             self._conflicts += 1
+
+    def record_match(self) -> None:
+        self._observe(self.matches)
 
     def reconcile(self, result: IngestResult) -> IngestResult:
         """Reclassify creations only for committed upserts missing from updates."""
@@ -135,9 +159,10 @@ class IngestResult:
         receipts = _active_receipts.get()
         # The generated dataclass __init__ sits between us and the caller.
         if receipts is not None:
-            target = receipts.target(sys._getframe(2))
+            caller = sys._getframe(2)
+            target = receipts.target(caller)
             if target is not None:
-                receipts.record(self, target=target)
+                receipts.record(self, target=target, reader=caller.f_code)
 
     @property
     def total(self) -> int:

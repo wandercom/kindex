@@ -14,7 +14,7 @@ import uuid
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 from .privacy import POLICY_VERSION, protect_logger, redact, redact_serialized, redact_text
 from .privacy import redacting_print as print
@@ -354,6 +354,12 @@ def unconfirmed_digest_directive(node: dict) -> bool:
             and not (isinstance(state, dict) and state.get("confirmed") is True))
 
 
+class _NodeObserver(NamedTuple):
+    activity: str
+    on_commit: Callable[[bool], None]
+    on_match: Callable[[], None] | None
+
+
 class Store:
     """SQLite-backed knowledge graph with FTS5 full-text search.
 
@@ -377,7 +383,7 @@ class Store:
         old_db = config.data_path / "conv.db"
         self.db_path = old_db if old_db.exists() and not new_db.exists() else new_db
         self._conn: sqlite3.Connection | None = None
-        self._add_observer: tuple[str, Callable[[bool], None]] | None = None
+        self._add_observer: _NodeObserver | None = None
         self._sqlite_timeout = max(0.0, float(sqlite_timeout))
         self._migration_step_hook = migration_step_hook
         self._migrate = migrate
@@ -2059,14 +2065,21 @@ class Store:
     # ── Node operations ────────────────────────────────────────────────
 
     @contextmanager
-    def observe_node_adds(self, activity: str, on_commit: Callable[[bool], None]):
-        """Report whether each committed add_node replaced an existing ID.
+    def observe_node_adds(
+        self,
+        activity: str,
+        on_commit: Callable[[bool], None],
+        *,
+        on_match: Callable[[], None] | None = None,
+    ):
+        """Report whether each committed add for this activity replaced an ID.
 
-        Scope observation to one writer and provenance activity. Nested imports
-        account for their own writes before returning to the outer adapter.
+        The optional on_match callback observes successful get_node lookups
+        regardless of the existing node's activity. A hit can precede either
+        a skip or an update. Nested imports observe their own operations.
         """
         previous = self._add_observer
-        self._add_observer = (activity, on_commit)
+        self._add_observer = _NodeObserver(activity, on_commit, on_match)
         try:
             yield
         finally:
@@ -2166,7 +2179,7 @@ class Store:
         )
         conn = self.conn
         observer = self._add_observer
-        if observer is not None and prov_activity == observer[0]:
+        if observer is not None and prov_activity == observer.activity:
             # An adapter's earlier lookup may be stale. Hold SQLite's writer
             # lock from the existence check through the original upsert.
             with nullcontext() if conn.in_transaction else conn:
@@ -2176,7 +2189,7 @@ class Store:
                 written = conn.execute(sql, params).rowcount
                 conn.commit()
             if written:
-                observer[1](existed is not None)
+                observer.on_commit(existed is not None)
         else:
             conn.execute(sql, params)
             conn.commit()
@@ -2236,7 +2249,11 @@ class Store:
                 "AND (last_accessed IS NULL OR last_accessed < ?)",
                 (_now(), node_id, cutoff))
             self.conn.commit()
-        return self._row_to_dict(row)
+        node = self._row_to_dict(row)
+        observer = self._add_observer
+        if observer is not None and observer.on_match is not None:
+            observer.on_match()
+        return node
 
     def peek_node(self, node_id: str) -> dict | None:
         """Fetch a node by ID without touching last_accessed.

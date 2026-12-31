@@ -45,16 +45,16 @@ def _legacy_receipt(frame: FrameType, receipts: _IngestReceipts) -> IngestResult
     if isinstance(result, IngestResult):
         return result if receipts.take(result) else None
 
-    # The CSV template builds its receipt only on return. In its zero-based
-    # loop, a failure processing row i leaves i completed rows. A failure
-    # reading the next row leaves i + 1. Unrelated CSV columns named created
-    # and skipped are not evidence that any row was processed.
+    # The legacy CSV template builds its receipt only on return. Every
+    # creation requires a committed add and every skip a duplicate match.
+    # Use those as upper bounds so source columns cannot invent progress.
+    # A failure on row i leaves i completed rows, or i + 1 on the next read.
     csv_ingest = getattr(frame.f_globals.get("CSVAdapter"), "ingest", None)
     created, skipped, index = values.get("created"), values.get("skipped"), values.get("i")
     if (
         getattr(csv_ingest, "__code__", None) is frame.f_code
-        and type(created) is int and 0 <= created <= receipts.writes
-        and type(skipped) is int and skipped >= 0
+        and type(created) is int and 0 <= created <= receipts.writes[frame.f_code]
+        and type(skipped) is int and 0 <= skipped <= receipts.matches[frame.f_code]
         and type(index) is int and created + skipped in (index, index + 1)
     ):
         return IngestResult(created=created, skipped=skipped)
@@ -88,10 +88,11 @@ def _error_result(error: Exception, receipts: _IngestReceipts) -> IngestResult:
                 result.errors.extend(batch.errors)
                 result.warnings.extend(batch.warnings)
 
-        # Only follow errors caught in this frame. A plugin may chain an
-        # exception saved from a different import.
+        # "raise ... from None" hides the parser error from display, but its
+        # context still holds the completed rows. Only follow errors caught
+        # in this frame, never an exception saved from another import.
         cause = error.__cause__
-        if cause is None and not error.__suppress_context__:
+        if cause is None:
             cause = error.__context__
         if not isinstance(cause, Exception) or cause.__traceback__ is None:
             break
@@ -161,10 +162,12 @@ def run_adapter(
         if config.limit is not None:
             # 0 (or negative) means unlimited; adapters always receive an int.
             ingest_kwargs["limit"] = config.limit if config.limit > 0 else sys.maxsize
-        # Any adapter can delegate to the CSV reader. Only observe its writes
-        # on this store, without wrapping the Store or counting lookups.
+        # Any adapter can delegate to the CSV reader. Keep the original
+        # Store and use its observations only to validate reported progress.
         observe = (
-            store.observe_node_adds("csv-ingest", receipts.record_write)
+            store.observe_node_adds(
+                "csv-ingest", receipts.record_write, on_match=receipts.record_match,
+            )
             if isinstance(store, Store) else nullcontext()
         )
         with observe:
