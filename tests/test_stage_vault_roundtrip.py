@@ -272,3 +272,26 @@ def test_interrupt_at_replace(tmp_vault, committed, update, error):
     assert not list(tmp_vault.config.tmp_dir.glob("*.md"))
     tmp_vault.save_topic(source)
     check(tmp_vault, notes, links)
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_edge_from_stale_view(tmp_vault, interrupt):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    stale = Vault(tmp_vault.config).load()
+    assert stale._write_lock is tmp_vault._write_lock
+    source = stale.topics["a"]
+    notes["a"] = Note("up\nhold---down", "New page", "New")
+    save(tmp_vault, "a", notes["a"])
+    links = {("a", "b"): (0.6, "first")}
+    tmp_vault.add_edge("a", "b", *links["a", "b"])
+    check(tmp_vault, notes, links)
+
+    if interrupt:
+        interrupted_link(stale, "a", "c")
+    else:
+        links["a", "c"] = (0.7, "second")
+        stale.add_edge("a", "c", *links["a", "c"])
+    check(stale, notes, links)
+    assert stale.topics["a"] is source

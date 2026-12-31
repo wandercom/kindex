@@ -7,13 +7,17 @@ import re
 import tempfile
 from collections import defaultdict
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
+from weakref import WeakValueDictionary
 
 import yaml
 
 from .config import Config, load_config
 from .models import Edge, SkillNode, TopicNode
 
+
+_vault_locks = WeakValueDictionary()
+_registry_lock = Lock()
 
 _OPENING = re.compile(r"---(?:[ \t]+(?:#[^\n]*)?)?\n")
 _BOUNDARY = re.compile(r"^---[ \t]*(?:\n|\Z)", re.MULTILINE)
@@ -85,7 +89,9 @@ class Vault:
         self.skills: dict[str, SkillNode] = {}
         self.forward: dict[str, list[Edge]] = defaultdict(list)
         self.reverse: dict[str, list[tuple[str, Edge]]] = defaultdict(list)
-        self._write_lock = RLock()
+        # Views of the same directory must serialize the entire read-modify-write.
+        with _registry_lock:
+            self._write_lock = _vault_locks.setdefault(self.data_path.resolve(), RLock())
 
     @property
     def data_path(self) -> Path:
@@ -200,10 +206,38 @@ class Vault:
         with self._write_lock:
             self._add_edge(source, target, weight, reason)
 
+    def _refresh_source(
+        self, node: TopicNode | SkillNode, path: Path, *, force: bool = False
+    ) -> None:
+        """Refresh the caller's node in place, including links saved by other views."""
+        meta, body = parse_frontmatter(path)
+        current = type(node)(slug=node.slug, path=path, body=body, **meta)
+        if isinstance(current, TopicNode):
+            current.topic = current.topic or node.slug
+            current._has_frontmatter = bool(meta)
+        else:
+            current.skill = current.skill or node.slug
+        if not force and current == node:
+            return
+        for field in type(node).model_fields:
+            setattr(node, field, getattr(current, field))
+        if isinstance(node, TopicNode):
+            node._has_frontmatter = current.has_frontmatter
+            node.model_extra.clear()
+            node.model_extra.update(current.model_extra)
+        self.forward.clear()
+        self.reverse.clear()
+        self._build_indexes()
+
     def _add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
         node = self.get(source)
         if node is None:
             raise KeyError(f"Node '{source}' not found")
+
+        directory = self.config.topics_dir if isinstance(node, TopicNode) else self.config.skills_dir
+        path = node.path or directory / f"{source}.md"
+        if path.exists():
+            self._refresh_source(node, path)
 
         existing = node.edge_to(target) if hasattr(node, "edge_to") else None
         # Existing edges are shared by the node and both indexes. Stage the
@@ -228,13 +262,8 @@ class Vault:
                 self.forward[source].append(edge)
                 self.reverse[target].append((source, edge))
         except BaseException:
-            # A signal handler can raise after replacement, even while updating
-            # the indexes. Keep the caller's node and recover only its links.
-            if pending.path is not None and pending.path.exists():
-                meta, _ = parse_frontmatter(pending.path)
-                node.path = pending.path
-                node.connects_to[:] = type(node).model_validate(meta).connects_to
-                self.forward.clear()
-                self.reverse.clear()
-                self._build_indexes()
+            # Replacement may have succeeded before the interruption.
+            if path.exists():
+                # Force an index rebuild even if only publication was interrupted.
+                self._refresh_source(node, path, force=True)
             raise
