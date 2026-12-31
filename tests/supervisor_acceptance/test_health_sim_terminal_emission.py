@@ -184,3 +184,56 @@ def test_quiet_reviews_survive_health_outage_for_same_conversation(tmp_path, mon
         assert len(recorded) == 2
     finally:
         store.close()
+
+
+def test_replay_preserves_completion_order_and_bounds_busy_writes(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    from kindex import sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.store import Store
+
+    attempts = []
+    available = False
+
+    def record(scope, kind, **details):
+        attempts.append(details)
+        return available
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return completed.astimezone(tz)
+
+    monkeypatch.setattr(supervisor, "record_health", record)
+    monkeypatch.setattr(sim_queue, "datetime", Clock)
+    store = Store(Config(data_dir=str(tmp_path)))
+    expected = {}
+    try:
+        for i in range(sim_queue.HEALTH_BATCH_SIZE + 2):
+            completed = datetime(2026, 1, 1, microsecond=i + 1, tzinfo=timezone.utc)
+            review_id = f"r{i}"
+            expected[review_id + ":result"] = completed
+            job = {"conversation_id": "c", "review_id": review_id, "scope": {}}
+            store.set_meta(sim_queue.QUEUE_META, json.dumps([job]))
+            claim, _ = sim_queue.claim_next(store)
+            quiet = i == sim_queue.HEALTH_BATCH_SIZE + 1
+            state = "reviewed_quiet" if quiet else "failed"
+            sim_queue.acknowledge(store, claim, state=state,
+                                  reason="below_threshold" if quiet else "review_error",
+                                  health_state=state,
+                                  health_reason="no_findings" if quiet else "review_failed")
+
+        sim_queue.flush_receipts(store)
+        assert len(attempts) == 1
+        attempts.clear()
+        available = True
+        sim_queue.flush_receipts(store)
+        assert 0 < len(attempts) <= sim_queue.HEALTH_BATCH_SIZE
+        sim_queue.flush_receipts(store)
+        sim_queue.flush_receipts(store)
+        assert len(attempts) == len(expected)
+        assert {event["event_id"]: datetime.fromisoformat(event["timestamp"])
+                for event in attempts} == expected
+    finally:
+        store.close()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -13,6 +14,7 @@ CLAIM_META = "sim.claim"
 QUEUE_META = "sim.queue"
 PENDING_META = "sim.pending"
 HEALTH_RETRY_PREFIX = "sim.health_retry."
+HEALTH_BATCH_SIZE = 8
 
 
 class SavedSim(BaseModel):
@@ -160,7 +162,6 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
                 health_state: str, health_reason: str, config=None, outcome: str = "neutral") -> list[dict]:
     """Commit the exact claim's result, advisory and removal in one transaction."""
     from .supervisor import store_lock
-    from .sim import _now
     from . import adaptive_sim as adaptive
     config = config or store.config
     settings = config.sim.adaptive
@@ -169,7 +170,8 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
     receipt = ReviewReceipt(attempt_id=claim.attempt_id, conversation_id=conv,
                             review_id=job.get("review_id"), scope=job.get("scope"),
                             state=state, reason=reason, health_state=health_state,
-                            health_reason=health_reason, completed_at=_now(), result=claim.result)
+                            health_reason=health_reason, completed_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                            result=claim.result)
     with store_lock(store, "queue"):
         current = ReviewClaim.model_validate_json(store.get_meta(CLAIM_META) or "{}")
         if (current.attempt_id != claim.attempt_id or current.job.get("conversation_id") != conv
@@ -227,30 +229,30 @@ def flush_receipts(store) -> None:
     """Replay terminal health output after an interrupted post-commit handoff."""
     from .supervisor import record_health
     rows = store.conn.execute(
-        "SELECT key,value FROM meta WHERE key GLOB ? "
-        "UNION ALL SELECT key,value FROM meta WHERE key GLOB 'sim.receipt.*'",
-        (HEALTH_RETRY_PREFIX + "*",),
+        "SELECT key,value FROM meta WHERE key GLOB 'sim.receipt.*' "
+        "AND COALESCE(json_extract(value, '$.health_pending'), 1) "
+        "UNION ALL SELECT key,value FROM meta WHERE key GLOB ? LIMIT ?",
+        (HEALTH_RETRY_PREFIX + "*", HEALTH_BATCH_SIZE),
     ).fetchall()
     for row in rows:
         receipt = ReviewReceipt.model_validate_json(row["value"])
-        if not receipt.health_pending:
-            continue
-        outcomes = [
-            record_health(
+        # Older receipts used local wall time without an offset.
+        timestamp = datetime.fromisoformat(receipt.completed_at).astimezone(timezone.utc).isoformat()
+        # Stop on the first failed write so a busy health database costs
+        # only one timeout under the worker lock. Event IDs allow partial replay.
+        for discarded in receipt.discarded:
+            if record_health(
                 discarded.scope, "review", state="discarded", reason="superseded",
-                source="worker", review_id=discarded.review_id,
-                event_id=discarded.review_id + ":discarded:superseded")
-            for discarded in receipt.discarded
-        ]
-        outcomes.append(record_health(
+                source="worker", review_id=discarded.review_id, timestamp=timestamp,
+                event_id=discarded.review_id + ":discarded:superseded",
+            ) is False:
+                return
+        if record_health(
             receipt.scope, "review", state=receipt.health_state, reason=receipt.health_reason,
-            source="worker", review_id=receipt.review_id,
-            event_id=str(receipt.review_id or receipt.attempt_id) + ":result"))
-        settled = all(outcome is not False for outcome in outcomes)
-        # A receipt whose health record did not land stays pending; the
-        # event ids make a later replay idempotent.
-        if not settled:
-            continue
+            source="worker", review_id=receipt.review_id, timestamp=timestamp,
+            event_id=str(receipt.review_id or receipt.attempt_id) + ":result",
+        ) is False:
+            return
         if row["key"].startswith(HEALTH_RETRY_PREFIX):
             store.conn.execute("DELETE FROM meta WHERE key=?", (row["key"],))
             store.conn.commit()
