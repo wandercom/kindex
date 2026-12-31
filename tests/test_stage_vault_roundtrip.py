@@ -748,3 +748,172 @@ def test_shared_slug_retry_keeps_backlinks_in_load_order(tmp_vault):
     for view in (tmp_vault, Vault(tmp_vault.config).load()):
         assert view.edges_from("a") == [updated, skill]
         assert view.edges_to("b") == [("a", updated), ("c", other), ("a", skill)]
+
+
+@pytest.mark.parametrize("kind", ["topic", "skill"])
+def test_explicit_path_supplies_link_source(tmp_vault, kind):
+    save(tmp_vault, "b", Note("right", "Second", "Second"))
+    if kind == "topic":
+        node = TopicNode(topic="id-a", path=tmp_vault.config.topics_dir / "part.a.md")
+        tmp_vault.topics["part.a"] = node
+        tmp_vault.save_topic(node)
+    else:
+        node = SkillNode(skill="id-a", path=tmp_vault.config.skills_dir / "part.a.md")
+        tmp_vault.skills["part.a"] = node
+        tmp_vault.save_skill(node)
+    tmp_vault.add_edge("part.a", "b", 0.6, "split")
+    link = Edge(target="b", weight=0.6, reason="split")
+    for view in (tmp_vault, Vault(tmp_vault.config).load()):
+        assert view.edges_from("part.a") == [link]
+        assert view.edges_to("b") == [("part.a", link)]
+        assert view.edges_from("") == []
+        assert view.get("part.a").slug == "part.a"
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_recovery_without_directory_listing(tmp_vault, committed):
+    for slug in "abc":
+        save(tmp_vault, slug, Note(slug, "Page", slug))
+    tmp_vault.add_edge("a", "b", 0.6, "original")
+    tmp_vault.add_edge("c", "b", 0.2, "previous")
+    # A readable file may differ from both the last load and a local edit.
+    Vault(tmp_vault.config).load().add_edge("c", "b", 0.4, "other writer")
+    tmp_vault.topics["c"].edge_to("b").reason = "pending"
+    replace = os.replace
+    interruption = PermissionError("replacement interrupted")
+
+    def interrupt(src, dst):
+        if committed:
+            replace(src, dst)
+        raise interruption
+
+    # A searchable directory can deny enumeration while allowing reads by name.
+    with (patch("os.scandir", side_effect=PermissionError),
+          patch("os.listdir", side_effect=PermissionError),
+          patch("kindex.vault.os.replace", interrupt), pytest.raises(PermissionError) as raised):
+        tmp_vault.add_edge("a", "b", 0.8, "revised")
+    assert raised.value is interruption
+    assert tmp_vault.topics["c"].edge_to("b").reason == "pending"
+    source = Edge(target="b", weight=0.8 if committed else 0.6,
+                  reason="revised" if committed else "original")
+    other = Edge(target="b", weight=0.4, reason="other writer")
+    for view in (tmp_vault, Vault(tmp_vault.config).load()):
+        assert view.edges_from("a") == [source]
+        assert view.edges_from("c") == [other]
+        assert view.edges_to("b") == [("a", source), ("c", other)]
+
+
+@pytest.mark.parametrize("description, expected", [
+    ("Recipe\nCookie: oatmeal---raisin", "Recipe\nCookie: [REDACTED]"),
+    ("Recipe\nSet-Cookie: peach---jam", "Recipe\nSet-Cookie: [REDACTED]"),
+    ("Recipe\nFilling: crème---brûlée", "Recipe\nFilling: crème---brûlée"),
+])
+def test_redaction_keeps_description_framing(tmp_vault, description, expected):
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    tmp_vault.add_edge("a", "b", 0.6, "split")
+    notes["a"] = Note(expected, "  First\n---\n桃\n", "桃")
+    save(tmp_vault, "a", notes["a"]._replace(description=description))
+    if description != expected:
+        text = tmp_vault.topics["a"].path.read_text(encoding="utf-8")
+        assert description.split(": ")[1] not in text
+    assert Vault(tmp_vault.config).load().topics["a"].topic == "id-a"
+    check(tmp_vault, notes, {("a", "b"): (0.6, "split")})
+
+
+@pytest.mark.parametrize("write", ["draft", "add", "update"])
+def test_masked_reason_in_both_indexes(tmp_vault, write):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    reason = "recipe password=oatmeal---raisin"
+    if write == "draft":
+        draft = tmp_vault.topics["a"].model_copy(deep=True)
+        draft.connects_to.append(Edge(target="b", weight=0.6, reason=reason))
+        tmp_vault.save_topic(draft)
+    else:
+        if write == "update":
+            tmp_vault.add_edge("a", "b", 0.2, "original")
+            original = tmp_vault.topics["a"].edge_to("b")
+        tmp_vault.add_edge("a", "b", 0.6, reason)
+    assert "oatmeal---raisin" not in tmp_vault.topics["a"].path.read_text(encoding="utf-8")
+    saved = Edge(target="b", weight=0.6, reason="recipe password=[REDACTED]")
+    assert tmp_vault.edges_from("a") == [saved]
+    assert tmp_vault.edges_to("b") == [("a", saved)]
+    links = {("a", "b"): (0.6, "recipe password=[REDACTED]")}
+    check(tmp_vault, notes, links)
+    if write == "update":
+        assert original == saved
+    tmp_vault.add_edge("a", "c", 0.4, "next")
+    check(tmp_vault, notes, {**links, ("a", "c"): (0.4, "next")})
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_interrupted_masked_draft_then_retry(tmp_vault, committed):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    draft = tmp_vault.topics["a"].model_copy(deep=True)
+    draft.description = "Recipe\nCookie: apple---pie"
+    draft.body = "Cookie: apple---pie\n---\nSecond"
+    draft.details = {"cookie": "apple---pie", "caption": "Fruit"}
+    draft.connects_to.append(Edge(target="b", weight=0.6, reason="password=apple---pie"))
+    replace = os.replace
+
+    def interrupt(src, dst):
+        if committed:
+            replace(src, dst)
+        raise InterruptedError
+
+    with patch("kindex.vault.os.replace", interrupt), pytest.raises(InterruptedError):
+        tmp_vault.save_topic(draft)
+    links = {}
+    if committed:
+        notes["a"] = Note("Recipe\nCookie: [REDACTED]", "Cookie: [REDACTED]\n---\nSecond", "a")
+        links["a", "b"] = (0.6, "password=[REDACTED]")
+    check(tmp_vault, notes, links)
+    tmp_vault.add_edge("a", "c", 0.4, "next")
+    check(tmp_vault, notes, {**links, ("a", "c"): (0.4, "next")})
+    assert "apple---pie" not in draft.path.read_text(encoding="utf-8")
+    if committed:
+        for view in (tmp_vault, Vault(tmp_vault.config).load()):
+            assert view.topics["a"].details == {"cookie": "[REDACTED]", "caption": "Fruit"}
+
+
+def test_masked_draft_preserves_pending_link(tmp_vault):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abcd"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    registered = tmp_vault.topics["a"]
+    draft = registered.model_copy(deep=True)
+    registered.connects_to.append(Edge(target="c", weight=0.3, reason="pending"))
+    draft.connects_to.append(Edge(target="b", weight=0.6, reason="password=pear---tart"))
+    tmp_vault.save_topic(draft)
+    saved = Edge(target="b", weight=0.6, reason="password=[REDACTED]")
+    assert tmp_vault.edges_from("a") == [saved]
+    assert tmp_vault.edges_to("b") == [("a", saved)]
+    assert not tmp_vault.edges_to("c")
+    tmp_vault.add_edge("a", "d", 0.4, "next")
+    check(tmp_vault, notes, {
+        ("a", "b"): (0.6, "password=[REDACTED]"),
+        ("a", "c"): (0.3, "pending"),
+        ("a", "d"): (0.4, "next"),
+    })
+
+
+def test_masking_preserves_prefixed_yaml_assignments(tmp_vault):
+    node = TopicNode(
+        slug="a", topic="id-a", description="up---down",
+        recipe_password="apple---pie", tasting_note="password=pear---tart\nMore---text",
+        notes=[{"sample_secret": "pear---tart", "review_token": "page-1"}],
+    )
+    tmp_vault.save_topic(node)
+    text = node.path.read_text(encoding="utf-8")
+    assert "apple---pie" not in text
+    assert "pear---tart" not in text
+    for saved in (node, Vault(tmp_vault.config).load().topics["a"]):
+        assert saved.description == "up---down"
+        assert saved.recipe_password == "[REDACTED]"
+        assert saved.tasting_note == "password=[REDACTED]\nMore---text"
+        assert saved.notes == [{"sample_secret": "[REDACTED]", "review_token": "page-1"}]

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
 from bisect import bisect_right
 from collections import defaultdict
+from copy import deepcopy
 from pathlib import Path
 from threading import Lock, RLock
 from weakref import WeakValueDictionary
@@ -14,6 +16,7 @@ from weakref import WeakValueDictionary
 import yaml
 from pydantic import TypeAdapter, ValidationError
 
+from . import privacy
 from .config import Config, load_config
 from .models import Edge, SkillNode, TopicNode
 
@@ -24,6 +27,7 @@ _registry_lock = Lock()
 _OPENING = re.compile(r"---(?:[ \t]+(?:#[^\n]*)?)?\n")
 _BOUNDARY = re.compile(r"^---[ \t]*(?:\r?\n|\Z)", re.MULTILINE)
 _LINK_ADAPTER = TypeAdapter(list[Edge])
+_Node = TopicNode | SkillNode
 
 
 def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
@@ -82,13 +86,47 @@ def serialize_frontmatter(meta: dict, body: str) -> str:
     return f"---\n{yaml_str}---\n{body}\n"
 
 
-def _serialize_node(node: TopicNode | SkillNode) -> str:
-    meta = node.frontmatter_dict()
+def _node_from_fields(model: type[_Node], path: Path, meta: dict, body: str) -> _Node:
+    """Use the filename for graph identity on both save and reload."""
+    node = model(slug=path.stem, path=path, body=body, **meta)
+    if isinstance(node, TopicNode):
+        node.topic = node.topic or node.slug
+        node._has_frontmatter = bool(meta)
+    else:
+        node.skill = node.skill or node.slug
+    return node
+
+
+def _mask_prefixed_assignments(value: object) -> None:
+    """Keep the text policy for prefixed names such as service_password."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(item, (dict, list, tuple)):
+                _mask_prefixed_assignments(item)
+            elif isinstance(key, str) and not key.isalnum() and item is not None:
+                # Only mask a whole field when its name triggers redaction.
+                # The structured pass already handled assignments within it.
+                assignment = f"{key}={json.dumps(str(item))}"
+                if privacy.redact_text(assignment) == f'{key}="{privacy.REDACTED}"':
+                    value[key] = privacy.REDACTED
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _mask_prefixed_assignments(item)
+
+
+def _serialize_node(node: _Node, path: Path) -> tuple[_Node, str]:
+    """Build the saved model and Markdown from the same sanitized values."""
+    # A header match in serialized YAML can consume the scalar's closing quote.
+    # Redact individual values before YAML supplies its own quoting and framing.
+    meta = privacy.redact(node.frontmatter_dict())
+    _mask_prefixed_assignments(meta)
+    body = privacy.redact_text(node.body)
     # Both models omit falsy edge fields, but a missing weight reloads as 0.5.
     for record, edge in zip(meta.get("connects_to", []), node.connects_to):
         if edge.weight == 0:
             record["weight"] = edge.weight
-    return serialize_frontmatter(meta, node.body)
+    saved = _node_from_fields(type(node), path, meta, body)
+    return saved, serialize_frontmatter(meta, body)
 
 
 _LinkKey = int | tuple[str, float, str, int]
@@ -150,6 +188,47 @@ def _merge_links(previous: list[Edge], pending: list[Edge], saved: list[Edge]) -
     return list(current.values())
 
 
+def _sync_node(
+    node: _Node, previous: _Node | None, current: _Node, *, force_links: bool = False
+) -> None:
+    """Refresh a draft without sharing mutable values with the saved baseline."""
+    if node.connects_to != current.connects_to:
+        links = deepcopy(current.connects_to)
+        if not force_links and previous is not None and node.connects_to != previous.connects_to:
+            links = _merge_links(previous.connects_to, node.connects_to, links)
+        # Callers can retain an edge returned by edge_to(). Update matched
+        # links in place while keeping the saved objects independent.
+        aligned = _align_links(node.connects_to, links)
+        for slot, link in aligned.items():
+            if isinstance(slot, int):
+                existing = node.connects_to[slot]
+                existing.weight, existing.reason = link.weight, link.reason
+                aligned[slot] = existing
+        node.connects_to[:] = aligned.values()
+
+    # Import only fields the caller hasn't edited since the last snapshot.
+    if previous is None or previous == current:
+        return
+    for field in type(node).model_fields:
+        if field == "connects_to":
+            continue
+        old, new = getattr(previous, field), getattr(current, field)
+        if old != new and getattr(node, field) == old:
+            setattr(node, field, deepcopy(new))
+    if isinstance(node, TopicNode):
+        node._has_frontmatter = current.has_frontmatter
+        missing = object()
+        for key in previous.model_extra.keys() | current.model_extra.keys():
+            old = previous.model_extra.get(key, missing)
+            new = current.model_extra.get(key, missing)
+            if old == new or node.model_extra.get(key, missing) != old:
+                continue
+            if new is missing:
+                node.model_extra.pop(key, None)
+            else:
+                node.model_extra[key] = deepcopy(new)
+
+
 class Vault:
     """A Conv knowledge graph backed by the filesystem.
 
@@ -158,7 +237,7 @@ class Vault:
 
     def __init__(self, config: Config | None = None, config_path: str | None = None):
         self.config = config or load_config(config_path)
-        self._baseline: dict[Path, TopicNode | SkillNode] = {}
+        self._baseline: dict[Path, _Node] = {}
         self.topics: dict[str, TopicNode] = {}
         self.skills: dict[str, SkillNode] = {}
         self.forward: dict[str, list[Edge]] = defaultdict(list)
@@ -201,13 +280,8 @@ class Vault:
         if not td.exists():
             return
         for f in sorted(td.glob("*.md")):
-            slug = f.stem
-            meta, body = parse_frontmatter(f)
-            node = TopicNode(slug=slug, path=f, body=body, **meta)
-            node._has_frontmatter = bool(meta)
-            if not node.topic:
-                node.topic = slug
-            self.topics[slug] = node
+            node = _node_from_fields(TopicNode, f, *parse_frontmatter(f))
+            self.topics[node.slug] = node
             self._baseline[f] = node.model_copy(deep=True)
 
     def _load_skills(self) -> None:
@@ -215,12 +289,8 @@ class Vault:
         if not sd.exists():
             return
         for f in sorted(sd.glob("*.md")):
-            slug = f.stem
-            meta, body = parse_frontmatter(f)
-            node = SkillNode(slug=slug, path=f, body=body, **meta)
-            if not node.skill:
-                node.skill = slug
-            self.skills[slug] = node
+            node = _node_from_fields(SkillNode, f, *parse_frontmatter(f))
+            self.skills[node.slug] = node
             self._baseline[f] = node.model_copy(deep=True)
 
     def _build_indexes(self) -> None:
@@ -242,7 +312,7 @@ class Vault:
             if not skill:
                 self._topic_backlink_count[edge.target] += 1
 
-    def _publish_links(self, node: TopicNode | SkillNode) -> None:
+    def _publish_links(self, node: _Node) -> None:
         """Replace only this source's links after a successful save."""
         slug = node.slug
         # A topic and skill can share a slug. Read the sibling's durable
@@ -298,29 +368,39 @@ class Vault:
             Path(tmp_path).unlink(missing_ok=True)
             raise
 
-    def _save_node(self, node: TopicNode | SkillNode) -> None:
-        from .privacy import redact_text
-
-        # Snapshot before writing so edits during replacement remain pending.
-        snapshot = node.model_copy(deep=True)
-        content = redact_text(_serialize_node(snapshot))
+    def _save_node(self, node: _Node, path: Path, *, links: list[Edge] | None = None) -> None:
+        # A separate draft may replace a registered node. Keep its local edits
+        # and edits made to the caller's node during replacement independent.
+        before = node.model_copy(deep=True)
+        draft = before if links is None else before.model_copy(update={"connects_to": links})
+        snapshot, content = _serialize_node(draft, path)
+        previous = self._baseline.get(path)
+        collection = self.topics if isinstance(node, TopicNode) else self.skills
+        registered = collection.get(snapshot.slug)
         try:
-            self._atomic_write(snapshot.path, content)
-            self._baseline[snapshot.path] = snapshot
+            self._atomic_write(path, content)
+            self._baseline[path] = snapshot
             self._publish_links(snapshot)
         except BaseException:
             # If replacement completed, a later revert is an edit relative
             # to this snapshot. Never adopt an unrelated writer's version.
             try:
-                persisted = snapshot.path.read_bytes()
+                persisted = path.read_bytes()
             except OSError:
                 persisted = None
             if persisted == content.encode("utf-8"):
-                self._baseline[snapshot.path] = snapshot
+                self._baseline[path] = snapshot
             # Other nodes may contain drafts or be stale. Read durable links
             # without replacing those nodes or their merge baselines.
-            self._recover_links()
+            self._recover_links(path)
             raise
+        finally:
+            # A write interrupted after replacement is already durable. A
+            # subsequent edit must not undo it by starting from an older draft.
+            if self._baseline.get(path) is snapshot:
+                _sync_node(node, before, snapshot)
+                if registered is not None and registered is not node and previous is not None:
+                    _sync_node(registered, previous, snapshot)
 
     def _saved_links(self, path: Path) -> list[Edge]:
         """Read links without validating unrelated draft fields."""
@@ -334,11 +414,19 @@ class Vault:
             previous = self._baseline.get(path)
             return previous.connects_to if previous is not None else []
 
-    def _recover_links(self) -> None:
+    def _recover_links(self, attempted: Path) -> None:
         """Rebuild both indexes from disk, including other writers' links."""
         saved = Vault(self.config)
         for directory, skill in ((self.config.topics_dir, False), (self.config.skills_dir, True)):
-            for path in sorted(directory.glob("*.md")):
+            # glob can silently return nothing when listing is denied. Known
+            # names may still be readable, including files edited by others.
+            try:
+                paths = {path for path in directory.iterdir() if path.name.endswith(".md")}
+            except OSError:
+                paths = {p for p in (*self._baseline, attempted)
+                         if p.parent == directory and p.name.endswith(".md")}
+                paths.update(directory / f"{slug}.md" for slug in self.forward)
+            for path in sorted(paths):
                 saved._index_links(path.stem, self._saved_links(path), skill=skill)
         self.forward, self.reverse = saved.forward, saved.reverse
         self._topic_backlink_count = saved._topic_backlink_count
@@ -347,13 +435,13 @@ class Vault:
         with self._write_lock:
             if node.path is None:
                 node.path = self.config.topics_dir / f"{node.slug}.md"
-            self._save_node(node)
+            self._save_node(node, node.path)
 
     def save_skill(self, node: SkillNode) -> None:
         with self._write_lock:
             if node.path is None:
                 node.path = self.config.skills_dir / f"{node.slug}.md"
-            self._save_node(node)
+            self._save_node(node, node.path)
 
     def add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
         # Serialize snapshot creation through index publication so a later
@@ -362,7 +450,7 @@ class Vault:
             self._add_edge(source, target, weight, reason)
 
     def _refresh_source(
-        self, node: TopicNode | SkillNode, path: Path, *, force: bool = False
+        self, node: _Node, path: Path, *, force: bool = False
     ) -> None:
         """Refresh the caller's node in place, including links saved by other views."""
         try:
@@ -375,40 +463,10 @@ class Vault:
                 collection = self.topics if isinstance(node, TopicNode) else self.skills
                 collection.pop(node.slug, None)
             return
-        current = type(node)(slug=node.slug, path=path, body=body, **meta)
-        if isinstance(current, TopicNode):
-            current.topic = current.topic or node.slug
-            current._has_frontmatter = bool(meta)
-        else:
-            current.skill = current.skill or node.slug
-        # Only import fields that the caller hasn't edited since load/save.
-        # Keep the baseline independent of mutable live values.
+        current = _node_from_fields(type(node), path, meta, body)
         previous = self._baseline.get(path)
-        self._baseline[path] = current.model_copy(deep=True)
-        if previous is not None and previous != current:
-            for field in type(node).model_fields:
-                if field != "connects_to" and getattr(node, field) == getattr(previous, field):
-                    setattr(node, field, getattr(current, field))
-            if isinstance(node, TopicNode):
-                node._has_frontmatter = current.has_frontmatter
-                missing = object()
-                for key in previous.model_extra.keys() | current.model_extra.keys():
-                    if node.model_extra.get(key, missing) != previous.model_extra.get(key, missing):
-                        continue
-                    if key in current.model_extra:
-                        node.model_extra[key] = current.model_extra[key]
-                    else:
-                        node.model_extra.pop(key, None)
-        if not force:
-            # Merge pending edits onto the latest links. During failure
-            # recovery both indexes must instead reflect exactly what persisted.
-            if previous is not None and node.connects_to != previous.connects_to:
-                current.connects_to = _merge_links(
-                    previous.connects_to, node.connects_to, current.connects_to
-                )
-            elif node.connects_to == current.connects_to:
-                return
-        node.connects_to = current.connects_to
+        self._baseline[path] = current
+        _sync_node(node, previous, current, force_links=force)
 
     def _add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
         node = self.get(source)
@@ -426,19 +484,8 @@ class Vault:
         edges = [edge if item is existing else item for item in node.connects_to]
         if existing is None:
             edges.append(edge)
-        pending = node.model_copy(update={"connects_to": edges})
         try:
-            if isinstance(pending, TopicNode):
-                self.save_topic(pending)
-            else:
-                self.save_skill(pending)
-
-            node.path = pending.path
-            if existing is not None:
-                existing.weight = edge.weight
-                existing.reason = edge.reason
-            else:
-                node.connects_to.append(edge)
+            self._save_node(node, path, links=edges)
         except BaseException:
             # Replacement may have succeeded before the interruption.
             self._refresh_source(node, path, force=True)
