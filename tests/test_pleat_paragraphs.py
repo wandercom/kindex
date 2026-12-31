@@ -155,3 +155,21 @@ def test_cookie_pair_after_blank_line(notebooks, prefix, suffix):
     node = store.get_node(ids["disk"])
     for record in (node, dict(node, content=text)):
         assert export_record(record, [], {ids["disk"]}, public=True)["content"] == expected
+
+
+@pytest.mark.parametrize("paragraph,expected", [
+    ('"session id=paperfold"', REDACTED),
+    ("'session id = paperfold'", REDACTED),
+    ("'Twas folded outward at angle=30 degrees.", "'Twas folded outward at angle=30 degrees."),
+])
+def test_cookie_paragraph_assignments(notebooks, paragraph, expected):
+    store, ids, notes = notebooks[0]
+    prefix = "Cookie:\n\n"
+    text = prefix + paragraph
+    store.update_node(ids["disk"], content=text, audience="public")
+    notes["disk"] = prefix + expected
+    check_books(notebooks)
+    assert not store.fts_search("paperfold")
+    node = store.get_node(ids["disk"])
+    for record in (node, dict(node, content=text)):
+        assert export_record(record, [], {ids["disk"]}, public=True)["content"] == prefix + expected
