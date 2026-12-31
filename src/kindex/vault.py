@@ -254,11 +254,18 @@ class Vault:
                     else:
                         node.model_extra.pop(key, None)
         if not force:
-            # Merge pending annotations onto the latest links. During failure
+            # Merge pending edits onto the latest links. During failure
             # recovery both indexes must instead reflect exactly what persisted.
             if previous is not None and node.connects_to != previous.connects_to:
                 baseline = {e.target: e for e in previous.connects_to}
                 local = {e.target: e for e in node.connects_to}
+                # Only remove targets the caller actually saw and deleted.
+                removed = baseline.keys() - local.keys()
+                current.connects_to = [e for e in current.connects_to if e.target not in removed]
+                saved = {e.target for e in current.connects_to}
+                current.connects_to.extend(
+                    e for e in node.connects_to if e.target not in baseline and e.target not in saved
+                )
                 for edge in current.connects_to:
                     old = baseline.get(edge.target)
                     edit = local.get(edge.target)
@@ -268,7 +275,9 @@ class Vault:
                         edge.reason = edit.reason
                     if edit.weight != old.weight:
                         edge.weight = edit.weight
-            if node.connects_to == current.connects_to:
+            # A direct list edit can leave both indexes stale even when the
+            # merged links already equal the caller's list.
+            elif node.connects_to == current.connects_to:
                 return
         node.connects_to = current.connects_to
         self._rebuild_indexes()

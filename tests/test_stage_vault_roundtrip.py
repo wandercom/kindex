@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-from kindex.models import SkillNode, TopicNode
+from kindex.models import Edge, SkillNode, TopicNode
 from kindex.vault import Vault
 
 
@@ -364,6 +364,29 @@ def test_pending_edge_reason_survives_new_link(tmp_vault, other_writer):
         ("a", "b"): (0.8 if other_writer else 0.3, "revised"),
         ("a", "c"): (0.7, "second"),
     })
+
+
+@pytest.mark.parametrize("action", ["clear", "replace", "other_writer", "interrupt"])
+def test_pending_link_removal(tmp_vault, action):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abcd"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    tmp_vault.add_edge("a", "b", 0.3, "original")
+    tmp_vault.topics["a"].connects_to.clear()
+    if action == "interrupt":
+        interrupted_link(tmp_vault, "a", "c")
+        check(tmp_vault, notes, {("a", "b"): (0.3, "original")})
+        return
+
+    links = {("a", "c"): (0.7, "second")}
+    if action == "replace":
+        tmp_vault.topics["a"].connects_to.append(Edge(target="d", weight=0.5, reason="local"))
+        links["a", "d"] = (0.5, "local")
+    if action == "other_writer":
+        Vault(tmp_vault.config).load().add_edge("a", "d", 0.4, "remote")
+        links["a", "d"] = (0.4, "remote")
+    tmp_vault.add_edge("a", "c", 0.7, "second")
+    check(tmp_vault, notes, links)
 
 
 def test_source_moved_during_replace(tmp_vault):
