@@ -204,23 +204,31 @@ class ExtractorOrigin(BaseModel):
 
 
 _ORIGIN_PREFIX = "extractor_origin:"
+_ORIGIN_LABEL = "Extractor: "
 
 
 def get_extractor_origin(store: "Store", source_digest: str) -> ExtractorOrigin | None:
     """Resolve a candidate's source_digest or an accepted node's prov_source.
 
-    Private graph transfers retain prov_why but filter custom extra fields.
-    Older captures and sources outside this staging path may have no record.
+    Erasing the last receipt removes the local lookup. The promoted node
+    still carries structured attribution in extra, and private graph transfers
+    keep the provenance line in prov_why even though they filter custom extra
+    fields. Older captures and other sources may have no record.
     """
     value = store.get_meta(_ORIGIN_PREFIX + source_digest)
     if value is not None:
         return ExtractorOrigin.model_validate_json(value)
-    for row in store.conn.execute(
-        "SELECT prov_why FROM nodes WHERE prov_source = ? AND prov_activity = 'capture-review'",
+    for stored, reason in store.conn.execute(
+        """SELECT CASE WHEN json_valid(extra)
+                       THEN json_extract(extra, '$.extractor_origin') END, prov_why
+             FROM nodes WHERE prov_source = ? AND prov_activity = 'capture-review'""",
         (source_digest,),
     ):
-        _, marker, payload = (row[0] or "").partition("\nExtractor: ")
-        if marker:
+        # A reviewer can edit the reason or append notes after the JSON line.
+        transferred = (reason or "").partition("\n" + _ORIGIN_LABEL)[2]
+        for payload in (stored, transferred.partition("\n")[0]):
+            if not payload:
+                continue
             try:
                 return ExtractorOrigin.model_validate_json(payload)
             except ValidationError:
@@ -237,7 +245,7 @@ def _ensure_origin_triggers(conn):
         BEGIN
             UPDATE nodes
                SET extra = json_set(extra, '$.extractor_origin', json(meta.value)),
-                   prov_why = prov_why || char(10) || 'Extractor: ' || meta.value
+                   prov_why = prov_why || char(10) || '{_ORIGIN_LABEL}' || meta.value
               FROM meta
              WHERE meta.key = '{_ORIGIN_PREFIX}' || NEW.source_digest
                AND nodes.id = NEW.created_node_id
