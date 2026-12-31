@@ -294,16 +294,48 @@ def inbox_snapshot(conn):
 
 def transport_snapshot(conn, cfg):
     result = {}
+    lease_now = time.time()
     for name in TRANSPORTS:
-        row = conn.execute("SELECT * FROM health_alert_transports WHERE name=? AND attempted_at IS NOT NULL ORDER BY attempted_at DESC LIMIT 1", (name,)).fetchone()
+        # Live ownership comes first. Among unread alerts, show the newest
+        # expired claim or failure before any unrelated successful submission.
+        row = conn.execute(
+            """SELECT t.* FROM health_alert_transports AS t
+               LEFT JOIN health_alerts AS a ON a.id = t.alert_id
+               WHERE name=? AND attempted_at IS NOT NULL
+               ORDER BY CASE WHEN claim_until > ? THEN 0
+                             WHEN (claim_until IS NOT NULL OR t.error <> '')
+                                  AND a.id IS NOT NULL
+                                  AND a.acknowledged_at IS NULL AND a.resolved_at IS NULL THEN 1
+                             ELSE 2 END,
+                        attempted_at DESC,
+                        (a.acknowledged_at IS NOT NULL OR a.resolved_at IS NOT NULL),
+                        (a.id IS NOT NULL AND claim_until IS NOT NULL) DESC,
+                        CASE WHEN claim_until IS NULL AND
+                                  (accepted_at IS NOT NULL OR error <> '') THEN 0
+                             ELSE 1 END,
+                        claim_until DESC, alert_id LIMIT 1""",
+            (name, lease_now),
+        ).fetchone()
         record = _record(TransportRecord, row) if row else None
         enabled = cfg["enabled"] and cfg[name + "_enabled"]
+        if not enabled:
+            state = "disabled"
+        elif record is None:
+            state = "not_attempted"
+        elif record.claim_until is not None:
+            # A retry retains the previous outcome until the worker finishes.
+            state = "attempting" if record.claim_until > lease_now else "expired"
+        elif record.error:
+            state = "failed"
+        elif record.accepted_at is not None:
+            state = "submitted"
+        else:
+            state = "expired"
         result[name] = {"enabled": enabled,
                         "attempted_at": _iso(record.attempted_at) if record else None,
                         "accepted_at": _iso(record.accepted_at) if record else None,
                         "error": record.error if record else None,
-                        "state": "disabled" if not enabled else "not_attempted" if not record else
-                                 "failed" if record.error else "submitted" if record.accepted_at else "attempting"}
+                        "state": state}
     return result
 
 
