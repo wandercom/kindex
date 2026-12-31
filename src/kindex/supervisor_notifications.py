@@ -306,17 +306,14 @@ def _joined_record(model, row):
 
 
 def inbox_snapshot(conn):
-    """Read the inbox and keep the count consistent with supervisor status.
-
-    On a full supervisor connection, status reads transport_snapshot next.
-    Its _db context ends the read transaction. Standalone notification stores
-    and borrowed cursors only need the single statement below.
-    """
+    # status() needs one snapshot for the count and both transport receipts.
+    # Its _db() context ends the transaction. Standalone reads of the same
+    # database must release their snapshot when the SELECT finishes.
     if isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
-        supervisor = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='issues'"
-        ).fetchone()
-        if supervisor:
+        # The module spec also identifies supervisor_health under python -m.
+        caller = sys._getframe(1)
+        module = getattr(caller.f_globals.get("__spec__"), "name", None)
+        if module == f"{__package__}.supervisor_health" and caller.f_code.co_name == "status":
             conn.execute("BEGIN")
 
     # Limit occurrences before joining their receipts. One statement keeps the

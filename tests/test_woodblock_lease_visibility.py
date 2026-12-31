@@ -148,6 +148,49 @@ def _check_ack_before_receipts(tmp_path, at):
     assert desktop["accepted_at"] is None
 
 
+def _check_reused_reader(tmp_path, at, seed):
+    submitted_at = MIDNIGHT + TICK
+    root = tmp_path / "reuse"
+    wal = seed % 2 == 1
+    with patch.object(health, "health_dir", return_value=root), health._db() as writer:
+        # A leaked read blocks commits in the default journal and hides them in WAL.
+        if wal:
+            writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA busy_timeout=0")
+        cedar = _add(writer, "cedar", "wave", at, error="timeout")
+        _add(writer, "mulberry", "wave", submitted_at, submitted=True)
+        writer.commit()
+
+        path = root / "health.sqlite3"
+        with (
+            closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as reader,
+            health._db() as other,
+        ):
+            reader.row_factory = sqlite3.Row
+            if wal:
+                other.execute("BEGIN")
+            before = notifications.inbox_snapshot(reader)
+            assert before["unread_count"] == 2
+            assert notifications.inbox_snapshot(other) == before
+
+            now = (submitted_at + TICK).timestamp()
+            if seed % 4 < 2:
+                assert notifications.acknowledge(writer, cedar, now)["ok"]
+            else:
+                writer.execute("UPDATE health_alerts SET resolved_at=? WHERE id=?", (now, cedar))
+            writer.commit()
+
+            _check(reader, 1, "submitted", submitted_at, accepted_at=submitted_at)
+            assert not reader.in_transaction
+            if wal:
+                # The caller's explicit transaction must still see the old failure.
+                assert other.in_transaction
+                _check(other, 2, "failed", MIDNIGHT, error="timeout")
+                other.rollback()
+            _check(other, 1, "submitted", submitted_at, accepted_at=submitted_at)
+            assert not other.in_transaction
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_unread_attempt_without_lease(inbox, seed, tmp_path):
     rng = Random(seed)
@@ -213,3 +256,4 @@ def test_unread_attempt_without_lease(inbox, seed, tmp_path):
 
     _check_ack_during_status(tmp_path, same_instant)
     _check_ack_before_receipts(tmp_path, same_instant)
+    _check_reused_reader(tmp_path, same_instant, seed)
