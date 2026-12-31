@@ -262,10 +262,14 @@ def extract_shell_command(payload: dict[str, Any] | None) -> str:
 
 _PYTHON_NAME = r"python(?:3(?:\.[0-9]+)?)?"
 _SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
-# Match comments as a unit so operators in them cannot start commands.
+_SHELL_WORD_START = r"(?:^|(?<=[ \t;&|\n]))"
+# Identify operators before shlex removes quoting. Match redirections first
+# so the ampersand in >&2 stays with its command.
 _SHELL_PARTS = re.compile(
     r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|"""
-    r"(?P<comment>(?:^|(?<=[ \t;&|\n]))#[^\n]*)|(?P<separator>[;&|\n]+)",
+    rf"(?P<comment>{_SHELL_WORD_START}#[^\n]*)|"
+    rf"(?:{_SHELL_WORD_START}[0-9]+)?(?P<redirect><<<|<<-?|[<>]&|&>>?|>\||>>|<>|[<>])|"
+    r"(?P<separator>[;&|]+|\n)",
     re.DOTALL,
 )
 
@@ -280,10 +284,13 @@ def _is_print_command(tokens: list[str]) -> bool:
     while idx < len(tokens):
         token = tokens[idx]
         idx += 1
-        if _SHELL_ASSIGNMENT.match(token) or token in {"command", "exec", "--"}:
+        if _SHELL_ASSIGNMENT.match(token) or token in {"exec", "--"}:
             continue
         base = token.rsplit("/", 1)[-1]
-        if base == "env":
+        if token == "command":
+            value_options = set()
+            flags = {"-p"}
+        elif base == "env":
             value_options = {"-u", "--unset", "-C", "--chdir"}
             flags = {"-i", "--ignore-environment", "-"}
         elif base == "uv" and tokens[idx:idx + 1] == ["run"]:
@@ -294,7 +301,7 @@ def _is_print_command(tokens: list[str]) -> bool:
             idx += 1  # duration
             continue
         else:
-            return not token.startswith("-") and base in {"echo", "printf"}
+            return not token.startswith("-") and base in {"echo", "printf", "cat"}
 
         while idx < len(tokens) and tokens[idx].startswith("-"):
             option = tokens[idx]
@@ -309,8 +316,6 @@ def _is_print_command(tokens: list[str]) -> bool:
 
 
 def _writes_config(tokens: list[str]) -> bool:
-    if _is_print_command(tokens):
-        return False
     # Wrappers may take arbitrary options and arguments before the executable.
     for idx, token in enumerate(tokens):
         if _SHELL_ASSIGNMENT.match(token):
@@ -330,20 +335,79 @@ def _writes_config(tokens: list[str]) -> bool:
     return False
 
 
+def _after_printed_heredocs(
+    command: str, start: int, pending: list[tuple[str, bool, bool] | None],
+) -> int:
+    """Skip complete printed bodies in declaration order, up to any script input."""
+    for document in pending:
+        if document is None:
+            break
+        delimiter, strip_tabs, quoted = document
+        pos = start
+        while pos < len(command):
+            end = command.index("\n", pos)
+            line = command[pos:end]
+            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                start = end + 1
+                break
+            # An unquoted body can run a command. Resume at its first word.
+            if not quoted:
+                substitution = re.search(r"(?<!\\)(?:\$\((?!\()|`)", line)
+                if substitution:
+                    return pos + substitution.end()
+            pos = end + 1
+        else:
+            # A << without a matching delimiter may be an arithmetic shift.
+            break
+    return start
+
+
 def is_kindex_config_write(payload: dict[str, Any] | None) -> bool:
     """True when a tool call is trying to mutate Kindex configuration."""
-    command = extract_shell_command(payload)
-    start = 0
-    for part in _SHELL_PARTS.finditer(command + "\n"):
+    command = extract_shell_command(payload) + "\n"
+    start = pos = 0
+    tokens = []
+    redirect = None
+    pipeline_docs = []
+    pending = []
+    while part := _SHELL_PARTS.search(command, pos):
+        pos = part.end()
         if not part.lastgroup:
             continue
+        chunk = command[start:part.start()]
         try:
-            tokens = shlex.split(command[start:part.start()])
+            words = shlex.split(chunk)
         except ValueError:
             return False
-        if _writes_config(tokens):
+        start = pos
+        if redirect and words:
+            target = words.pop(0)
+            if redirect in {"<<", "<<-"}:
+                quoted = not re.match(r"""\s*[^\s'"\\]+(?=\s|$)""", chunk)
+                pipeline_docs.append((target, redirect == "<<-", quoted))
+        tokens.extend(words)
+        redirect = part["redirect"]
+        if redirect or part["comment"]:
+            continue
+
+        printed = _is_print_command(tokens)
+        if not printed and _writes_config(tokens):
             return True
-        start = part.end()
+        tokens.clear()
+
+        # Keep following a printing pipeline: cat may feed a shell. Bodies
+        # begin at the next newline, after all commands on the opening line.
+        if pipeline_docs:
+            if not printed:
+                pending.append(None)  # Later bodies must not hide script input.
+            elif part["separator"] in {"|", "|&"}:
+                continue
+            else:
+                pending.extend(pipeline_docs)
+            pipeline_docs.clear()
+        if pending and part["separator"] == "\n":
+            start = pos = _after_printed_heredocs(command, pos, pending)
+            pending.clear()
     return False
 
 
