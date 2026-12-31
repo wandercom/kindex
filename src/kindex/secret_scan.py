@@ -90,8 +90,9 @@ def _scan(conn: sqlite3.Connection, mask: SecretMask, label: str,
         select = ", ".join(_quote(c) for c in columns)
         try:
             cursor = conn.execute(f"SELECT rowid, {select} FROM {_quote(table)}")
-        except sqlite3.OperationalError:
-            report.skipped_tables.append(prefix + table)  # WITHOUT ROWID
+        except sqlite3.OperationalError:  # e.g. WITHOUT ROWID
+            # The scan's mask may no longer be active when the report is read.
+            report.skipped_tables.append(mask.mask(prefix + table))
             continue
         for row in cursor:
             changed: dict[str, str] = {}
@@ -211,6 +212,8 @@ def _apply_archive(path: Path, mask: SecretMask, report: MaskScanReport) -> None
 
 def _display_table(name: str) -> str:
     """Quote ambiguous labels and escape names that cannot round-trip on stdout."""
+    # Reports can also be constructed directly. Mask before returning or escaping.
+    name = mask_known_secrets(name)
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
 
     def round_trips(text: str) -> bool:
@@ -224,8 +227,7 @@ def _display_table(name: str) -> str:
             and name.isprintable() and round_trips(name)):
         return name
 
-    # Mask first so custom escapes cannot hide a known value from output redaction.
-    quoted = json.dumps(mask_known_secrets(name))
+    quoted = json.dumps(name)
     # JSON escapes non-ASCII, but even ASCII can be unavailable (e.g. '%' on CP864).
     for char in set(quoted):
         if not round_trips(char):

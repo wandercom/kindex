@@ -8,7 +8,9 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
+from kindex import secret_mask
 from kindex.config import Config
 from kindex.secret_mask import SecretMask
 from kindex.secret_scan import MaskScanReport, _scan, format_report, scan
@@ -60,6 +62,61 @@ class TestMaskScanReport(TestCase):
             format_report(report).splitlines()[-1],
             'Skipped tables: "", history, notes, "notes, history"',
         )
+
+    def test_format_report_masks_plain_and_quoted_skipped_table_names(self):
+        report = MaskScanReport(skipped_tables=[
+            "notes_ExampleValueForScan42", "notes, ExampleValueForScan42",
+        ])
+        with TemporaryDirectory() as directory:
+            profile = Path(directory) / "fake.env"
+            profile.write_text("MADE_UP_KEY=ExampleValueForScan42\n", encoding="utf-8")
+            with patch.object(secret_mask, "_active", SecretMask([profile])):
+                output = format_report(report)
+
+        self.assertNotIn("ExampleValueForScan42", output)
+        self.assertEqual(
+            output.splitlines()[-1],
+            'Skipped tables: notes_$MADE_UP_KEY, "notes, $MADE_UP_KEY"',
+        )
+
+    def test_scan_masks_plain_skipped_table_name_with_explicit_mask(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory) / "fake.env"
+            profile.write_text("MADE_UP_KEY=ExampleValueForScan42\n", encoding="utf-8")
+            with closing(Store(Config(data_dir=directory))) as store:
+                store.conn.execute(
+                    "CREATE TABLE notes_ExampleValueForScan42 (id TEXT PRIMARY KEY) WITHOUT ROWID"
+                )
+                report = scan(store, SecretMask([profile]))
+
+        self.assertNotIn("ExampleValueForScan42", report.model_dump_json())
+        self.assertEqual(format_report(report).splitlines()[1:], [
+            "No stored occurrences of known secret values in scanned tables.",
+            "Skipped tables: notes_$MADE_UP_KEY",
+        ])
+
+    def test_cli_masks_plain_skipped_table_name(self):
+        with self._cli_scan(
+            "CREATE TABLE notes_ExampleValueForScan42 (id TEXT PRIMARY KEY) WITHOUT ROWID"
+        ) as run_scan:
+            output = run_scan("utf-8")
+
+        self.assertNotIn("ExampleValueForScan42", output)
+        self.assertEqual(output.splitlines()[-1], "Skipped tables: notes_$MADE_UP_KEY")
+
+    def test_cli_apply_lists_skipped_tables_when_only_identifiers_remain(self):
+        with self._cli_scan("""
+            CREATE TABLE records (id TEXT PRIMARY KEY);
+            INSERT INTO records VALUES ('ExampleValueForScan42');
+            CREATE TABLE live_extra (id TEXT PRIMARY KEY) WITHOUT ROWID;
+        """) as run_scan:
+            output = run_scan("utf-8", "--apply")
+
+        self.assertNotIn("ExampleValueForScan42", output)
+        self.assertNotIn("No stored occurrences", output)
+        self.assertIn("Identifiers containing a known secret", output)
+        self.assertIn("  records.id: 1", output.splitlines())
+        self.assertEqual(output.splitlines()[-1], "Skipped tables: live_extra")
 
     def test_cli_reports_skipped_unicode_table_on_latin1_and_utf8(self):
         self._check_cli_skipped_table(
