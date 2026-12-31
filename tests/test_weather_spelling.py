@@ -7,6 +7,7 @@ import pytest
 
 from kindex.config import Config
 from kindex.recall_cues import build_cues, cue_candidates
+from kindex.retrieve import hybrid_search
 from kindex.store import Store
 
 
@@ -171,3 +172,40 @@ def test_final_folded_slot_keeps_its_original_spelling(tmp_path, monkeypatch, pa
         assert ids(store, query) == ["exact", "plain"]
         assert ids(store, query, limit=1) == ["exact"]
         assert ids(store, f"extra {query}") == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_mixed_ligature_and_sharp_s_rank_with_context(tmp_path, monkeypatch, reverse):
+    monkeypatch.chdir(tmp_path)
+    config = Config(data_dir=str(tmp_path / "data"))
+    notes = [
+        ("exact", "Weiß", "Kurzﬁlm aus Berlin über eine Schauspielerin, die nach vielen "
+                          "Jahren in ihre Heimat zurückkehrt und dort ihre alte Schule besucht."),
+        ("plain", "Weiss", "Kurzﬁlm"),
+    ]
+    if reverse:
+        notes.reverse()
+    # "aus" interrupts the phrase, so the OR search needs Berlin to rank the longer note.
+    query = "Weiß Kurzﬁlm Berlin"
+    with closing(Store(config)) as store:
+        for key, title, content in notes:
+            store.add_node(title, content=content, node_id=key, audience="private")
+        build_cues(store)
+        assert cue_candidates(store, query, limit=1) == [("exact", 1.0)]
+
+        store.update_node("exact", intent="Review the film")
+        assert ids(store, query, limit=1) == ["plain"]
+        assert build_cues(store)["built"] == 1
+        assert ids(store, query) == ["exact", "plain"]
+
+    with closing(Store(config, read_only=True)) as reopened:
+        assert cue_candidates(reopened, query, limit=1) == [("exact", 1.0)]
+        # Even with Weiss first, the spellings share one slot and Berlin fits in slot 32.
+        prefix = " ".join(f"term{i}" for i in range(29))
+        assert ids(reopened, f"{prefix} Weiss {query}", limit=1) == ["exact"]
+
+        config.recall_cues.candidate_limit = 1
+        for enabled in (False, True):
+            config.recall_cues.enabled = enabled
+            hits = hybrid_search(reopened, query, top_k=1, use_vectors=False)
+            assert [hit["id"] for hit in hits] == ["exact"]

@@ -285,7 +285,13 @@ def cue_candidates(store, query: str, *, limit: int = 20,
         searches.append([query.replace("\x00", " ")])
     if has_sharp_s:
         if exact:
-            searches.append(list(exact.values()))
+            originals = list(exact.values())
+            if has_ligature:
+                # BM25 needs the surrounding words in the original ligature
+                # search. Reserve any equivalent plain spellings for fallback.
+                folded_keys = {word.casefold() for word in originals}
+                originals.extend(word for key, word in distinct.items() if key not in folded_keys)
+            searches.append(originals[:32])
         # Score shared context together with the folded fallback.
         searches.append(list(distinct))
     else:
