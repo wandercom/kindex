@@ -28,6 +28,12 @@ then `~/.config/conv/conv.yaml`, with defaults for missing settings.
 It skips project configuration and Git discovery. Empty files, comments alone, a bare
 `---` or a YAML null value supply no settings. Invalid YAML, multiple documents
 and other non-mapping values give a usage error naming the file without excerpts.
+A user config file that is a link loop, or lies below a directory that is one
+(`link-loop`, below), is not available: it is skipped like one that does not
+exist, and the next is tried, then the defaults. An explicit `--config FILE` in
+that state is the usage error of a file that does not exist, naming the file as
+given. A plan made after such a file was skipped offers no step whose installer
+would read it (`config-link-loop`, below).
 
 ## Example
 
@@ -524,7 +530,7 @@ A part is worked out in this order, stopping at the first that holds.
 | `state` | Meaning | `why` |
 | --- | --- | --- |
 | `present` | The rule holds. | `""`; `plugin` (Claude only: `enabledPlugins` holds `kindex@kindex` or `kindex-modern@skills-dir` as `true`); `shared-rules` (Muse `instructions`, borrowed from the Codex or Claude file) |
-| `unreadable` | A path is blocked, a file cannot be read as required, or the installer refuses a link, record or JSON structure. | First match wins in this order — `not-parsed`, `linked`, `record-unreadable`, `wrong-shape` |
+| `unreadable` | A directory on the way to a file is a link loop, a path is blocked, a file cannot be read as required, or the installer refuses a link, record or JSON structure. | First match wins in this order — `link-loop`, `not-parsed`, `linked`, `record-unreadable`, `wrong-shape` |
 | `partial` | Some hook events are covered and some not, or only one of the two Antigravity MCP files has the entry. `missing` lists the uncovered events, or the files without the entry. | `""` |
 | `absent` | None of the above. | `no-file` (no file of the part exists), `no-entry`, `installer-skips` (Codex, Grok Build), or `legacy-key` (Muse settings has a top-level `mcp_servers`, which Muse treats as voiding all MCP servers) |
 | `unsupported` | Muse `hooks`: Kindex installs none. | `no-native-hooks` |
@@ -542,6 +548,77 @@ Quoted paths and installer scripts inside `bash -lc` count, including commands
 after `exec` or a pipe. Arguments like `echo kin prime` and longer names like
 `kin prime-extra` do not count. Cursor needs `supervisor-hook` on all six events
 and also `prime` on `sessionStart`.
+
+`link-loop` means a directory on the way to one of the part's files is a link
+loop: a link to itself, or links that lead back to each other, so that
+following them never ends and the operating system answers "too many levels of
+symbolic links". However many links the loop has, it is the same loop: one
+link, two, or more than a thousand give the same answer, in `--check` and in
+`--plan`.
+
+A name can also fail to be followed without the operating system calling it a
+loop: a link whose target goes through a directory that does not exist and
+straight back out with `..`, such as `missing/../ring`, where `ring` is a link
+loop. The operating system stops at `missing`. Kindex's own path resolution
+passes over a part that does not exist, so the `..` drops it as text and the
+name arrives in the loop. Such a name is a link loop wherever this document
+speaks of one, under the same name: the link itself is reported, not the loop it
+leads to. A `..` after a part that exists, also one that is a link, is followed
+as the operating system follows it, so a link the operating system can follow to
+a directory is never a loop.
+
+Nothing below such a directory can be read. It is decided
+after `present` and before every other `unreadable` reason. A part whose rule
+holds from the files that can be read stays `present`, with the `why` it has
+without the loop: Claude `mcp` when the HOME file holds the entry, and Muse
+`instructions` when the one of its two files that can be read holds a Kindex
+block.
+
+For `link-loop`, `paths` does not list the part's files. It holds each looping
+directory once, in the order of the part's files, and `missing` is empty. The
+looping directory is the shortest leading part of the directory's name that
+loops. The name is the one a plan step uses (below): HOME, resolved, then the
+harness directory as configured, with no link below HOME followed. This is the
+Cursor `mcp` part in real output from a made-up HOME where `.cursor` was a link
+to itself, with the prefix replaced as in the example:
+
+```json
+{
+  "state": "unreadable",
+  "why": "link-loop",
+  "paths": [
+    "/home/demo/.cursor"
+  ],
+  "missing": []
+}
+```
+
+- `<HOME>/.cursor` is also the looping directory when `.cursor` is one of two
+  links that point at each other, or a link to a self-link somewhere else: the
+  name that cannot be followed is reported, not where the loop closes.
+- A directory set in a config file to a path below a self-link gives the
+  self-link, as written there.
+- Which parts a looping directory reaches follows from their files. `.claude`
+  reaches the three Claude parts and Muse `instructions`, which reads the Claude
+  instructions file; `.codex` the three Codex parts and Muse `instructions`;
+  `.cursor` the three Cursor parts and `.grok` the three Grok Build parts.
+  `.gemini` reaches the three Antigravity parts,
+  `.gemini/config` alone its `mcp` and `hooks`, `.gemini/antigravity-cli` alone
+  its `mcp`; `.config/muse`, or `.config` above it, Muse `mcp`. Muse `hooks` stays
+  `unsupported`.
+- Every part with no file below a looping directory is worked out as it would
+  be with the link taken away.
+- When HOME itself is a link loop, or lies below one, nothing below HOME can be
+  read. Every part with a file below HOME is `link-loop` with the looping
+  directory of HOME's own path, the user config files are skipped and the
+  defaults apply, and the registry is read only when `KIN_HEALTH_DIR` names a
+  directory outside HOME.
+- Only a directory on the way counts. A loop at a file in the part's `paths`,
+  at a hook record, or below the harness directory (Cursor's `rules`) keeps the
+  reason it had: `not-parsed`, `linked` for the Claude record, or
+  `record-unreadable` for the Codex record. A `missing/../ring` link at one of
+  those, or at the registry file, is a link to nothing to the operating system
+  and is reported as one.
 
 `not-parsed` includes invalid UTF-8 and JSON that fails to parse as an object.
 It applies only to files in the part's `paths`. A Claude settings link to a
@@ -608,15 +685,39 @@ These checks can miss a writer that opens, writes and checkpoints entirely
 between them. A nonregular monitoring config gives
 `monitoring_enabled: null` without opening it.
 
+When the health directory (`KIN_HEALTH_DIR`, or `~/.kindex/health`) is a link
+loop, or lies below a directory that is one, the registry cannot be read:
+`registry.path` is the health directory as given followed by `health.sqlite3`,
+`registry.state` is `unreadable` and `monitoring_enabled` is `null`. Use is then
+`no-evidence` / `registry-unreadable` as for any unreadable registry. The parts
+are not affected, and neither is `--plan`, which does not read the registry.
+
 ### Plan
 
 One step for each part that is `partial`, or `absent` with `no-file` or
 `no-entry`, in harness order then `mcp`, `hooks`, `instructions`, unless its
-installer could not write what the step names (`not-writable`, below). `writes`
+installer would stop reading the user configuration (`config-link-loop`, below)
+or could not write what the step names (`not-writable`, below). `writes`
 is the part's files that lack the entry. In the same order, `not_planned` lists each
-`unreadable` part (`not-parsed`, `linked`, `record-unreadable` or `wrong-shape`),
-each `unsupported` part, each part marked `installer-skips` or `legacy-key`
-and each `not-writable` part, with its `why`. A `present` part is in neither list.
+`unreadable` part (`link-loop`, `not-parsed`, `linked`, `record-unreadable` or
+`wrong-shape`), each `unsupported` part, each part marked `installer-skips` or
+`legacy-key`, each `config-link-loop` part and each `not-writable` part, with
+its `why`. A `present` part is in neither list.
+
+A `link-loop` part has no step: no installer could write below a directory
+that cannot be followed. Its `not_planned` entry has a fourth key, `path`, the
+looping directory (the first one, when the part's files lie below more than
+one). This entry is real output from the made-up HOME above, where `.cursor`
+was a link to itself:
+
+```json
+{
+  "harness": "cursor",
+  "part": "mcp",
+  "why": "link-loop",
+  "path": "/home/demo/.cursor"
+}
+```
 
 Each step lists other files it creates or replaces under `also_writes`.
 Claude hooks write `kindex-adapter.json` and Codex hooks write `kindex-hooks.json`.
@@ -626,8 +727,61 @@ D is the first 12 hex digits of the SHA-256 of the file's bytes at plan time.
 All other steps have an empty list. Directories are omitted.
 
 An explicit `--config` and its expanded absolute path are appended to each
-`kin` command. The Claude MCP command stays unchanged. Graph selectors
+`kin` command. When an in-process caller binds a root, both the config reader
+and the plan expand `~` under that root. The Claude MCP command stays unchanged. Graph selectors
 `--profile` and `--data-dir` are omitted because these installers write no graph.
+
+#### `config-link-loop`: a step whose installer could not read the user configuration
+
+A `kin` step carries no `--config` unless the plan was made with one, so its
+installer loads the user configuration itself: `~/.config/kindex/kin.yaml`, then
+`~/.config/conv/conv.yaml`, the first that is a file. `kin attach` skips a
+candidate that is a link loop or lies below one. The installers do not: on
+Python 3.12 and earlier they stop on it with an error and write nothing.
+
+So in a plan made without `--config`, when `kin attach` skipped such a
+candidate (it comes before the file in use, or the defaults apply after one was
+skipped), each part that would get a step whose installer reads the user
+configuration has no step. It is in `not_planned`, at its usual place, with
+`why` `config-link-loop` and a fourth key, `path`: the shortest leading part of
+that candidate's name that cannot be followed, written as a looping directory
+is (HOME, resolved, then the name), for the first such candidate when both are
+skipped. That is `<HOME>/.config/kindex/kin.yaml` when the file is the loop,
+`<HOME>/.config/kindex` when its directory is, and `<HOME>/.config` when that
+is. This entry is real output from a made-up HOME where
+`~/.config/kindex/kin.yaml` was a link to itself, with the prefix replaced as in
+the example:
+
+```json
+{
+  "harness": "codex",
+  "part": "mcp",
+  "why": "config-link-loop",
+  "path": "/home/demo/.config/kindex/kin.yaml"
+}
+```
+
+- Every `kin` step reads the user configuration except the Claude
+  `instructions` step, `kin setup-claude-md --install`, which stays planned.
+  The Claude `mcp` step runs `claude mcp add`, which is not a Kindex installer,
+  and stays planned too. In that made-up HOME, otherwise empty, those two steps
+  were the whole plan and the other fifteen parts were `config-link-loop`.
+- A part's own state is decided first. A `present` part is in neither list, and
+  a part that is in `not_planned` for a reason of its own keeps that entry.
+  With `.config` a link loop, Muse `mcp` is `link-loop` and the other fourteen are
+  `config-link-loop`, all with `<HOME>/.config` as `path`.
+- `config-link-loop` is decided before `not-writable`.
+- Only a candidate the installers would reach counts. With a valid `kin.yaml`
+  and `conv.yaml` a link loop, the installers never look at the second file and
+  every step stays planned. A `kin.yaml` that is a link to nothing is not a
+  loop: the installers go on to the next candidate, as `kin attach` does.
+- An explicit `--config FILE` avoids it. Each step then carries `--config`, and
+  its installer does not look at the user config files.
+- The refusal is the same on every Python version. On Python 3.13 and later
+  the installers get past such a file and would finish; the plan refuses the
+  step all the same.
+- The steps that stay are the ones the plan would offer without the loop, and
+  `--check` is not affected.
 
 #### `not-writable`: a step the installer could not finish
 
@@ -635,8 +789,11 @@ When the plan is made, each part that would get a `kin` step is held against
 what its installer needs to write. A part whose installer would stop on a
 permission error has no step. It is in `not_planned` with `why` `not-writable`
 and a fourth key, `path`: the absolute path of the one file or directory that
-cannot be written. Every other `not_planned` entry has exactly `harness`, `part`
-and `why`. This entry is real output from a made-up HOME where the Codex
+cannot be written. A `link-loop` entry has `path` too, for the looping
+directory, and so has a `config-link-loop` entry, for the part of the user
+config file's name that cannot be followed (both above). Every other
+`not_planned` entry has exactly `harness`, `part` and `why`. This entry is real
+output from a made-up HOME where the Codex
 `config.toml` was read-only, with the prefix replaced as in the example:
 
 ```json
@@ -687,11 +844,11 @@ running `kin attach` may write the file, or may create a file in the directory
 (write and search permission). Nothing is created, opened for writing or changed
 to find out.
 
-The reasons a part already has are decided first, as before: `not-parsed`,
-`linked`, `record-unreadable`, `wrong-shape`, `installer-skips`, `legacy-key`
-and `no-native-hooks`. `not-writable` is only ever given to a part that would
-otherwise have had a step. A `present` part is never looked at this way,
-whatever its permissions.
+The reasons a part already has are decided first, as before: `link-loop`,
+`not-parsed`, `linked`, `record-unreadable`, `wrong-shape`, `installer-skips`,
+`legacy-key` and `no-native-hooks`, and after them `config-link-loop`.
+`not-writable` is only ever given to a part that would otherwise have had a
+step. A `present` part is never looked at this way, whatever its permissions.
 
 #### `through_links`: a step that writes through a link
 
@@ -798,6 +955,8 @@ or make a file somewhere the plan did not name, is the safer side.
   finish.
 - A link that points to nothing is `not-writable`, as above, though an in-place
   installer would finish when the directory it points into can be written.
+- A `config-link-loop` part has no step on Python 3.13 and later either, though
+  its installer would get past the user config file there.
 
 #### What `--check` does not show
 
@@ -805,7 +964,8 @@ Neither of the two. A file that cannot be written, or a link, says nothing about
 whether Kindex is attached; it only matters to someone about to run the step. So
 both are worked out when the plan is made, and `--check` reports the same
 `state`, `why`, `paths` and `missing` for each part, the same `attached` and the
-same summary as it would without them.
+same summary as it would without them. The same goes for `config-link-loop`: a
+user config file that was skipped changes no part in `--check`.
 
 ## Limits
 
@@ -834,8 +994,27 @@ same summary as it would without them.
   a link in a directory above the file that points to nothing; for a file that
   is a link to nothing inside a harness directory that is itself a link,
   whether `path` shows the directory as named or as resolved.
+- The plan refuses a `config-link-loop` step; it does not mend the installers.
+  Run by hand on Python 3.12 and earlier in a home whose user config file is a
+  link loop or lies below one, every `kin` installer that reads the user
+  configuration still stops on that file with an error and writes nothing.
+  That is in the configuration loader, not in `kin attach`.
+- The plan does not look at the data directory. Where `~/.kindex`, or a
+  `data_dir` set in the configuration, cannot be followed, the same installers
+  stop on it on Python 3.12 and earlier, and the plan still offers their steps.
+- Not specified for `config-link-loop`: a user config file reached through a
+  chain of links that ends but is longer than the operating system follows.
 - Not specified for the name a step gives a path: a harness directory
   configured as a relative path, or with `..` in it.
+- Not specified for `link-loop`: a harness directory configured as a relative
+  path, or with `..` in it; a chain of links longer than the operating system
+  follows that is not a loop, which gets the same answer from it; a
+  `missing/../...` link that leads as text into a chain of about a thousand
+  links or more that ends, which Python 3.12 and earlier cannot follow and
+  report as a loop, and 3.13 and later follow; how a part
+  that is `present` beside a loop spells the file below the looping directory
+  in `paths`; whether links above the looping name in HOME's own path are
+  followed in the reported path.
 - In a part's `paths`, a directory or other non-regular file where a regular
   file is expected is `unreadable`. A zero-length file is not specified, except
   for the first Antigravity MCP file, the Antigravity hooks file and the Muse

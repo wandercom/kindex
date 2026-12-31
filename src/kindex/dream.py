@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from .config import Config
     from .store import Store
 
-from .schema import EDIT_POLICY, suggestion_endpoint_status
+from .schema import EDIT_POLICY, current_link_status
 
 from .privacy import protect_logger
 from .privacy import redacting_print as print
@@ -374,6 +374,9 @@ def auto_apply_suggestions(store: Store) -> int:
     Returns count of suggestions applied.
     """
     suggestions = store.pending_suggestions(limit=100)
+    # Check the graph once for this pass. Acceptance checks the specific
+    # pair again after acquiring the write lock.
+    predecessors = store.suggestion_predecessors() if suggestions else set()
     applied = 0
     unresolved: list[str] = []
 
@@ -408,7 +411,7 @@ def auto_apply_suggestions(store: Store) -> int:
                 f"{identity_kind} identity: {', '.join(missing)}"
             )
             continue
-        if any(suggestion_endpoint_status(node) != "active" for node in (node_a, node_b)):
+        if any(current_link_status(node, predecessors) != "active" for node in (node_a, node_b)):
             continue
 
         # Check title similarity for auto-apply confidence

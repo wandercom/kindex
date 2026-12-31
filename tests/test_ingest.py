@@ -1,6 +1,7 @@
 """Tests for ingestion — project scanning, .conv files, session learning."""
 
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -55,6 +56,191 @@ def store_with_projects(tmp_path):
     s = Store(cfg)
     yield s, cfg, projects_dir
     s.close()
+
+
+@pytest.mark.parametrize("with_claude_md", [False, True])
+def test_project_adapter_counts_distinct_projects(tmp_path, with_claude_md):
+    from kindex.adapters.projects import adapter
+
+    root = tmp_path / "projects"
+    project = _canonical_checkout(root / "iris")
+    (project / "README.md").write_text("# Iris\n")
+    if with_claude_md:
+        (project / "CLAUDE.md").write_text("# Iris\nProject context.\n")
+    config = project / ".kin" / "config"
+    config.parent.mkdir()
+    config.write_text("name: iris\ndescription: Example iris\n")
+    cfg = Config(data_dir=str(tmp_path / "data"), project_dirs=[str(root)])
+    store = Store(cfg)
+    try:
+        first = adapter.ingest(store, _config=cfg)
+        assert (first.created, first.updated) == (1, 0)
+        original, = store.all_nodes(node_type="project")
+
+        repeat = adapter.ingest(store, _config=cfg)
+        assert (repeat.created, repeat.updated) == (0, 1)
+        repeated, = store.all_nodes(node_type="project")
+        assert repeated["id"] == original["id"]
+
+        config.write_text("name: iris\ndescription: Revised iris\n")
+        changed = adapter.ingest(store, _config=cfg)
+        assert (changed.created, changed.updated) == (0, 1)
+        revised, = store.all_nodes(node_type="project")
+        assert revised["id"] == original["id"]
+        assert revised["content"] == "Revised iris"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("shadow_function_list", [False, True])
+def test_project_adapter_with_active_reader(tmp_path, shadow_function_list):
+    from kindex.adapters.projects import adapter
+
+    root = tmp_path / "projects"
+    project = _canonical_checkout(root / "iris")
+    (project / "README.md").write_text("# Iris\n")
+    (project / ".kin").mkdir()
+    (project / ".kin/config").write_text("name: iris\ndescription: Example iris\n")
+    cfg = Config(data_dir=str(tmp_path / "data"), project_dirs=[str(root)])
+    store = Store(cfg)
+    observer = Store(cfg)
+    try:
+        conn = store.conn
+        if shadow_function_list:
+            conn.execute("CREATE TEMP TABLE pragma_function_list (label TEXT)")
+        schema = "SELECT type, name FROM sqlite_temp_master ORDER BY type, name"
+        before = conn.execute(schema).fetchall()
+        reader = conn.execute("SELECT name FROM sqlite_master ORDER BY name")
+        assert reader.fetchone() is not None
+        for expected in [(1, 0), (0, 1)]:
+            result = adapter.ingest(store, _config=cfg)
+            assert len(observer.all_nodes(node_type="project")) == 1
+            assert (result.created, result.updated) == expected
+            assert not result.errors
+            assert conn.execute(schema).fetchall() == before
+        assert reader.fetchall()
+    finally:
+        observer.close()
+        store.close()
+
+
+@pytest.mark.parametrize("caller_transaction", [False, True])
+def test_project_adapter_rollback_does_not_restore_triggers(
+    store_with_projects, caller_transaction
+):
+    from kindex.adapters.projects import adapter
+
+    store, cfg, root = store_with_projects
+    config = root / "project-alpha" / ".kin" / "config"
+    config.parent.mkdir()
+    config.write_text("audience: null\n")
+    conn = store.conn
+    triggers = "SELECT name FROM sqlite_temp_master WHERE type='trigger' ORDER BY name"
+    before = conn.execute(triggers).fetchall()
+    if caller_transaction:
+        conn.execute("BEGIN")
+
+    with pytest.raises(sqlite3.IntegrityError, match="nodes.audience"):
+        adapter.ingest(store, _config=cfg)
+    conn.rollback()
+    assert conn.execute(triggers).fetchall() == before
+
+    config.write_text("audience: team\n")
+    retry = adapter.ingest(store, _config=cfg)
+    assert (retry.created, retry.updated) == (0, 1)
+
+
+def test_project_adapter_preserves_uncommitted_caller_work(tmp_path):
+    from kindex.adapters.projects import adapter
+
+    root = tmp_path / "projects"
+    project = _canonical_checkout(root / "iris")
+    (project / ".kin").mkdir()
+    (project / ".kin/config").write_text("audience: null\n")
+    cfg = Config(data_dir=str(tmp_path / "data"), project_dirs=[str(root)])
+    store = Store(cfg)
+    try:
+        conn = store.conn
+        conn.execute("CREATE TEMP TABLE pending (value INTEGER)")
+        conn.execute("INSERT INTO pending VALUES (1)")
+        assert conn.in_transaction
+        with pytest.raises(sqlite3.IntegrityError, match="nodes.audience"):
+            adapter.ingest(store, _config=cfg)
+        assert conn.execute("SELECT value FROM pending").fetchone()[0] == 1
+        conn.rollback()
+        assert conn.execute("SELECT value FROM pending").fetchone() is None
+    finally:
+        store.close()
+
+
+def test_project_adapter_preserves_caller_trigger(store_with_projects):
+    from kindex.adapters.projects import adapter
+
+    store, cfg, _ = store_with_projects
+    adapter.ingest(store, _config=cfg)
+    store.conn.execute(
+        "CREATE TEMP TRIGGER project_update AFTER UPDATE ON nodes BEGIN SELECT 1; END"
+    )
+    query = "SELECT sql FROM sqlite_temp_master WHERE type='trigger' AND name='project_update'"
+    original = store.conn.execute(query).fetchone()[0]
+    assert adapter.ingest(store, _config=cfg).created == 0
+    assert store.conn.execute(query).fetchone()[0] == original
+
+
+def test_project_adapter_refuses_before_opening_store(tmp_path):
+    from kindex.adapters.projects import adapter
+
+    (tmp_path / ".kindex-no-index").touch()
+    data = tmp_path / "data"
+    cfg = Config(data_dir=str(data), project_dirs=[])
+    store = Store(cfg)
+    try:
+        with pytest.raises(ValueError, match="transient workspaces"):
+            adapter.ingest(store, _config=cfg)
+        assert not data.exists()
+    finally:
+        store.close()
+
+
+def test_concurrent_project_ingestion_counts_one_insert(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from unittest.mock import patch
+
+    from kindex.adapters.projects import adapter
+
+    root = tmp_path / "projects"
+    project = _canonical_checkout(root / "iris")
+    (project / "README.md").write_text("# Iris\n")
+    (project / ".kin").mkdir()
+    (project / ".kin/config").write_text("name: iris\ndescription: Example iris\n")
+    cfg = Config(data_dir=str(tmp_path / "data"), project_dirs=[str(root)])
+    ready = Barrier(2, timeout=15)
+
+    def ingest():
+        store = Store(cfg)
+        add_node = store.add_node
+
+        def synchronized_add(**kwargs):
+            ready.wait()  # Both scans have already observed a missing project.
+            return add_node(**kwargs)
+
+        try:
+            with patch.object(store, "add_node", synchronized_add):
+                result = adapter.ingest(store, _config=cfg)
+            return result.created, result.updated
+        finally:
+            store.close()
+
+    reader = Store(cfg)
+    try:
+        assert not reader.all_nodes(node_type="project")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(ingest) for _ in range(2)]
+            assert sorted(request.result() for request in requests) == [(0, 1), (1, 0)]
+        assert len(reader.all_nodes(node_type="project")) == 1
+    finally:
+        reader.close()
 
 
 class TestScanProjects:

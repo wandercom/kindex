@@ -2,7 +2,18 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
+
+# Legacy imports can carry the successor marker without a status change.
+# Match canonical_status before ranking. SQLite returns false as numeric
+# zero and containers as text, so distinguish empty containers from IDs.
+SEARCH_FENCE = """{prefix}status NOT IN ('archived', 'superseded')
+    AND CASE
+        WHEN json_valid({prefix}extra) IS NOT 1 THEN 1
+        WHEN json_type({prefix}extra, '$.superseded_by') IN ('array', 'object')
+            THEN NOT EXISTS (SELECT 1 FROM json_each({prefix}extra, '$.superseded_by'))
+        ELSE coalesce(json_extract({prefix}extra, '$.superseded_by'), '') IN ('', 0)
+    END"""
 
 STANDINGS = ("unruled", "present", "prevalent", "exemplary", "enforced", "ratified", "authoritative")
 
@@ -80,6 +91,18 @@ def suggestion_endpoint_status(node: dict) -> str:
     if isinstance(extra, dict) and extra.get("superseded_by"):
         return "superseded"
     return node.get("status", "")
+
+
+def current_link_status(node: dict, predecessors: set[str]) -> str:
+    """Check eligibility now, independently of historical title binding."""
+    from .trust import in_force
+
+    if node.get("id") in predecessors:
+        return "superseded"
+    status = suggestion_endpoint_status(node)
+    if status == "active" and not in_force(node):
+        return "not current"
+    return status
 
 
 # Edge types — bidirectional by convention
@@ -475,3 +498,37 @@ BEGIN
 END;
 """
 CREATE_TABLES += BIND_SUGGESTION_TRIGGER
+
+# A successor may be the only remaining record of a replacement. Keep the
+# reverse lookup under the acceptance lock indexed, even on a large graph.
+SUPERSEDES_TEXT = "CASE WHEN json_valid(extra) THEN json_type(extra, '$.supersedes') = 'text' END"
+SUPERSEDES_INDEX = f"""
+CREATE INDEX IF NOT EXISTS idx_nodes_supersedes
+    ON nodes(json_extract(extra, '$.supersedes')) WHERE {SUPERSEDES_TEXT};
+"""
+CREATE_TABLES += SUPERSEDES_INDEX
+
+# v19 could bind a reused title to its new owner while the former owner
+# still had that name as an alias. Add competing evidence, never replace
+# the recorded IDs. An unbound pending row must not gain permission to
+# link from aliases alone. Equal names always resolve to a self-link or
+# ambiguity, but their distinct candidates still matter for rejection.
+RECOVER_SUGGESTION_ALIASES = f"""
+WITH names(id, name, is_alias) AS (
+    SELECT id, title, 0 FROM nodes
+    UNION ALL
+    SELECT n.id, alias.value, 1
+    FROM nodes n, json_each(CASE WHEN json_valid(n.aka) THEN n.aka ELSE '[]' END) alias
+    WHERE alias.type = 'text'
+)
+INSERT OR IGNORE INTO suggestion_pairs (suggestion_id, node_a, node_b)
+SELECT s.id, min(a.id, b.id), max(a.id, b.id)
+FROM suggestions s
+JOIN names a ON a.name = s.concept_a COLLATE NOCASE
+JOIN names b ON b.name = s.concept_b COLLATE NOCASE AND b.id != a.id
+WHERE s.source = '{CROSS_COMPONENT_SUGGESTION_SOURCE}'
+  AND s.kind = 'bridge' AND s.identity_kind = 'title' AND s.status IN ('pending', 'rejected')
+  AND (a.is_alias OR b.is_alias)
+  AND (s.status = 'rejected' OR s.concept_a = s.concept_b COLLATE NOCASE
+       OR EXISTS (SELECT 1 FROM suggestion_pairs p WHERE p.suggestion_id = s.id))
+"""

@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict
 
 from .privacy import safe_error
 from .privacy import redacting_print as print
-from .schema import CROSS_COMPONENT_SUGGESTION_SOURCE, suggestion_endpoint_status
+from .schema import CROSS_COMPONENT_SUGGESTION_SOURCE, current_link_status
 
 from .routing import (  # noqa: F401  (re-exported for backward compatibility)
     _encode_claude_project_dir,
@@ -760,7 +760,8 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
                 # The graph may have changed since ranking. Check again
                 # before retiring any pending title row for this pair.
                 nodes = store.peek_nodes([id_a, id_b])
-                if any(suggestion_endpoint_status(nodes.get(i, {})) != "active"
+                predecessors = store.suggestion_predecessors((id_a, id_b))
+                if any(current_link_status(nodes.get(i, {}), predecessors) != "active"
                        for i in (id_a, id_b)):
                     continue
                 if store.suggestion_exists(id_a, id_b, status=None, identity_kind="node_id"):

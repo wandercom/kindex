@@ -168,7 +168,7 @@ holds an advisory lock on the node. `edit` accepts `force=True` to override
 first (`lock_release` with `force=True`) before superseding a locked node.
 Every edit logs per-field old/new diffs, visible via `changelog`.
 
-Use `expires` (YYYY-MM-DD) on time-bound knowledge — expired nodes stop
+Use `expires` (YYYY-MM-DD, also on `add`) on time-bound knowledge — expired nodes stop
 surfacing in context and are archived by the daemon.
 
 ### Bind Claims to Their Referent
@@ -186,8 +186,8 @@ describes so staleness becomes measurable instead of guessed:
 
 Use `stale_check()` periodically (or before trusting recalled claims about
 code): it re-hashes every bound node. A moved or missing referent records a
-demotion marker — the node drops out of `trusted_only` recall, shows
-`[stale-referent]` in search/context output, and is listed as a
+demotion marker — the node drops out of `trusted_only` recall, says
+`check: the file it describes has changed since` wherever it is read, and is listed as a
 re-verification candidate. Content is never deleted or rewritten, and a fresh
 re-hash clears the marker by itself.
 

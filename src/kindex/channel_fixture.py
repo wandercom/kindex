@@ -67,7 +67,7 @@ def response(
 ) -> dict[str, Any]:
     return {
         "fixtureOnly": True, "line": line, "op": op, "status": status,
-        "records": rows or [],
+        "records": [row.copy() for row in rows] if rows else [],
         "effects": {"external": 0, "authorityGranted": False, "secretReads": 0},
     }
 
@@ -186,7 +186,7 @@ def main() -> int:
             result = response(line, None, "invalid-input")
         else:
             result = evaluate(rows, line, data.removesuffix(b"\n"))
-        print(json.dumps(result, separators=(",", ":")))
+        print(json.dumps(result, separators=(",", ":")), flush=True)
     return 0
 
 

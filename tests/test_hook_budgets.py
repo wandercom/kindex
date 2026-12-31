@@ -331,7 +331,7 @@ def test_requested_context_survives_a_transcript_the_stop_hook_consumed(
     monkeypatch.setattr(retrieve, "hybrid_search",
                         lambda store, topic, top_k=5: topics.append(topic) or [])
     monkeypatch.setattr(retrieve, "format_context_block",
-                        lambda store, results, query, level: "CONTEXT BLOCK")
+                        lambda store, results, query, level, ended: "CONTEXT BLOCK")
     envelope = json.dumps({"hook_event_name": "PreCompact", "session_id": "s1",
                            "transcript_path": str(transcript)})
     monkeypatch.setattr(sys, "stdin", io.StringIO(envelope))
@@ -408,7 +408,7 @@ def test_requested_context_finds_the_topic_past_a_long_stretch_of_tool_output(
     monkeypatch.setattr(retrieve, "hybrid_search",
                         lambda store, topic, top_k=5: topics.append(topic) or [])
     monkeypatch.setattr(retrieve, "format_context_block",
-                        lambda store, results, query, level: "CONTEXT BLOCK")
+                        lambda store, results, query, level, ended: "CONTEXT BLOCK")
     calls: list = []
     import kindex.extract as extract_module
     monkeypatch.setattr(extract_module, "extract",

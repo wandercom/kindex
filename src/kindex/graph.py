@@ -9,7 +9,7 @@ import networkx as nx
 from .schema import (
     SEMANTIC_GRAPH_EXCLUDED_NODE_TYPES,
     SEMANTIC_METRICS_SCHEMA_VERSION,
-    suggestion_endpoint_status,
+    current_link_status,
 )
 from .vault import Vault
 
@@ -198,14 +198,17 @@ def build_nx_from_store(
     Use ``store_stats`` for accurate counts — it reads totals from SQL.
     """
     G = nx.DiGraph()
+    predecessors = store.suggestion_predecessors() if active_only else set()
+
+    def current(node):
+        return current_link_status(node, predecessors) == "active"
 
     for node in store.all_nodes(
         status="active" if active_only else None,
         exclude_types=SEMANTIC_GRAPH_EXCLUDED_NODE_TYPES,
         limit=limit,
+        keep=current if active_only else None,
     ):
-        if active_only and suggestion_endpoint_status(node) != "active":
-            continue
         G.add_node(node["id"], title=node["title"], type=node["type"],
                    weight=node.get("weight", 0.5),
                    domains=node.get("domains", []))

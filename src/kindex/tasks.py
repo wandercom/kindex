@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from .trust import state_mark
+
 if TYPE_CHECKING:
     from .store import Store
 
@@ -72,6 +74,22 @@ def _parse_priority(val: int | str) -> int:
     return max(1, min(5, int(val)))
 
 
+def _due_instant(due: str) -> datetime.datetime:
+    """Interpret offset-free dates and times in the local zone on the due date."""
+    when = datetime.datetime.fromisoformat(due)
+    if when.tzinfo is not None:
+        return when
+    try:
+        return when.astimezone()
+    except (ValueError, OverflowError):
+        # Local conversion can probe year 0 or 10000 at the datetime limits.
+        # Borrow the local offset two days inward, keeping the original wall time.
+        if when.year not in (datetime.MINYEAR, datetime.MAXYEAR):
+            raise
+        nearby = when + datetime.timedelta(days=2 if when.year == datetime.MINYEAR else -2)
+        return when.replace(tzinfo=nearby.astimezone().tzinfo)
+
+
 def compute_task_weight(priority: int, due: str | None = None) -> float:
     """Compute node weight from priority and due-date urgency.
 
@@ -81,8 +99,7 @@ def compute_task_weight(priority: int, due: str | None = None) -> float:
 
     if due:
         try:
-            due_dt = datetime.datetime.fromisoformat(due)
-            hours_until = (due_dt - datetime.datetime.now(due_dt.tzinfo)).total_seconds() / 3600
+            hours_until = (_due_instant(due) - _now_dt()).total_seconds() / 3600
             if hours_until <= 0:
                 base += 0.2  # overdue
             elif hours_until <= 24:
@@ -537,6 +554,17 @@ def cleanup_expired_claims(store: Store) -> int:
 # ── Queries ───────────────────────────────────────────────────────────
 
 
+def task_sort_key(task: dict) -> tuple:
+    """Order by descending weight, then chronological due date, undated last."""
+    extra = task.get("extra") or {}
+    due = extra.get("due")
+    try:
+        instant = _due_instant(due) if due else None
+    except (TypeError, ValueError):
+        instant = None  # Treat unreadable legacy dates as undated.
+    return (-task.get("weight", 0), instant is None, instant)
+
+
 def list_tasks(
     store: Store,
     *,
@@ -596,13 +624,7 @@ def list_tasks(
 
         result.append(t)
 
-    # Sort: weight DESC, then due date ASC (None last)
-    def sort_key(t):
-        extra = t.get("extra") or {}
-        due = extra.get("due") or "9999"
-        return (-t.get("weight", 0), due)
-
-    result.sort(key=sort_key)
+    result.sort(key=task_sort_key)
     return result if limit is None else result[:limit]
 
 
@@ -724,6 +746,8 @@ def format_task(task: dict) -> str:
         lines.append(
             f"    Claimed by: {claim.get('agent', '?')} until {claim.get('expires_at', '?')}"
         )
+    if ts not in ("done", "cancelled") and (mark := state_mark(task)):
+        lines.append(f"    State:{mark}")
     copy = extra.get("copy_of")
     if copy:
         lines.append(f"    Copy of {copy['source']} task {copy['id']}, version {copy['version']}, "
@@ -762,5 +786,7 @@ def format_task_list(tasks: list[dict]) -> str:
                 f"  w={t.get('weight', 0):.2f}  {task_ref}")
         if t.get("_graph_source"):
             line += f"  graph:{t['_graph_source']}"
+        if ts not in ("done", "cancelled"):
+            line += state_mark(t)
         lines.append(line)
     return "\n".join(lines)

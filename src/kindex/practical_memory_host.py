@@ -109,7 +109,9 @@ def run_correction_references(config, operation, request, *, project_path=None,
     references._j(request)
     if operation != "expand" and metadata_encoding != "full":
         raise references.ReferenceError("invalid_request")
-    if operation not in ("reference", "expand") and incoming_later:
+    if operation in ("reference", "expand"):
+        references._read_options(request, incoming_later, metadata_encoding)
+    elif incoming_later:
         raise references.ReferenceError("invalid_request")
     cfg = _config(config, project_path, references.ReferenceError("invalid_context"))
     project, actor = getattr(cfg, "_project_path", None), getattr(cfg, "user", None)

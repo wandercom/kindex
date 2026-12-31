@@ -27,6 +27,77 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   covers all recorded pairs. A title that changed hands before migration
   without leaving evidence cannot identify its original owner.
 
+## [0.57.0] - 2026-12-31
+
+### Added
+- A note says whether it still holds wherever it is read: search, ask, context,
+  show, lists, recent, status and session start, over MCP and the command line,
+  and in tasks, watches, modes, rooms and a resumed session.
+  It has ended (with the day, the reason and what replaced it), has not begun,
+  is disputed by another current note, or describes a file that changed since.
+  The state is worked out on each read from what the note already records, so
+  there is nothing to migrate. JSON output carries it as `state`.
+- Search, ask and context name the matching notes that no longer hold, up to
+  five, apart from the results: `No longer in force (these match, but don't act
+  on them)`. A search that finds only those says so instead of "No results".
+  They take only the room that the current notes leave in a token budget. With
+  no room at all `[N ended]` still says that they exist, a few tokens over.
+- A state never names a note that the read itself withholds (another client's,
+  one the tag filter leaves out, an unverified one under `trusted_only`). It says
+  `another note, not shown here`.
+  `trusted_only` still returns verified notes alone.
+- `add` takes `expires`, the last day a note holds, over MCP as `edit` and
+  `supersede` already did. On the command line `kin add --expires` works for
+  every type of note. A dated note is saved as written: with the type and tags
+  it was given, and without extraction, guessed domains, merging by title or
+  automatic links, which could move the text away from its date.
+
+### Changed
+- `[stale-referent]` in search and context reads
+  `[check: the file it describes has changed since]`.
+- Session start shows up to ten constraints and ten directives, not three, and
+  says how many it leaves out. Context blocks say how many they leave out too.
+- The tools that change notes (`add`, `edit`, `supersede`, `invalidate`,
+  `verify`, `link`, `learn`) refuse a field they don't have, name it and list
+  the ones they take. They used to ignore it and report success.
+- `kin add --expires` refuses a date that isn't YYYY-MM-DD, an empty one too.
+
+### Fixed
+- A withdrawn note (`invalidate`) no longer reads as live. Search, ask, context,
+  status, attention and session start took a note's archive status and `expires`
+  into account but not `invalid_at` or `valid_at`, so a rule that had been lifted
+  came back as a current one, and one dated for later applied at once.
+- `invalidate` keeps its reason (`disposition_code`) with the note, where every
+  read shows it. It was only written to the activity log. A reason logged before
+  this version is read from there.
+- A withdrawn, replaced or expired task, watch, mode or room is not offered as an
+  active one. A rule lifted after the attention review chose it is not handed
+  over, up to the moment the hook prints, nor recorded as delivered.
+- An attention hook whose next review fails still says the notes it already has.
+  A note it could not print is not recorded as delivered and can be chosen again.
+- Hooks and reviews that run at once in one conversation no longer undo each
+  other's record of what was said, reserved, counted or switched off.
+- Notes that no longer hold take no place in the keyword, semantic or recent
+  window that current notes compete for. `kin codebook` and predicted notes
+  leave them out.
+- An export for the organisation or the public leaves out the reason a note was
+  withdrawn, as it already did for a replacement.
+- A stored date that no calendar can place (year 1 or 9999 with an offset) no
+  longer stops a read. The note counts as ended, or as not begun.
+- Expired notes no longer fill the search window and push live matches out.
+- The compact hook stages decisions and open questions for review along with
+  concepts. It found all three and kept only the concepts.
+- What the compact hook found is kept until it is stored. The hook marked a
+  transcript as read before it staged the notes, so one failed write lost them.
+  Now the next run stages the ones that are waiting, without extracting again.
+  The hook says how many are waiting or were refused. A note leaves the waiting
+  list as it is staged, so one that was reviewed since is not staged again, also
+  when two hooks read one transcript at once.
+- A captured title of more than one line no longer gets its note refused.
+- Many small faults in how search excerpts are cut, how dates with an offset are
+  read and ordered, how extracted text is matched to its source and how imported
+  evidence is checked.
+
 ## [0.56.0] - 2026-12-29
 
 ### Added

@@ -13,6 +13,7 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable
 
@@ -40,13 +41,17 @@ def _guard_action_credentials(extra):
 
 from .config import Config
 from .schema import (
+    SEARCH_FENCE,
     ALL_NODE_TYPES,
     BIND_SUGGESTION_PAIRS,
     BIND_SUGGESTION_TRIGGER,
     CREATE_TABLES,
     RECALL_CUES_SCHEMA,
+    RECOVER_SUGGESTION_ALIASES,
     SUGGESTIONS_SCHEMA,
     SUGGESTION_PAIRS_SCHEMA,
+    SUPERSEDES_INDEX,
+    SUPERSEDES_TEXT,
     FREEZE_SUGGESTION_PAIRS,
     LEGACY_DREAM_DOMAIN_EDGE_PROVENANCE,
     NODE_ID_SUGGESTION_SOURCES,
@@ -58,6 +63,7 @@ from .schema import (
     SEMANTIC_METRICS_SCHEMA_VERSION,
     SESSION_PAUSE_REASON_DUPLICATE_MIGRATION,
     SUGGESTION_IDENTITY_KINDS,
+    current_link_status,
     edit_class_for,
     suggestion_endpoint_status,
     validate_storage_node_type,
@@ -308,6 +314,15 @@ def active_lock(node: dict) -> dict | None:
         except (ValueError, TypeError):
             pass  # unparseable expiry — keep the lock active rather than dropping it
     return lock
+
+
+def _extra_dict(raw: str | None) -> dict:
+    """A stored ``extra`` column as a dict; malformed values read as empty."""
+    try:
+        extra = json.loads(raw or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return extra if isinstance(extra, dict) else {}
 
 
 def node_expired(node: dict, today: str | None = None) -> bool:
@@ -1040,6 +1055,9 @@ class Store:
         if current_version < 20:
             self._migrate_v20()
 
+        if current_version < 21:
+            self._migrate_v21()
+
     def _migrate_v8(self) -> None:
         """Atomically upgrade a version-7 store to the state-resilience schema.
 
@@ -1628,6 +1646,38 @@ class Store:
                 self._bind_suggestion_aliases(row["id"], row["concept_a"], row["concept_b"])
             conn.execute("UPDATE meta SET value = '20' WHERE key = 'schema_version'")
 
+    def _migrate_v21(self) -> None:
+        """Recover alias evidence hidden by an exact title during earlier upgrades."""
+        with self._conn as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(suggestion_pairs)")}
+            if not self.REQUIRED_COLUMNS["suggestion_pairs"] <= columns:
+                raise RuntimeError("v21 migration verification failed: suggestion pair columns")
+            conn.execute(SUPERSEDES_INDEX)
+            # Some minimal historic stores predate aliases and have no proposals.
+            if conn.execute(
+                "SELECT 1 FROM suggestions WHERE source = ? AND kind = 'bridge' "
+                "AND identity_kind = 'title' AND status IN ('pending', 'rejected') LIMIT 1",
+                (CROSS_COMPONENT_SUGGESTION_SOURCE,),
+            ).fetchone():
+                conn.execute(RECOVER_SUGGESTION_ALIASES)
+                # A previous upgrade could already have let cron re-propose
+                # the rejected pair. Leave decisions and other producers alone.
+                conn.execute(
+                    """UPDATE suggestions AS s SET status = 'stale'
+                       WHERE s.source = ? AND s.kind = 'bridge'
+                         AND s.identity_kind = 'node_id' AND s.status = 'pending'
+                         AND EXISTS (
+                             SELECT 1 FROM suggestion_pairs p
+                             JOIN suggestions prior ON prior.id = p.suggestion_id
+                             WHERE prior.status = 'rejected'
+                               AND p.node_a = min(s.concept_a, s.concept_b)
+                               AND p.node_b = max(s.concept_a, s.concept_b)
+                         )""",
+                    (CROSS_COMPONENT_SUGGESTION_SOURCE,),
+                )
+            conn.execute("UPDATE meta SET value = '21' WHERE key = 'schema_version'")
+
     # Columns each table must carry for the code that queries it to work.
     # Checked by `kin doctor`, which is the only place that catches the failure
     # class v10 repairs: a table that exists with the right name and the wrong
@@ -1944,27 +1994,20 @@ class Store:
                 titles = self._require_active_endpoints(concept_a, concept_b)
                 if scanned_titles is not None and titles != scanned_titles:
                     raise ValueError("Suggestion titles changed since the scan.")
-                # Keep the old ID pending until the replacement commits. A
-                # rejection that won the lock first survives retirement and
-                # blocks insertion in the title check below.
+                # Consider both the current names and the IDs saved before
+                # a rename. Retire only proposals that can no longer be
+                # accepted, in the same transaction as their replacement.
+                pair = tuple(sorted((concept_a, concept_b)))
                 if scanned_titles is not None:
-                    self._retire_unresolvable_title_suggestions(*titles, source=source)
-                # The title may no longer resolve, or may now resolve both
-                # endpoints to the same node. Use the pre-edit pair instead.
+                    self._retire_unresolvable_title_suggestions(*titles, source=source, pair=pair)
                 previous = self.conn.execute(
-                    "SELECT s.id, s.status FROM suggestion_pairs p "
+                    "SELECT 1 FROM suggestion_pairs p "
                     "JOIN suggestions s ON s.id = p.suggestion_id "
-                    "WHERE p.node_a = ? AND p.node_b = ? AND s.status != 'stale'",
-                    sorted((concept_a, concept_b)),
-                ).fetchall()
-                for row in previous:
-                    if row["status"] != "pending" or scanned_titles is None:
-                        raise ValueError("Suggestion pair already exists.")
-                    self.conn.execute(
-                        "UPDATE suggestions SET status = 'stale' WHERE id = ?", (row["id"],)
-                    )
+                    "WHERE p.node_a = ? AND p.node_b = ? AND s.status != 'stale' LIMIT 1",
+                    pair,
+                ).fetchone()
                 if (
-                    self.suggestion_exists(*titles, status=None, identity_kind="title")
+                    previous or self.suggestion_exists(*titles, status=None, identity_kind="title")
                     or self.suggestion_exists(concept_a, concept_b, status=None, identity_kind="node_id")
                 ):
                     raise ValueError("Suggestion pair already exists.")
@@ -2199,8 +2242,7 @@ class Store:
     def retire_unresolvable_title_suggestions(
         self, title_a: str, title_b: str, *, source: str,
     ) -> int:
-        """Mark stale the pending title-keyed rows for this pair that can
-        never be accepted because an endpoint title names several nodes.
+        """Mark stale the pending title-keyed rows that can no longer be accepted.
 
         Only pending rows of ``source`` are touched: a decision the user
         already made (accepted or rejected) stands. Returns the count retired.
@@ -2210,19 +2252,26 @@ class Store:
 
     def _retire_unresolvable_title_suggestions(
         self, title_a: str, title_b: str, *, source: str,
+        pair: tuple[str, str] | None = None,
     ) -> int:
         rows = self.conn.execute(
             "SELECT id, concept_a, concept_b FROM suggestions "
             "WHERE status = 'pending' AND kind = 'bridge' AND identity_kind = 'title' "
-            "AND source = ? AND ((lower(concept_a) = lower(?) AND lower(concept_b) = lower(?)) "
-            "OR (lower(concept_a) = lower(?) AND lower(concept_b) = lower(?)))",
-            (source, title_a, title_b, title_b, title_a),
+            "AND source = ? AND ((concept_a = ? COLLATE NOCASE AND concept_b = ? COLLATE NOCASE) "
+            "OR (concept_a = ? COLLATE NOCASE AND concept_b = ? COLLATE NOCASE) "
+            "OR id IN (SELECT suggestion_id FROM suggestion_pairs WHERE node_a = ? AND node_b = ?))",
+            (source, title_a, title_b, title_b, title_a, *(pair or (None, None))),
         ).fetchall()
         retired = []
         for row in rows:
             try:
-                self.resolve_suggestion_node(row["concept_a"], "title")
-                self.resolve_suggestion_node(row["concept_b"], "title")
+                if source == CROSS_COMPONENT_SUGGESTION_SOURCE:
+                    # Resolving both names is insufficient if one now
+                    # belongs to a successor or both name the same node.
+                    self._check_suggestion_acceptance(row["id"])
+                else:
+                    self.resolve_suggestion_node(row["concept_a"], "title")
+                    self.resolve_suggestion_node(row["concept_b"], "title")
             except ValueError:
                 retired.append(row["id"])
         count = 0
@@ -2236,13 +2285,34 @@ class Store:
             ).rowcount
         return count
 
+    def suggestion_predecessors(self, pair: tuple[str, str] | None = None) -> set[str]:
+        """Find replaced IDs from the whole graph, or recheck just one pair.
+
+        An archive move can remove the edge while leaving extra.supersedes
+        on the successor. Conversely a directed edge needs no marker on
+        either node. Ignore the weaker reciprocal arc written by add_edge.
+        """
+        query = f"""
+            SELECT e.to_id AS predecessor FROM edges e
+            WHERE e.type = 'supersedes' AND NOT EXISTS (
+                SELECT 1 FROM edges r WHERE r.type = 'supersedes'
+                  AND r.from_id = e.to_id AND r.to_id = e.from_id AND r.weight > e.weight
+            )
+            UNION ALL
+            SELECT json_extract(extra, '$.supersedes') FROM nodes WHERE {SUPERSEDES_TEXT}
+        """
+        if pair is not None:
+            query = f"SELECT predecessor FROM ({query}) WHERE predecessor IN (?, ?)"
+        return {row[0] for row in self.conn.execute(query, pair or ())}
+
     def _require_active_endpoints(self, from_id: str, to_id: str) -> tuple[str, str]:
         """Check both nodes and return their titles under the caller's write lock."""
         nodes = self.peek_nodes([from_id, to_id])
+        predecessors = self.suggestion_predecessors((from_id, to_id))
         for node_id in (from_id, to_id):
             if node_id not in nodes:
                 raise ValueError(f"node {node_id} not found.")
-            status = suggestion_endpoint_status(nodes[node_id])
+            status = current_link_status(nodes[node_id], predecessors)
             if status != "active":
                 raise ValueError(f"node {node_id} is {status}.")
         return nodes[from_id]["title"], nodes[to_id]["title"]
@@ -2651,8 +2721,9 @@ class Store:
                   audience: str | None = None,
                   tags: list[str] | None = None,
                   exclude_types: tuple[str, ...] = (),
-                  limit: int = 500) -> list[dict]:
-        """List nodes with optional type/status/audience/tags filters."""
+                  limit: int = 500, *,
+                  keep: Callable[[dict], bool] | None = None) -> list[dict]:
+        """List nodes with optional filters, applying keep before the limit."""
         q = "SELECT * FROM nodes WHERE 1=1"
         params: list = []
         if node_type:
@@ -2673,15 +2744,28 @@ class Store:
             q += f" AND type NOT IN ({placeholders})"
             params.extend(exclude_types)
         q += " ORDER BY weight DESC, updated_at DESC, id ASC LIMIT ?"
-        params.append(limit)
-        rows = self.conn.execute(q, params).fetchall()
-        return [self._row_to_dict(r) for r in rows]
+        params.append(limit if keep is None else -1)
+        nodes = (self._row_to_dict(row) for row in self.conn.execute(q, params))
+        if keep is None:
+            return list(nodes)
+        return list(islice(filter(keep, nodes), limit if limit >= 0 else None))
 
-    def recent_nodes(self, n: int = 20) -> list[dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM nodes ORDER BY updated_at DESC LIMIT ?", (n,)
-        ).fetchall()
-        return [self._row_to_dict(r) for r in rows]
+    def recent_nodes(self, n: int = 20,
+                     keep: Callable[[dict], bool] | None = None) -> list[dict]:
+        """The ``n`` nodes changed last, or the last ``n`` that ``keep`` admits."""
+        if keep is None:
+            rows = self.conn.execute(
+                "SELECT * FROM nodes ORDER BY updated_at DESC LIMIT ?", (n,)
+            ).fetchall()
+            return [self._row_to_dict(r) for r in rows]
+        kept: list[dict] = []
+        for row in self.conn.execute("SELECT * FROM nodes ORDER BY updated_at DESC"):
+            if len(kept) >= n:
+                break
+            node = self._row_to_dict(row)
+            if keep(node):
+                kept.append(node)
+        return kept
 
     def nodes_with_expiry(self, status: str = "active",
                           limit: int = 1000) -> list[dict]:
@@ -3178,7 +3262,7 @@ class Store:
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
-                "SELECT id, title FROM nodes WHERE id = ?", (node_id,)
+                "SELECT id, title, extra FROM nodes WHERE id = ?", (node_id,)
             ).fetchone()
             if row is None:
                 raise ValueError(f"Node not found: {node_id}")
@@ -3190,6 +3274,11 @@ class Store:
                     WHERE id = ?""",
                 (verified, reviewer, method, valid, invalid, updated, node_id),
             )
+            # A new interval replaces the old end, and the reason for it.
+            if "end_reason" in (extra := _extra_dict(row["extra"])):
+                del extra["end_reason"]
+                conn.execute("UPDATE nodes SET extra = ? WHERE id = ?",
+                             (_jdumps(extra), node_id))
             self._log_in_transaction(
                 conn,
                 "verify_node",
@@ -3292,7 +3381,9 @@ class Store:
         """Record an exclusive valid-time end without deleting the node.
 
         `invalidated_by` is the actor the log names; `asserted_by`, when a
-        caller claimed a different one, is recorded beside it."""
+        caller claimed a different one, is recorded beside it.
+        `disposition_code` is why, in words or a code; it stays on the node so
+        every later read can say why the note ended."""
         from .trust import normalize_rfc3339, validate_interval
 
         actor = _clean_audit_text(invalidated_by, field="invalidated_by")
@@ -3307,15 +3398,16 @@ class Store:
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
-                "SELECT id, title, valid_at FROM nodes WHERE id = ?", (node_id,)
+                "SELECT id, title, valid_at, extra FROM nodes WHERE id = ?", (node_id,)
             ).fetchone()
             if row is None:
                 raise ValueError(f"Node not found: {node_id}")
             _, invalid = validate_interval(row["valid_at"], invalid)
             updated = _utc_now()
             conn.execute(
-                "UPDATE nodes SET invalid_at = ?, updated_at = ? WHERE id = ?",
-                (invalid, updated, node_id),
+                "UPDATE nodes SET invalid_at = ?, extra = ?, updated_at = ? WHERE id = ?",
+                (invalid, _jdumps({**_extra_dict(row["extra"]), "end_reason": code}),
+                 updated, node_id),
             )
             self._log_in_transaction(
                 conn,
@@ -3424,8 +3516,15 @@ class Store:
         source_digest: str,
         now: str | None = None,
         ttl_days: int | None = None,
+        waiting_in: tuple[str, str] | None = None,
     ) -> str:
-        """Atomically stage one automatic extraction for human/agent review."""
+        """Atomically stage one automatic extraction for human/agent review.
+
+        ``waiting_in`` is a meta key and a note's id, for a caller that keeps the
+        notes it has yet to stage under ``unstaged`` there. The note leaves that
+        list in the transaction that stages it. If it has left already, another
+        caller dealt with it: nothing is staged and the answer is ``""``.
+        """
         from .trust import normalize_rfc3339, parse_rfc3339
 
         clean_title = _clean_capture_text(
@@ -3487,8 +3586,20 @@ class Store:
                     WHERE payload_digest = ? AND status IN ('pending', 'conflicted')""",
                 (payload_digest,),
             ).fetchone()
+            if waiting_in is not None:
+                key, waiting_id = waiting_in
+                state = json.loads(self.get_meta(key) or "{}")
+                waiting = state.get("unstaged", [])
+                state["unstaged"] = [note for note in waiting if note["id"] != waiting_id]
+                if len(state["unstaged"]) == len(waiting):
+                    conn.rollback()
+                    return ""
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    (key, redact_serialized(json.dumps(state))),
+                )
             if existing is not None:
-                conn.rollback()
+                conn.commit()
                 return existing["id"]
             conn.execute(
                 """INSERT INTO capture_candidates
@@ -4327,8 +4438,8 @@ class Store:
             fts_fence = "1=1"
             like_fence = "1=1"
         else:
-            fts_fence = "n.status NOT IN ('archived', 'superseded')"
-            like_fence = "status NOT IN ('archived', 'superseded')"
+            fts_fence = SEARCH_FENCE.format(prefix="n.")
+            like_fence = SEARCH_FENCE.format(prefix="")
         # Build FTS5 query: quoted phrase OR individual tokens
         phrase = " ".join(tokens)
         safe_phrase = phrase.replace('"', '""')
@@ -4986,44 +5097,37 @@ class Store:
         return self._row_to_dict(row) if row is not None else None
 
     def active_watches(self) -> list[dict]:
-        """Get all active watches that haven't expired."""
-        now = _now()[:10]  # YYYY-MM-DD
+        """Get all active watches that still hold."""
+        from .trust import holds
+
         rows = self.conn.execute(
             """SELECT * FROM nodes WHERE type = 'watch' AND status = 'active'
                ORDER BY weight DESC"""
         ).fetchall()
-        result = []
-        for r in rows:
-            d = self._row_to_dict(r)
-            extra = d.get("extra")
-            expires = extra.get("expires", "") if isinstance(extra, dict) else ""
-            # Include if no (valid) expiry or not yet expired — a watch
-            # with malformed extra still surfaces rather than crashing
-            # every operational pull.
-            if not isinstance(expires, str) or not expires or expires >= now:
-                result.append(d)
-        return result
+        return [watch for row in rows if holds(watch := self._row_to_dict(row))]
 
     def active_constraints(self, trigger: str | None = None) -> list[dict]:
-        """Get active constraints, optionally filtered by trigger."""
-        if trigger:
-            return self.nodes_by_trigger(trigger, node_type="constraint")
-        return self.all_nodes(node_type="constraint", status="active")
+        """Get active constraints that still hold, optionally filtered by trigger."""
+        return self._holding("constraint", trigger)
 
     def active_checkpoints(self, trigger: str | None = None) -> list[dict]:
-        """Get active checkpoints, optionally filtered by trigger."""
-        if trigger:
-            return self.nodes_by_trigger(trigger, node_type="checkpoint")
-        return self.all_nodes(node_type="checkpoint", status="active")
+        """Get active checkpoints that still hold, optionally filtered by trigger."""
+        return self._holding("checkpoint", trigger)
+
+    def _holding(self, node_type: str, trigger: str | None = None) -> list[dict]:
+        from .trust import holds
+
+        rows = (self.nodes_by_trigger(trigger, node_type=node_type) if trigger
+                else self.all_nodes(node_type=node_type, status="active"))
+        return [node for node in rows if holds(node)]
 
     def operational_summary(self, trigger: str | None = None,
                             owner: str | None = None) -> dict:
-        """Summary of all active operational nodes."""
+        """Summary of all active operational nodes that still hold."""
         constraints = self.active_constraints(trigger)
         checkpoints = self.active_checkpoints(trigger)
         watches = self.active_watches()
-        directives = [d for d in self.all_nodes(node_type="directive", status="active")
-                      if not unconfirmed_digest_directive(d)]
+        directives = [d for d in self._holding("directive") if not unconfirmed_digest_directive(d)]
 
         if owner:
             watches = [w for w in watches if (w.get("extra") or {}).get("owner") == owner]
