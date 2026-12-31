@@ -3,6 +3,7 @@
 import csv
 import random
 import runpy
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
@@ -833,3 +834,142 @@ def test_split_csv_keeps_totals_across_completed_files(tmp_path, reuse_first):
     with closing(Store(config)) as reopened:
         assert sorted(node["title"] for node in reopened.all_nodes()) == staged[1]
     assert result == expected
+
+
+def _committed_titles(store):
+    """Read through a separate connection so pending writes cannot count."""
+    with closing(sqlite3.connect(store.db_path.as_uri() + "?mode=ro", uri=True)) as db:
+        return {title for (title,) in db.execute("SELECT title FROM nodes")}
+
+
+def test_csv_skips_a_preexisting_title_from_another_source(tmp_path):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    reader = runpy.run_path(str(template / "kindex_adapter_csv.py"))["adapter"]
+    path = tmp_path / "rows.csv"
+    oversized = "x" * (csv.field_size_limit() + 1)
+    path.write_text(f"title,content\nPaste,leaf\nGrain,{oversized}\n", encoding="utf-8")
+    with closing(Store(Config(data_dir=str(tmp_path / "target")))) as store:
+        store.add_node("Paste", "original", node_id="csv-paste")
+        receipt = run_adapter(reader, store, path=str(path))
+        assert _committed_titles(store) == {"Paste"}
+        assert store.peek_node("csv-paste")["content"] == "original"
+    assert receipt == IngestResult(
+        skipped=1, errors=[f"csv: Error: field larger than field limit ({csv.field_size_limit()})"]
+    )
+
+
+def test_csv_validation_before_writing_has_no_creations(tmp_path):
+    class ValidatingCSV:
+        meta = AdapterMeta(name="validate", description="Validate all rows before saving")
+
+        def is_available(self):
+            return True
+
+        def ingest(self, store, *, path, **kwargs):
+            result = IngestResult()
+            pending = []
+            with path.open(newline="", encoding="utf-8") as stream:
+                for row in csv.DictReader(stream):
+                    if not store.get_node(row["title"]):
+                        pending.append(row)
+                        result.created += 1
+            for row in pending:
+                store.add_node(row["title"], row["content"], node_id=row["title"])
+            return result
+
+    path = tmp_path / "validate.csv"
+    oversized = "x" * (csv.field_size_limit() + 1)
+    path.write_text(f"title,content\nPaste,leaf\nGrain,{oversized}\n", encoding="utf-8")
+    with closing(Store(Config(data_dir=str(tmp_path / "target")))) as store:
+        receipt = run_adapter(ValidatingCSV(), store, path=path)
+        assert _committed_titles(store) == set()
+    assert receipt == IngestResult(
+        errors=[f"validate: Error: field larger than field limit ({csv.field_size_limit()})"]
+    )
+
+
+@pytest.mark.parametrize("count_changes", [False, True])
+def test_partial_receipt_counts_only_finished_adds_and_updates(tmp_path, count_changes):
+    class EditingCSV:
+        meta = AdapterMeta(name="edit", description="Save validated rows")
+
+        def is_available(self):
+            return True
+
+        def ingest(self, store, *, path, **kwargs):
+            progress = IngestResult()
+            with path.open(newline="", encoding="utf-8") as stream:
+                for row in csv.DictReader(stream):
+                    title = row["title"]
+                    if store.get_node(title):
+                        progress.updated += 1
+                        store.update_node(title, content=str(int(row["value"])))
+                    else:
+                        progress.created += 1
+                        store.add_node(title, str(int(row["value"])), node_id=title)
+            return progress
+
+    path = tmp_path / "numbers.csv"
+    path.write_text("title,value\nPaste,1\nPaste,2\nRoot,3\nRoot,\n", encoding="utf-8")
+    with closing(Store(Config(data_dir=str(tmp_path / "target")))) as store:
+        if count_changes:
+            store.conn.execute("PRAGMA count_changes = ON")
+        receipt = run_adapter(EditingCSV(), store, path=path)
+        assert _committed_titles(store) == {"Paste", "Root"}
+        assert store.peek_node("Paste")["content"] == "2"
+        assert store.peek_node("Root")["content"] == "3"
+    assert (receipt.created, receipt.updated, receipt.skipped) == (2, 1, 0)
+    assert len(receipt.errors) == 1
+    assert receipt.errors[0].startswith("edit: ValueError: invalid literal for int")
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_csv_interrupted_batches_match_committed_titles(tmp_path, seed):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    reader = runpy.run_path(str(template / "kindex_adapter_csv.py"))["CSVAdapter"]
+
+    class CollectedCSV(reader):
+        def ingest(self, store, *, paths, **kwargs):
+            receipts = []
+            for path in paths:
+                receipts.append(super().ingest(store, path=str(path), **kwargs))
+            return IngestResult(
+                created=sum(r.created for r in receipts),
+                skipped=sum(r.skipped for r in receipts),
+            )
+
+    titles = random.Random(seed).sample(["Paste", "Root", "Stem", "Bud"], 2)
+    invalid = ("Grain", "x" * (csv.field_size_limit() + 1))
+    paths = [tmp_path / "one.csv", tmp_path / "two.csv"]
+    for order, (a, b) in enumerate((titles, titles[::-1])):
+        for first in (False, True):
+            prefix = [(a, "leaf"), (a, "leaf")]
+            suffix = [(b, "stem"), (a, "leaf")]
+            batches = ([invalid, *prefix], suffix) if first else (prefix, [*suffix, invalid])
+            for path, rows in zip(paths, batches):
+                with path.open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(["title", "content"])
+                    writer.writerows(rows)
+
+            completed = [] if first else prefix + suffix
+            expected = {title for title, _ in completed}
+            error = f"csv: Error: field larger than field limit ({csv.field_size_limit()})"
+            for staged in (True, False):
+                target = tmp_path / f"{order}-{first}-{staged}"
+                with closing(Store(Config(data_dir=str(target)))) as store:
+                    assert store.all_nodes() == []
+                    if staged:
+                        parts = []
+                        for path in paths:
+                            part = run_adapter(reader(), store, path=str(path))
+                            parts.append(part)
+                            if part.errors:
+                                break
+                    else:
+                        parts = [run_adapter(CollectedCSV(), store, paths=paths)]
+                    assert _committed_titles(store) == expected
+                assert sum(r.created for r in parts) == len(expected)
+                assert sum(r.updated for r in parts) == 0
+                assert sum(r.skipped for r in parts) == len(completed) - len(expected)
+                assert [message for r in parts for message in r.errors] == [error]

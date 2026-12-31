@@ -38,6 +38,80 @@ class CSVAdapter:
         return IngestResult(created=imported, skipped=duplicates)
 
 
+def test_interrupted_job_report_matches_staged_import_and_retry(tmp_path):
+    header = "title,created,skipped,failed\n"
+    saved = "Paste,37,14,0\n"
+    malformed = "Grain,2,0," + "x" * (csv.field_size_limit() + 1) + "\n"
+    path = tmp_path / "report.csv"
+    error = f"reports: Error: field larger than field limit ({csv.field_size_limit()})"
+    for mode, batches in [("staged", [saved, malformed]), ("combined", [saved + malformed])]:
+        config = Config(data_dir=str(tmp_path / mode))
+        for created, skipped in [(1, 0), (0, 1)]:
+            with closing(Store(config)) as store:
+                receipts = []
+                for rows in batches:
+                    path.write_text(header + rows, encoding="utf-8")
+                    receipts.append(run_adapter(CSVAdapter(), store, path=path))
+            with closing(Store(config)) as reopened:
+                (node,) = reopened.all_nodes()
+                assert node["title"] == "Paste"
+                assert node["extra"] == {"created": 37, "skipped": 14, "failed": 0}
+            assert sum(r.created for r in receipts) == created
+            assert sum(r.updated for r in receipts) == 0
+            assert sum(r.skipped for r in receipts) == skipped
+            assert [message for r in receipts for message in r.errors] == [error]
+
+
+@pytest.mark.parametrize("activity", ["", "csv-ingest"])
+def test_inline_reference_lookup_is_not_a_skipped_report(tmp_path, activity):
+    class LinkedReports(CSVAdapter):
+        def ingest(self, store, *, path, **kwargs):
+            project = store.get_node("project")
+            imported = 0
+            with path.open(newline="", encoding="utf-8") as stream:
+                for row in csv.DictReader(stream):
+                    store.add_node(
+                        row["title"], prov_activity="csv-ingest",
+                        extra={"project": project["id"]},
+                    )
+                    imported += 1
+            return IngestResult(created=imported)
+
+    path = tmp_path / "reports.csv"
+    oversized = "x" * (csv.field_size_limit() + 1)
+    path.write_text(f"title,content\nPaste,leaf\nGrain,{oversized}\n", encoding="utf-8")
+    with closing(Store(Config(data_dir=str(tmp_path / "target")))) as store:
+        store.add_node("Project", node_id="project", prov_activity=activity)
+        result = run_adapter(LinkedReports(), store, path=path)
+        assert {node["title"] for node in store.all_nodes()} == {"Project", "Paste"}
+    assert result == IngestResult(
+        created=1, errors=[f"reports: Error: field larger than field limit ({csv.field_size_limit()})"]
+    )
+
+
+@pytest.mark.parametrize(
+    "activity,authors", [("", []), ("csv-ingest", []), ("csv-ingest", ["Editor"])]
+)
+def test_completed_summary_and_interrupted_report_count_once(tmp_path, activity, authors):
+    class SummarizedReport(CSVAdapter):
+        def ingest(self, store, **kwargs):
+            store.add_node("Summary", prov_activity=activity, prov_who=authors)
+            summary = IngestResult(created=1)
+            batch = super().ingest(store, **kwargs)
+            summary.created += batch.created
+            summary.skipped += batch.skipped
+            return summary
+
+    path = tmp_path / "report.csv"
+    path.write_text("title,created,skipped,failed\nPaste,7,2,0\nGrain,1,0,\n", encoding="utf-8")
+    with closing(Store(Config(data_dir=str(tmp_path / "target")))) as store:
+        result = run_adapter(SummarizedReport(), store, path=path)
+        assert {node["title"] for node in store.all_nodes()} == {"Summary", "Paste", *authors}
+    assert (result.created, result.updated, result.skipped) == (2, 0, 0)
+    assert len(result.errors) == 1
+    assert result.errors[0].startswith("reports: ValueError: invalid literal for int")
+
+
 @pytest.mark.parametrize("limit", [None, 1])
 @pytest.mark.parametrize("check_references", [False, True])
 def test_first_malformed_report_has_no_completed_rows(tmp_path, limit, check_references):

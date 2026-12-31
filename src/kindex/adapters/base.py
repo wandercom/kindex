@@ -73,8 +73,10 @@ class _IngestReceipts:
 
     def __init__(self, store: Store) -> None:
         self.store = store
-        self.writes: Counter[CodeType] = Counter()
-        self.matches: Counter[CodeType] = Counter()
+        self._committed = IngestResult()
+        self._other_adds = 0
+        self._updates = 0
+        self._matches: Counter[CodeType] = Counter()
         self._conflicts = 0
         self._live: WeakValueDictionary[int, IngestResult] = WeakValueDictionary()
         self._owned: WeakValueDictionary[int, IngestResult] = WeakValueDictionary()
@@ -99,14 +101,26 @@ class _IngestReceipts:
     def record(
         self, result: IngestResult, *, target: bool, reader: FrameType | None = None,
     ) -> None:
-        if target and reader is not None:
-            self._owned[id(reader)] = result
-            # A completed batch has its own receipt. Its operations cannot
-            # substantiate scalar counters in a later call to the same reader.
-            self.writes.pop(reader.f_code, None)
-            self.matches.pop(reader.f_code, None)
-        receipts = self._live if target else self._previews
-        receipts[id(result)] = result
+        if not target:
+            self._previews[id(result)] = result
+            return
+        self._live[id(result)] = result
+        if reader is None:
+            # A nested run_adapter had its own observer. Its returned counts
+            # are final even if the wrapper later discards the receipt.
+            self._committed.created += result.created
+            self._committed.updated += result.updated
+            self._committed.skipped += result.skipped
+            return
+
+        self._owned[id(reader)] = result
+        # Capture the leaf reader's skips before a wrapper can fold the
+        # receipt into a total, keep it in a collection or discard it.
+        matches = self._matches.pop(reader.f_code, 0)
+        if "_import_id" in reader.f_code.co_names:
+            self._committed.skipped += result.skipped
+        else:
+            self._committed.skipped += min(matches, result.skipped)
 
     def is_preview(self, result: IngestResult) -> bool:
         """An explicit result can also predate the call, with no known store."""
@@ -126,25 +140,65 @@ class _IngestReceipts:
         first = next((key for key in self._live if key in held), None)
         return self._live.pop(first) if first is not None else None
 
-    @staticmethod
-    def _observe(counts: Counter[CodeType]) -> None:
-        """Attribute a store operation to the innermost reader in this run."""
+    def record_match(self, node_id: str) -> None:
+        """Attribute a possible duplicate to the innermost reader in this run."""
         # Store subclasses can add frames between the observer and ingest.
         # Keep only the code object, never a frame or its input data.
-        frame = sys._getframe(2)
+        frame = sys._getframe(1)
         while frame is not None and frame.f_code.co_name != "run_adapter":
-            if frame.f_code.co_name == "ingest":
-                counts[frame.f_code] += 1
+            code = frame.f_code
+            if code.co_name == "ingest":
+                if "DictReader" not in code.co_names or "add_node" not in code.co_names:
+                    return
+                # Legacy readers compute a row key and pass it to get_node
+                # before adding. Literal and argument lookups can be checks
+                # on a parent record, even one previously imported from CSV.
+                values = frame.f_locals
+                start = code.co_argcount + code.co_kwonlyargcount
+                if any(values.get(name) is node_id for name in code.co_varnames[start:]):
+                    self._matches[code] += 1
                 return
             frame = frame.f_back
 
     def record_write(self, replaced: bool) -> None:
-        self._observe(self.writes)
         if replaced:
             self._conflicts += 1
+            self._committed.updated += 1
+        else:
+            self._committed.created += 1
 
-    def record_match(self) -> None:
-        self._observe(self.matches)
+    def record_other_add(self) -> None:
+        self._other_adds += 1
+
+    def record_update(self) -> None:
+        self._updates += 1
+
+    def interrupted_reader(self, frame: FrameType) -> None:
+        """Finish a CSV reader which constructs its result only on return."""
+        names = frame.f_code.co_names
+        if "_import_id" in names and "DictReader" in names:
+            # The collision-aware template resolves duplicates directly in
+            # SQLite and archived titles, bypassing Store.get_node.
+            skipped = frame.f_locals.get("skipped")
+            if type(skipped) is int and skipped > 0:
+                self._committed.skipped += skipped
+        elif "update_node" not in names:
+            self._committed.skipped += self._matches.pop(frame.f_code, 0)
+
+    def interrupted(self, result: IngestResult) -> IngestResult:
+        """Reconcile implicit counters with this store's completed operations."""
+        from ..store import Store
+
+        if not isinstance(self.store, Store):
+            return result
+        # CSV writes and nested calls were counted separately by the store.
+        # Include other writes only up to the adapter's reported progress.
+        # A wrapper's receipt may already include the completed files' skips.
+        saved = self._committed
+        result.created = saved.created + min(result.created, self._other_adds)
+        result.updated = saved.updated + min(result.updated, self._updates)
+        result.skipped = max(saved.skipped, result.skipped)
+        return result
 
     def reconcile(self, result: IngestResult) -> IngestResult:
         """Reclassify creations only for committed upserts missing from updates."""

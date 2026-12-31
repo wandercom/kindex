@@ -357,7 +357,20 @@ def unconfirmed_digest_directive(node: dict) -> bool:
 class _NodeObserver(NamedTuple):
     activity: str
     on_commit: Callable[[bool], None]
-    on_match: Callable[[], None] | None
+    on_match: Callable[[str], None] | None
+    on_other_add: Callable[[], None] | None
+    on_update: Callable[[], None] | None
+
+
+def _commit_node_write(conn: sqlite3.Connection, sql: str, params: tuple | list) -> int:
+    """Return the affected rows only after SQLite finalizes and commits the write."""
+    cursor = conn.execute(sql, params)
+    # PRAGMA count_changes returns a row. SQLite finalizes rowcount only
+    # after that result is consumed, including for upserts.
+    if cursor.description is not None:
+        cursor.fetchall()
+    conn.commit()
+    return cursor.rowcount
 
 
 class Store:
@@ -2070,16 +2083,20 @@ class Store:
         activity: str,
         on_commit: Callable[[bool], None],
         *,
-        on_match: Callable[[], None] | None = None,
+        on_match: Callable[[str], None] | None = None,
+        on_other_add: Callable[[], None] | None = None,
+        on_update: Callable[[], None] | None = None,
     ):
         """Report whether each committed add for this activity replaced an ID.
 
-        The optional on_match callback observes successful get_node lookups
-        regardless of the existing node's activity. A hit can precede either
-        a skip or an update. Nested imports observe their own operations.
+        For a successful get_node lookup, on_match receives the lookup key.
+        A hit can precede a skip, an update or a reference check.
+        The other callbacks confirm direct adds outside this activity and
+        explicit updates without an extra existence check. Nested imports
+        observe their own operations.
         """
         previous = self._add_observer
-        self._add_observer = _NodeObserver(activity, on_commit, on_match)
+        self._add_observer = _NodeObserver(activity, on_commit, on_match, on_other_add, on_update)
         try:
             yield
         finally:
@@ -2186,17 +2203,15 @@ class Store:
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
                 existed = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (nid,)).fetchone()
-                cursor = conn.execute(sql, params)
-                # PRAGMA count_changes returns a row. SQLite finalizes rowcount
-                # only after that result is consumed, including for upserts.
-                if cursor.description is not None:
-                    cursor.fetchall()
-                conn.commit()
-            if cursor.rowcount > 0:
+                written = _commit_node_write(conn, sql, params)
+            if written > 0:
                 observer.on_commit(existed is not None)
         else:
-            conn.execute(sql, params)
-            conn.commit()
+            written = _commit_node_write(conn, sql, params)
+            # A person generated from prov_who below is not an input row.
+            if (observer is not None and observer.on_other_add is not None
+                    and written > 0 and prov_activity != "auto-created"):
+                observer.on_other_add()
         actor = (prov_who or [""])[0] if prov_who else ""
         self._log("add_node", nid, title, actor,
                   {"type": node_type, "activity": prov_activity})
@@ -2256,7 +2271,7 @@ class Store:
         node = self._row_to_dict(row)
         observer = self._add_observer
         if observer is not None and observer.on_match is not None:
-            observer.on_match()
+            observer.on_match(node_id)
         return node
 
     def peek_node(self, node_id: str) -> dict | None:
@@ -2380,8 +2395,10 @@ class Store:
         updates["updated_at"] = _now()
         sets = ", ".join(f"{k} = ?" for k in updates)
         vals = list(updates.values()) + [node_id]
-        self.conn.execute(f"UPDATE nodes SET {sets} WHERE id = ?", vals)
-        self.conn.commit()
+        written = _commit_node_write(self.conn, f"UPDATE nodes SET {sets} WHERE id = ?", vals)
+        observer = self._add_observer
+        if observer is not None and observer.on_update is not None and written > 0:
+            observer.on_update()
         if _log_activity:
             self._log("update_node", node_id, "",
                       details={"fields": list(fields.keys())})

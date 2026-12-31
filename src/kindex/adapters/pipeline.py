@@ -11,7 +11,6 @@ from ..privacy import redacting_print as print
 import sys
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from types import FrameType
 from typing import TYPE_CHECKING, Any
 
 from .base import IngestResult, _IngestReceipts, _active_receipts
@@ -36,32 +35,6 @@ class IngestConfig:
     domain_overrides: list[str] | None = None
 
 
-def _legacy_receipt(frame: FrameType, receipts: _IngestReceipts) -> IngestResult | None:
-    """Recover one target batch from an adapter without an explicit receipt."""
-    if not receipts.target(frame):
-        return None
-    result = receipts.take(frame)
-    if result is not None:
-        return result
-
-    # The CSV template builds its receipt only on return. Older versions
-    # check duplicates via get_node. The newer _import_id resolver checks
-    # SQLite and archived titles directly, without a get_node call.
-    # A failure on row i leaves i completed rows, or i + 1 on the next read.
-    values = frame.f_locals
-    csv_ingest = getattr(frame.f_globals.get("CSVAdapter"), "ingest", None)
-    created, skipped, index = values.get("created"), values.get("skipped"), values.get("i")
-    if (
-        getattr(csv_ingest, "__code__", None) is frame.f_code
-        and type(created) is int and 0 <= created <= receipts.writes[frame.f_code]
-        and type(skipped) is int and skipped >= 0
-        and (skipped <= receipts.matches[frame.f_code] or "_import_id" in frame.f_code.co_names)
-        and type(index) is int and created + skipped in (index, index + 1)
-    ):
-        return IngestResult(created=created, skipped=skipped)
-    return None
-
-
 def _error_result(error: Exception, receipts: _IngestReceipts) -> IngestResult:
     """Prefer the adapter's explicit receipt to any recovered batch counts."""
     result = IngestResult()
@@ -80,14 +53,18 @@ def _error_result(error: Exception, receipts: _IngestReceipts) -> IngestResult:
             trace = trace.tb_next
             if trace.tb_frame.f_code is run_adapter.__code__:
                 # A reused exception still carries its previous traceback.
-                return receipts.reconcile(result)
-            batch = _legacy_receipt(trace.tb_frame, receipts)
-            if batch is not None:
-                result.created += batch.created
-                result.updated += batch.updated
-                result.skipped += batch.skipped
-                result.errors.extend(batch.errors)
-                result.warnings.extend(batch.warnings)
+                return receipts.interrupted(result)
+            if not receipts.target(trace.tb_frame):
+                continue
+            batch = receipts.take(trace.tb_frame)
+            if batch is None:
+                receipts.interrupted_reader(trace.tb_frame)
+                continue
+            result.created += batch.created
+            result.updated += batch.updated
+            result.skipped += batch.skipped
+            result.errors.extend(batch.errors)
+            result.warnings.extend(batch.warnings)
 
         # "raise ... from None" hides the parser error from display, but its
         # context still holds the completed rows. Only follow errors caught
@@ -100,7 +77,7 @@ def _error_result(error: Exception, receipts: _IngestReceipts) -> IngestResult:
         if cause.__traceback__.tb_frame is not trace.tb_frame:
             break
         error = cause
-    return receipts.reconcile(result)
+    return receipts.interrupted(result)
 
 
 def run_adapter(
@@ -164,10 +141,11 @@ def run_adapter(
             # 0 (or negative) means unlimited; adapters always receive an int.
             ingest_kwargs["limit"] = config.limit if config.limit > 0 else sys.maxsize
         # Any adapter can delegate to the CSV reader. Keep the original
-        # Store and use its observations only to validate reported progress.
+        # Store and track completed work across the entire call.
         observe = (
             store.observe_node_adds(
                 "csv-ingest", receipts.record_write, on_match=receipts.record_match,
+                on_other_add=receipts.record_other_add, on_update=receipts.record_update,
             )
             if isinstance(store, Store) else nullcontext()
         )
