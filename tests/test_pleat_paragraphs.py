@@ -43,6 +43,8 @@ def check_books(books):
     ("disk", "Cookie:\n\n'90s disk pleated outward"),
     ("disk", "Cookie:\n\n'Twas folded outward"),
     ("disk", 'Cookie:\n\n"Disk"\npleated outward'),
+    ("disk", 'Cookie:\n\n"Disk"\n- pleated outward'),
+    ("rosette", "Cookie:\r\n\r\n'Rosette'\r\n  • twisted clockwise"),
     ("rosette", "Cookie:\r\n\r\n'Rosette'\r\n  twisted clockwise"),
     ("disk", 'Cookie:\n\n"Disk"\u00a0pleated outward'),
     ("disk", 'Cookie:\n\n"disk" pleated outward'),
