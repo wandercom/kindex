@@ -7,18 +7,28 @@ from unittest import TestCase
 from kindex.config import Config
 from kindex.graph import build_nx, weighted_bfs
 from kindex.models import Edge, SkillNode, TopicNode
-from kindex.vault import Vault
+from kindex.vault import Vault, parse_frontmatter
 
 
 class MeadowLinksTest(TestCase):
     def make_vault(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        vault = Vault(Config(data_dir=directory.name))
+        self.config = Config(data_dir=directory.name)
+        vault = Vault(self.config)
         vault.ensure_dirs()
         for slug in ("east", "west"):
             vault.save_topic(TopicNode(slug=slug, title="Meadow observations"))
         return vault
+
+    def test_skill_lookup_by_target(self):
+        first = Edge(target="east", weight=0.4, reason="First")
+        other = Edge(target="west", weight=0.5, reason="Other")
+        last = Edge(target="east", weight=0.8, reason="Last")
+        skill = SkillNode(slug="survey", connects_to=[first, other, last])
+        assert skill.edge_to("east") is skill.connects_to[0]
+        assert skill.edge_to("west") is skill.connects_to[1]
+        assert skill.edge_to("north") is None
 
     def test_replay_and_update(self):
         for kind in ("skill", "topic"):
@@ -45,7 +55,7 @@ class MeadowLinksTest(TestCase):
 
             expected = Edge(target=target, weight=weight, reason=reason)
             for _ in range(2):
-                vault.load()
+                vault = Vault(self.config).load()
                 assert vault.edges_to(target) == [("survey", expected)]
                 assert vault.edges_to(other) == [("survey", control)]
                 assert vault.edges_from("survey") == [expected, control]
@@ -54,48 +64,41 @@ class MeadowLinksTest(TestCase):
                 assert graph["survey"][target] == {"weight": weight, "reason": reason}
                 assert graph["survey"][other] == {"weight": 0.25, "reason": control.reason}
 
-    def test_relink_legacy_skill_preserves_last_duplicate(self):
+    def test_relink_legacy_skill_updates_all_matches(self):
         vault = self.make_vault()
-        original = Edge(target="east", weight=0.5, reason="")
         other = Edge(target="west", weight=0.6, reason="Independent")
-        edges = [original, Edge(target="east", weight=0.5, reason=""), other]
-        vault.save_skill(SkillNode(slug="survey", connects_to=edges))
+        edges = [
+            Edge(target="east", weight=0.5, reason="First"),
+            other,
+            Edge(target="east", weight=0.7, reason="Middle"),
+            Edge(target="east", weight=0.8, reason="Last"),
+        ]
+        vault.save_skill(SkillNode(slug="survey", connects_to=edges, body="Field notes"))
         vault.load()
+        path = vault.get("survey").path
+        meta, body = parse_frontmatter(path)
 
-        revised = Edge(target="east", weight=0.9, reason="Revised")
-        for _ in range(2):
-            vault.add_edge("survey", "east", 0.9, "Revised")
+        for weight, reason in [(0.9, "Raised"), (0.3, "Revised"), (0.3, "")]:
+            revised = Edge(target="east", weight=weight, reason=reason)
+            expected = [revised, other, revised, revised]
+            vault.add_edge("survey", "east", weight, reason)
+            skill = SkillNode(slug="survey", connects_to=expected)
+            meta["connects_to"] = skill.frontmatter_dict()["connects_to"]
+            assert parse_frontmatter(path) == (meta, body)
+
             for _ in range(2):
-                vault.load()
-                graph = build_nx(vault)
-                # The directed graph retains the last saved duplicate.
-                assert graph["survey"]["east"] == {"weight": 0.5, "reason": ""}
-                visits = {visit.slug: visit for visit in weighted_bfs(vault, "survey")}
-                assert visits["east"].edge_weight == revised.weight
-                assert visits["east"].reason == revised.reason
-                assert vault.edges_from("survey") == [revised, original, other]
+                vault = Vault(self.config).load()
+                assert vault.edges_from("survey") == expected
+                assert vault.edges_to("east") == [("survey", revised)] * 3
                 assert vault.get("survey").edge_to("east") == revised
-
-    def test_legacy_skill_relink_lower_weight_updates_first_match(self):
-        vault = self.make_vault()
-        first = Edge(target="east", weight=0.9, reason="First")
-        other = Edge(target="west", weight=0.6, reason="Independent")
-        second = Edge(target="east", weight=0.8, reason="Second")
-        vault.save_skill(SkillNode(slug="survey", connects_to=[first, other, second]))
-        vault.load()
-        assert vault.get("survey").edge_to("east") == first
-
-        vault.add_edge("survey", "east", 0.3, "Revised")
-        revised = Edge(target="east", weight=0.3, reason="Revised")
-        for _ in range(2):
-            vault.load()
-            assert vault.edges_from("survey") == [revised, other, second]
-            assert vault.get("survey").edge_to("east") == revised
-            assert build_nx(vault)["survey"]["east"] == {"weight": 0.8, "reason": "Second"}
-            visits = {visit.slug: visit for visit in weighted_bfs(vault, "survey")}
-            assert visits["east"].edge_weight == second.weight
-            assert visits["east"].reason == second.reason
-            assert visits["west"].edge_weight == other.weight
+                graph = build_nx(vault)
+                assert graph.number_of_edges() == 2
+                assert graph["survey"]["east"] == {"weight": weight, "reason": reason}
+                visits = {visit.slug: visit for visit in weighted_bfs(vault, "survey")}
+                assert visits["east"].edge_weight == weight
+                assert visits["east"].reason == reason
+                assert visits["west"].edge_weight == other.weight
+                assert visits["west"].reason == other.reason
 
     def test_legacy_skill_traversal_keeps_later_qualifying_edge(self):
         vault = self.make_vault()
