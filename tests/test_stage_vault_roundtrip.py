@@ -512,14 +512,16 @@ def test_import_closing_line_ending(tmp_vault, closing):
 
 
 @pytest.mark.parametrize("committed", [False, True])
-def test_recovery_with_unfinished_draft(tmp_vault, committed):
+@pytest.mark.parametrize("field", ["title:", "date_filed: 2025-02-29"])
+def test_recovery_with_unfinished_draft(tmp_vault, committed, field):
     notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
     for slug, note in notes.items():
         save(tmp_vault, slug, note)
     links = {("c", "b"): (0.4, "other")}
     Vault(tmp_vault.config).load().add_edge("c", "b", *links["c", "b"])
     draft = tmp_vault.config.topics_dir / "draft.md"
-    draft.write_text("---\ntitle:\n---\n", encoding="utf-8")
+    content = f"---\n{field}\n---\n"
+    draft.write_text(content, encoding="utf-8")
     replace = os.replace
 
     def interrupt(src, dst):
@@ -531,7 +533,9 @@ def test_recovery_with_unfinished_draft(tmp_vault, committed):
         tmp_vault.add_edge("a", "b", 0.6, "split")
     if committed:
         links["a", "b"] = (0.6, "split")
-    assert draft.read_text(encoding="utf-8") == "---\ntitle:\n---\n"
+    assert draft.read_text(encoding="utf-8") == content
+    if field.startswith("date_filed"):
+        assert Vault(tmp_vault.config).load().topics["draft"].body == content
     draft.rename(draft.with_suffix(".txt"))
     fresh = Vault(tmp_vault.config).load()
     check(fresh, notes, links)

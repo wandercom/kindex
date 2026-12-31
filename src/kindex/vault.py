@@ -47,7 +47,8 @@ def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
     header = content[opening.end():closing.start()]
     try:
         meta = yaml.safe_load(header)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError, OverflowError):
+        # PyYAML can raise native conversion errors for invalid timestamps.
         return {}, content
     # Empty documents and explicit YAML null both load as None.
     if meta is None and all(not line.strip() or line.lstrip().startswith("#")
