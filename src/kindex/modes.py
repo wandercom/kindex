@@ -294,6 +294,35 @@ def export_mode(store: Store, name: str) -> dict | None:
     }
 
 
+class _IgnoredModeUpdate(Exception):
+    """A trigger ignored one of the two writes. Keep the old mode intact."""
+
+
+class _ModeUpdateTransaction:
+    """Run Store's metadata and content writes under the import's writer lock."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, sql, parameters=()):
+        # atomic_extra_update normally opens its own transaction. A savepoint
+        # also lets it roll back a failed import without losing caller writes.
+        if sql == "BEGIN IMMEDIATE":
+            return self.conn.execute("SAVEPOINT mode_update")
+        cursor = self.conn.execute(sql, parameters)
+        if cursor.rowcount == 0:
+            raise _IgnoredModeUpdate
+        return cursor
+
+    def commit(self) -> None:
+        """Leave the savepoint open until both Store writes have succeeded."""
+
+    def rollback(self) -> None:
+        if self.conn.in_transaction:
+            self.conn.execute("ROLLBACK TO mode_update")
+            self.conn.execute("RELEASE mode_update")
+
+
 def import_mode(store: Store, artifact: dict) -> str:
     """Import a mode from a portable artifact."""
     name = artifact.get("name", "")
@@ -322,20 +351,20 @@ def import_mode(store: Store, artifact: dict) -> str:
         def apply_fields(extra: dict) -> None:
             for field in ("primer", "boundary", "permissions"):
                 extra[field] = artifact.get(field, extra.get(field, ""))
-
-        # atomic_extra_update starts its own transaction. Keep the writer
-        # lock for a combined update or when the caller already has one.
-        if pending or "description" in artifact:
-            extra = existing.get("extra") or {}
-            apply_fields(extra)
-            fields = {"extra": extra}
             if "description" in artifact:
-                fields["content"] = artifact["description"]
-            store.update_node(mode_id, **fields)
-            return mode_id
+                store.update_node(mode_id, _log_activity=False, content=artifact["description"])
 
-    store.atomic_extra_update(mode_id, apply_fields)
-    store._log("update_node", mode_id, details={"fields": ["extra"]})
+        store._conn = _ModeUpdateTransaction(conn)
+        try:
+            store.atomic_extra_update(mode_id, apply_fields)
+            conn.execute("RELEASE mode_update")
+        except _IgnoredModeUpdate:
+            return mode_id
+        finally:
+            store._conn = conn
+
+    fields = ["extra", "content"] if "description" in artifact else ["extra"]
+    store._log("update_node", mode_id, details={"fields": fields})
     return mode_id
 
 

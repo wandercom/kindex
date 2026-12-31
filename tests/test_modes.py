@@ -6,10 +6,10 @@ from sqlite3 import IntegrityError
 from tempfile import TemporaryDirectory
 from threading import Barrier, BrokenBarrierError
 from unittest import TestCase
-from unittest.mock import ANY, patch
+from unittest.mock import patch
 
 from kindex.config import Config
-from kindex.modes import activate_mode, import_mode
+from kindex.modes import activate_mode, export_mode, import_mode
 from kindex.store import Store
 
 
@@ -38,6 +38,17 @@ class TestModeImport(TestCase):
                 self.assertEqual([n["title"] for n in store.all_nodes()], ["mode:a:mode:b"])
                 self.assertIn("next", activate_mode(store, name).splitlines())
 
+    def test_existing_double_prefixed_record_is_untouched(self):
+        with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:
+            old_id = store.add_node("mode:mode:雪", domains=["mode"], extra={"primer": "old"})
+            original = store.peek_node(old_id)
+            mode_id = import_mode(store, {"name": "mode:雪", "primer": "first"})
+            self.assertNotEqual(mode_id, old_id)
+            self.assertEqual(import_mode(store, {"name": "雪", "primer": "second"}), mode_id)
+            self.assertEqual(store.peek_node(old_id), original)
+            self.assertEqual(store.peek_node(mode_id)["title"], "mode:雪")
+            self.assertEqual(len(store.all_nodes()), 2)
+
     def test_failed_reimport_preserves_primer_and_description(self):
         with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:
             mode_id = import_mode(store, {"name": "mode:雪", "primer": "old", "description": "old"})
@@ -47,10 +58,14 @@ class TestModeImport(TestCase):
             node = store.get_node(mode_id)
             self.assertEqual((node["content"], node["extra"]["primer"]), ("old", "old"))
 
-            with patch.object(store, "update_node", wraps=store.update_node) as combined:
+            with (
+                patch.object(store, "atomic_extra_update", wraps=store.atomic_extra_update) as update,
+                patch.object(store, "update_node", wraps=store.update_node) as describe,
+            ):
                 retry = import_mode(store, {"name": "mode:雪", "primer": "new", "description": "new"})
-            combined.assert_called_once_with(mode_id, extra=ANY, content="new")
-            self.assertEqual(combined.call_args.kwargs["extra"]["primer"], "new")
+            update.assert_called_once()
+            self.assertEqual(update.call_args.args[0], mode_id)
+            describe.assert_called_once_with(mode_id, _log_activity=False, content="new")
             self.assertEqual(retry, mode_id)
             node = store.get_node(mode_id)
             self.assertEqual((node["content"], node["extra"]["primer"]), ("new", "new"))
@@ -62,6 +77,23 @@ class TestModeImport(TestCase):
             self.assertEqual(retry, mode_id)
             node = store.get_node(mode_id)
             self.assertEqual((node["content"], node["extra"]["primer"]), ("new", "new"))
+
+    def test_reimport_with_description_preserves_newer_activation(self):
+        with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:
+            mode_id = import_mode(store, {"name": "雪", "primer": "old", "description": "first"})
+            artifact = export_mode(store, "雪")
+            artifact.update(name="mode:雪", primer="new", description="second")
+            before_activation = store.get_node(mode_id)
+            activate_mode(store, "雪")
+
+            # The title lookup can identify the mode without supplying current metadata.
+            with patch.object(store, "get_node_by_title", return_value=before_activation):
+                self.assertEqual(import_mode(store, artifact), mode_id)
+
+            node = store.get_node(mode_id)
+            self.assertEqual(node["extra"]["session_count"], 1)
+            self.assertIsNotNone(node["extra"]["last_activated"])
+            self.assertEqual((node["content"], node["extra"]["primer"]), ("second", "new"))
 
     def test_rejected_metadata_rolls_back_description(self):
         with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:
@@ -78,6 +110,16 @@ class TestModeImport(TestCase):
             self.assertFalse(store.conn.in_transaction)
             node = store.get_node(mode_id)
             self.assertEqual((node["content"], node["extra"]["primer"]), ("first", "old"))
+
+            # A failed reimport must roll back its description even when a
+            # caller has uncommitted work on the same connection.
+            store.conn.execute("UPDATE nodes SET content = 'pending' WHERE id = ?", (mode_id,))
+            with self.assertRaisesRegex(IntegrityError, "metadata rejected"):
+                import_mode(store, {"name": "mode:雪", "primer": "new", "description": "second"})
+            self.assertTrue(store.conn.in_transaction)
+            self.assertEqual(store.peek_node(mode_id)["content"], "pending")
+            store.conn.rollback()
+            self.assertEqual(store.peek_node(mode_id)["content"], "first")
 
     def test_failed_import_leaves_pending_writes_for_caller(self):
         with TemporaryDirectory() as directory, closing(Store(Config(data_dir=directory))) as store:
