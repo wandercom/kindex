@@ -216,3 +216,20 @@ select = ["E9", "F401", "F811"]
 "tests/test_subscription_persistence_contract.py" = ["F401"]
 "tests/test_subscription_transport_contract.py" = ["F401"]
 "tests/test_vault.py" = ["F401"]
+
+# These findings differ between the branch and the merge tree. CI checks
+# each one without per-file ignores before allowing it in the full scan.
+[tool.ci-lint.F401]
+files = ["src/kindex/adapters/projects.py"]
+guard = "if TYPE_CHECKING:"
+statement = "from ..store import Store"
+
+[tool.ci-lint.F811]
+files = [
+    "tests/test_joinery_windows.py",
+    "tests/test_lighthouse_query_paragraphs.py",
+    "tests/test_manifest_owner_scope.py",
+    "tests/test_tide_pool_paragraphs.py",
+]
+module = "query_context.conftest"
+fixture = "env"

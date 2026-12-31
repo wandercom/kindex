@@ -39,15 +39,16 @@ jobs:
         uses: actions/github-script@v8
         with:
           script: |
+            const assert = require('node:assert/strict')
+            const { execFileSync } = require('node:child_process')
             const { existsSync, readFileSync } = require('node:fs')
             const { relative } = require('node:path')
-            const adapter = 'src/kindex/adapters/projects.py'
-            const fixtureTests = [
-              'tests/test_joinery_windows.py',
-              'tests/test_lighthouse_query_paragraphs.py',
-              'tests/test_manifest_owner_scope.py',
-              'tests/test_tide_pool_paragraphs.py',
-            ]
+            const rules = JSON.parse(execFileSync('python', ['-c', `
+            import json, tomllib
+            with open("pyproject.toml", "rb") as project:
+                print(json.dumps(tomllib.load(project)["tool"]["ci-lint"]))
+            `]))
+
             async function diagnostics(args, input) {
               const { exitCode, stdout, stderr } = await exec.getExecOutput(
                 'ruff', ['check', '--output-format=json', ...args],
@@ -61,40 +62,68 @@ jobs:
               return findings
             }
 
-            // The adapter and fixture tests differ between the branch and the merge tree.
-            // Verify each diagnostic before allowing a file-level exception.
-            const present = fixtureTests.filter(existsSync)
+            function matches(rule, source, { code, location, message }) {
+              const lines = source.split(/\r\n?|\n/)
+              const line = lines[location.row - 1].trim()
+              if (code === 'F401') {
+                return lines[location.row - 2] === rule.guard && line === rule.statement
+              }
+              if (code !== 'F811') return false
+              const shadow = message.match(/^Redefinition of unused `(\w+)` from line (\d+):/)
+              if (!shadow || shadow[1] !== rule.fixture) return false
+              const origin = lines[shadow[2] - 1].match(/^from ([\w.]+) import ([\w, ]+)/)
+              return origin?.[1] === rule.module
+                && origin[2].split(',').some(name => name.trim() === rule.fixture)
+                && /^def \w+\((\w+)[,)]/.exec(line)?.[1] === rule.fixture
+            }
+
+            // Check the configured files without ignores first. A file can be
+            // absent or already clean on one side of a merge.
+            const present = Object.values(rules).flatMap(rule => rule.files).filter(existsSync)
             const strict = ['--config', 'lint.per-file-ignores={}']
             const exceptions = new Set()
-            const findings = await diagnostics([...strict, adapter, ...present])
-            for (const { filename, code, location, message } of findings) {
+            const findings = present.length ? await diagnostics([...strict, ...present]) : []
+            for (const finding of findings) {
+              const { filename, code, location, message } = finding
               const file = relative(process.cwd(), filename)
-              const lines = readFileSync(filename, 'utf8').split('\n')
-              const line = lines[location.row - 1].trim()
-              if (file === adapter && code === 'F401' && line === 'from ..store import Store'
-                  && lines[location.row - 2] === 'if TYPE_CHECKING:') continue
-
-              const shadow = message.match(/^Redefinition of unused `env` from line (\d+):/)
-              if (present.includes(file) && code === 'F811' && shadow
-                  && /^from [\w.]+\.conftest import .*\benv\b/.test(lines[shadow[1] - 1])
-                  && /^def \w+\(env[,)]/.test(line)) {
-                exceptions.add(`--extend-per-file-ignores=${file}:F811`)
-                continue
+              const rule = rules[code]
+              if (!rule?.files.includes(file) || !matches(rule, readFileSync(filename, 'utf8'), finding)) {
+                throw new Error(`${file}:${location.row} ${code} ${message}`)
               }
-              throw new Error(`${file}:${location.row} ${code} ${message}`)
+              exceptions.add(`--extend-per-file-ignores=${file}:${code}`)
             }
             await exec.exec('ruff', ['check', '.', ...exceptions])
 
             async function probe(filename, source, expected, options = []) {
               const args = [...options, '--stdin-filename', filename, '-']
               const results = await diagnostics(args, Buffer.from(source))
-              require('node:assert/strict').deepEqual(results.map(d => d.code), expected, filename)
+              assert.deepEqual(results.map(d => d.code), expected, filename)
+              return results
             }
             await probe('lint_probe.py', 'import os\n', ['F401'])
             await probe('lint_probe.py', 'import os\nprint(os.name)\n', [])
             await probe('lint_probe.py', 'value =\n', ['invalid-syntax'])
-            await probe(adapter, 'import os\n', ['F401'], strict)
-            for (const filename of fixtureTests) {
+            for (const filename of rules.F401.files) {
+              await probe(filename, 'import os\n', ['F401'], strict)
+            }
+            for (const filename of rules.F811.files) {
               await probe(filename, 'def test_same(): pass\ndef test_same(): pass\n', ['F811'])
+            }
+
+            // A newline conversion must neither reject a known finding nor
+            // hide an extra import or an unrelated redefinition.
+            const guarded = { guard: 'if True:', statement: 'import os' }
+            const fixture = { module: 'sample.conftest', fixture: 'item' }
+            for (const eol of ['\n', '\r\n']) {
+              const source = [
+                'if True:', '    import os',
+                'from sample.conftest import item', 'def test_case(item): pass', ''
+              ].join(eol)
+              const [known, extra, shadow] = await probe('lint_probe.py', source, ['F401', 'F401', 'F811'])
+              assert(matches(guarded, source, known))
+              assert(!matches(guarded, source, extra))
+              assert(!matches(guarded, source.replace('True', 'False'), known))
+              assert(matches(fixture, source, shadow))
+              assert(!matches(fixture, source.replace('sample', 'other'), shadow))
             }
       - run: pytest -n auto --dist loadfile --timeout 300
