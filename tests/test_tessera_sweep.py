@@ -1,6 +1,8 @@
 """Inspection failures must leave both branches of an imported diamond intact."""
 
 import errno
+import subprocess
+import sys
 from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
@@ -230,6 +232,78 @@ def test_sweep_rejects_observation_before_replacement(tmp_path, monkeypatch, sam
         assert "referent_stale" not in store.get_node("a")["extra"]
 
 
+@pytest.mark.parametrize("same_connection", [False, True], ids=["other", "same"])
+@pytest.mark.parametrize("recreate", [False, True], ids=["upsert", "delete-recreate"])
+@pytest.mark.parametrize("replace_at", [1, 2], ids=["initial", "retry"])
+def test_sweep_rechecks_identical_replacement(
+    tmp_path, monkeypatch, same_connection, recreate, replace_at
+):
+    from kindex import referent
+
+    config = Config(data_dir=str(tmp_path / "library"))
+    monkeypatch.setattr("kindex.store._now", lambda: "2026-01-01T00:00:00")
+    monkeypatch.setattr("kindex.store._utc_now", lambda: "2026-01-01T00:00:00Z")
+    original = referent.check_node_referent
+    observations = []
+
+    with closing(Store(config)) as store, closing(Store(config)) as other:
+        writer = store if same_connection else other
+
+        def add(key, extra):
+            writer.add_node(
+                f"Sketch {key}", f"Note {key}", node_id=key, extra=extra,
+                queue_embedding=False,
+                referent={"path": key, "digest_scope": "file", "content_digest": GOLD},
+            )
+
+        # Insert "a" last so SQLite can reuse its rowid after a delete.
+        for key in ("z", "a"):
+            (tmp_path / key).write_bytes(b"changed")
+            add(key, {"color": "gold"})
+
+        # Both Store operations commit before their best-effort activity logs.
+        log = writer._log
+        pending = []
+
+        def delay_log(action, *args, **kwargs):
+            if action in ("add_node", "delete_node"):
+                pending.append((action, args, kwargs))
+            else:
+                log(action, *args, **kwargs)
+
+        def inspect(node, base):
+            result = original(node, base)
+            if node["id"] == "a":
+                observations.append(result.status)
+                if len(observations) < replace_at:
+                    writer.bind_referent("a", node["referent"])
+                elif len(observations) == replace_at:
+                    extra = writer.peek_node("a")["extra"]
+                    (tmp_path / "a").write_bytes(b"gold")
+                    if recreate:
+                        writer.delete_node("a")
+                    add("a", extra)
+            return result
+
+        monkeypatch.setattr(writer, "_log", delay_log)
+        monkeypatch.setattr(referent, "check_node_referent", inspect)
+        report = stale_sweep(store, tmp_path)
+        for action, args, kwargs in pending:
+            log(action, *args, **kwargs)
+
+        assert observations == ["stale"] * replace_at + ["fresh"]
+        assert report["checked"] == 2
+        assert report["fresh"] == 1
+        assert [entry["id"] for entry in report["stale"]] == ["z"]
+
+    with closing(Store(config)) as reopened:
+        assert reopened.get_node("a")["extra"] == {"color": "gold"}
+        assert not reopened.conn.execute(
+            "SELECT 1 FROM activity_log WHERE action = 'referent_stale' AND target_id = 'a'"
+        ).fetchone()
+        assert reopened.get_node("z")["extra"]["referent_stale"]["reason"] == "digest-mismatch"
+
+
 def test_sweep_keeps_missing_after_repeated_rebind(tmp_path, monkeypatch):
     config = Config(data_dir=str(tmp_path / "library"))
     sketch = tmp_path / "a"
@@ -302,3 +376,135 @@ def test_sweep_ignores_unrelated_writes(tmp_path, monkeypatch, inspection_error)
         assert report["checked"] == 2
         assert [entry["id"] for entry in report["missing"]] == ["a"]
         assert [entry["id"] for entry in report["stale"]] == ["z"]
+
+
+def _library_state(store):
+    return (
+        store.peek_node("a"),
+        dict(store.conn.execute("SELECT key, value FROM meta")),
+        dict(store.conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")),
+    )
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_sweep_retry_preserves_binding_and_cleans_up(tmp_path, monkeypatch, interrupt):
+    from kindex import referent
+
+    config = Config(data_dir=str(tmp_path / "library"))
+    (tmp_path / "a").write_bytes(b"gold")
+    binding = {"path": "a", "digest_scope": "file", "content_digest": GOLD}
+    original = referent.check_node_referent
+    observations = []
+    monkeypatch.setattr("kindex.store._now", lambda: "2026-01-01T00:00:00")
+    monkeypatch.setattr("kindex.store._utc_now", lambda: "2026-01-01T00:00:00Z")
+
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        store.add_node("Sketch", node_id="a", referent=binding, queue_embedding=False)
+        store.add_node("Other", node_id="other", queue_embedding=False)
+        before = _library_state(store)
+
+        def inspect(node, base):
+            observations.append(node["id"])
+            if len(observations) == 1:
+                writer.bind_referent("a", binding)
+            # Another client can still read and replay the original binding.
+            assert writer.peek_node("a") == before[0]
+            assert import_records(writer, [{"id": "a", "referent": binding}])["skipped"] == 1
+            preview = [{"id": "a", "referent": dict(binding, path="preview")}]
+            assert import_records(writer, preview, replace=True, dry_run=True)["updated"] == 1
+            writer.atomic_extra_update("other", lambda extra: extra.update(count=len(observations)))
+            if interrupt and len(observations) == 2:
+                raise RuntimeError("interrupted check")
+            return original(node, base)
+
+        monkeypatch.setattr(referent, "check_node_referent", inspect)
+        if interrupt:
+            with pytest.raises(RuntimeError, match="interrupted check"):
+                stale_sweep(store, tmp_path)
+        else:
+            assert stale_sweep(store, tmp_path)["fresh"] == 1
+        assert observations == ["a", "a"]
+        assert not store.conn.in_transaction
+
+    with closing(Store(config)) as reopened:
+        assert _library_state(reopened) == before
+
+
+def test_next_sweep_recovers_after_exit_during_retry(tmp_path):
+    config = Config(data_dir=str(tmp_path / "library"))
+    (tmp_path / "a").write_bytes(b"gold")
+    with closing(Store(config)) as store:
+        record = {"id": "a", "title": "Sketch",
+                  "referent": {"path": "a", "digest_scope": "file", "content_digest": GOLD}}
+        assert import_records(store, [record])["created"] == 1
+        before = _library_state(store)
+
+    # End only the child process while its retry is inspecting the file.
+    script = """
+import os, sys
+from kindex import referent
+from kindex.config import Config
+from kindex.graph_transfer import import_records
+from kindex.store import Store
+store = Store(Config(data_dir=sys.argv[1]))
+original = referent.check_node_referent
+def first(node, base):
+    result = original(node, base)
+    import_records(store, [
+        {"id": "a", "referent": dict(node["referent"], path="temporary")},
+        {"id": "a", "referent": node["referent"]},
+    ], replace=True)
+    store.add_node("Other", node_id="other", queue_embedding=False)
+    referent.check_node_referent = lambda *args: os._exit(73)
+    return result
+referent.check_node_referent = first
+referent.stale_sweep(store, sys.argv[2])
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", script, config.data_dir, str(tmp_path)],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert child.returncode == 73, child.stderr
+    with closing(Store(config)) as reopened:
+        assert stale_sweep(reopened, tmp_path)["fresh"] == 1
+        assert _library_state(reopened) == before
+        assert reopened.peek_node("other")["title"] == "Other"
+
+
+def test_old_fresh_check_cannot_clear_marker_after_import(tmp_path, monkeypatch):
+    from kindex import referent
+
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "a"
+    binding = {"path": "a", "digest_scope": "file", "content_digest": GOLD}
+    checks = []
+    original = referent.check_node_referent
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        store.add_node("Sketch", node_id="a", referent=binding, queue_embedding=False)
+        assert [row["id"] for row in stale_sweep(store, tmp_path)["missing"]] == ["a"]
+        sketch.write_bytes(b"gold")
+
+        def inspect(node, base):
+            result = original(node, base)
+            checks.append(result.status)
+            if len(checks) <= 2:
+                # Two replacements can restore identical fields in one transaction.
+                if len(checks) == 2:
+                    sketch.write_bytes(b"changed")
+                records = [
+                    {"id": "a", "referent": dict(binding, path="temporary")},
+                    {"id": "a", "referent": binding},
+                ]
+                assert import_records(writer, records, replace=True)["updated"] == 2
+            return result
+
+        monkeypatch.setattr(referent, "check_node_referent", inspect)
+        report = stale_sweep(store, tmp_path)
+        assert checks == ["fresh", "fresh", "stale"]
+        assert report["checked"] == 1 and report["fresh"] == 0
+        assert report["cleared"] == []
+        assert [row["id"] for row in report["stale"]] == ["a"]
+        assert store.get_node("a")["extra"]["referent_stale"]["reason"] == "digest-mismatch"
+        assert not store.conn.execute(
+            "SELECT 1 FROM activity_log WHERE action = 'referent_fresh'"
+        ).fetchone()

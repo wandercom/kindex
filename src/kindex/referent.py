@@ -22,11 +22,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterator
+from uuid import uuid4
 
 if TYPE_CHECKING:
+    from sqlite3 import Row
+
     from .store import Store
 
 DIGEST_SCOPES = ("file", "url", "repo")
@@ -142,26 +146,92 @@ class _BindingChanged(Exception):
 
 _ACTIVE = "referent IS NOT NULL AND status = 'active'"
 
+# Only a contested read needs a generation in meta. Its value is the watched
+# node ID until a binding write clears it. Concurrent readers share the two
+# triggers, which the last reader removes.
+_GENERATION_PREFIX = "_kindex.referent_check."
+_GENERATION_PATTERN = _GENERATION_PREFIX + "[0-9a-f]" * 32
+_BINDING_TRIGGERS = (
+    ("kindex_referent_check_insert", "INSERT"),
+    (
+        "kindex_referent_check_update",
+        "UPDATE OF id, referent, asserted_at, true_of, created_at, title, content, status",
+    ),
+)
 
-def _binding_current(store: "Store", row) -> bool:
-    # An add_node upsert can replace the claim before its best-effort log.
-    # bind_referent logs in the same transaction, even when the digest and
-    # clocks repeat. Only a new binding for this node invalidates the check.
+
+def _release_generations(store: "Store", generations: list[str]) -> None:
+    if not generations:
+        return
+    conn = store.conn
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        conn.executemany("DELETE FROM meta WHERE key = ?", [(key,) for key in generations])
+        if not conn.execute(
+            "SELECT 1 FROM meta WHERE key GLOB ? LIMIT 1", (_GENERATION_PATTERN,)
+        ).fetchone():
+            for name, _ in _BINDING_TRIGGERS:
+                conn.execute(f"DROP TRIGGER IF EXISTS main.{name}")
+
+
+@contextmanager
+def _observation(store: "Store", node_id: str, retry: bool) -> Iterator[Row | None]:
+    """Use a binding-local generation if another writer interrupted the first read."""
+    conn = store.conn
+    if not retry or store.read_only:
+        yield conn.execute(
+            f"""SELECT nodes.*, data_version, total_changes() AS local_changes
+                FROM nodes CROSS JOIN pragma_data_version
+                WHERE id = ? AND {_ACTIVE}""",
+            (node_id,),
+        ).fetchone()
+        return
+
+    # A TEMP trigger would see only this connection. A committed insert
+    # (including recreation) or binding update invalidates the generation
+    # in the writer's transaction, even if every stored value is unchanged.
+    generation = _GENERATION_PREFIX + uuid4().hex
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        row = conn.execute(
+            f"SELECT nodes.*, ? AS generation FROM nodes WHERE id = ? AND {_ACTIVE}",
+            (generation, node_id),
+        ).fetchone()
+        if row is not None:
+            conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (generation, node_id))
+            for name, event in _BINDING_TRIGGERS:
+                conn.execute(f"""
+                    CREATE TRIGGER IF NOT EXISTS main.{name} AFTER {event} ON nodes
+                    BEGIN
+                        UPDATE meta SET value = ''
+                        WHERE key GLOB '{_GENERATION_PATTERN}' AND value = NEW.id;
+                    END
+                """)
+    try:
+        yield row
+    finally:
+        if row is not None:
+            _release_generations(store, [generation])
+
+
+def _binding_current(store: "Store", row: Row) -> bool:
+    if "generation" in row.keys():
+        return store.conn.execute(
+            f"""SELECT 1 FROM nodes JOIN meta ON nodes.id = meta.value
+                WHERE meta.key = ? AND nodes.id = ? AND {_ACTIVE}""",
+            (row["generation"], row["id"]),
+        ).fetchone() is not None
+    # An upsert can commit before its best-effort log, and a delete/insert
+    # can reuse even the rowid. Compare SQLite's view of writes by other
+    # connections and by this connection against the observation's snapshot.
     return store.conn.execute(
-        f"""SELECT 1 FROM nodes
-            WHERE id = ? AND rowid = ? AND {_ACTIVE} AND referent = ?
-              AND title = ? AND content = ? AND created_at IS ?
-              AND asserted_at IS ? AND true_of IS ?
-              AND NOT EXISTS (
-                  SELECT 1 FROM activity_log
-                  WHERE id > ? AND target_id = nodes.id AND action IN ('bind_referent', 'add_node')
-              )""",
-        (row["id"], row["binding_rowid"], row["referent"], row["title"], row["content"],
-         row["created_at"], row["asserted_at"], row["true_of"], row["last_activity"]),
+        """SELECT 1 FROM pragma_data_version
+           WHERE data_version = ? AND total_changes() = ?""",
+        (row["data_version"], row["local_changes"]),
     ).fetchone() is not None
 
 
-def _update_marker(store: "Store", row, check: ReferentCheck) -> bool:
+def _update_marker(store: "Store", row: Row, check: ReferentCheck) -> bool:
     """Apply a check to its original binding and return whether a marker cleared."""
     from .store import _utc_now
 
@@ -199,6 +269,31 @@ def _update_marker(store: "Store", row, check: ReferentCheck) -> bool:
     return cleared
 
 
+def _sweep_node(
+    store: "Store", node_id: str, base: Path | None
+) -> tuple[dict, ReferentCheck, bool] | None:
+    """Retry once, with one final attempt only for a contested marker write."""
+    for attempt in range(3):
+        with _observation(store, node_id, retry=attempt > 0) as row:
+            if row is None:
+                return None
+            node = store._row_to_dict(row)
+            check = check_node_referent(node, base)
+            if check.status == "unhashable" or (
+                check.status == "fresh" and not (node.get("extra") or {}).get("referent_stale")
+            ):
+                if _binding_current(store, row):
+                    return node, check, False
+                if attempt:
+                    return None
+                continue
+            try:
+                return node, check, _update_marker(store, row, check)
+            except _BindingChanged:
+                continue
+    return None
+
+
 def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
     """Re-hash every active node's referent; record/clear demotion markers.
 
@@ -212,44 +307,22 @@ def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
         "checked": 0, "fresh": 0, "unhashable": 0,
         "stale": [], "missing": [], "cleared": [],
     }
+    # A killed process cannot run its finally block. After a complete pass
+    # retire only generations that predate this sweep. An overlapping reader
+    # must discard a result if its generation is no longer present.
+    previous = [] if store.read_only else [
+        key for (key,) in store.conn.execute(
+            "SELECT key FROM meta WHERE key GLOB ?", (_GENERATION_PATTERN,)
+        )
+    ]
     ids = store.conn.execute(
         f"SELECT id FROM nodes WHERE {_ACTIVE} ORDER BY id"
     ).fetchall()
     for (node_id,) in ids:
-        # Bound retries so concurrent writers cannot hold up later nodes.
-        # Reserve a final observation for a contested marker write. Never
-        # carry a missing or stale result across a concurrent rebind.
-        attempts_left = 2
-        marker_retry = True
-        while attempts_left:
-            attempts_left -= 1
-            row = store.conn.execute(
-                f"""SELECT nodes.*, rowid AS binding_rowid,
-                           (SELECT COALESCE(MAX(id), 0) FROM activity_log) AS last_activity
-                    FROM nodes
-                    WHERE id = ? AND {_ACTIVE}""",
-                (node_id,),
-            ).fetchone()
-            if row is None:
-                continue
-            node = store._row_to_dict(row)
-            check = check_node_referent(node, base)
-            cleared = False
-            if check.status == "unhashable" or (
-                check.status == "fresh" and not (node.get("extra") or {}).get("referent_stale")
-            ):
-                if _binding_current(store, row):
-                    break
-                continue
-            try:
-                cleared = _update_marker(store, row, check)
-                break
-            except _BindingChanged:
-                if not attempts_left and marker_retry:
-                    attempts_left = 1
-                    marker_retry = False
-        else:
+        result = _sweep_node(store, node_id, base)
+        if result is None:
             continue
+        node, check, cleared = result
         report["checked"] += 1
         entry = {
             "id": node["id"],
@@ -265,6 +338,7 @@ def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
             report["unhashable"] += 1
         else:
             report[check.status].append(entry)
+    _release_generations(store, previous)
     return report
 
 
