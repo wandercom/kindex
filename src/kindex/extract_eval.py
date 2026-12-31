@@ -310,19 +310,29 @@ def build_sample(store: "Store", *, limit: int = 200,
     minified bundles would measure the wrong thing. Ordered by id so the sample
     is stable across runs; an eval whose sample moves cannot detect regressions.
     """
+    if limit == 0:
+        return []
+
+    # SQLite LENGTH stops at the first NUL. Keep those candidates and check
+    # the full decoded text before a row can consume a sample slot.
     rows = store.conn.execute(
         """SELECT id, title, content FROM nodes
            WHERE status = 'active'
              AND type IN ('concept', 'decision', 'question', 'document')
-             AND LENGTH(content) BETWEEN ? AND ?
              AND id NOT LIKE 'code-sym-%'
              AND id NOT LIKE 'code-mod-%'
              AND id NOT LIKE 'file-%'
-           ORDER BY id
-           LIMIT ?""",
-        (min_content_chars, max_content_chars, limit),
-    ).fetchall()
-    return [dict(r) for r in rows]
+             AND (LENGTH(content) BETWEEN ? AND ? OR INSTR(content, CHAR(0)) > 0)
+           ORDER BY id""",
+        (min_content_chars, max_content_chars),
+    )
+    sample = []
+    for row in rows:
+        if min_content_chars <= len(row["content"]) <= max_content_chars:
+            sample.append(dict(row))
+            if len(sample) == limit:  # Negative limits remain unlimited, as in SQLite.
+                break
+    return sample
 
 
 def score_engine(engine_name: str, sample: list[dict], *,
