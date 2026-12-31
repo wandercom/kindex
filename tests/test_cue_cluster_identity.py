@@ -343,3 +343,113 @@ def test_deep_retry_preserves_legacy_concept_and_late_note(tmp_path, local_summa
         assert store.get_node("legacy")["type"] == "concept"
         assert store.get_node("legacy")["status"] == "active"
         assert sorted(edge["to_id"] for edge in store.edges_from("legacy")) == members
+
+
+@pytest.mark.parametrize("curtain_title", ["Curtain call", "Final beat"])
+def test_summary_corrections_survive_retry(tmp_path, local_summary, curtain_title):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        members = _add_moon_cluster(store)
+        store.add_node(curtain_title, "Lower the curtain.", node_id="curtain")
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 1
+        summary, = [
+            node for node in store.all_nodes()
+            if node["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE
+        ]
+        corrected = store.edit_node(summary["id"], content="Lift the moon one cue earlier.")
+        assert corrected["type"] == "concept"
+
+    with closing(Store(config)) as store:
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        assert store.get_node(summary["id"])["content"] == "Lift the moon one cue earlier."
+        assert store.get_node("curtain")["content"] == "Lower the curtain."
+        assert sorted(
+            edge["to_id"] for edge in store.edges_from(summary["id"])
+            if edge["type"] == "context_of"
+        ) == members
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_multiline_member_ids_remain_separate(tmp_path, local_summary, legacy):
+    # Markdown filename stems can contain newlines. These disjoint groups
+    # serialize identically when the IDs are simply joined with newlines.
+    first = ["a", "b\nc", "d\ne", "f\ng\nh"]
+    second = ["a\nb", "c\nd", "e\nf\ng", "h"]
+    assert "\n".join(first) == "\n".join(second)
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        for domain, group in (("moon", first), ("rain", second)):
+            for index, key in enumerate(group):
+                store.add_node(f"{domain} cue {index}", node_id=key, domains=[domain])
+                if index:
+                    store.add_edge(key, group[0])
+        if legacy:
+            signature = hashlib.sha256("\n".join(first).encode()).hexdigest()
+            store.add_node(
+                "Earlier summary", node_id="legacy", prov_activity="dream-cycle",
+                prov_source=dream_deep.CLUSTER_SUMMARY_SOURCE,
+                extra={"cluster_signature": signature, "cluster_members": first},
+            )
+            # Simulate a partial write by a previous version.
+            store.add_edge("legacy", first[0], edge_type="context_of")
+            assert dream_deep.dream_deep(config, store, dry_run=True)["cluster_summaries"] == 1
+            assert [edge["to_id"] for edge in store.edges_from("legacy")] == first[:1]
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == (1 if legacy else 2)
+
+    with closing(Store(config)) as store:
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        summaries = [
+            node for node in store.all_nodes(status="active")
+            if node["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE
+        ]
+        assert sorted(node["extra"]["cluster_members"] for node in summaries) == [first, second]
+        assert len({node["extra"]["cluster_signature"] for node in summaries}) == 2
+        for node in summaries:
+            assert sorted(
+                edge["to_id"] for edge in store.edges_from(node["id"])
+                if edge["type"] == "context_of"
+            ) == node["extra"]["cluster_members"]
+        if legacy:
+            assert store.get_node("legacy")["extra"]["cluster_members"] == first
+
+
+def test_signature_alone_does_not_authorize_edge_repair(tmp_path, local_summary):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        members = _add_moon_cluster(store)
+        signature = hashlib.sha256("\n".join(members).encode()).hexdigest()
+        store.add_node(
+            "Older summary", node_id="older", prov_source=dream_deep.CLUSTER_SUMMARY_SOURCE,
+            extra={"cluster_signature": signature},
+        )
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        assert not store.edges_from("older")
+
+
+@pytest.mark.parametrize("conflict", ["rename", "content"])
+def test_late_title_conflict_leaves_unrelated_prefix_alone(tmp_path, local_summary, conflict):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        _add_moon_cluster(store)
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 1
+        summary, = [
+            node for node in store.all_nodes()
+            if node["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE
+        ]
+        title = summary["title"]
+        store.add_node(f"{title[:4]} inventory", "Count the props.", node_id="props")
+        assert store.get_node(summary["id"])["title"] == title
+        if conflict == "rename":
+            store.edit_node("props", title=title, content=summary["content"])
+            assert store.resolve_node_for_write(title)["id"] == "props"
+        else:
+            store.edit_node("props", title=title + "!")
+            assert store.get_node(summary["id"])["title"] == title
+            store.edit_node("props", content=summary["content"])
+        assert store.get_node(summary["id"])["title"] != title
+        store.check_fts_integrity()
+
+    with closing(Store(config)) as store:
+        assert dream.dream_lightweight(config, store)["merged"] == 0
+        assert not store.edges_from("props")
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0

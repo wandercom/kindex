@@ -13,13 +13,19 @@ import hashlib
 import json
 import logging
 import subprocess
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, AbstractSet
 
 if TYPE_CHECKING:
     from .config import Config
     from .store import Store
 
-from .dream import PROTECTED_TYPES, dream_full, find_duplicates
+from .dream import (
+    DEFAULT_MERGE_THRESHOLD,
+    PROTECTED_TYPES,
+    combined_similarity,
+    dream_full,
+    find_duplicates,
+)
 
 from .privacy import protect_logger, redact_text
 from .privacy import redacting_print as print
@@ -31,7 +37,7 @@ CLUSTER_SUMMARY_SOURCE = "dream-deep-cluster-summary"
 
 
 class _DeepDreamStore:
-    """Keep legacy concept summaries out of the full cycle's fuzzy duplicate scan.
+    """Keep summary concepts out of the full cycle's fuzzy duplicate scan.
 
     Summary identity depends on cluster membership. Delegate all other
     operations to the original store, including snapshots and writes.
@@ -50,26 +56,82 @@ class _DeepDreamStore:
         ]
 
 
-def _summary_title(store: Store, base: str, *, legacy: bool = False) -> str:
-    """Avoid shadowing existing titles, aliases and IDs."""
-    # Only legacy concepts need a separate four-character fuzzy-match bucket.
-    occupied = set()
-    if legacy:
-        occupied = {
-            row["title"].lower()[:4]
-            for row in store.conn.execute("SELECT title FROM nodes WHERE status = 'active'")
-        }
+def _summary_title(store: Store, signature: str, title: str) -> str:
+    """Avoid existing titles, aliases, IDs and routine dream's fuzzy-match buckets."""
+    # Reuse the signed label when reallocating a title after a later copy.
+    marker = f"{signature[:8]} · "
+    _, _, unprefixed = title.partition(" · ")
+    if unprefixed.startswith(marker):
+        title = unprefixed
+    base = title if title.startswith(marker) else marker + title
+    occupied = {
+        row["title"].lower()[:4]
+        for row in store.conn.execute("SELECT title FROM nodes WHERE status = 'active'")
+    }
     for number in range(1, 0x10000):
         prefix = str(number) if number < 10 else f"{number:04x}"
         candidate = base if number == 1 else f"{prefix} · {base}"
-        if candidate[:4] in occupied:
+        if candidate.lower()[:4] in occupied:
             continue
         if not store.get_node_by_title(candidate) and not store.peek_node(candidate):
             return candidate
     raise ValueError("No available cluster summary title prefix")
 
 
-def _link_members(store: Store, summary_id: str, members: set[str]) -> None:
+def _reserve_summary_titles(store: Store, labels: dict[str, tuple[str, str]]) -> None:
+    """Disambiguate later copies made on the same connection.
+
+    The next cycle can be a standalone lightweight run. Move the generated
+    label in the incoming note's transaction, before that run can merge the
+    two concepts. These triggers live only until the writer closes.
+    """
+    # Generated labels occupy separate buckets. An unrelated insert should
+    # neither scan the graph nor rename a summary just for sharing a prefix.
+    owners = {
+        title.lower()[:4]: nid for nid, (signature, title) in labels.items()
+        if f"{signature[:8]} · " in title
+    }
+
+    def copied_summary(title: str, content: str) -> str | None:
+        prefix = title.lower()[:4]
+        nid = owners.get(prefix)
+        if nid is None:
+            return None
+        summary = store.peek_node(nid)
+        if not summary or summary["title"].lower()[:4] != prefix:
+            return None
+        if summary["title"].lower() == title.lower():
+            return nid
+        note = {"title": title, "content": content}
+        # Either node can sort first by weight in the fuzzy scan.
+        score = max(combined_similarity(summary, note), combined_similarity(note, summary))
+        if score >= DEFAULT_MERGE_THRESHOLD:
+            return nid
+        return None
+
+    def relocate(nid: str, title: str) -> str:
+        candidate = _summary_title(store, labels[nid][0], title)
+        owners[candidate.lower()[:4]] = nid
+        return candidate
+
+    store.conn.create_function("kindex_copied_summary", 2, copied_summary)
+    store.conn.create_function("kindex_summary_title", 2, relocate)
+    for event, operation in (("insert", "INSERT"), ("edit", "UPDATE OF title, content, status")):
+        store.conn.execute(f"""
+            CREATE TEMP TRIGGER IF NOT EXISTS kindex_summary_{event}
+            AFTER {operation} ON main.nodes
+            WHEN NEW.status = 'active' AND NEW.prov_source != '{CLUSTER_SUMMARY_SOURCE}'
+            BEGIN
+                UPDATE nodes
+                   SET title = kindex_summary_title(id, title), updated_at = NEW.updated_at
+                 WHERE id = kindex_copied_summary(NEW.title, NEW.content)
+                   AND prov_source = '{CLUSTER_SUMMARY_SOURCE}'
+                   AND type = 'concept' AND status = 'active';
+            END
+        """)
+
+
+def _link_members(store: Store, summary_id: str, members: AbstractSet[str]) -> None:
     """Resume an interrupted series of individually committed edge writes."""
     linked = {
         edge["to_id"] for edge in store.edges_from(summary_id)
@@ -103,57 +165,57 @@ def dream_deep(
     # Find dense clusters for summarisation
     clusters = _find_clusters(store, min_size=4, max_hops=2)
     summaries_created = 0
-    existing_signatures: dict[str, str] = {}
-    existing_member_sets: list[set[str]] = []
-    legacy_summaries: dict[str, str] = {}
+    summaries_by_members: dict[frozenset[str], str] = {}
+    signatures_without_members: set[str] = set()
+    summary_labels: dict[str, tuple[str, str]] = {}
     for row in store.conn.execute(
-        """SELECT id, type, extra FROM nodes
+        """SELECT id, type, title, extra FROM nodes
              WHERE status = 'active' AND prov_source = ? AND json_valid(extra)""",
         (CLUSTER_SUMMARY_SOURCE,),
     ).fetchall():
         extra = json.loads(row["extra"] or "{}")
+        if not isinstance(extra, dict):
+            continue
         signature = extra.get("cluster_signature")
-        if isinstance(signature, str) and signature:
-            existing_signatures[signature] = row["id"]
-            if row["type"] not in PROTECTED_TYPES:
-                legacy_summaries[row["id"]] = signature
+        if not isinstance(signature, str):
+            signature = ""
+        if signature and row["type"] == "concept":
+            summary_labels[row["id"]] = signature, row["title"]
         members = extra.get("cluster_members")
-        if isinstance(members, list):
-            member_ids = {member for member in members if isinstance(member, str)}
-            if member_ids:
-                existing_member_sets.append(member_ids)
+        if isinstance(members, list) and members and all(isinstance(m, str) for m in members):
+            summaries_by_members[frozenset(members)] = row["id"]
+        elif signature:
+            # Preserve signature-only suppression, but never infer missing
+            # edges from a digest without a recorded set of members.
+            signatures_without_members.add(signature)
 
-    # Previously generated concepts can still match a later note. Only run
-    # the extra duplicate scan for graphs containing those legacy summaries.
-    if legacy_summaries and not dry_run:
+    # A note added since the last deep cycle can match a generated title.
+    if summary_labels and not dry_run:
         at_risk = {
             nid for left, right, _ in find_duplicates(store)["merge"]
             for nid in (left, right)
         }
-        for nid, signature in legacy_summaries.items():
+        for nid, (signature, title) in summary_labels.items():
             if nid not in at_risk:
                 continue
-            title = store.get_node(nid)["title"]
-            # Reuse the signed title without stacking fallback prefixes.
-            marker = f"{signature[:8]} · "
-            _, separator, label = title.partition(marker)
-            base = marker + label if separator else marker + title
-            store.update_node(nid, title=_summary_title(store, base, legacy=True))
+            title = _summary_title(store, signature, title)
+            store.update_node(nid, title=title)
+            summary_labels[nid] = signature, title
 
     attempts = 0
     for cluster in clusters:
         # Failed calls cost too: attempts are bounded, not just successes.
         if summaries_created >= MAX_SUMMARIES or attempts >= MAX_SUMMARY_ATTEMPTS:
             break
-        signature = _cluster_signature(cluster)
-        member_ids = {node["id"] for node in cluster}
-        if signature in existing_signatures:
+        member_ids = frozenset(node["id"] for node in cluster)
+        if member_ids in summaries_by_members:
             if not dry_run:
-                _link_members(store, existing_signatures[signature], member_ids)
+                _link_members(store, summaries_by_members[member_ids], member_ids)
             continue
-        if any(
+        signature = _cluster_signature(cluster)
+        if signature in signatures_without_members or any(
             _clusters_overlap(member_ids, existing)
-            for existing in existing_member_sets
+            for existing in summaries_by_members
         ):
             continue
         if dry_run:
@@ -166,30 +228,29 @@ def dream_deep(
         if not summary:
             continue
 
-        title = _summary_title(store, f"{signature[:8]} · {summary['title']}")
-        # Record the grouping decision as an additive node. Routine cycles
-        # can run in a fresh process before the next deep cycle, and protect
-        # additive records even if a later note copies their title and body.
+        title = _summary_title(store, signature, summary["title"])
         nid = store.add_node(
             title=title,
             content=summary["content"],
-            node_type="decision",
+            node_type="concept",
             prov_activity="dream-cycle",
             prov_source=CLUSTER_SUMMARY_SOURCE,
             prov_why="Deep Dream grouped these connected members by shared domain.",
             weight=max(n.get("weight", 0.5) for n in cluster),
             extra={
                 "cluster_signature": signature,
-                "cluster_members": sorted(node["id"] for node in cluster),
+                "cluster_members": sorted(member_ids),
             },
         )
         _link_members(store, nid, member_ids)
         summaries_created += 1
-        existing_signatures[signature] = nid
-        existing_member_sets.append(member_ids)
+        summaries_by_members[member_ids] = nid
+        summary_labels[nid] = signature, title
         if verbose:
             print(f"  Cluster summary: {title} ({len(cluster)} members)")
 
+    if not dry_run and summary_labels:
+        _reserve_summary_titles(store, summary_labels)
     results["cluster_summaries"] = summaries_created
     return results
 
@@ -299,8 +360,8 @@ def _dedupe_overlapping_clusters(
 
 
 def _clusters_overlap(
-    left: set[str],
-    right: set[str],
+    left: AbstractSet[str],
+    right: AbstractSet[str],
     threshold: float = DEFAULT_CLUSTER_OVERLAP_THRESHOLD,
 ) -> bool:
     """Return whether two non-empty member sets describe the same cluster."""
@@ -315,8 +376,14 @@ def _clusters_overlap(
 
 def _cluster_signature(cluster: list[dict]) -> str:
     """Return a stable identity for an exact set of cluster members."""
-    member_ids = "\n".join(sorted(node["id"] for node in cluster))
-    return hashlib.sha256(member_ids.encode("utf-8")).hexdigest()
+    ids = sorted(node["id"] for node in cluster)
+    # Keep ordinary signatures stable. JSON escapes embedded newlines, so
+    # its one-line encoding cannot equal a legacy multi-ID payload.
+    if any("\n" in key for key in ids):
+        payload = json.dumps(ids, separators=(",", ":"))
+    else:
+        payload = "\n".join(ids)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _parse_domains(node: dict) -> set[str]:
