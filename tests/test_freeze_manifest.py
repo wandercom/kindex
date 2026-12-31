@@ -1,7 +1,10 @@
 """Offline checks for the future recall benchmark's freeze manifests."""
 
 import hashlib
+import json
 import os
+import shutil
+import subprocess
 import sys
 import unittest
 from codecs import BOM_UTF8
@@ -10,8 +13,60 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "scripts"), *sys.path]):
+ROOT = Path(__file__).resolve().parents[1]
+RUNNER = "scripts/future_recall_ablation.py"
+with patch.object(sys, "path", [str(ROOT / "scripts"), str(ROOT), *sys.path]):
     import future_recall_ablation as benchmark
+    from qa import freeze_manifest
+
+
+class RunnerFreezeTests(unittest.TestCase):
+    def test_v2_freeze_matches_repository(self):
+        freeze_manifest.verify(ROOT)
+
+    def test_stale_runner_digest_is_rejected(self):
+        old_digest = hashlib.sha256(b"# earlier synthetic runner\n").hexdigest()
+        with patch.dict(freeze_manifest.FREEZE_V2, {RUNNER: old_digest}):
+            with self.assertRaises(ValueError) as error:
+                freeze_manifest.verify(ROOT)
+        self.assertIn(RUNNER, str(error.exception))
+
+
+def test_cli_records_v2_in_pre_query_freeze_and_report(tmp_path):
+    # The CLI resolves fixtures relative to its script. Give it a synthetic tree.
+    runner = tmp_path / RUNNER
+    runner.parent.mkdir()
+    shutil.copyfile(ROOT / RUNNER, runner)
+    fixture = tmp_path / "tests" / "fixtures" / "future_self_heldout"
+    fixture.mkdir(parents=True)
+    sources = b'{"sources":[]}'
+    queries = b'{"queries":[]}'
+    (fixture / "sources.json").write_bytes(sources)
+    (fixture / "queries.json").write_bytes(queries)
+    (fixture / "wrong_hint_stress.json").write_bytes(queries)
+    source_hash = hashlib.sha256(sources).hexdigest()
+    query_hash = hashlib.sha256(queries).hexdigest()
+    (fixture / "FREEZE.sha256").write_text(
+        f"{source_hash}  sources.json\n{query_hash}  queries.json\n"
+    )
+    (fixture / "STRESS_FREEZE.sha256").write_text(f"{query_hash}  wrong_hint_stress.json\n")
+
+    work = tmp_path / "work"
+    subprocess.run(
+        [sys.executable, str(runner), "--work-dir", str(work)],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONHASHSEED": "0", "PYTHONPATH": str(ROOT / "src")},
+        check=True,
+        timeout=30,
+    )
+    freeze = json.loads((work / "PRE_QUERY_FREEZE.json").read_text())
+    report = json.loads((work / "report.json").read_text())
+    assert freeze["runner_version"] == "v2"
+    assert freeze["runner_sha256"] == freeze_manifest.FREEZE_V2[RUNNER]
+    assert freeze["sources.json"] == source_hash
+    assert freeze["queries.json"] == freeze["wrong_hint_stress.json"] == query_hash
+    assert report["freeze"] == freeze
+    assert report["contract"] == "future-recall v1 S1-S10"
 
 
 class FreezeManifestTests(unittest.TestCase):

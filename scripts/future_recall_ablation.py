@@ -3,6 +3,8 @@
 
 Usage: PYTHONHASHSEED=0 PYTHONPATH=src python scripts/future_recall_ablation.py --work-dir NEW_DIR
 Validator executes only after implementation and this runner are frozen.
+Verify runner v2 with `python3 qa/freeze_manifest.py` before evaluation.
+TEST_FREEZE.sha256 records the original runner, before manifest preflight.
 """
 from __future__ import annotations
 
@@ -213,6 +215,7 @@ def run(args):
         # This durable freeze exists before loading inquiry text or executing queries.
         freeze={**fixture_hashes, **stress_hashes,
                 'generator_module_sha256':digest(recall_cues.__file__),
+                'runner_version':'v2',
                 'runner_sha256':digest(__file__),
                 'cue_index_before_query_sha256':index_digest(stores['cues'])}
         (args.work_dir/'PRE_QUERY_FREEZE.json').write_text(json.dumps(freeze,indent=2)+'\n')
