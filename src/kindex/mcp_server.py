@@ -60,6 +60,8 @@ LOOKUP_GUIDE = (
     "- Active doesn't mean verified. Before a consequential step, use "
     "`search(..., trusted_only=True)`. It returns only verified nodes, so it is often empty: "
     "then search without it and check the claim at its source\n"
+    "- If current notes conflict, recommend the verified one, unless another shows it is out "
+    "of date, and say what disagrees\n"
 )
 
 # Claude Code cuts server instructions at 4,096 characters by default, so keep these under

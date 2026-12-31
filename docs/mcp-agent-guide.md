@@ -121,7 +121,8 @@ miss matches. `list_nodes` stops at `limit` (default 100, at most 200) without s
 
 Active doesn't mean verified. Before a consequential step, search with
 `trusted_only=True`. It returns only verified nodes, so it is often empty: then search
-without it and check the claim at its source.
+without it and check the claim at its source. If current notes conflict, recommend the
+verified one, unless another shows it is out of date, and say what disagrees.
 
 ### Capture Knowledge
 
