@@ -287,14 +287,22 @@ def _alert(conn, row):
 
 
 def inbox_snapshot(conn):
+    # Read the global count and bounded listing from the same SQLite snapshot.
     rows = conn.execute(
-        """SELECT * FROM health_alerts
+        """SELECT *, (SELECT count(*) FROM health_alerts
+                      WHERE acknowledged_at IS NULL AND resolved_at IS NULL) AS unread_count
+           FROM health_alerts
            ORDER BY (acknowledged_at IS NULL AND resolved_at IS NULL) DESC,
                     created_at DESC, id
            LIMIT 1000"""
     ).fetchall()
-    unread = conn.execute("SELECT count(*) FROM health_alerts WHERE acknowledged_at IS NULL AND resolved_at IS NULL").fetchone()[0]
-    return {"alerts": [_alert(conn, row) for row in rows], "unread_count": unread}
+    unread = rows[0]["unread_count"] if rows else 0
+    alerts = []
+    for row in rows:
+        record = dict(row)
+        del record["unread_count"]
+        alerts.append(_alert(conn, record))
+    return {"alerts": alerts, "unread_count": unread}
 
 
 def transport_snapshot(conn, cfg):

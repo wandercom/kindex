@@ -72,3 +72,33 @@ def test_unread_count_includes_occurrences_beyond_limit(inbox):
     assert [a["id"] for a in snapshot["alerts"]] == [
         f"radish-{i}-{i}" for i in range(1001, 1, -1)
     ]
+
+
+def test_acknowledgment_after_listing_keeps_snapshot_consistent():
+    uri = "file:inbox-ack?mode=memory&cache=shared"
+    with closing(sqlite3.connect(uri, uri=True)) as writer, closing(
+        sqlite3.connect(uri, uri=True)
+    ) as reader:
+        reader.row_factory = writer.row_factory = sqlite3.Row
+        notifications.ensure_schema(writer)
+        writer.execute(INSERT, occurrence("radish", 1))
+        writer.executemany(INSERT, (occurrence("pea", i, resolved=True)
+                                    for i in range(2, 1002)))
+        writer.commit()
+
+        class AckAfterFetch(sqlite3.Cursor):
+            def fetchall(self):
+                rows = super().fetchall()
+                assert notifications.acknowledge(writer, "radish-1", 1003)["ok"]
+                writer.commit()
+                return rows
+
+        snapshot = notifications.inbox_snapshot(reader.cursor(factory=AckAfterFetch))
+        assert snapshot["alerts"][0]["id"] == "radish-1"
+        assert snapshot["alerts"][0]["state"] == "unread"
+        assert snapshot["unread_count"] == 1
+        assert notifications.inbox_snapshot(reader)["unread_count"] == 0
+
+
+def test_empty_inbox(inbox):
+    assert notifications.inbox_snapshot(inbox) == {"alerts": [], "unread_count": 0}
