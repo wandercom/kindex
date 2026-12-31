@@ -144,6 +144,11 @@ def _contains_whole_words(text: str, haystack: str) -> bool:
     return False
 
 
+def _fold_for_grounding(text: str) -> str:
+    # Order combining marks before folding turns Greek ypogegrammeni into a letter.
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+
+
 def _is_grounded(item: str, haystack: str) -> bool:
     """Does this proposed item actually occur in the source text?
 
@@ -163,13 +168,18 @@ def _is_grounded(item: str, haystack: str) -> bool:
     >>> _is_grounded("[none]", "status[nonetheless]recorded")
     False
     """
-    needle = unicodedata.normalize("NFC", item.lower().strip())
-    haystack = unicodedata.normalize("NFC", haystack)
+    needle = _fold_for_grounding(item.strip())
+    haystack = _fold_for_grounding(haystack)
     if not needle:
         return False
     if _contains_whole_words(needle, haystack):
         return True
-    tokens = [t for t in needle.split() if len(t) > 3]
+    # Keep the original length cutoff even when folding expands a token (Fuß → fuss).
+    tokens = [
+        _fold_for_grounding(token)
+        for token in item.split()
+        if len(unicodedata.normalize("NFC", token.lower())) > 3
+    ]
     if not tokens:
         return False
     hits = sum(1 for t in tokens if _contains_whole_words(t, haystack))
@@ -227,9 +237,8 @@ def score_engine(engine_name: str, sample: list[dict], *,
         proposed = [p for p in proposed if p.strip()]
         score.items_proposed += len(proposed)
 
-        haystack = row["content"].lower()
         for item in proposed:
-            if _is_grounded(item, haystack):
+            if _is_grounded(item, row["content"]):
                 score.items_grounded += 1
 
         best = max((_similar(row["title"], p) for p in proposed), default=0.0)
