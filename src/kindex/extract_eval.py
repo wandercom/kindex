@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import difflib
 import logging
-import re
+import unicodedata
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import TYPE_CHECKING
@@ -116,24 +116,24 @@ def _similar(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, a.lower().strip(), b.lower().strip()).ratio()
 
 
+def _word_char(char: str) -> bool:
+    # Combining marks continue a word even when they have no composed form.
+    return char.isalnum() or char == "_" or unicodedata.category(char).startswith("M")
+
+
 def _contains_whole_words(text: str, haystack: str) -> bool:
-    """Require word boundaries only at word characters, preserving punctuation."""
-    left = r"\b" if re.match(r"\w", text[0]) else ""
-    right = r"\b" if re.match(r"\w", text[-1]) else ""
-    return re.search(left + re.escape(text) + right, haystack) is not None
-
-
-def _keyword_grounding_text(title: str, source: str) -> str:
-    """Account for keyword_extract's 60-character display cap when scoring."""
-    if len(title) != 60 or not re.search(r"\w$", title):
-        return title
-    # Only trim a verified source prefix that ends inside a word.
-    left = r"\b" if re.match(r"\w", title) else ""
-    match = re.search(left + re.escape(title) + r"\w+", source)
-    if not match:
-        return title
-    # If the first word alone exceeds the cap, use that whole source word.
-    return re.sub(r"\w+$", "", title).rstrip() or match.group()
+    """Accept a literal occurrence unless either edge splits a word."""
+    check_left = _word_char(text[0])
+    check_right = _word_char(text[-1])
+    start = haystack.find(text)
+    while start != -1:
+        end = start + len(text)
+        splits_left = check_left and start > 0 and _word_char(haystack[start - 1])
+        splits_right = check_right and end < len(haystack) and _word_char(haystack[end])
+        if not splits_left and not splits_right:
+            return True
+        start = haystack.find(text, start + 1)
+    return False
 
 
 def _is_grounded(item: str, haystack: str) -> bool:
@@ -145,7 +145,8 @@ def _is_grounded(item: str, haystack: str) -> bool:
     Requiring verbatim-only would understate every engine equally, which is a
     different way of being wrong.
     """
-    needle = item.lower().strip()
+    needle = unicodedata.normalize("NFC", item.lower().strip())
+    haystack = unicodedata.normalize("NFC", haystack)
     if not needle:
         return False
     if _contains_whole_words(needle, haystack):
@@ -186,7 +187,7 @@ def score_engine(engine_name: str, sample: list[dict], *,
                  config: "Config" | None = None,
                  ledger=None) -> EngineScore:
     """Run one engine over the sample and score it."""
-    from .extractors import KeywordExtractor, get_extractor
+    from .extractors import get_extractor
 
     extractor = get_extractor(engine_name, config=config, ledger=ledger)
     score = EngineScore(engine=engine_name)
@@ -201,19 +202,17 @@ def score_engine(engine_name: str, sample: list[dict], *,
             score.per_doc_best.append(0.0)
             continue
 
-        proposed = []
-        haystack = row["content"].lower()
-        keyword = engine_name == "keyword" and isinstance(extractor, KeywordExtractor)
-        for item in result.concepts + result.decisions + result.questions:
-            title = str(item.get("title") or item.get("question") or "")
-            if not title.strip():
-                continue
-            proposed.append(title)
-            if keyword and (item.get("content") or item.get("type") == "decision"):
-                title = _keyword_grounding_text(title, row["content"])
-            if _is_grounded(title, haystack):
-                score.items_grounded += 1
+        proposed = [
+            str(item.get("title") or item.get("question") or "")
+            for item in (result.concepts + result.decisions + result.questions)
+        ]
+        proposed = [p for p in proposed if p.strip()]
         score.items_proposed += len(proposed)
+
+        haystack = row["content"].lower()
+        for item in proposed:
+            if _is_grounded(item, haystack):
+                score.items_grounded += 1
 
         best = max((_similar(row["title"], p) for p in proposed), default=0.0)
         score.per_doc_best.append(best)
