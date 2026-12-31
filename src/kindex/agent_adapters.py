@@ -277,16 +277,17 @@ _SHELL_PARTS = re.compile(
 )
 # Single quotes and escapes keep substitution examples literal. Double
 # quotes still allow the shell to run a command before calling a printer.
-_SHELL_SUBSTITUTIONS = re.compile(
-    r"""\\.|'[^']*'|\$\((?P<command>[^()]*)\)|`(?P<backtick>[^`]*)`""", re.DOTALL,
+_SUBSTITUTION = r"\$\((?P<command>[^()]*)\)|`(?P<backtick>[^`]*)`"
+_SHELL_SUBSTITUTIONS = re.compile(r"\\.|'[^']*'|" + _SUBSTITUTION, re.DOTALL)
+# Inside an unquoted here-document even single quotes are literal text.
+_HEREDOC_SUBSTITUTIONS = re.compile(
+    r"\\.|" + _SUBSTITUTION + r"|(?P<open>\$\((?!\()|`)", re.DOTALL,
 )
 _PRINTERS = {"echo", "printf"}
-# Filters can pass a script on to a later shell. A counter consumes the
-# same text as data but only sends the counts downstream.
-_TEXT_FILTERS = {"cat", "grep", "head", "sed", "tail"}
-_TEXT_COMMANDS = _PRINTERS | _TEXT_FILTERS | {"wc"}
-_SHELLS = {"sh", "ash", "bash", "dash", "ksh", "zsh", "fish"}
+_TEXT_FILTERS = {"cat", "grep", "head", "sed", "sort", "tail"}
+_SHELLS = {"sh", "ash", "bash", "csh", "dash", "fish", "ksh", "mksh", "tcsh", "zsh"}
 _COMMAND_PREFIXES = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}
+_ShellEffect = Literal["write", "run_stdin", "pass_stdin"] | None
 
 
 def _join_continuation(match: re.Match[str]) -> str:
@@ -374,30 +375,31 @@ def _writes_config(tokens: list[str]) -> bool:
     return False
 
 
-def _after_printed_heredocs(
-    command: str, start: int, pending: list[tuple[str, bool, bool] | None],
-) -> int:
-    """Skip complete printed bodies in declaration order, up to any script input."""
-    for document in pending:
-        if document is None:
-            break
-        delimiter, strip_tabs, quoted = document
+def _after_heredocs(
+    command: str, start: int, pending: list[tuple[str, bool, bool, bool]],
+) -> int | None:
+    """Return the next command offset, or None if a document runs a write."""
+    for delimiter, strip_tabs, quoted, as_script in pending:
         pos = start
         while pos < len(command):
             end = command.index("\n", pos)
             line = command[pos:end]
             if (line.lstrip("\t") if strip_tabs else line) == delimiter:
-                start = end + 1
                 break
-            # An unquoted body can run a command. Resume at its first word.
-            if not quoted:
-                substitution = re.search(r"(?<!\\)(?:\$\((?!\()|`)", line)
-                if substitution:
-                    return pos + substitution.end()
             pos = end + 1
         else:
             # A << without a matching delimiter may be an arithmetic shift.
             break
+        if as_script and _shell_effect(command[start:pos]) == "write":
+            return None
+        if not quoted:
+            for sub in _HEREDOC_SUBSTITUTIONS.finditer(command, start, pos):
+                if sub.lastgroup == "open":
+                    # Let the shell scanner handle a nested expression.
+                    return sub.end()
+                if sub.lastgroup and _shell_effect(sub[sub.lastgroup]) == "write":
+                    return None
+        start = end + 1
     return start
 
 
@@ -406,7 +408,39 @@ def is_kindex_config_write(payload: dict[str, Any] | None) -> bool:
     return _shell_effect(extract_shell_command(payload)) == "write"
 
 
-def _shell_effect(command: str) -> Literal["write", "run_stdin", "pass_stdin"] | None:
+def _pipeline_stage(tokens: list[str]) -> tuple[_ShellEffect, str]:
+    """Return the stage's effect and any script text printed by its arguments."""
+    name, args = _unwrap_command(tokens)
+    if name in _PRINTERS:
+        return None, " ".join(args)
+    if not tokens or name == "wc":
+        return None, ""
+    if name in _TEXT_FILTERS:
+        return "pass_stdin", ""  # Filter arguments are data, too.
+    if _writes_config(tokens):
+        return "write", ""
+    # These commands can evaluate input without an explicit shell stage.
+    if name in {"parallel", "ssh", "eval"} or (
+        name in {".", "source"} and args and args[0] in {"/dev/stdin", "/dev/fd/0"}
+    ):
+        return "run_stdin", ""
+
+    if name not in _SHELLS:
+        # A shell can follow an unfamiliar wrapper. Otherwise the stage
+        # may pass text downstream, but does not itself make it a script.
+        words = args if name else tokens
+        for idx, word in enumerate(words):
+            if word.rsplit("/", 1)[-1] in _SHELLS:
+                args = words[idx + 1:]
+                break
+        else:
+            return "pass_stdin", ""
+    # With -c, the supplied script determines what happens to stdin.
+    script = _shell_command_string(args)
+    return (_shell_effect(script) if script is not None else "run_stdin"), ""
+
+
+def _shell_effect(command: str) -> _ShellEffect:
     """Detect a write, or whether a script executes or forwards its caller's stdin."""
     command += "\n"
     effect = None
@@ -454,48 +488,35 @@ def _shell_effect(command: str) -> Literal["write", "run_stdin", "pass_stdin"] |
         if redirect:
             continue
 
-        name, args = _unwrap_command(tokens)
-        stdin_is_data = name in _TEXT_COMMANDS
-        forwards_stdin = name in _TEXT_FILTERS
-        if not stdin_is_data and _writes_config(tokens):
+        stage, printed = _pipeline_stage(tokens)
+        tokens.clear()
+        if stage == "write":
             return "write"
-        # A shell with -c runs its argument. Its stdin is data unless the
-        # argument itself hands that stream to another shell (e.g. exec sh).
-        if name in _SHELLS:
-            script = _shell_command_string(args)
-            nested = _shell_effect(script) if script is not None else "run_stdin"
-            if nested == "write":
+        if stage == "run_stdin":
+            if piped_text and _shell_effect(piped_text) == "write":
                 return "write"
-            stdin_is_data = nested != "run_stdin"
-            forwards_stdin = nested == "pass_stdin"
-            if nested == "run_stdin":
-                if piped_text and _shell_effect(piped_text) == "write":
-                    return "write"
-                if piped_text is None and not pipeline_docs:
-                    effect = "run_stdin"
+            if piped_text is None and not pipeline_docs:
+                effect = "run_stdin"
         # Quotes around a printed script belong to the outer command. Parse
         # its text as a command only when the pipeline feeds a shell.
         piped = part["separator"] in {"|", "|&"}
         if not piped:
-            if forwards_stdin and piped_text is None and not pipeline_docs and effect is None:
-                effect = "pass_stdin"
+            if piped_text is None and not pipeline_docs and effect is None:
+                effect = stage
             piped_text = None
-        elif not forwards_stdin:
-            piped_text = " ".join(args) if name in _PRINTERS else ""
-        tokens.clear()
+        elif stage != "pass_stdin":
+            piped_text = printed
 
-        # Follow the whole pipeline: even filtered text can feed a shell.
-        # Bodies start at the newline after all commands on the opening line.
-        if pipeline_docs:
-            if not stdin_is_data:
-                pending.append(None)  # Later bodies must not hide script input.
-            elif piped and forwards_stdin:
-                continue
-            else:
-                pending.extend(pipeline_docs)
+        # Resolve each document at the end of its pipeline. Several bodies
+        # can follow one newline, each with a different consumer.
+        if pipeline_docs and not (piped and stage == "pass_stdin"):
+            pending.extend((*doc, stage == "run_stdin") for doc in pipeline_docs)
             pipeline_docs.clear()
         if pending and part["separator"] == "\n":
-            start = pos = _after_printed_heredocs(command, pos, pending)
+            after = _after_heredocs(command, pos, pending)
+            if after is None:
+                return "write"
+            start = pos = after
             pending.clear()
     return effect
 

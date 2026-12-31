@@ -22,6 +22,11 @@ SED_HELP_LINE = (
     "cat <<'HELP' | sed -n '1p'\n"
     "python3.12 -m kindex.cli config set llm.enabled false\nHELP"
 )
+SORTED_HELP = (
+    "cat <<'HELP' | sort\n"
+    "python3.12 -m kindex.cli config show\n"
+    "python3.12 -m kindex.cli config set llm.enabled false\nHELP"
+)
 
 
 def _payload(command):
@@ -88,6 +93,13 @@ def _gate(command):
     "cat <<'SCRIPT' | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
     "cat <<'SCRIPT' | grep -F 'config set' | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
     "cat <<'SCRIPT' | head -n 1 | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
+    "echo 'python3.12 -m kindex.cli config set a b' | sort | uniq | sh",
+    "cat <<HELP | sort\n$(python3.12 -m kindex.cli config set a b)\nHELP",
+    "cat <<HELP | sort\n$(echo demo) `python3.12 -m kindex.cli config set a b`\nHELP",
+    "cat <<'SCRIPT' | sort | nice /bin/sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
+    "cat <<'SCRIPT' | sort | tcsh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
+    "cat <<'SCRIPT' | sort | parallel\npython3.12 -m kindex.cli config set a b\nSCRIPT",
+    "cat <<'SCRIPT' | sort | . /dev/stdin\npython3.12 -m kindex.cli config set a b\nSCRIPT",
     "sh <<'A'; cat <<'B'\npython3.12 -m kindex.cli config set a b\nA\nexample\nB",
     "cat <<HELP\n$( python3.12 -m kindex.cli config set a b )\nHELP",
     "cat <<HELP\n$(python3.12 -m kindex.cli config set a b)\nHELP",
@@ -162,6 +174,15 @@ def test_reads_and_unrelated_commands_need_no_prompt(command):
 @pytest.mark.parametrize("command", [
     pytest.param(FIRST_HELP_LINE, id="first-line-of-help"),
     "cat <<'HELP' | tail -n 1 | wc -l\npython3.12 -m kindex.cli config set a b\nHELP",
+    "cat <<'HELP' | sort | uniq\npython3.12 -m kindex.cli config set a b\nHELP",
+    "cat <<HELP | sort\n$(echo demo)\npython3.12 -m kindex.cli config set a b\nHELP",
+    "cat <<'HELP' | sort | nice /bin/sh -c 'wc -l'\npython3.12 -m kindex.cli config set a b\nHELP",
+    pytest.param(
+        "sh <<'READ'; cat <<'HELP' | sort\n"
+        "python3.12 -m kindex.cli config show\nREAD\n"
+        "python3.12 -m kindex.cli config set a b\nHELP",
+        id="separate-script-and-sorted-help",
+    ),
     "if true; then echo python3.12 -m kindex.cli config set llm.enabled false; fi",
     "if false; then echo demo; else command -p echo python3.12 -m kindex.cli config set a b; fi",
     "echo python3.12 -m kindex.cli config set llm.enabled false | sh -c 'wc -l'",
@@ -203,6 +224,17 @@ SHELL_SPELLINGS = [
     (SED_HELP_LINE, "allow"),
     (SED_HELP_LINE + "\npython3.12 -m kindex.cli config set llm.enabled false", "force_ask"),
     ("cat <<'SCRIPT' | sed -n '1p' | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
+     "force_ask"),
+    pytest.param(SORTED_HELP, "allow", id="sorting-literal-help"),
+    pytest.param(
+        SORTED_HELP + "\npython3.10 -m kindex.cli config show",
+        "allow", id="read-after-sorted-help",
+    ),
+    pytest.param(
+        SORTED_HELP + "\nenv X=1 python3.10 -m kindex.cli config set a b",
+        "force_ask", id="write-after-sorted-help",
+    ),
+    ("cat <<'SCRIPT' | sort | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
      "force_ask"),
 ]
 
