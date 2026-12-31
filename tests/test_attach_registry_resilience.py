@@ -97,21 +97,43 @@ class TestRegistryResilience(unittest.TestCase):
             self.assertEqual(self.snapshot(), before)
 
     def test_frames_committed_after_open_invalidate_the_query(self):
+        self.assert_commit_invalidates_query(after_fetch=False)
+
+    def test_frames_committed_after_fetch_invalidate_the_query(self):
+        self.assert_commit_invalidates_query(after_fetch=True)
+
+    def assert_commit_invalidates_query(self, *, after_fetch):
         with closing(sqlite3.connect(self.db)) as writer:
             self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
             before = self.snapshot()
             connect = sqlite3.connect
             after_commit = {}
 
-            def commit_at_open(*args, **kwargs):
-                reader = connect(*args, **kwargs)
+            def commit_update():
                 self.assertEqual(self.snapshot(), before)
                 with writer:
                     writer.execute("UPDATE events SET at=150")
                 after_commit.update(self.snapshot())
+
+            class EventCursor(sqlite3.Cursor):
+                def fetchall(cursor):
+                    rows = super().fetchall()
+                    self.assertEqual([row[3] for row in rows], [100])
+                    commit_update()
+                    return rows
+
+            class EventReader(sqlite3.Connection):
+                def execute(reader, *args, **kwargs):
+                    return reader.cursor(factory=EventCursor).execute(*args, **kwargs)
+
+            def open_reader(*args, **kwargs):
+                if after_fetch:
+                    return connect(*args, factory=EventReader, **kwargs)
+                reader = connect(*args, **kwargs)
+                commit_update()
                 return reader
 
-            with patch.object(sqlite3, "connect", commit_at_open):
+            with patch.object(sqlite3, "connect", open_reader):
                 report = self.report()
             self.assertTrue(after_commit[self.db.name + "-wal"])
             self.assert_unreadable(report)
