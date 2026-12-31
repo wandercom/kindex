@@ -136,33 +136,44 @@ def check_node_referent(node: dict, base_dir: Path | None = None) -> ReferentChe
     return ReferentCheck("stale", expected_digest=expected, actual_digest=actual)
 
 
-def _record_stale(store: "Store", node_id: str, check: ReferentCheck) -> None:
+class _BindingChanged(Exception):
+    """Roll back a marker update based on a superseded binding."""
+
+
+def _update_marker(store: "Store", row, check: ReferentCheck) -> bool:
+    """Apply a check to its original binding and return whether a marker cleared."""
     from .store import _utc_now
 
-    reason = REASON_MISSING if check.status == "missing" else REASON_MISMATCH
-    marker = {
-        "reason": reason,
-        "expected_digest": check.expected_digest,
-        "actual_digest": check.actual_digest,
-        "detected_at": _utc_now(),
-    }
-
-    def mutate(extra: dict) -> None:
-        extra["referent_stale"] = marker
-
-    store.atomic_extra_update(node_id, mutate)
-    store._log("referent_stale", node_id, "", "", details=marker)
-
-
-def _clear_stale(store: "Store", node_id: str) -> bool:
+    node_id = row["id"]
+    marker = None
+    if check.status != "fresh":
+        marker = {
+            "reason": REASON_MISSING if check.status == "missing" else REASON_MISMATCH,
+            "expected_digest": check.expected_digest,
+            "actual_digest": check.actual_digest,
+            "detected_at": _utc_now(),
+        }
     cleared = False
 
     def mutate(extra: dict) -> None:
         nonlocal cleared
-        cleared = extra.pop("referent_stale", None) is not None
+        # atomic_extra_update holds the write lock here, never during file I/O.
+        current = store.conn.execute(
+            "SELECT 1 FROM nodes WHERE id = ? AND status = 'active' "
+            "AND referent = ? AND true_of IS ?",
+            (node_id, row["referent"], row["true_of"]),
+        ).fetchone()
+        if current is None:
+            raise _BindingChanged
+        if marker is None:
+            cleared = extra.pop("referent_stale", None) is not None
+        else:
+            extra["referent_stale"] = marker
 
     store.atomic_extra_update(node_id, mutate)
-    if cleared:
+    if marker is not None:
+        store._log("referent_stale", node_id, "", "", details=marker)
+    elif cleared:
         store._log("referent_fresh", node_id, "", "",
                    details={"cleared": "referent_stale"})
     return cleared
@@ -186,8 +197,30 @@ def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
         "ORDER BY id"
     ).fetchall()
     for row in rows:
-        node = store._row_to_dict(row)
-        check = check_node_referent(node, base)
+        # Retry once on a concurrent rebind. A continuously changing binding
+        # must not hold up later nodes or contribute an obsolete result.
+        for attempt in range(2):
+            if attempt:
+                row = store.conn.execute(
+                    "SELECT * FROM nodes WHERE id = ? AND status = 'active' "
+                    "AND referent IS NOT NULL", (node["id"],)
+                ).fetchone()
+                if row is None:
+                    continue
+            node = store._row_to_dict(row)
+            check = check_node_referent(node, base)
+            cleared = False
+            if check.status == "unhashable" or (
+                check.status == "fresh" and not (node.get("extra") or {}).get("referent_stale")
+            ):
+                break
+            try:
+                cleared = _update_marker(store, row, check)
+                break
+            except _BindingChanged:
+                continue
+        else:
+            continue
         report["checked"] += 1
         entry = {
             "id": node["id"],
@@ -197,13 +230,11 @@ def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
         }
         if check.status == "fresh":
             report["fresh"] += 1
-            if (node.get("extra") or {}).get("referent_stale"):
-                _clear_stale(store, node["id"])
+            if cleared:
                 report["cleared"].append(entry)
         elif check.status == "unhashable":
             report["unhashable"] += 1
         else:
-            _record_stale(store, node["id"], check)
             report[check.status].append(entry)
     return report
 

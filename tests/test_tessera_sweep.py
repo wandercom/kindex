@@ -103,3 +103,41 @@ def test_sweep(tmp_path, seed, inspection_error):
                 else:
                     assert marker["reason"] == "referent-missing"
                     assert marker["actual_digest"] is None
+
+
+@pytest.mark.parametrize("during", ["a", "z"])
+def test_sweep_respects_concurrent_rebind(tmp_path, monkeypatch, during):
+    config = Config(data_dir=str(tmp_path / "library"))
+    paths = {"a": "x" * 256, "z": "changed"}
+    (tmp_path / paths["z"]).write_bytes(b"changed")
+    records = [
+        {"id": key, "title": f"Sketch {key}", "content": f"Note {key}",
+         "referent": {"path": path, "digest_scope": "file", "content_digest": GOLD}}
+        for key, path in paths.items()
+    ]
+    original = Path.is_file
+    rebound = False
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        assert import_records(store, records)["created"] == 2
+
+        def inspect(path):
+            nonlocal rebound
+            if path == tmp_path / paths[during] and not rebound:
+                rebind(writer, "z", base_dir=tmp_path)
+                rebound = True
+            if path == tmp_path / paths["a"]:
+                raise OSError(errno.ENAMETOOLONG, "filename too long")
+            return original(path)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        report = stale_sweep(store, base_dir=tmp_path)
+        assert rebound
+
+    with closing(Store(config)) as reopened:
+        node = reopened.get_node("z")
+        assert node["referent"]["content_digest"] == sha256(b"changed").hexdigest()
+        assert "referent_stale" not in node["extra"]
+        assert [row["id"] for row in report["missing"]] == ["a"]
+        assert report["checked"] == 2
+        assert report["fresh"] == 1
+        assert report["stale"] == []
