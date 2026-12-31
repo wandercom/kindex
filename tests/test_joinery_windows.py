@@ -124,11 +124,13 @@ def test_offset_after_wide_prefix(env, seed, staged):
         ("cedar", "\r\n \r\n"),
         ("birch", "\r\n\u00a0\r\n"),
         ("spruce", "\r\n\t\u202f\u00a0\n"),
+        ("willow", "\r\n\u2007\u2028"),
+        ("ash", "\n.\n"),
         ("maple", "\r\n\u00a0"),
     ]:
         head = prefix + gap
         node = env.source(head + query)
-        pending.append((node, query, None if query == "maple" else len(head.encode())))
+        pending.append((node, query, None if query in {"maple", "ash"} else len(head.encode())))
         if staged and len(pending) == 2:
             for case in pending:
                 check(*case)
