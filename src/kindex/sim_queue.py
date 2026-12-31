@@ -72,6 +72,8 @@ class ReviewReceipt(BaseModel):
     discarded: list[DiscardedReview] = Field(default_factory=list)
     health_pending: bool = True
     health_failed_at: float | None = None
+    # None means all events are outstanding, including on legacy receipts.
+    pending_health_ids: list[str] | None = None
 
 
 def _put(store, key: str, value) -> None:
@@ -240,40 +242,39 @@ def flush_receipts(store) -> None:
         (HEALTH_RETRY_PREFIX + "*", HEALTH_BATCH_SIZE),
     ).fetchall()
     failed_scopes = []
-    started = time.monotonic()
-
-    def emit(scope, **details):
-        if scope in failed_scopes or (failed_scopes and time.monotonic() - started >= 1):
-            return False
-        if record_health(scope, "review", source="worker", **details) is False:
-            failed_scopes.append(scope)
-            return False
-        return True
-
+    retry_deadline = time.monotonic() + 1
     for row in rows:
         receipt = ReviewReceipt.model_validate_json(row["value"])
         # Older receipts used local wall time without an offset.
         timestamp = datetime.fromisoformat(receipt.completed_at).astimezone(timezone.utc).isoformat()
-        # Event IDs make partial replay safe across independent scopes.
-        settled = True
-        for discarded in receipt.discarded:
-            if not emit(
-                discarded.scope, state="discarded", reason="superseded",
-                review_id=discarded.review_id, timestamp=timestamp,
-                event_id=discarded.review_id + ":discarded:superseded",
-            ):
-                settled = False
-        if not emit(
-            receipt.scope, state=receipt.health_state, reason=receipt.health_reason,
-            review_id=receipt.review_id, timestamp=timestamp,
-            event_id=str(receipt.review_id or receipt.attempt_id) + ":result",
-        ):
-            settled = False
-        if not settled:
+        events = {
+            item.review_id + ":discarded:superseded": (item.scope, item.review_id, "discarded", "superseded")
+            for item in receipt.discarded
+        }
+        events[(receipt.review_id or receipt.attempt_id) + ":result"] = (
+            receipt.scope, receipt.review_id, receipt.health_state, receipt.health_reason
+        )
+        # A discard and its replacement can belong to different scopes. Keep
+        # only unfinished IDs, with untried events ahead of slow failures.
+        if receipt.pending_health_ids is None:
+            receipt.pending_health_ids = list(events)
+        deferred, failed = [], []
+        for event_id in receipt.pending_health_ids:
+            scope, review_id, state, reason = events[event_id]
+            if scope in failed_scopes or (failed_scopes and time.monotonic() >= retry_deadline):
+                deferred.append(event_id)
+            elif record_health(
+                scope, "review", source="worker", state=state, reason=reason,
+                review_id=review_id, timestamp=timestamp, event_id=event_id,
+            ) is False:
+                failed_scopes.append(scope)
+                failed.append(event_id)
+        receipt.pending_health_ids = deferred + failed
+        if receipt.pending_health_ids:
             receipt.health_failed_at = time.time()
             store.set_meta(row["key"], receipt.model_dump_json())
             # Avoid paying repeated database timeouts under the worker lock.
-            if time.monotonic() - started >= 1:
+            if time.monotonic() >= retry_deadline:
                 return
             continue
         if row["key"].startswith(HEALTH_RETRY_PREFIX):

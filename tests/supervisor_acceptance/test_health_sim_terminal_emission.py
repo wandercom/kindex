@@ -279,3 +279,64 @@ def test_quiet_result_is_independent_of_other_sessions(tmp_path, monkeypatch, ba
         assert recorded == expected
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("failure_delay", [0, 10])
+def test_rejected_discard_cannot_block_or_repeat_replacement(tmp_path, monkeypatch, failure_delay):
+    """A replacement carries its own result and the previous advice's discard."""
+    from contextlib import closing
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from kindex import config, sim, sim_queue, supervisor
+    from kindex.store import Store
+
+    monkeypatch.setenv("KIN_HEALTH_DIR", str(tmp_path / "health"))
+    cfg = config.Config(data_dir=str(tmp_path), llm={"enabled": True},
+                        sim={"enabled": True, "tick_interval": 1, "grounding_chars": 0,
+                             "adaptive": {"enabled": False}})
+    advice = sim._SimResult(rating=0.95, note="Check the parser", basis="Missing validation")
+    monkeypatch.setattr(sim, "call_sim", lambda *a, **kw: (advice, {"status": "ok"}))
+    record = supervisor.record_health
+    recorded, rejected = [], []
+    elapsed = 0.0
+
+    def observe(scope, kind, **details):
+        nonlocal elapsed
+        settled = record(scope, kind, **details)
+        if details["source"] == "worker":
+            if settled:
+                recorded.append(details["event_id"])
+            else:
+                rejected.append(details["event_id"])
+                elapsed += failure_delay
+        return settled
+
+    monkeypatch.setattr(supervisor, "record_health", observe)
+    monkeypatch.setattr(sim_queue, "time", SimpleNamespace(monotonic=lambda: elapsed, time=lambda: elapsed))
+    ids = []
+    with closing(Store(cfg)) as store:
+        for tick, sid in enumerate(("first\n", "second"), start=1):
+            scope = {"project_path": str(tmp_path), "session_id": sid, "agent": "unknown"}
+            assert sim.enqueue_sim_review(store, cfg, "c", f"Check parser errors in revision {tick}",
+                                          tick=tick, scope=scope)
+            assert sim.drain_sim_queue(store, cfg)["flagged"] == 1
+            ids.append(json.loads(store.get_meta("sim.receipt.c"))["review_id"])
+        # A slow failure can consume one flush each for the old result and discard.
+        sim_queue.flush_receipts(store)
+        sim_queue.flush_receipts(store)
+        assert ids[0] + ":discarded:superseded" in rejected
+        assert recorded == [ids[1] + ":result"]
+
+    with closing(Store(cfg)) as store:
+        sim_queue.flush_receipts(store)
+        assert recorded == [ids[1] + ":result"]
+        # Recovery should retry only the rejected result and discard.
+        recovered = Mock(return_value=True)
+        monkeypatch.setattr(supervisor, "record_health", recovered)
+        sim_queue.flush_receipts(store)
+        assert sorted(call.kwargs["event_id"] for call in recovered.call_args_list) == [
+            ids[0] + ":discarded:superseded", ids[0] + ":result",
+        ]
+        sim_queue.flush_receipts(store)
+        assert recovered.call_count == 2
