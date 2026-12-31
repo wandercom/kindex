@@ -244,3 +244,22 @@ def test_full_reserves_block_and_source_independently(store, oversized):
     assert "constraints omitted" in block
     assert block.endswith("*[truncated to fit token budget]*")
     assert _estimate_tokens(block) <= 200
+
+
+@pytest.mark.parametrize("budget", [60, 74, 82, 90, 120])
+@pytest.mark.parametrize("rules", [(), ("Check ballast", "Secure rudder")])
+def test_required_omissions_are_visible_before_description(store, budget, rules):
+    for rule in rules:
+        store.add_node(rule, node_type="constraint", extra={"action": "block"})
+    row = {"id": "port", "title": "Port hull", "content": "keel" * 500,
+           "prov_source": "boat log"}
+    block = format_context_block(store, [row], level="full", max_tokens_approx=budget)
+    missing = "*Provenance: source: boat log*" not in block or any(
+        f"- [block] {rule}" not in block for rule in rules
+    )
+    if budget == 74 and rules:
+        assert block.count("- [block]") == 1
+        assert "Required context omitted" in block
+    assert block.count("omitted") == int(missing), block
+    assert block.endswith("*[truncated to fit token budget]*")
+    assert _estimate_tokens(block) <= budget

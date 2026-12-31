@@ -1177,8 +1177,8 @@ def format_context_block(
         content = _strip_frontmatter(display_results[0].get("content") or "")
         heading = output.rfind("\n#### [")
         start = output.find("\n", heading + 1) + 1
-        if content and heading >= 0 and output.startswith(content, start):
-            end = start + len(content)
+        if heading >= 0 and output.startswith(content, start):
+            end = start + len(content) if content else start - 1
             tail = output[end:]
             # Reserve provenance and constraints independently of optional
             # sections. Only rendered headings can occur here (graph text
@@ -1190,6 +1190,7 @@ def format_context_block(
                     and _estimate_tokens(prefix + output[:excerpt_end] + metadata + marker) <= budget
                 )
 
+            required_notice = "\nRequired context omitted\n"
             heading_text = ""
             if not fits(tail, 600):
                 source = tail.split("\n", 2)[1] if tail.startswith("\n*Provenance: ") else ""
@@ -1224,24 +1225,47 @@ def format_context_block(
                         if len(selected) < len(entries):
                             omitted.append("constraints")
                         notice = f"\n*[{' and '.join(omitted)} omitted]*" if omitted else ""
-                        if not fits(metadata(provenance, selected) + notice + "\n", 0):
-                            notice = ""
-                        for line in optional:
-                            candidate = metadata(provenance, selected + [line])
-                            if fits(candidate + notice + "\n", 0):
-                                selected.append(line)
-                        if notice and len(selected) == len(entries):
-                            notice = "\n*[source omitted]*" if source and not provenance else ""
                         tail = metadata(provenance, selected) + notice
+                        if not fits(tail + "\n", 0):
+                            # Drop section formatting before sacrificing the
+                            # notice or a blocking rule that fits alongside it.
+                            tail = ""
+                            for line in blocking:
+                                candidate = tail + "\n" + line
+                                if fits(candidate + required_notice, 0):
+                                    tail = candidate
+                            if source and fits("\n" + source + tail + required_notice, 0):
+                                tail = "\n" + source + tail
+                            tail += required_notice.rstrip("\n")
+                        else:
+                            for line in optional:
+                                candidate = metadata(provenance, selected + [line])
+                                if fits(candidate + notice + "\n", 0):
+                                    selected.append(line)
+                            if notice and len(selected) == len(entries):
+                                notice = "\n*[source omitted]*" if source and not provenance else ""
+                            tail = metadata(provenance, selected) + notice
                 tail = tail + "\n" if tail else ""
-                # With no constraints, a complete description and its source
-                # already precede the optional text. Allow a partial section.
-                if not heading_text and fits(tail, len(content)):
-                    tail = ""
-            if tail and fits(tail, 0 if heading_text else 1):
+                if not heading_text:
+                    # Allow partial optional sections after a complete source.
+                    if fits(tail, len(content)):
+                        tail = ""
+                    elif source and not fits(tail, 1):
+                        tail = "\n*[source omitted]*\n"
+            if tail:
                 output = output[:end]
-                suffix = tail
-                max_chars -= len(suffix)
+                # At very small budgets clip the heading before the notice.
+                if not fits(tail, 0):
+                    output = output[:start]
+                    tail = required_notice
+                if (
+                    len(tail) <= max_chars
+                    and _estimate_tokens(prefix + tail + marker) <= budget
+                ):
+                    suffix = tail
+                    max_chars -= len(suffix)
+                elif _estimate_tokens(prefix + required_notice) <= budget:
+                    return prefix + required_notice
 
     # Dense text can exceed the word estimate even inside the character cap.
     # Find the longest prefix that fits with the truncation marker included.
@@ -1252,7 +1276,7 @@ def format_context_block(
             low = mid
         else:
             high = mid - 1
-    return prefix + output[:low] + suffix + marker if low else prefix
+    return prefix + output[:low] + suffix + marker if low or suffix else prefix
 
 
 def _gather_domains(results: list[dict]) -> set[str]:
