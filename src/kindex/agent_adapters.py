@@ -262,13 +262,16 @@ def extract_shell_command(payload: dict[str, Any] | None) -> str:
 
 _PYTHON_NAME = r"python(?:3(?:\.[0-9]+)?)?"
 _SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
-_SHELL_WORD_START = r"(?:^|(?<=[ \t;&|\n]))"
-# Identify operators before shlex removes quoting. Match redirections first
-# so the ampersand in >&2 stays with its command.
+_SHELL_WORD_START = r"(?:^|(?<=[ \t;&|()\n]))"
+_SHELL_QUOTES = re.compile(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*"''', re.DOTALL)
+# Keep quoted words and substitutions intact while separating shell groups.
+# Match redirections before separators so >&2 stays with its command.
 _SHELL_PARTS = re.compile(
-    r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|"""
+    rf"{_SHELL_QUOTES.pattern}|"
+    r"\$\([^()]*\)|`[^`]*`|"
     rf"(?P<comment>{_SHELL_WORD_START}#[^\n]*)|"
     rf"(?:{_SHELL_WORD_START}[0-9]+)?(?P<redirect><<<|<<-?|[<>]&|&>>?|>\||>>|<>|[<>])|"
+    r"(?P<boundary>[ \t\r()]+)|"
     r"(?P<separator>[;&|]+|\n)",
     re.DOTALL,
 )
@@ -280,10 +283,18 @@ _SHELL_SUBSTITUTIONS = re.compile(
 _PRINTERS = {"echo", "printf"}
 # Filters can pass a script on to a later shell. A counter consumes the
 # same text as data but only sends the counts downstream.
-_TEXT_FILTERS = {"cat", "grep", "head", "tail"}
+_TEXT_FILTERS = {"cat", "grep", "head", "sed", "tail"}
 _TEXT_COMMANDS = _PRINTERS | _TEXT_FILTERS | {"wc"}
 _SHELLS = {"sh", "ash", "bash", "dash", "ksh", "zsh", "fish"}
 _COMMAND_PREFIXES = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}
+
+
+def _join_continuation(match: re.Match[str]) -> str:
+    """Shells discard backslash-newline except in single quotes or after an escape."""
+    text = match[0]
+    if text.startswith('"'):
+        return re.sub(r"\\\\|\\\n", lambda m: "" if m[0] == "\\\n" else m[0], text)
+    return "" if text == "\\\n" else text
 
 
 def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
@@ -293,14 +304,10 @@ def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
     For unknown prefixes, leave the whole command to the write scan.
     """
     idx = 0
-    # A separator can start a branch such as 'then echo ...'. Only leading
-    # reserved words introduce commands, never the arguments of a wrapper.
-    while idx < len(tokens) and tokens[idx] in _COMMAND_PREFIXES:
-        idx += 1
     while idx < len(tokens):
         token = tokens[idx]
         idx += 1
-        if _SHELL_ASSIGNMENT.match(token) or token in {"builtin", "exec", "--"}:
+        if token in {"builtin", "exec", "--"}:
             continue
         base = token.rsplit("/", 1)[-1]
         if token == "command":
@@ -311,8 +318,8 @@ def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
             flags = {"-i", "--ignore-environment", "-"}
         elif base == "uv" and tokens[idx:idx + 1] == ["run"]:
             idx += 1
-            value_options = {"--project", "--directory"}
-            flags = {"--no-project", "--no-sync", "--isolated"}
+            value_options = {"--project", "--directory", "--python", "-p", "--with"}
+            flags = {"--no-project", "--no-sync", "--isolated", "--no-cache"}
         elif base == "timeout" and idx < len(tokens) and not tokens[idx].startswith("-"):
             idx += 1  # duration
             continue
@@ -328,6 +335,11 @@ def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
                 idx += 1
             elif option not in flags and "=" not in option:
                 return "", []
+        # Unlike a shell assignment, env's NAME=VALUE is an argument.
+        # It still counts if the shell removed quotes around the whole word.
+        if base == "env":
+            while idx < len(tokens) and _SHELL_ASSIGNMENT.match(tokens[idx]):
+                idx += 1
     return "", []
 
 
@@ -347,8 +359,6 @@ def _shell_command_string(args: list[str]) -> str | None:
 def _writes_config(tokens: list[str]) -> bool:
     # Wrappers may take arbitrary options and arguments before the executable.
     for idx, token in enumerate(tokens):
-        if _SHELL_ASSIGNMENT.match(token):
-            continue
         base = token.rsplit("/", 1)[-1]
         if base == "kin":
             action = idx + 1
@@ -412,24 +422,36 @@ def _shell_effect(command: str) -> Literal["write", "run_stdin", "pass_stdin"] |
         pos = part.end()
         if not part.lastgroup:
             continue
-        chunk = command[start:part.start()]
-        if "$(" in chunk or "`" in chunk:
-            for sub in _SHELL_SUBSTITUTIONS.finditer(chunk):
+        word = command[start:part.start()]
+        start = pos
+        if "\\\n" in word:
+            word = _SHELL_QUOTES.sub(_join_continuation, word)
+        if "$(" in word or "`" in word:
+            for sub in _SHELL_SUBSTITUTIONS.finditer(word):
                 if sub.lastgroup and _shell_effect(sub[sub.lastgroup]) == "write":
                     return "write"
-        try:
-            words = shlex.split(chunk)
-        except ValueError:
-            return effect
-        start = pos
-        if redirect and words:
-            target = words.pop(0)
-            if redirect in {"<<", "<<-"}:
-                quoted = not re.match(r"""\s*[^\s'"\\]+(?=\s|$)""", chunk)
-                pipeline_docs.append((target, redirect == "<<-", quoted))
-        tokens.extend(words)
+        # Only bare prefixes before the command have shell syntax. Check
+        # before unquoting so "build=debug/bin/python3" stays an executable.
+        if not tokens and not redirect and (
+            word in _COMMAND_PREFIXES or _SHELL_ASSIGNMENT.match(word)
+        ):
+            word = ""
+        if word:
+            try:
+                words = shlex.split(word)
+            except ValueError:
+                return effect
+            if redirect:
+                target = words.pop(0)
+                if redirect in {"<<", "<<-"}:
+                    quoted = any(c in word for c in "'\"\\")
+                    pipeline_docs.append((target, redirect == "<<-", quoted))
+                redirect = None
+            tokens.extend(words)
+        if part["boundary"] or part["comment"]:
+            continue
         redirect = part["redirect"]
-        if redirect or part["comment"]:
+        if redirect:
             continue
 
         name, args = _unwrap_command(tokens)

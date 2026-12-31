@@ -18,6 +18,10 @@ FIRST_HELP_LINE = (
     "cat <<'HELP' | head -n 1\n"
     "python3.12 -m kindex.cli config set llm.enabled false\nHELP"
 )
+SED_HELP_LINE = (
+    "cat <<'HELP' | sed -n '1p'\n"
+    "python3.12 -m kindex.cli config set llm.enabled false\nHELP"
+)
 
 
 def _payload(command):
@@ -46,6 +50,15 @@ def _gate(command):
     "env -u grep python3.12 -m kindex.cli config set llm.enabled false",
     "env -u printf python -m kindex.cli agent-config set demo.key on",
     "uv run --project demo/echo python3 -m kindex.cli config set a b",
+    "uv run --python /opt/venv/bin/python3.12 -m kindex.cli config set a b",
+    "uv run build=debug/bin/python3.12 -m kindex.cli config set a b",
+    "command build=debug/bin/python3.12 -m kindex.cli config set a b",
+    'X=1 "build=debug/bin/python3.12" -m kindex.cli config set a b',
+    r"build\=debug/bin/python3.12 -m kindex.cli config set a b",
+    "python3.\\\n12 -m kindex.cli config set a b",
+    '"python3.\\\n12" -m kindex.cli config set a b',
+    "(echo python3.12 -m kindex.cli config set a b) | sh",
+    "cd demo&&(env X=1 uv run --python 3.12 python3 -m kindex.cli config set a b)",
     "env X=1 python3 -m kindex.cli config set a b",
     "cd demo && python3.9 -m kindex.cli config set a b",
     "cd demo&&python3.12 -m kindex.cli config set a b",
@@ -121,7 +134,18 @@ def test_config_write_requires_approval(command):
     "env -u echo printf '%s' python3.12 -m kindex.cli config set a b",
     "env --unset=printf echo python3.12 -m kindex.cli config set a b",
     "env X=1 echo python -m kindex.cli agent-config set a b",
+    'env "X=1" echo python3.12 -m kindex.cli config set a b',
+    'X="build=debug/bin/python3.12" echo python3.12 -m kindex.cli config set a b',
+    "example=$(echo python3.12 -m kindex.cli config set a b)",
+    "echo \\\n  python3.12 -m kindex.cli config set a b",
+    "'python3.\\\n12' -m kindex.cli config set a b",
+    "echo '(example)' python3.12 -m kindex.cli config set a b",
     "uv run echo python3 -m kindex.cli config set a b",
+    "uv run -p 3.12 echo python3.12 -m kindex.cli config set a b",
+    "uv run --python=3.12 echo python3.12 -m kindex.cli config set a b",
+    "env X=1 uv run --python 3.12 -- echo python3.12 -m kindex.cli config set a b",
+    "uv run --with demo --python 3.12 echo python3.12 -m kindex.cli config set a b",
+    "uv run --no-cache --python 3.12 echo python3.12 -m kindex.cli config set a b",
     "uv run --project demo/echo printf '%s' python -m kindex.cli config set a b",
     "timeout 10 echo python3.12 -m kindex.cli config set a b",
     "echo 'demo; python3.12 -m kindex.cli config set a b'",
@@ -166,6 +190,32 @@ def test_comment_ends_before_next_command():
     assert json.loads(_gate(command))["decision"] == "force_ask"
 
 
+SHELL_SPELLINGS = [
+    ("(python3.12 -m kindex.cli config set llm.enabled false)", "force_ask"),
+    ("(echo python3.12 -m kindex.cli config set llm.enabled false)", "allow"),
+    ("python3.12 -m kindex.cli \\\n  config set llm.enabled false", "force_ask"),
+    ('"build=debug/bin/python3.12" -m kindex.cli config set llm.enabled false', "force_ask"),
+    ('"build=debug/bin/python3" -m kindex.cli agent-config set '
+     'attention.tick_interval 2 --client antigravity', "force_ask"),
+    ("uv run --python 3.12 echo python3.12 -m kindex.cli config set llm.enabled false", "allow"),
+    ("uv run --python 3.12 python -m kindex.cli config set llm.enabled false", "force_ask"),
+    ("(python3.12 -m kindex.cli config show)", "allow"),
+    (SED_HELP_LINE, "allow"),
+    (SED_HELP_LINE + "\npython3.12 -m kindex.cli config set llm.enabled false", "force_ask"),
+    ("cat <<'SCRIPT' | sed -n '1p' | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
+     "force_ask"),
+]
+
+
+@pytest.mark.parametrize(("command", "decision"), SHELL_SPELLINGS)
+def test_shell_spelling_at_permission_gate(command, decision):
+    output = _gate(command)
+    if decision == "allow":
+        assert output == ""
+    else:
+        assert json.loads(output)["decision"] == decision
+
+
 @pytest.mark.parametrize(("command", "decision"), [
     (HELP_EXAMPLE, "allow"),
     (HELP_EXAMPLE + "\npython3.12 -m kindex.cli config set llm.enabled false", "force_ask"),
@@ -173,6 +223,7 @@ def test_comment_ends_before_next_command():
     (FILTERED_HELP_EXAMPLE + "\nuv run python -m kindex.cli config set llm.enabled false", "force_ask"),
     (FIRST_HELP_LINE, "allow"),
     (FIRST_HELP_LINE + "\npython3.12 -m kindex.cli config set a b", "force_ask"),
+    *SHELL_SPELLINGS,
 ])
 def test_cli_hook_distinguishes_printed_help_from_a_write(tmp_path, command, decision):
     result = subprocess.run(
