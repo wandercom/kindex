@@ -310,11 +310,10 @@ def build_sample(store: "Store", *, limit: int = 200,
     minified bundles would measure the wrong thing. Ordered by id so the sample
     is stable across runs; an eval whose sample moves cannot detect regressions.
     """
-    if limit == 0:
-        return []
-
     # SQLite LENGTH stops at the first NUL. Keep those candidates and check
     # the full decoded text before a row can consume a sample slot.
+    # Handle zero in SQL so the store still checks the profile on open and
+    # binding the limit still enforces SQLite's signed integer range.
     rows = store.conn.execute(
         """SELECT id, title, content FROM nodes
            WHERE status = 'active'
@@ -323,8 +322,9 @@ def build_sample(store: "Store", *, limit: int = 200,
              AND id NOT LIKE 'code-mod-%'
              AND id NOT LIKE 'file-%'
              AND (LENGTH(content) BETWEEN ? AND ? OR INSTR(content, CHAR(0)) > 0)
+             AND ? <> 0
            ORDER BY id""",
-        (min_content_chars, max_content_chars),
+        (min_content_chars, max_content_chars, limit),
     )
     sample = []
     for row in rows:

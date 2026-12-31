@@ -123,3 +123,71 @@ def test_custom_character_bounds_and_limits(tmp_path):
         assert [(row["id"], row["content"]) for row in sample] == [
             ("note-a", lower), ("note-z", upper),
         ]
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_two_slots_after_replacing_first_description(tmp_path, seed):
+    """An extra combining mark after two NULs must free a slot for the linked note."""
+    rng = Random(seed)
+    paragraphs = ['Trace "blue seam".', 'Mark "blue seam allowance".', "Fold the café trim."]
+    rng.shuffle(paragraphs)
+    prose = "\n\n".join(paragraphs)
+    prefix = prose.ljust(rng.randint(200, 7997), "x")
+    upper = (prefix + "\0").ljust(7998, "縫") + "\0e"
+    oversized = upper + "\u0301"
+    assert (len(upper), len(oversized)) == (8000, 8001)
+
+    first = {"id": "a", "title": "blue seam", "content": upper}
+    second = {"id": "b", "title": "trim", "content": prose.ljust(200, "!")}
+    linked = {"id": "c", "title": "blue seam allowance", "content": r"Literal \u0000. " * 16}
+    records = [
+        {**first, "edges": [{"to": "c", "bidirectional": False}]},
+        second, linked, {"id": "d", "title": "spare", "content": prose.ljust(201, ".")},
+    ]
+    rng.shuffle(records)
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        import_records(store, [dict(row, type="document") for row in records])
+        assert build_sample(store, limit=2) == [first, second]
+        untouched = store.peek_node("c")
+        import_records(store, [{"id": "a", "content": oversized}], replace=True)
+
+    with closing(Store(config)) as store:
+        assert store.peek_node("a")["content"] == oversized
+        assert store.peek_node("c") == untouched
+        assert [edge["to_id"] for edge in store.edges_from("a")] == ["c"]
+        assert [edge["from_id"] for edge in store.edges_to("c")] == ["a"]
+        assert store.edges_from("c") == []
+        assert build_sample(store, limit=2) == [second, linked]
+
+
+def test_zero_limit_keeps_profile_mismatch_diagnostic(tmp_path):
+    config = tmp_path / "profiles.yaml"
+    config.write_text(
+        "profiles:\n  blue:\n    data_dir: graph\n  green:\n    data_dir: other\n",
+        encoding="utf-8",
+    )
+    with closing(Store(Config(data_dir=str(tmp_path / "graph"), active_profile="blue"))) as store:
+        assert store.get_meta("kin_profile") == "blue"
+
+    args = ("extract", "eval", "--engines", "keyword", "--json", "--limit", "0",
+            "--config", str(config), "--profile")
+    assert json.loads(_cli(tmp_path, *args, "blue"))["status"] == "no_sample"
+    with pytest.raises(subprocess.CalledProcessError) as mismatch:
+        _cli(tmp_path, *args, "green")
+    assert mismatch.value.returncode == 2
+    assert "stamped for profile 'blue'" in mismatch.value.stderr
+
+
+@pytest.mark.parametrize("boundary, step", [(2**63 - 1, 1), (-(2**63), -1)])
+def test_out_of_range_limit_does_not_score_corpus(tmp_path, boundary, step):
+    """Moving the cutoff out of SQL must preserve rejection beyond SQLite's integer range."""
+    with closing(Store(Config(data_dir=str(tmp_path / "graph")))) as store:
+        import_records(store, [
+            {"id": "a", "title": "blue seam", "content": _description(200, "!")},
+            {"id": "b", "title": "green seam", "content": "Green trim. " * 20},
+        ])
+    args = ("extract", "eval", "--engines", "keyword", "--json", "--limit")
+    assert json.loads(_cli(tmp_path, *args, str(boundary)))["sample_size"] == 2
+    with pytest.raises(subprocess.CalledProcessError):
+        _cli(tmp_path, *args, str(boundary + step))
