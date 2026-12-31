@@ -1,10 +1,15 @@
 """Folded figure notes must survive credential filtering."""
 
+import json
+import os
 import random
+import subprocess
+import sys
 from contextlib import ExitStack, closing
 from http.cookies import SimpleCookie
 
 import pytest
+import yaml
 
 from kindex.config import Config
 from kindex.graph_transfer import export_record
@@ -115,6 +120,7 @@ def check_books(books):
     ("disk", "  Cookie:\n\n  Disk: pleated outward"),
     ("rosette", "  Cookie:\r\n\r\n  [Detail — rosette twisted clockwise]"),
     ("rosette", "Cookie:\n\n- rosette twisted clockwise"),
+    ("rosette", "Cookie:\r\n\r\n  - - rosette twisted clockwise"),
     ("rosette", "Cookie:\n\n  [outer rise = 15%] rosette twisted clockwise"),
 ])
 def test_one_edit(notebooks, label, note):
@@ -134,6 +140,10 @@ def test_one_edit(notebooks, label, note):
     "[Fig. 2 — disk pleated outward]",
     "[Fig. 2: disk pleated outward]",
     "[Fig. 2, disk pleated outward]",
+    pytest.param("[Disk: pleated outward]", id="caption-single-word-label"),
+    pytest.param("  # Disk: pleated outward", id="indented-markdown-heading"),
+    pytest.param("<https://example.invalid/disk.svg?view=top> disk pleated outward",
+                 id="figure-autolink"),
     '[disk "A"] pleated outward [figure 2]',
     "  - [x] disk pleated outward: no cracks",
     "[fold angle = 30°] disk pleated outward",
@@ -224,6 +234,8 @@ def check_cookie_edit(notebooks, text, expected):
     ("headers:\n  Cookie:\n\n    ", "- sid=paperfold"),
     ("headers:\n  Cookie:\n\n    ", '- "session id=paperfold"'),
     ("headers:\n  Cookie:\n\n    ", "- paperfold"),
+    ("headers:\n  Cookie:\n\n    ", "- - paperfold # session cookie"),
+    ("headers:\n  Cookie:\n\n  ", '- - - "sid=paperfold"'),
     ("headers:\n  Cookie:\n\n    ", "paperfold  # session cookie"),
     ("headers:\r\n  Cookie:\r\n\r\n    ", "- paperfold # session cookie"),
     ("headers:\n  Cookie:\n\n    ", "&shared sid=paperfold"),
@@ -245,6 +257,7 @@ def check_cookie_edit(notebooks, text, expected):
     ("Cookie:\n\n", "- paperfold"),
     ("headers:\n  Cookie:\n\n    ", "[paperfold sample]"),
     ("Cookie:\n\n", "[sid=paperfold] disk pleated outward"),
+    ("Cookie:\n\n", "[sid: paperfold]"),
     ("Cookie:\n\n", "[session id = paperfold] disk pleated outward"),
     ("Cookie:\n\n", "[session id = 4271] disk pleated outward"),
     ("Cookie:\n\n", "[fold angle = 30°] sid=paperfold"),
@@ -252,6 +265,7 @@ def check_cookie_edit(notebooks, text, expected):
     ("Cookie:\n\n", "[sid](figure.svg?view=top) =paperfold"),
     ("Cookie:\n\n", "_[sid=paperfold](figure.svg?view=top)_"),
     ("Cookie:\n\n", "_[sid](figure.svg?view=top)_ =paperfold"),
+    ("Cookie:\n\n", "<https://example.invalid/disk.svg?view=top> =paperfold"),
 ])
 def test_cookie_values_stay_private(notebooks, prefix, value):
     check_cookie_edit(notebooks, prefix + value, prefix + REDACTED)
@@ -263,6 +277,39 @@ def test_continued_cookie_is_redacted(notebooks, separator):
     paragraph = "\n\ndisk pleated outward"
     text = prefix + "session=paperfold; other=sample" + paragraph
     check_cookie_edit(notebooks, text, prefix + REDACTED + paragraph)
+
+
+def test_nested_yaml_sequence(notebooks):
+    prefix = "headers:\n  Cookie:\n\n    "
+    text = prefix + "- - sid=paperfold; theme=blue"
+    value = yaml.safe_load(text)["headers"]["Cookie"][0][0]
+    assert SimpleCookie(value)["sid"].value == "paperfold"
+    check_cookie_edit(notebooks, text, prefix + REDACTED)
+
+
+def test_cli_edit_and_export_cookie_paragraphs(notebooks):
+    store, ids, notes = notebooks[0]
+    store.update_node(ids["disk"], audience="public")
+    check_books(notebooks)
+
+    def cli(*args):
+        return subprocess.run(
+            [sys.executable, "-m", "kindex.cli", *args, "--data-dir", str(store.config.data_path),
+             "--config", os.devnull],
+            capture_output=True, text=True, check=True, timeout=10,
+        ).stdout
+
+    prefix = "headers:\n  Cookie:\n\n    "
+    observation = "\n\nCookie:\n\n[Disk: pleated outward]"
+    cli("edit", ids["disk"], "--content", prefix + "- - sid=paperfold; theme=blue" + observation)
+    notes["disk"] = prefix + REDACTED + observation
+    check_books(notebooks)
+    assert not store.fts_search("paperfold")
+    for audience in ("private", "public"):
+        output = cli("export", "--audience", audience, "--format", "json")
+        assert "paperfold" not in output
+        records = {row["id"]: row["content"] for row in json.loads(output)}
+        assert records[ids["disk"]] == notes["disk"]
 
 
 @pytest.mark.parametrize("prefix,suffix", [
@@ -291,6 +338,10 @@ def test_cookie_pair_after_blank_line(notebooks, prefix, suffix):
      f'"Outward":\n- [disk] pleated along the rim, password={REDACTED}'),
     ("[disk](figure.svg?token=paperfold&view=top) pleated outward",
      f"[disk](figure.svg?token={REDACTED}&view=top) pleated outward"),
+    ("<https://example.invalid/disk.svg?token=paperfold&view=top> disk pleated outward",
+     f"<https://example.invalid/disk.svg?token={REDACTED}&view=top> disk pleated outward"),
+    ("  ## Disk: pleated outward, password=paperfold",
+     f"  ## Disk: pleated outward, password={REDACTED}"),
     ("_[disk](figure.svg?token=paperfold&view=top)_ pleated outward",
      f"_[disk](figure.svg?token={REDACTED}&view=top)_ pleated outward"),
     ('"Disk" (angle=30°) pleated outward, password=paperfold',
@@ -313,7 +364,7 @@ def test_apostrophes_in_cookie_name(notebooks, name):
     check_cookie_edit(notebooks, prefix + cookie[name].OutputString(), prefix + REDACTED)
 
 
-@pytest.mark.parametrize("name", ["-", "+", "*"])
+@pytest.mark.parametrize("name", ["-", "+", "*", "#"])
 def test_cookie_name_with_space_before_equals(notebooks, name):
     value = f"{name} =light; sid=paperfold"
     cookie = SimpleCookie(value)

@@ -65,16 +65,23 @@ _QUOTED_LABEL = (
     r"""(?:'[^'=\\\r\n]+'|"[^"=\\\r\n]+"|"""
     r"‘[^’=\\\r\n]+’|“[^”=\\\r\n]+”)"
 )
-# An '=' in a Markdown destination belongs to the URL, whose sensitive
-# parameters are checked separately. Keep checking assignments in the label.
-_INLINE_LINK = r"[*_]{0,3}!?\[[^\]=\r\n]*\]\([^\r\n)]*\)(?![*_]{0,3}[^\S\r\n]*=)"
+# An '=' inside a Markdown link destination or autolink belongs to the URL.
+# Keep checking assignments in the label, after the link and in URL parameters.
+_INLINE_LINK = (
+    r"[*_]{0,3}(?:!?\[[^\]=\r\n]*\]\([^\r\n)]*\)|<https?://[^\s<>]+>)"
+    r"(?![*_]{0,3}[^\S\r\n]*=)"
+)
 _COOKIE_PAIR = r"[^\s=]+[^\S\r\n]*="
-# At the heading's level a caption can join two phrases with punctuation.
-# Keep bare key/value pairs and short flow collections out of this exception.
+# Walk all nested list markers before checking the item. Never backtrack to
+# treat an inner dash as prose, or strip a cookie name such as '- =value'.
+_LIST_PREFIX = rf"(?:(?!{_COOKIE_PAIR}){_LIST_MARKER})*(?!{_LIST_MARKER})"
+# At the heading's level a caption may have a one-word label before a
+# phrase. Still require prose so a short key/value pair stays protected.
 _CAPTION_WORD = r'[^\s\[\]{},:"=]+'
 _CAPTION_TEXT = rf"(?=\w){_CAPTION_WORD}(?:[^\S\r\n]+{_CAPTION_WORD})+"
 _BRACKETED_CAPTION = (
-    rf"\[{_CAPTION_TEXT}(?:[:,][^\S\r\n]+{_CAPTION_TEXT})*\][^\S\r\n]*(?:[\r\n]|\Z)"
+    rf"\[(?:(?=\w){_CAPTION_WORD}:[^\S\r\n]+)?"
+    rf"{_CAPTION_TEXT}(?:[:,][^\S\r\n]+{_CAPTION_TEXT})*\][^\S\r\n]*(?:[\r\n]|\Z)"
 )
 # A closed label or task box followed by prose is not a YAML collection.
 # Match quoted words in full so a ']' inside a quoted item cannot end it.
@@ -133,17 +140,16 @@ _QUOTED_PROSE = (
 _EMPTY_COOKIE = (
     rf"(?P<heading>(?P<indent>{_HEADER_START})Cookie:)"
     rf"(?=(?:[^\S\r\n]*{_LINE_BREAK}){{2,}}"
-    rf"(?:[^\S\r\n]*(?:{_LIST_MARKER})?(?:{_INLINE_LINK}|{_ANNOTATED_PROSE})"
+    rf"(?:[^\S\r\n]*{_LIST_PREFIX}(?:{_INLINE_LINK}|{_ANNOTATED_PROSE})"
     rf"|(?!(?P=indent)[^\S\r\n]+)[^\S\r\n]*{_BRACKETED_CAPTION}"
     # YAML permits a sequence dash aligned with its parent key. A mapping
     # without the dash still needs deeper indentation to belong to Cookie.
-    r"|(?!(?P=indent)-?[^\S\r\n]+\S[^\r\n]*:[^\S\r\n]+\S)"
+    # A Markdown heading starts a YAML comment, even if it contains a colon.
+    r"|(?!(?P=indent)-?[^\S\r\n]+(?!#{1,6}[^\S\r\n])\S[^\r\n]*:[^\S\r\n]+\S)"
     # A scalar, including an aligned sequence item, can end in a YAML comment.
-    rf"(?!(?:[^\S\r\n]+(?:{_LIST_MARKER})?|(?P=indent)-[^\S\r\n]+)"
+    rf"(?!(?:[^\S\r\n]+|(?P=indent)-[^\S\r\n]+)(?:{_LIST_MARKER})*"
     r"\S+(?:[^\S\r\n]+#|[^\S\r\n]*(?:[\r\n]|\Z)))"
-    # Check before stripping a marker too: '-', '+' and '*' are cookie names
-    # even when whitespace separates them from the equals sign.
-    rf"[^\S\r\n]*(?!{_COOKIE_PAIR})(?:{_LIST_MARKER}|(?!{_LIST_MARKER}))"
+    rf"[^\S\r\n]*{_LIST_PREFIX}"
     # A cookie name can contain apostrophes. Check the entire leading
     # name for an assignment before interpreting quotes as a label.
     rf"(?!{_YAML_VALUE}|{_COOKIE_PAIR})"
