@@ -30,6 +30,15 @@ class FreezeManifestTests(unittest.TestCase):
         for manifest in (self.main, self.stress):
             self.assertEqual(benchmark.check_manifest(manifest), {"sources.json": self.expected})
 
+    def test_matching_manifests_reach_work_directory_creation(self):
+        work_dir = Mock(spec=Path)
+        work_dir.mkdir.side_effect = FileExistsError("Stop before opening stores")
+        with patch.dict(os.environ, PYTHONHASHSEED="0"), patch.object(
+            benchmark, "FIXTURE", self.fixture
+        ), self.assertRaises(FileExistsError):
+            benchmark.run(SimpleNamespace(work_dir=work_dir))
+        work_dir.mkdir.assert_called_once_with(parents=True, exist_ok=False)
+
     def assert_rejected(self, manifest, contents):
         manifest.write_bytes(contents)
         work_dir = Mock(spec=Path)
@@ -49,6 +58,10 @@ class FreezeManifestTests(unittest.TestCase):
         work_dir.mkdir.assert_not_called()
 
     def test_empty_main(self):
+        self.assert_rejected(self.main, b"")
+
+    def test_both_empty(self):
+        self.stress.write_bytes(b"")
         self.assert_rejected(self.main, b"")
 
     def test_empty_stress(self):
