@@ -1417,3 +1417,106 @@ def test_file_replacement_alone_invalidates_a_pending_clear(tmp_path, monkeypatc
         _publish(sketch, b"gold")
         assert [entry["id"] for entry in stale_sweep(store, tmp_path)["cleared"]] == ["z"]
         assert "referent_stale" not in store.peek_node("z")["extra"]
+
+
+@pytest.mark.parametrize("updates", [3, 4, pytest.param(None, id="continuous")])
+def test_sweep_tracks_growing_sketch(tmp_path, monkeypatch, inspection_error, updates):
+    from kindex import referent
+
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"lead")
+    check = referent.check_node_referent
+    appends = 0
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", tmp_path / "blocked")
+        _add_sketch(store, "z", sketch)
+        store.verify_node("z", verified_by="reviewer", prov_method="source-check")
+        assert node_trust_decision(store, store.peek_node("z")).eligible
+        writer.add_node("Progress", node_id="progress", queue_embedding=False)
+
+        def append_revision():
+            nonlocal appends
+            with sketch.open("ab") as stream:
+                stream.write(b"+")
+            appends += 1
+            writer.edit_node("progress", intent=f"Revision {appends}")
+
+        def inspect(node, base):
+            assert not store.conn.in_transaction
+            if node["id"] != "z":
+                return check(node, base)
+            if updates is None:
+                # Publish before every read so even the last observation
+                # sees different bytes, with no quiet interval to wait for.
+                append_revision()
+                return check(node, base)
+            result = check(node, base)
+            if appends < updates:
+                append_revision()
+            return result
+
+        monkeypatch.setattr(referent, "check_node_referent", inspect)
+        report = stale_sweep(store, tmp_path)
+        assert inspection_error and appends
+        if updates is not None:
+            assert appends == updates
+        assert report["checked"] == 2
+        assert [entry["id"] for entry in report["missing"]] == ["a"]
+        digest = sha256(sketch.read_bytes()).hexdigest()
+        assert [(entry["id"], entry["actual_digest"]) for entry in report["stale"]] == [
+            ("z", digest)
+        ]
+
+    with closing(Store(config)) as reopened:
+        assert reopened.peek_node("progress")["intent"] == f"Revision {appends}"
+        node = reopened.peek_node("z")
+        assert node["content"] == "Note z"
+        assert node["referent"]["content_digest"] == GOLD
+        marker = node["extra"]["referent_stale"]
+        assert marker["reason"] == "digest-mismatch"
+        assert marker["expected_digest"] == GOLD and marker["actual_digest"] == digest
+        assert node_trust_decision(reopened, node).reason == "stale_referent"
+
+
+@pytest.mark.parametrize("updates,final", [(3, b"gold"), (4, b"gold"), (4, b"lead")])
+def test_sweep_rechecks_restored_sketch_across_touches(
+    tmp_path, monkeypatch, updates, final
+):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    with closing(Store(config)) as store:
+        _add_sketch(store, "z", sketch)
+        assert stale_sweep(store, tmp_path)["missing"]
+        sketch.write_bytes(b"gold")
+        update = store.atomic_extra_update
+        touches = 0
+
+        def touch_before_clear(key, mutate):
+            nonlocal touches
+            if touches < updates:
+                touches += 1
+                if touches == updates and final != b"gold":
+                    # A same-size rewrite can look like another touch.
+                    sketch.write_bytes(final)
+                _touch(sketch)
+            return update(key, mutate)
+
+        monkeypatch.setattr(store, "atomic_extra_update", touch_before_clear)
+        report = stale_sweep(store, tmp_path)
+        assert touches == updates
+        assert report["checked"] == 1 and not report["missing"]
+
+    with closing(Store(config)) as reopened:
+        node = reopened.peek_node("z")
+        assert node["content"] == "Note z"
+        assert node["referent"]["content_digest"] == GOLD
+        if final == b"gold":
+            assert report["fresh"] == 1 and not report["stale"]
+            assert [entry["actual_digest"] for entry in report["cleared"]] == [GOLD]
+            assert "referent_stale" not in node["extra"]
+        else:
+            digest = sha256(final).hexdigest()
+            assert report["fresh"] == 0 and not report["cleared"]
+            assert [entry["actual_digest"] for entry in report["stale"]] == [digest]
+            assert node["extra"]["referent_stale"]["actual_digest"] == digest

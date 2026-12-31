@@ -283,16 +283,20 @@ def _sweep_node(
     store: "Store", node_id: str, base: Path | None
 ) -> tuple[Row, ReferentCheck, bool] | None:
     """Retry interrupted reads and marker writes without blocking later nodes."""
-    pending = None
-    max_attempts = 4
+    # Allow two retries for a new binding. Only a file or marker race on
+    # the same binding gets a further retry and a final confirmation.
+    binding_attempts = 3
+    max_attempts = binding_attempts + 2
+    pending: Row | None = None
     for attempt in range(max_attempts):
-        # Reserve the last read for a file or marker change on a stable
-        # binding. A succession of new bindings must not hold up the sweep.
-        final_attempt = attempt == max_attempts - 1
-        if final_attempt and pending is None:
-            break
-        previous, pending = pending, None
-        row = store.conn.execute(_OBSERVATION, (node_id,)).fetchone()
+        confirming = attempt == max_attempts - 1
+        if attempt < binding_attempts:
+            row = store.conn.execute(_OBSERVATION, (node_id,)).fetchone()
+        elif pending is not None:
+            row = _same_binding(store, pending)
+        else:
+            return None
+        pending = None
         if row is None:
             return None
         node = store._row_to_dict(row)
@@ -316,25 +320,17 @@ def _sweep_node(
             elif not clearing:
                 return observed
 
-            # A replacement can race a clear without changing SQLite. Check
-            # both the marker and the file version before restoring trust.
-            conflict = _marker_conflict(store, observed, current, marker, check)
-            after = _file_version(node, base)
-            stable = before == after and (before is not None or not clearing)
-            if not conflict and stable:
-                return current
-            # Prefer a new read. On the last retry, matching digests count
-            # across touches and atomic saves. Never use this fallback to
-            # clear a marker that another sweep may have silently confirmed.
-            size = before[2] if before else None
-            evidence = (observed["binding_rowid"], observed["referent"], marker, size)
-            comparable = (
-                not clearing and not conflict and after is not None and after[2] == size
-            )
-            if final_attempt and comparable and previous == (evidence, check):
-                return current
-            # Retry even when this read cannot corroborate the next one.
-            pending = (evidence, check if comparable else None)
+            if not _marker_conflict(store, observed, current, marker, check):
+                # A growing file can yield a different digest on every read.
+                # Use the latest observation after the last interruption, but
+                # never restore trust unless the file stays stable through
+                # the marker write.
+                if confirming and not clearing:
+                    return current
+                after = _file_version(node, base)
+                if before == after and (before is not None or not clearing):
+                    return current
+            pending = current
             return None
 
         current = validate(row)
@@ -351,16 +347,6 @@ def _sweep_node(
         except _BindingChanged:
             continue
 
-    # The last attempted clear can also race a newer sweep. After releasing
-    # the write lock, only report a finding the file and retained marker
-    # agree on. This final observation must never authorize another write.
-    if pending is not None and clearing:
-        check = check_node_referent(node, base)
-        current = _same_binding(store, row)
-        if current is not None:
-            latest = _stale_marker(store._row_to_dict(current))
-            if _same_finding(latest, check):
-                return current, check, False
     return None
 
 
