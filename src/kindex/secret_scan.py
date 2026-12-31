@@ -211,20 +211,21 @@ def format_report(report: MaskScanReport) -> str:
     lines = [f"Secret masking: {len(report.names)} key name(s) from "
              f"{len(report.files)} file(s)"]
     if not report.rows and not report.unmaskable:
-        lines.append("No stored occurrences of known secret values.")
-        return "\n".join(lines)
-    verb = "Masked" if report.applied else "Found"
-    lines.append(f"{verb} {report.rows} row(s) containing known secret values:")
-    lines.extend(f"  ${name}: {count} occurrence(s)" for name, count in report.by_key.items())
-    if report.by_location:
-        lines.append("By location (rows):")
-        lines.extend(f"  {loc}: {count}" for loc, count in report.by_location.items())
-    if report.unmaskable:
-        lines.append("Identifiers containing a known secret (not rewritten; rename by hand):")
-        lines.extend(f"  {loc}: {count}" for loc, count in report.unmaskable.items())
+        scope = " in scanned tables" if report.skipped_tables else ""
+        lines.append(f"No stored occurrences of known secret values{scope}.")
+    else:
+        verb = "Masked" if report.applied else "Found"
+        lines.append(f"{verb} {report.rows} row(s) containing known secret values:")
+        lines.extend(f"  ${name}: {count} occurrence(s)" for name, count in report.by_key.items())
+        if report.by_location:
+            lines.append("By location (rows):")
+            lines.extend(f"  {loc}: {count}" for loc, count in report.by_location.items())
+        if report.unmaskable:
+            lines.append("Identifiers containing a known secret (not rewritten; rename by hand):")
+            lines.extend(f"  {loc}: {count}" for loc, count in report.unmaskable.items())
     if report.skipped_tables:
         lines.append("Skipped tables: " + ", ".join(report.skipped_tables))
-    if report.applied:
+    if report.applied and (report.rows or report.unmaskable):
         lines.append("Snapshots taken before the rewrite (they still hold the old "
                      "values; delete them once you have checked the result):")
         lines.extend(f"  {path}" for path in report.snapshots)
