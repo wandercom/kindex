@@ -124,6 +124,15 @@ def _node_from_fields(model: type[_Node], path: Path, meta: dict, body: str) -> 
     return node
 
 
+def _listed_pages(directory: Path) -> set[Path] | None:
+    """Return exact Markdown filenames, distinguishing an empty listing from a denied one."""
+    try:
+        return {path for path in directory.iterdir() if path.name.endswith(".md")}
+    except OSError:
+        # A searchable directory may deny listing but allow reads by name.
+        return None
+
+
 def _mask_prefixed_assignments(value: object) -> None:
     """Keep the text policy for prefixed names such as service_password."""
     if isinstance(value, dict):
@@ -356,23 +365,31 @@ class Vault:
         # A topic and skill can share a slug. Read the sibling's durable
         # links, since its merge baseline can predate another writer's edit.
         other = self.config.skills_dir if isinstance(node, TopicNode) else self.config.topics_dir
-        sibling = self._saved_links(other / f"{node.slug}.md")
+        path = other / f"{node.slug}.md"
+        sibling = self._saved_links(path)
+        if sibling and path not in self._baseline:
+            # A direct open can match a differently cased sibling on retry.
+            listed = _listed_pages(other)
+            if listed is not None and path not in listed:
+                sibling = []
         self._replace_links(node, sibling)
-        self._sync_views(node, sibling)
-
-    def _sync_views(self, node: _Node, sibling: list[Edge]) -> None:
-        # Merge the commit into each loaded draft, including those with
-        # unsaved edits. Only the committed links belong in the indexes.
         for view in self._group.views:
-            if view is self or node.path not in view._baseline:
-                continue
-            collection = view.topics if isinstance(node, TopicNode) else view.skills
-            registered = collection.get(node.slug)
-            previous = view._baseline[node.path]
-            if registered is not None and registered.path == node.path:
-                _sync_node(registered, previous, node)
-                view._baseline[node.path] = node
+            if view is not self:
+                view._observe_node(node)
                 view._replace_links(node, sibling)
+
+    def _observe_node(
+        self, saved: _Node, *, writer: _Node | None = None, force_links: bool = False
+    ) -> None:
+        """Merge a durable page into this view, including pages created since load."""
+        collection = self.topics if isinstance(saved, TopicNode) else self.skills
+        previous = self._baseline.get(saved.path)
+        self._baseline[saved.path] = saved
+        draft = collection.get(saved.slug)
+        if draft is None or draft.path not in (None, saved.path):
+            collection[saved.slug] = writer if writer is not None else saved.model_copy(deep=True)
+        elif draft is not writer and (force_links or previous != saved):
+            _sync_node(draft, previous, saved, force_links=force_links)
 
     def _replace_links(self, node: _Node, sibling: list[Edge]) -> None:
         slug = node.slug
@@ -460,14 +477,8 @@ class Vault:
             raise
 
     def _record_save(self, node: _Node, before: _Node, snapshot: _Node) -> None:
-        previous = self._baseline.get(snapshot.path)
-        self._baseline[snapshot.path] = snapshot
+        self._observe_node(snapshot, writer=node)
         _sync_node(node, before, snapshot)
-        collection = self.topics if isinstance(node, TopicNode) else self.skills
-        registered = collection.get(snapshot.slug)
-        if (registered is not None and registered is not node and previous is not None
-                and registered.path == snapshot.path):
-            _sync_node(registered, previous, snapshot)
         self._group.views.add(self)
 
     def _saved_links(self, path: Path) -> list[Edge]:
@@ -483,53 +494,50 @@ class Vault:
             return previous.connects_to if previous is not None else []
 
     def _recover_from_disk(self, attempted: Path, *, force_links: bool) -> None:
-        """Reconcile source files and both indexes from the same disk reads."""
+        """Reconcile every open view with one scan of the durable pages."""
+        views = {self, *self._group.views}
+        missing = {path for view in views for path in view._baseline}
         saved = Vault(self.config)
-        recovered = None
-        sibling = []
-        for directory, model, collection in (
-            (self.config.topics_dir, TopicNode, self.topics),
-            (self.config.skills_dir, SkillNode, self.skills),
+        for directory, model in (
+            (self.config.topics_dir, TopicNode),
+            (self.config.skills_dir, SkillNode),
         ):
-            # glob can silently return nothing when listing is denied. Known
-            # names may still be readable, including files edited by others.
-            paths = {p for p in (*self._baseline, attempted)
-                     if p.parent == directory and p.name.endswith(".md")}
-            try:
-                paths.update(path for path in directory.iterdir() if path.name.endswith(".md"))
-            except OSError:
-                paths.update(directory / f"{slug}.md" for slug in self.forward)
+            # Trust the listed spellings. After a case-only rename the old
+            # path can still be readable but no longer names a second page.
+            paths = _listed_pages(directory)
+            if paths is None:
+                paths = {p for p in missing | {attempted} if p.parent == directory}
+                paths.update(directory / f"{slug}.md" for view in views for slug in view.forward)
             for path in sorted(paths):
-                previous = self._baseline.get(path)
                 try:
                     current = _node_from_fields(model, path, *parse_frontmatter(path))
                 except FileNotFoundError:
-                    if previous is not None:
-                        del self._baseline[path]
-                        collection.pop(path.stem, None)
                     continue
                 except (OSError, UnicodeError, ValidationError, TypeError):
                     # An unfinished field need not invalidate the file's links.
                     links = self._saved_links(path)
                 else:
-                    node = collection.get(current.slug)
-                    restore_links = force_links and path == attempted
-                    if node is None or node.path not in (None, path):
-                        collection[current.slug] = current.model_copy(deep=True)
-                    elif restore_links or previous != current:
-                        _sync_node(node, previous, current, force_links=restore_links)
-                    self._baseline[path] = current
+                    saved._baseline[path] = current
                     links = current.connects_to
-                    if path == attempted:
-                        recovered = current
-                if path.name == attempted.name and path != attempted:
-                    sibling = links
+                missing.discard(path)
                 saved._index_links(path.stem, links, skill=model is SkillNode)
-        self.forward, self.reverse = saved.forward, saved.reverse
-        self._topic_backlink_count = saved._topic_backlink_count
-        # Replacement may have completed before any view saw the commit.
-        if recovered is not None:
-            self._sync_views(recovered, sibling)
+
+        indexes = saved.forward, saved.reverse, saved._topic_backlink_count
+        for view in views:
+            for path in missing:
+                previous = view._baseline.pop(path, None)
+                if previous is not None:
+                    collection = view.topics if isinstance(previous, TopicNode) else view.skills
+                    collection.pop(previous.slug, None)
+            for path, current in saved._baseline.items():
+                # Only the interrupted add_edge discards its staged links.
+                # All other drafts retain edits relative to their own baseline.
+                restore = view is self and force_links and path == attempted
+                view._observe_node(current, force_links=restore)
+            # A subsequent incremental save mutates these indexes in place.
+            view.forward, view.reverse, view._topic_backlink_count = (
+                indexes if view is self else deepcopy(indexes)
+            )
 
     def save_topic(self, node: TopicNode) -> None:
         with self._write_lock:

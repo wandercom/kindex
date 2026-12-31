@@ -1225,3 +1225,119 @@ def test_retargeted_lookup_cannot_break_interrupted_save(tmp_vault, direction):
         tmp_vault.add_edge("a", "c", 0.7, "next")
     assert raised.value is interruption
     check(tmp_vault, notes, {("a", "b"): (0.6, "split"), ("a", "c"): (0.7, "next")})
+
+
+@pytest.mark.parametrize("destination", ["First.md", "renamed.md", "first.txt", None])
+@pytest.mark.parametrize("committed", [False, True])
+def test_open_views_follow_source_move_or_removal(tmp_vault, destination, committed):
+    for slug in ("first", "b", "c"):
+        save(tmp_vault, slug, Note(slug, f"Page {slug}", slug))
+    old = Edge(target="b", weight=0.4, reason="original")
+    new = Edge(target="c", weight=0.6, reason="split")
+    tmp_vault.add_edge("first", "b", old.weight, old.reason)
+    reader = Vault(tmp_vault.config).load()
+    moved = tmp_vault.config.topics_dir / destination if destination else None
+    replace = os.replace
+
+    def interrupt(src, dst):
+        if committed:
+            replace(src, dst)
+        if moved is None:
+            dst.unlink()
+        else:
+            dst.rename(moved)
+        raise InterruptedError("moved")
+
+    with patch("kindex.vault.os.replace", interrupt), pytest.raises(InterruptedError, match="moved"):
+        tmp_vault.add_edge("first", "c", new.weight, new.reason)
+
+    # A case-only rename can leave the old spelling readable, even though
+    # the directory and a fresh load contain just the new spelling.
+    present = moved is not None and moved.suffix == ".md"
+    for view in (tmp_vault, reader, Vault(tmp_vault.config).load()):
+        assert view.edges_to("b") == ([(moved.stem, old)] if present else [])
+        assert view.edges_to("c") == ([(moved.stem, new)] if present and committed else [])
+        assert view.get("first") is None
+        assert view.edges_from("first") == []
+        assert view.all_slugs() == sorted(["b", "c", moved.stem] if present else ["b", "c"])
+        if present:
+            node = view.topics[moved.stem]
+            assert (node.slug, node.path, node.topic) == (moved.stem, moved, "id-first")
+            assert (node.description, node.body, node.excerpt) == ("first", "Page first", "first")
+            assert node.connects_to == view.edges_from(moved.stem) == (
+                [old, new] if committed else [old]
+            )
+
+
+def test_retry_after_case_rename_keeps_original_skill_separate(tmp_vault):
+    for slug in ("first", "b"):
+        save(tmp_vault, slug, Note(slug, f"Page {slug}", slug))
+    skill = Edge(target="b", weight=0.4, reason="skill")
+    tmp_vault.save_skill(SkillNode(slug="first", connects_to=[skill]))
+    reader = Vault(tmp_vault.config).load()
+
+    def interrupt(src, dst):
+        dst.rename(dst.with_name("First.md"))
+        raise InterruptedError("renamed topic")
+
+    with patch("kindex.vault.os.replace", interrupt), pytest.raises(InterruptedError):
+        tmp_vault.add_edge("first", "b", 0.6, "split")
+    retry = Edge(target="b", weight=0.7, reason="retry")
+    reader.add_edge("First", "b", retry.weight, retry.reason)
+    for view in (tmp_vault, reader, Vault(tmp_vault.config).load()):
+        assert view.edges_from("first") == [skill]
+        assert view.edges_from("First") == [retry]
+        assert view.edges_to("b") == [("First", retry), ("first", skill)]
+
+
+@pytest.mark.parametrize("outcome", ["before", "after", "success"])
+def test_view_open_before_split_sees_new_source(tmp_vault, outcome):
+    save(tmp_vault, "a", Note("whole", "First\nSecond", "First"))
+    reader = Vault(tmp_vault.config).load()
+    notes = {"a": Note("left", "First", "First"), "b": Note("right", "Second", "Second")}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    replace = os.replace
+
+    def interrupt(src, dst):
+        if outcome == "after":
+            replace(src, dst)
+        raise InterruptedError("split")
+
+    if outcome == "success":
+        tmp_vault.add_edge("b", "a", 0.6, "split")
+    else:
+        with patch("kindex.vault.os.replace", interrupt), pytest.raises(InterruptedError):
+            tmp_vault.add_edge("b", "a", 0.6, "split")
+    links = {} if outcome == "before" else {("b", "a"): (0.6, "split")}
+    check(tmp_vault, notes, links)
+    check(reader, notes, links)
+
+
+@pytest.mark.parametrize("pending_body", [False, True])
+def test_other_view_body_save_keeps_recovered_markdown_link(tmp_vault, pending_body):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    reader = Vault(tmp_vault.config).load()
+    draft = reader.topics["c"]
+    if pending_body:
+        draft.body = "Local revision"
+    draft.path.write_text(
+        "---\ntopic: id-c\ntitle: Notebook\ndescription: up---down\nexcerpt: New\n"
+        "connects_to: [{target: b, weight: 0.4, reason: editor}]\n---\nNew page\n",
+        encoding="utf-8",
+    )
+    interrupted_link(tmp_vault, "a", "b")
+    notes["c"] = Note("up---down", "New page", "New")
+    links = {("c", "b"): (0.4, "editor")}
+    check(tmp_vault, notes, links)
+    assert reader.topics["c"] is draft
+    assert draft.body == ("Local revision" if pending_body else "New page")
+    assert draft.connects_to == reader.edges_from("c") == tmp_vault.edges_from("c")
+    assert reader.edges_to("b") == tmp_vault.edges_to("b")
+    draft.body = "Local revision"
+    reader.save_topic(draft)
+    notes["c"] = notes["c"]._replace(body=draft.body)
+    check(reader, notes, links)
+    check(tmp_vault, notes, links)
