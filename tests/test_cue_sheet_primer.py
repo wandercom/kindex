@@ -14,7 +14,14 @@ SECTIONS = {
     "boundary": "Each change has a clear signal.",
     "permissions": "We can revisit the opening.",
 }
-FIELDS = ("concepts", "decisions", "questions", "constraints", "watches")
+HEADINGS = {
+    "concepts": "Concepts (what was understood):",
+    "decisions": "Decisions (what was resolved):",
+    "questions": "Open questions (what's still unresolved):",
+    "constraints": "Constraints (what must hold):",
+    "watches": "Watches (what needs monitoring):",
+}
+FIELDS = tuple(HEADINGS)
 WATCH = "Check the amber fade"
 
 
@@ -28,10 +35,15 @@ def replay(name, fingerprint, sources, order):
     }
     raw = "\n".join(f"## {key.title()}\n{SECTIONS[key]}" for key in order)
     preparation = build_extraction_input(name, fingerprint)
-    assert preparation.splitlines().count(f"Mode name: {name}") == 1
-    assert [line[4:] for line in preparation.splitlines() if line.startswith("  - ")] == [
-        note for field in FIELDS for note in expected[field]
-    ]
+    lines = [f"Mode name: {name}", ""]
+    for field, heading in HEADINGS.items():
+        if expected[field]:
+            lines.append(heading)
+            lines.extend(f"  - {note}" for note in expected[field])
+            lines.append("")
+    if expected["style_observations"]:
+        lines.append(f"Communication style: {expected['style_observations']}")
+    assert preparation == "\n".join(lines)
 
     primer = parse_extraction_output(raw, name, fingerprint)
     assert asdict(primer.fingerprint) == expected
