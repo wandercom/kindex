@@ -130,6 +130,14 @@ def test_one_edit(notebooks, label, note):
     check_books(notebooks)
 
 
+_CAPTIONS = [
+    pytest.param("[Disk: pleated outward]", id="caption-single-word-label"),
+    pytest.param("[Disk pleated outward, twice.]", id="caption-short-final-clause"),
+    pytest.param("[Angle = 30°] disk pleated outward", id="measurement-single-word-label"),
+    pytest.param('"Outward":\n- [disk pleated along the rim]', id="quoted-label-list-caption"),
+]
+
+
 @pytest.mark.parametrize("heading,stored_heading", [
     ("Cookie:", "Cookie:"),
     ("Cookie.", "Cookie."),
@@ -140,7 +148,7 @@ def test_one_edit(notebooks, label, note):
     "[Fig. 2 — disk pleated outward]",
     "[Fig. 2: disk pleated outward]",
     "[Fig. 2, disk pleated outward]",
-    pytest.param("[Disk: pleated outward]", id="caption-single-word-label"),
+    *_CAPTIONS,
     pytest.param("  # Disk: pleated outward", id="indented-markdown-heading"),
     pytest.param("<https://example.invalid/disk.svg?view=top> disk pleated outward",
                  id="figure-autolink"),
@@ -256,7 +264,12 @@ def check_cookie_edit(notebooks, text, expected):
     ("Cookie:\r\n\r\n", '- "session id": paperfold'),
     ("Cookie:\n\n", "- paperfold"),
     ("headers:\n  Cookie:\n\n    ", "[paperfold sample]"),
+    ("headers:\n  Cookie:\n\n    ", "[paper fold, paperfold]"),
+    ("Cookie:\n\n", "[sid, paperfold]"),
+    ("Cookie:\n\n", "[session id: paperfold]"),
     ("Cookie:\n\n", "[sid=paperfold] disk pleated outward"),
+    ("Cookie:\n\n", "[sid = 4271] disk pleated outward"),
+    ("Cookie:\n\n", "[Angle = 30°] sid=paperfold"),
     ("Cookie:\n\n", "[sid: paperfold]"),
     ("Cookie:\n\n", "[session id = paperfold] disk pleated outward"),
     ("Cookie:\n\n", "[session id = 4271] disk pleated outward"),
@@ -287,7 +300,8 @@ def test_nested_yaml_sequence(notebooks):
     check_cookie_edit(notebooks, text, prefix + REDACTED)
 
 
-def test_cli_edit_and_export_cookie_paragraphs(notebooks):
+@pytest.mark.parametrize("paragraph", _CAPTIONS)
+def test_cli_edit_and_export_cookie_paragraphs(notebooks, paragraph):
     store, ids, notes = notebooks[0]
     store.update_node(ids["disk"], audience="public")
     check_books(notebooks)
@@ -300,7 +314,7 @@ def test_cli_edit_and_export_cookie_paragraphs(notebooks):
         ).stdout
 
     prefix = "headers:\n  Cookie:\n\n    "
-    observation = "\n\nCookie:\n\n[Disk: pleated outward]"
+    observation = "\n\nCookie:\n\n" + paragraph
     cli("edit", ids["disk"], "--content", prefix + "- - sid=paperfold; theme=blue" + observation)
     notes["disk"] = prefix + REDACTED + observation
     check_books(notebooks)
@@ -328,6 +342,8 @@ def test_cookie_pair_after_blank_line(notebooks, prefix, suffix):
     ("'session id = paperfold'", REDACTED),
     ('"sid=paperfold"\n→ disk pleated along the rim', f"{REDACTED}\n→ disk pleated along the rim"),
     ('"sid=paperfold"\n→disk pleated along the rim', f"{REDACTED}\n→disk pleated along the rim"),
+    ('"sid=paperfold":\n- [disk pleated along the rim]', f"{REDACTED}\n- [disk pleated along the rim]"),
+    ('  "paperfold":\n  - [disk pleated along the rim]', f"  {REDACTED}\n  - [disk pleated along the rim]"),
     ('"Outward":\n→disk pleated, password=paperfold',
      f'"Outward":\n→disk pleated, password={REDACTED}'),
     ("[disk] pleated outward, password=paperfold [figure 2]",

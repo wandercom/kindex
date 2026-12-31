@@ -75,13 +75,14 @@ _COOKIE_PAIR = r"[^\s=]+[^\S\r\n]*="
 # Walk all nested list markers before checking the item. Never backtrack to
 # treat an inner dash as prose, or strip a cookie name such as '- =value'.
 _LIST_PREFIX = rf"(?:(?!{_COOKIE_PAIR}){_LIST_MARKER})*(?!{_LIST_MARKER})"
-# At the heading's level a caption may have a one-word label before a
-# phrase. Still require prose so a short key/value pair stays protected.
+# Require a phrase at the start of a caption and after a colon, so a
+# short list or key/value pair stays protected. Commas can add one word.
 _CAPTION_WORD = r'[^\s\[\]{},:"=]+'
-_CAPTION_TEXT = rf"(?=\w){_CAPTION_WORD}(?:[^\S\r\n]+{_CAPTION_WORD})+"
+_CAPTION_WORDS = rf"(?=\w){_CAPTION_WORD}(?:[^\S\r\n]+{_CAPTION_WORD})*"
+_CAPTION_PHRASE = rf"{_CAPTION_WORDS}[^\S\r\n]+{_CAPTION_WORD}"
 _BRACKETED_CAPTION = (
-    rf"\[(?:(?=\w){_CAPTION_WORD}:[^\S\r\n]+)?"
-    rf"{_CAPTION_TEXT}(?:[:,][^\S\r\n]+{_CAPTION_TEXT})*\][^\S\r\n]*(?:[\r\n]|\Z)"
+    rf"\[(?:(?=\w){_CAPTION_WORD}:[^\S\r\n]+)?{_CAPTION_PHRASE}"
+    rf"(?::[^\S\r\n]+{_CAPTION_PHRASE}|,[^\S\r\n]+{_CAPTION_WORDS})*\]"
 )
 # A closed label or task box followed by prose is not a YAML collection.
 # Match quoted words in full so a ']' inside a quoted item cannot end it.
@@ -89,7 +90,7 @@ _LABEL_WORD = rf"(?:(?=\w){_CAPTION_WORD}|{_QUOTED_LABEL})"
 _ANNOTATED_PROSE = (
     rf"\[(?: |{_LABEL_WORD}(?:[^\S\r\n]+{_LABEL_WORD})*"
     # Measurements need a unit to distinguish them from numeric credentials.
-    rf"|{_CAPTION_TEXT}[^\S\r\n]*=[^\S\r\n]*[+-]?\d+(?:\.\d+)?[°%])\]"
+    rf"|{_CAPTION_WORDS}[^\S\r\n]*=[^\S\r\n]*[+-]?\d+(?:\.\d+)?[°%])\]"
     rf"[^\S\r\n]+(?!{_COOKIE_PAIR})\w"
 )
 # A flat sequence ends at the first ']'. An apostrophe following a word
@@ -141,7 +142,10 @@ _EMPTY_COOKIE = (
     rf"(?P<heading>(?P<indent>{_HEADER_START})Cookie:)"
     rf"(?=(?:[^\S\r\n]*{_LINE_BREAK}){{2,}}"
     rf"(?:[^\S\r\n]*{_LIST_PREFIX}(?:{_INLINE_LINK}|{_ANNOTATED_PROSE})"
-    rf"|(?!(?P=indent)[^\S\r\n]+)[^\S\r\n]*{_BRACKETED_CAPTION}"
+    # A quoted key at the heading's level starts a sibling field regardless
+    # of the format of its contents. Indented keys may belong to Cookie.
+    r"|(?!(?P=indent)[^\S\r\n]+)[^\S\r\n]*"
+    rf"(?:{_BRACKETED_CAPTION}|{_QUOTED_LABEL}:)[^\S\r\n]*(?:[\r\n]|\Z)"
     # YAML permits a sequence dash aligned with its parent key. A mapping
     # without the dash still needs deeper indentation to belong to Cookie.
     # A Markdown heading starts a YAML comment, even if it contains a colon.
