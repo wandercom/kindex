@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sqlite3
 import subprocess
 import sys
 from contextlib import closing
@@ -529,6 +530,85 @@ def test_reopened_title_collision_with_unrelated_content(tmp_path, local_summary
         assert store.peek_node(summary["id"])["content"] == summary["content"]
 
 
+def test_reopened_collision_preserves_note_alias(tmp_path, local_summary):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        summary = _moon_summary(config, store)
+        store.edit_node(summary["id"], aka=["Moon lift"])
+
+    with closing(Store(config)) as store:
+        store.add_node("Final beat", "Fold the drape.", node_id="curtain")
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        store.edit_node("curtain", title="Curtain call")
+
+    # After the note moves, only its alias should own the old display title.
+    _cli(tmp_path, "edit", "Final beat", "--content", "Pack the drape.")
+    with closing(Store(config)) as store:
+        assert store.resolve_node_for_write("Final beat")["id"] == "curtain"
+        assert store.peek_node("curtain")["content"] == "Pack the drape."
+        renamed = store.peek_node(summary["id"])
+        assert renamed["aka"] == ["Moon lift"]
+        assert renamed["content"] == summary["content"]
+
+
+@pytest.mark.parametrize("rename_summary", [True, False], ids=["summary", "note"])
+def test_reopened_collision_rechecks_both_titles_under_lock(
+    tmp_path, local_summary, rename_summary,
+):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        summary = _moon_summary(config, store)
+
+    with closing(Store(config)) as store, closing(Store(config)) as editor:
+        store.add_node("Final beat", "Fold the drape.", node_id="curtain")
+        target = summary["id"] if rename_summary else "curtain"
+        new_title = "Moon finale" if rename_summary else "Curtain call"
+        committed = []
+
+        def rename_before_lock(sql):
+            if sql == "BEGIN IMMEDIATE" and not committed:
+                committed.append(editor.edit_node(target, title=new_title))
+
+        store.conn.set_trace_callback(rename_before_lock)
+        try:
+            assert dream.dream_lightweight(config, store)["merged"] == 0
+        finally:
+            store.conn.set_trace_callback(None)
+
+        assert len(committed) == 1
+        assert store.peek_node(target) == committed[0]
+        if not rename_summary:
+            assert store.peek_node(summary["id"]) == summary
+        assert not any(
+            event["actor"] == "dream-cycle" and event["target_id"] == summary["id"]
+            and event["action"] in ("edit_node", "update_node")
+            for event in store.recent_activity()
+        )
+
+
+def test_reopened_collision_rolls_back_if_audit_fails(tmp_path, local_summary):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        summary = _moon_summary(config, store)
+
+    with closing(Store(config)) as store:
+        store.add_node("Final beat", "Fold the drape.", node_id="curtain")
+        store.conn.execute("""
+            CREATE TEMP TRIGGER reject_audit BEFORE INSERT ON activity_log
+            WHEN NEW.actor = 'dream-cycle'
+            BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END
+        """)
+        with pytest.raises(sqlite3.IntegrityError, match="audit unavailable"):
+            dream.dream_lightweight(config, store)
+        assert not store.conn.in_transaction
+
+    with closing(Store(config)) as store:
+        assert store.peek_node(summary["id"]) == summary
+        store.check_fts_integrity()
+        assert dream.dream_lightweight(config, store)["merged"] == 0
+        assert store.resolve_node_for_write("Final beat")["id"] == "curtain"
+
+
 def test_summary_relocation_respects_lock_and_records_rename(tmp_path, local_summary):
     config = Config(data_dir=str(tmp_path))
     with closing(Store(config)) as store:
@@ -735,6 +815,67 @@ def test_transferred_summary_keeps_its_members(tmp_path, local_summary, fmt):
                 n["id"] for n in store.all_nodes()
                 if n["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE
             ] == ["earlier"]
+
+
+@pytest.mark.parametrize("audience", ["private", "public"])
+def test_transferred_summary_with_changed_context_links(tmp_path, local_summary, audience):
+    source = Config(data_dir=str(tmp_path / "source"))
+    with closing(Store(source)) as store:
+        summary = _moon_summary(source, store)
+        if audience == "public":
+            store.add_node("Rehearsal log", node_id="log")
+            for node_id in store.node_ids():
+                store.update_node(node_id, audience="public")
+
+    # A private transfer keeps the new attribution on one existing link.
+    # A public transfer erases attribution on all links, including extra context.
+    target = "log" if audience == "public" else "rope"
+    _cli(source.data_dir, "link", summary["id"], target, "context_of", "--why", "Rehearsal")
+    transfer = tmp_path / "graph.jsonl"
+    transfer.write_text(
+        _cli(source.data_dir, "export", "--audience", audience, "--format", "jsonl")
+    )
+    destination = Config(data_dir=str(tmp_path / "destination"))
+    _cli(destination.data_dir, "import", str(transfer))
+
+    members = ["cue", "light", "moon", "rope"]
+    if audience == "public":
+        expected = dict.fromkeys([*members, "log"], "")
+    else:
+        expected = dict.fromkeys(members, "dream-cycle cluster summary")
+        expected["rope"] = "Rehearsal"
+    for _ in range(2):
+        with closing(Store(destination)) as store:
+            extra = store.peek_node(summary["id"])["extra"]
+            assert "cluster_members" not in extra and "cluster_signature" not in extra
+            preview = dream_deep.dream_deep(destination, store, dry_run=True)
+            result = dream_deep.dream_deep(destination, store)
+            assert preview["cluster_summaries"] == result["cluster_summaries"] == 0
+            assert [
+                node["id"] for node in store.all_nodes()
+                if node["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE
+            ] == [summary["id"]]
+            assert {
+                edge["to_id"]: edge["provenance"] for edge in store.edges_from(summary["id"])
+                if edge["type"] == "context_of"
+            } == expected
+
+
+def test_transferred_summaries_cannot_pool_partial_memberships(tmp_path, local_summary):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        members = _add_moon_cluster(store)
+        store.add_node("Rehearsal log", node_id="log")
+        for key, missing in (("first", "cue"), ("second", "rope")):
+            store.add_node(key, node_id=key, prov_source=dream_deep.CLUSTER_SUMMARY_SOURCE)
+            for member in [*members, "log"]:
+                if member != missing:
+                    store.add_edge(key, member, "context_of")
+
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 1
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        generated = store.resolve_node_for_write("Final beat")
+        assert sorted(edge["to_id"] for edge in store.edges_from(generated["id"])) == members
 
 
 def test_uncontested_summary_is_editable_by_generated_title(tmp_path, local_summary):

@@ -21,7 +21,9 @@ import difflib
 import fcntl
 import logging
 import os
+import sqlite3
 import subprocess
+from copy import copy
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -29,7 +31,7 @@ if TYPE_CHECKING:
     from .config import Config
     from .store import Store
 
-from .schema import EDIT_POLICY
+from .schema import EDIT_POLICY, edit_class_for
 
 from .privacy import protect_logger
 from .privacy import redacting_print as print
@@ -236,43 +238,82 @@ def _summary_title(store: Store, signature: str, title: str, *, shared: bool = F
     return candidate
 
 
+class _SummaryTransaction:
+    """Run update_node inside the caller's transaction."""
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.execute = connection.execute
+
+    def commit(self) -> None:
+        """The writer commits the summary and audit row together."""
+
+
+def _qualify_in_transaction(store: Store, summary: dict, *, action: str = "update_node") -> bool:
+    """Qualify a label without claiming the old title as an alias."""
+    from .store import _trunc, active_lock
+
+    if (active_lock(summary) is not None
+            or edit_class_for("concept", store.config.edit_policy) != "editable"):
+        return False
+    nid = summary["id"]
+    extra = summary["extra"]
+    signature = extra.get("cluster_signature") if isinstance(extra, dict) else None
+    candidate = _summary_title(
+        store, signature if isinstance(signature, str) else "", summary["title"],
+    )
+    # As in coordination archival, let update_node share the writer's transaction.
+    writer = copy(store)
+    writer._conn = _SummaryTransaction(store.conn)
+    writer.update_node(nid, title=candidate, _log_activity=False)
+    store._log_in_transaction(
+        store.conn, action, nid, candidate, "dream-cycle",
+        {"fields": ["title"], "type": summary["type"],
+         "diffs": {"title": {"old": _trunc(summary["title"]), "new": _trunc(candidate)}}},
+    )
+    return True
+
+
 def _disambiguate_summary_titles(config: Config, store: Store) -> None:
     """Keep an independently written note addressable after a copied title."""
-    from .store import EditPolicyError, LockHeldError
-
-    summaries = store.conn.execute(
-        """SELECT id, title, lower(title) AS label,
-                  json_extract(extra, '$.cluster_signature') AS signature
-             FROM nodes
-            WHERE status = 'active' AND type = 'concept' AND prov_source = ?
-              AND json_valid(extra) ORDER BY id""",
-        (CLUSTER_SUMMARY_SOURCE,),
-    ).fetchall()
-    if not summaries:
+    if edit_class_for("concept", config.edit_policy) != "editable":
         return
 
-    # Match the store's active-title lookup, independent of similarity, weight
-    # and the size limits of the fuzzy scan. Keep one owner of each title.
-    conflicts = {
-        row["label"]: row["copies"] for row in store.conn.execute(
-            """SELECT lower(title) AS label, count(*) - 1 AS copies
-                 FROM nodes WHERE status = 'active'
-                 GROUP BY lower(title) HAVING count(*) > 1"""
-        )
-    }
+    # Scan without a writer lock. Only actual collisions need a transaction.
+    summaries = store.conn.execute(
+        """SELECT id, title FROM nodes
+            WHERE status = 'active' AND type = 'concept' AND prov_source = ?
+              AND json_valid(extra) AND lower(title) IN (
+                  SELECT lower(title) FROM nodes WHERE status = 'active'
+                  GROUP BY lower(title) HAVING count(*) > 1
+              ) ORDER BY id""",
+        (CLUSTER_SUMMARY_SOURCE,),
+    ).fetchall()
     for row in summaries:
-        if not conflicts.get(row["label"]):
-            continue
-        signature = row["signature"] if isinstance(row["signature"], str) else ""
+        store.conn.execute("BEGIN IMMEDIATE")
+        with store.conn:
+            # Either party can have been renamed or retired since the scan.
+            # Read the signature and lock from the same snapshot as the edit.
+            summary = store.peek_node(row["id"])
+            if (not summary or summary["status"] != "active" or summary["type"] != "concept"
+                    or summary["prov_source"] != CLUSTER_SUMMARY_SOURCE
+                    or summary["title"] != row["title"]):
+                continue
+            other = store.conn.execute(
+                """SELECT 1 FROM nodes WHERE status = 'active' AND id != ?
+                    AND lower(title) = lower(?) LIMIT 1""",
+                (row["id"], row["title"]),
+            ).fetchone()
+            if not other or not _qualify_in_transaction(store, summary, action="edit_node"):
+                continue
+
+        # Match edit_node's best-effort refresh after the edit and audit commit.
         try:
-            store.edit_node(
-                row["id"], actor="dream-cycle", policy_overrides=config.edit_policy,
-                title=_summary_title(store, signature, row["title"]),
-            )
-        except (LockHeldError, EditPolicyError) as exc:
-            logger.info("Deferred summary rename for %s: %s", row["id"], exc)
-            continue
-        conflicts[row["label"]] -= 1
+            from .vectors import enqueue_embedding
+            queued = enqueue_embedding(store, row["id"])
+        except Exception:
+            queued = False
+        if not queued:
+            logger.warning("Could not queue embedding refresh for node %s", row["id"])
 
 
 def find_duplicates(

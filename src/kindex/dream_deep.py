@@ -12,9 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import sqlite3
 import subprocess
-from copy import copy
 from typing import TYPE_CHECKING, AbstractSet
 
 if TYPE_CHECKING:
@@ -25,6 +23,7 @@ from .dream import (
     CLUSTER_SUMMARY_SOURCE,
     DEFAULT_MERGE_THRESHOLD,
     PROTECTED_TYPES,
+    _qualify_in_transaction,
     _summary_title,
     combined_similarity,
     dream_full,
@@ -32,44 +31,11 @@ from .dream import (
 
 from .privacy import protect_logger, redact_text
 from .privacy import redacting_print as print
-from .schema import edit_class_for
-from .store import active_lock
 
 logger = protect_logger(logging.getLogger(__name__))
 
 DEFAULT_CLUSTER_OVERLAP_THRESHOLD = 0.6
 CLUSTER_LINK_PROVENANCE = "dream-cycle cluster summary"
-
-
-class _SummaryTransaction:
-    """Run update_node inside the caller's transaction."""
-
-    def __init__(self, connection: sqlite3.Connection):
-        self.execute = connection.execute
-
-    def commit(self) -> None:
-        """The writer commits the summary and audit row together."""
-
-
-def _qualify_in_transaction(store: Store, summary: dict) -> None:
-    """Qualify a generated label without claiming the shared title as an alias."""
-    if (active_lock(summary) is not None
-            or edit_class_for("concept", store.config.edit_policy) != "editable"):
-        return
-    nid = summary["id"]
-    extra = summary["extra"]
-    signature = extra.get("cluster_signature") if isinstance(extra, dict) else None
-    candidate = _summary_title(
-        store, signature if isinstance(signature, str) else "", summary["title"],
-    )
-    # As in coordination archival, let update_node share the writer's transaction.
-    writer = copy(store)
-    writer._conn = _SummaryTransaction(store.conn)
-    writer.update_node(nid, title=candidate, _log_activity=False)
-    store._log_in_transaction(
-        store.conn, "update_node", nid, candidate, "dream-cycle",
-        {"fields": ["title"], "diffs": {"title": {"old": summary["title"], "new": candidate}}},
-    )
 
 
 def _qualify_previous_summary(store: Store, node_id: str, title: str) -> None:
@@ -138,30 +104,17 @@ def _reserve_summary_titles(store: Store) -> None:
         """)
 
 
-def _context_links(store: Store, summary_id: str) -> dict[str, str]:
-    """Keep every existing link for repair, including manually attributed ones."""
-    return {
-        edge["to_id"]: edge["provenance"] for edge in store.edges_from(summary_id)
+def _context_links(store: Store, summary_id: str) -> frozenset[str]:
+    """Link attribution can change through kin link or disappear on export."""
+    return frozenset(
+        edge["to_id"] for edge in store.edges_from(summary_id)
         if edge["type"] == "context_of"
-    }
-
-
-def _transferred_members(store: Store, summary_id: str) -> frozenset[str]:
-    """Recover membership from Dream's own links when a transfer omitted extra."""
-    links = _context_links(store, summary_id)
-    generated = frozenset(
-        nid for nid, provenance in links.items() if provenance == CLUSTER_LINK_PROVENANCE
-    )
-    # Public exports clear provenance and legacy imports default it to
-    # "import". A separately attributed context link is not a member.
-    return generated or frozenset(
-        nid for nid, provenance in links.items() if not provenance or provenance == "import"
     )
 
 
 def _link_members(store: Store, summary_id: str, members: AbstractSet[str]) -> None:
     """Resume an interrupted series of individually committed edge writes."""
-    for member_id in sorted(members - _context_links(store, summary_id).keys()):
+    for member_id in sorted(members - _context_links(store, summary_id)):
         store.add_edge(
             summary_id, member_id,
             edge_type="context_of",
@@ -210,9 +163,9 @@ def dream_deep(
             # edges from a digest without a recorded set of members.
             signatures_without_members.add(signature)
         else:
-            # A filtered export may show only a subset. Require an exact match
-            # and never use inferred membership to reconstruct missing links.
-            linked_only.add(_transferred_members(store, row["id"]))
+            # Transfers omit membership metadata. Never infer missing links
+            # or rewrite existing edges from this evidence.
+            linked_only.add(_context_links(store, row["id"]))
 
     attempts = 0
     # A label maps to the first unqualified result, or None once qualified.
@@ -226,7 +179,9 @@ def dream_deep(
             if not dry_run:
                 _link_members(store, summaries_by_members[member_ids], member_ids)
             continue
-        if member_ids in linked_only:
+        # One summary must cover every candidate member. Additional context
+        # is harmless, but a partial export cannot suppress a larger cluster.
+        if any(member_ids <= links for links in linked_only):
             continue
         signature = _cluster_signature(cluster)
         if signature in signatures_without_members or any(
