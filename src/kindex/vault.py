@@ -11,6 +11,7 @@ from threading import Lock, RLock
 from weakref import WeakValueDictionary
 
 import yaml
+from pydantic import TypeAdapter, ValidationError
 
 from .config import Config, load_config
 from .models import Edge, SkillNode, TopicNode
@@ -20,7 +21,7 @@ _vault_locks = WeakValueDictionary()
 _registry_lock = Lock()
 
 _OPENING = re.compile(r"---(?:[ \t]+(?:#[^\n]*)?)?\n")
-_BOUNDARY = re.compile(r"^---[ \t]*(?:\n|\Z)", re.MULTILINE)
+_BOUNDARY = re.compile(r"^---[ \t]*(?:\r?\n|\Z)", re.MULTILINE)
 
 
 def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
@@ -55,7 +56,10 @@ def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
     if not isinstance(meta, dict):
         return {}, content
     # Remove only the final newline added by serialize_frontmatter.
-    return meta, content[closing.end():].removesuffix("\n")
+    body = content[closing.end():]
+    if closing.group().endswith("\r\n"):
+        body = body.replace("\r\n", "\n")
+    return meta, body.removesuffix("\n")
 
 
 class _FrontmatterDumper(yaml.Dumper):
@@ -186,14 +190,14 @@ class Vault:
 
     def _build_indexes(self) -> None:
         for node in self._baseline.values():
-            self._index_links(node)
+            self._index_links(node.slug, node.connects_to)
 
-    def _index_links(self, node: TopicNode | SkillNode) -> None:
-        for saved in node.connects_to:
+    def _index_links(self, slug: str, links: list[Edge]) -> None:
+        for saved in links:
             # Keep both indexes independent of drafts and the merge baseline.
             edge = saved.model_copy(deep=True)
-            self.forward[node.slug].append(edge)
-            self.reverse[edge.target].append((node.slug, edge))
+            self.forward[slug].append(edge)
+            self.reverse[edge.target].append((slug, edge))
 
     def _publish_links(self, node: TopicNode | SkillNode) -> None:
         """Replace only this source's links after a successful save."""
@@ -203,11 +207,11 @@ class Vault:
             incoming[:] = [pair for pair in incoming if pair[0] != slug]
             if not incoming:
                 del self.reverse[target]
-        self._index_links(node)
+        self._index_links(node.slug, node.connects_to)
         # A topic and skill can share a slug in separate directories.
         other = self.skills if isinstance(node, TopicNode) else self.topics
         if slug in other and other[slug].path in self._baseline:
-            self._index_links(self._baseline[other[slug].path])
+            self._index_links(slug, self._baseline[other[slug].path].connects_to)
 
     def get(self, slug: str) -> TopicNode | SkillNode | None:
         return self.topics.get(slug) or self.skills.get(slug)
@@ -255,9 +259,28 @@ class Vault:
             # Replacement may have completed even if the write raised.
             # Other nodes may contain drafts or be stale. Read durable links
             # without replacing those nodes or their merge baselines.
-            saved = Vault(self.config).load()
-            self.forward, self.reverse = saved.forward, saved.reverse
+            self._recover_links()
             raise
+
+    def _recover_links(self) -> None:
+        """Include other writers' links without validating unrelated draft fields."""
+        saved = Vault(self.config)
+        adapter = TypeAdapter(list[Edge])
+        for directory in (self.config.topics_dir, self.config.skills_dir):
+            for path in sorted(directory.glob("*.md")):
+                try:
+                    meta, _ = parse_frontmatter(path)
+                    links = adapter.validate_python(meta.get("connects_to", []))
+                except FileNotFoundError:
+                    continue
+                except (OSError, UnicodeError, ValidationError):
+                    # Keep the last known links for an unreadable draft.
+                    previous = self._baseline.get(path)
+                    if previous is None:
+                        continue
+                    links = previous.connects_to
+                saved._index_links(path.stem, links)
+        self.forward, self.reverse = saved.forward, saved.reverse
 
     def save_topic(self, node: TopicNode) -> None:
         with self._write_lock:

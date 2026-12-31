@@ -499,3 +499,42 @@ def test_direct_save_interrupted(tmp_vault, committed):
         check(Vault(tmp_vault.config).load(), notes, {})
     tmp_vault.save_topic(source)
     check(tmp_vault, notes, links)
+
+
+@pytest.mark.parametrize("closing", ["\n", "\r\n"])
+def test_import_closing_line_ending(tmp_vault, closing):
+    path = tmp_vault.config.topics_dir / "a.md"
+    path.write_bytes(
+        b"---\ntopic: id-a\ntitle: Notebook\ndescription: up---down\nexcerpt: First\n---"
+        + closing.encode() + b"First\n---\nSecond\n"
+    )
+    check(tmp_vault.load(), {"a": Note("up---down", "First\n---\nSecond", "First")}, {})
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_recovery_with_unfinished_draft(tmp_vault, committed):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    links = {("c", "b"): (0.4, "other")}
+    Vault(tmp_vault.config).load().add_edge("c", "b", *links["c", "b"])
+    draft = tmp_vault.config.topics_dir / "draft.md"
+    draft.write_text("---\ntitle:\n---\n", encoding="utf-8")
+    replace = os.replace
+
+    def interrupt(src, dst):
+        if committed:
+            replace(src, dst)
+        raise OSError("interrupted")
+
+    with patch("kindex.vault.os.replace", interrupt), pytest.raises(OSError, match="interrupted"):
+        tmp_vault.add_edge("a", "b", 0.6, "split")
+    if committed:
+        links["a", "b"] = (0.6, "split")
+    assert draft.read_text(encoding="utf-8") == "---\ntitle:\n---\n"
+    draft.rename(draft.with_suffix(".txt"))
+    fresh = Vault(tmp_vault.config).load()
+    check(fresh, notes, links)
+    for slug in notes:
+        assert tmp_vault.edges_from(slug) == fresh.edges_from(slug)
+        assert sorted(tmp_vault.edges_to(slug)) == sorted(fresh.edges_to(slug))
