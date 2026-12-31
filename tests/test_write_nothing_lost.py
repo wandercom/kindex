@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -111,8 +113,35 @@ def test_kin_add_refuses_a_date_it_cannot_read(graph, tmp_path):
     assert graph.all_nodes(limit=10) == []
 
 
-def staged(tmp_path, monkeypatch, text):
-    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+@pytest.mark.parametrize("node_type", ["watch", "decision"])
+def test_kin_add_refuses_an_empty_date(graph, tmp_path, node_type):
+    """An unset shell variable must not save a note that never ends."""
+    with pytest.raises(SystemExit):
+        cli.cmd_add(add_args(tmp_path, "Watch the queue", "--type", node_type, "--expires", ""))
+    assert graph.all_nodes(limit=10) == []
+
+
+def test_the_remote_server_keeps_a_date_and_refuses_an_unknown_field(graph, monkeypatch):
+    pytest.importorskip("jwt")
+    from kindex import mcp_remote
+
+    server = mcp_remote.create_server(public_host="app.example.com", port=8767)
+    # Its worker thread is the one that opens this store's database, and closes it.
+    served = Store(graph.config)
+    monkeypatch.setattr(mcp_server, "_store", served)
+    try:
+        with pytest.raises(Exception, match="add has no field 'expiry'"):
+            call(server, "add", text="Freeze deploys", expiry="2099-01-31")
+        assert graph.all_nodes(limit=10) == []
+        assert "holds until 2099-01-31" in call(
+            server, "add", text="Freeze deploys", expires="2099-01-31")
+        assert only_node(graph)["extra"]["expires"] == "2099-01-31"
+    finally:
+        mcp_remote._WORKER.submit(served.close).result()
+
+
+def staged(tmp_path, monkeypatch, text="", stdin=""):
+    monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
     args = SimpleNamespace(text=text, emit_context=False, adapter=None,
                            data_dir=str(tmp_path / "data"), config=None, profile=None)
     cli.cmd_compact_hook(args)
@@ -150,3 +179,97 @@ def test_a_model_extraction_keeps_all_three(graph, tmp_path, monkeypatch):
         "decision": "The audit is open",
         "question": "Who owns the retry limit?\n\nIt came up twice",
     }
+
+
+EXTRACTED = {
+    "decisions": [{"title": "Keep the old queue", "rationale": "The audit is open"}],
+    "questions": [{"question": "Who owns the retry limit?"}],
+}
+
+
+@pytest.fixture
+def stop(tmp_path, monkeypatch):
+    """A Stop hook on one transcript; returns what is staged, and counts the extractions."""
+    transcript = tmp_path / "session.jsonl"
+
+    def turn(text):
+        with transcript.open("a") as out:
+            out.write(json.dumps({"type": "assistant", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": text}]}}) + "\n")
+
+    def run():
+        return staged(tmp_path, monkeypatch, stdin=json.dumps({
+            "hook_event_name": "Stop", "session_id": "s", "transcript_path": str(transcript)}))
+
+    run.extractions = []
+
+    def extract(text, *args, **kwargs):
+        run.extractions.append(text)
+        return EXTRACTED
+
+    monkeypatch.setattr("kindex.extract.extract", extract)
+    run.turn = turn
+    turn("We keep the old queue until the audit closes, and nobody owns the retry limit yet.")
+    return run
+
+
+@pytest.mark.parametrize("fails", [{"decision"}, {"question"}, {"decision", "question"}])
+def test_a_note_the_store_could_not_take_is_staged_by_the_next_run(monkeypatch, capsys, stop, fails):
+    real = Store.add_capture_candidate
+
+    def flaky(self, **note):
+        if note["node_type"] in fails:
+            raise OSError("disk full")
+        return real(self, **note)
+
+    monkeypatch.setattr(Store, "add_capture_candidate", flaky)
+    assert set(stop()) == {"decision", "question"} - fails
+    assert f"{len(fails)} captured note(s) could not be stored yet" in capsys.readouterr().out
+    # Still failing, with a new turn on top: nothing already found is dropped.
+    monkeypatch.setitem(EXTRACTED, "concepts", [{"title": "Replay", "content": "Replays are cheap."}])
+    stop.turn("Replays are cheap on the old queue, which is why it stays where it is for now.")
+    assert set(stop()) == {"concept", "decision", "question"} - fails
+    monkeypatch.setattr(Store, "add_capture_candidate", real)
+    assert set(stop()) == {"concept", "decision", "question"}
+    assert len(stop.extractions) == 2, "a note that waits must not be extracted again"
+    ids = {kind: row["id"] for kind, row in stop().items()}
+    assert ids == {kind: row["id"] for kind, row in stop().items()}
+
+
+def test_a_cursor_that_cannot_be_saved_leaves_the_text_for_the_next_run(monkeypatch, stop):
+    real = Store.set_meta
+
+    def refuse(self, key, value):
+        if key.startswith("compact_hook.read."):
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, key, value)
+
+    monkeypatch.setattr(Store, "set_meta", refuse)
+    first = stop()
+    assert set(first) == {"decision", "question"}
+    monkeypatch.setattr(Store, "set_meta", real)
+    assert {kind: row["id"] for kind, row in stop().items()} == {
+        kind: row["id"] for kind, row in first.items()}
+    assert len(stop.extractions) == 2
+
+
+def test_a_note_the_store_refuses_is_reported_and_not_tried_again(monkeypatch, capsys, stop):
+    monkeypatch.setitem(EXTRACTED, "decisions", [{"title": "Too long", "rationale": "x" * 5000}])
+    assert set(stop()) == {"question"}
+    assert "1 captured note(s) were not saved; `kin doctor` says why" in capsys.readouterr().out
+    assert set(stop()) == {"question"}
+    assert "captured note(s)" not in capsys.readouterr().out
+
+
+def test_a_long_question_over_two_lines_keeps_its_text_and_links(tmp_path, monkeypatch):
+    question = "Who owns the retry limit\nafter the audit, " + "given the old queue " * 40 + "?"
+    other = question.replace("after the audit", "before the audit")
+    monkeypatch.setattr("kindex.extract.extract", lambda *a, **k: {
+        "questions": [{"question": question}],
+        "connections": [{"from_title": question, "to_title": "Old queue", "type": "relates_to", "why": "same"}],
+    })
+    row = staged(tmp_path, monkeypatch, "a long enough stretch of session text to extract from")["question"]
+    assert row["content"] == question
+    assert "\n" not in row["title"] and row["title"] != cli._capture_title(other)
+    assert [link["to_title"] for link in row["connections"]] == ["Old queue"]
+    assert row["connections"][0]["from_title"] == row["title"]

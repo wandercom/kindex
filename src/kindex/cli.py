@@ -716,7 +716,7 @@ def cmd_add(args):
     rewrite the claim and decouple it from what it was bound to) or an end
     date is, for the same reason.
     """
-    if args.expires:
+    if args.expires is not None:  # An empty one (an unset shell variable) is refused too.
         from .store import _validate_expires
         try:
             _validate_expires(args.expires)
@@ -2472,6 +2472,7 @@ def cmd_compact_hook(args):
     min_len = 50 if is_envelope else 10
     read_state_key = ""
     read_state: dict = {}
+    unstaged: list[dict] = []
     next_offset = 0
     topic = ""
     if is_envelope:
@@ -2491,11 +2492,18 @@ def cmd_compact_hook(args):
             read_state = {}
         if not isinstance(read_state, dict):
             read_state = {}
+        if read_state.get("unstaged"):
+            # Notes an earlier run extracted and could not store: its cursor is
+            # past the text they came from, so this is what brings them back.
+            _, unstaged, _ = _stage_captured(store, cfg, read_state["unstaged"])
+            read_state["unstaged"] = unstaged
+            _try_save_capture_state(store, cfg, read_state_key, read_state.get("topic", ""), **{
+                k: v for k, v in read_state.items() if k != "topic"})
         start = int(read_state.get("offset", 0) or 0)
         try:
             if Path(tpath).stat().st_size < start:
                 start = 0  # the transcript was replaced
-                read_state = {}
+                read_state = {"unstaged": unstaged}
         except OSError:
             start = 0
         text, next_offset, at_end = _extract_session_text_since(Path(tpath), start)
@@ -2511,7 +2519,7 @@ def cmd_compact_hook(args):
             # read stopped short of the end (a long stretch with no assistant
             # text), which is skipped rather than re-read every turn.
             if not at_end:
-                _save_capture_state(store, read_state_key, topic, offset=next_offset)
+                _save_capture_state(store, read_state_key, topic, offset=next_offset, unstaged=unstaged)
             elif topic != read_state.get("topic", ""):
                 _save_capture_state(store, read_state_key, topic, **{
                     k: v for k, v in read_state.items() if k != "topic"})
@@ -2520,7 +2528,7 @@ def cmd_compact_hook(args):
             return
         if text_digest == read_state.get("digest"):
             _save_capture_state(store, read_state_key, topic,
-                                offset=next_offset, digest=text_digest)
+                                offset=next_offset, digest=text_digest, unstaged=unstaged)
             _emit_compact_context(store, args, topic)
             store.close()
             return
@@ -2553,94 +2561,129 @@ def cmd_compact_hook(args):
     import hashlib
 
     source_digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    captured = [dict(note, source_digest=source_digest) for note in _captured_notes(extraction)]
     if read_state_key:
-        _save_capture_state(store, read_state_key, topic,
-                            offset=next_offset, digest=source_digest)
-    staged_ids: list[str] = []
-    proposals = extraction.get("connections", [])
-    if not isinstance(proposals, list):
-        proposals = []
-    captured = _captured_notes(extraction)
-    capture_instant = operation_now()
-    for concept in captured:
-        if not isinstance(concept, dict):
-            continue
-        # Keyword fallback emits title-only concepts (useful for linking,
-        # not worth staging) — never create content-empty candidates.
-        content = concept.get("content") or ""
-        title = concept.get("title") or ""
-        if not isinstance(content, str) or not content.strip() or not isinstance(title, str):
-            continue
-        title_key = title.strip().casefold()
-        related_proposals = [
-            proposal for proposal in proposals
-            if isinstance(proposal, dict)
-            and (
-                str(proposal.get("from_title", "")).strip().casefold() == title_key
-                or str(proposal.get("to_title", "")).strip().casefold() == title_key
-            )
-        ]
-        try:
-            staged_ids.append(
-                store.add_capture_candidate(
-                    title=title,
-                    content=content,
-                    node_type=concept.get("type", "concept"),
-                    domains=concept.get("domains", []),
-                    connections=related_proposals,
-                    source_digest=source_digest,
-                    now=capture_instant,
-                )
-            )
-        except Exception as exc:
-            # Host compaction must continue, and failure must never fall back to
-            # durable node/edge creation.
-            try:
-                from .config import record_degraded
-                record_degraded("compact-hook-candidate", exc, config=cfg)
-            except Exception:
-                pass
+        # The cursor moves past this text now, so what was found in it moves
+        # with it until each note is stored. Extracting again instead would be
+        # paid for twice and could word the same notes differently.
+        if not _try_save_capture_state(store, cfg, read_state_key, topic, offset=next_offset,
+                                       digest=source_digest, unstaged=unstaged + captured):
+            read_state_key = ""  # The next run reads this text again.
+    staged_ids, waiting, refused = _stage_captured(store, cfg, captured)
+    if read_state_key and captured:
+        # If this fails, staging a note again later finds the one already there.
+        _try_save_capture_state(store, cfg, read_state_key, topic, offset=next_offset,
+                                digest=source_digest, unstaged=unstaged + waiting)
 
     count = len(staged_ids)
 
     # Output context at executive level for re-injection after compaction
     if count > 0:
         print(f"# Kindex: staged {count} capture candidate(s) for review.")
+    if waiting and read_state_key:
+        print(f"# Kindex: {len(waiting)} captured note(s) could not be stored yet; the next run tries again.")
+    elif waiting:
+        refused += len(waiting)
+    if refused:
+        print(f"# Kindex: {refused} captured note(s) were not saved; `kin doctor` says why.")
     _emit_compact_context(store, args, topic, force=count > 0)
 
     store.close()
 
 
-def _captured_notes(extraction: dict) -> list:
-    """Everything the extraction found, in the shape a concept has. A decision
-    or question often is its own whole text, so that stands in for a missing
-    rationale or context."""
-    def found(kind: str) -> list:
-        items = extraction.get(kind, [])
-        return items if isinstance(items, list) else []
+def _capture_title(text) -> str:
+    """Text as a capture title: one line, as long as the store allows."""
+    from .store import _CAPTURE_TITLE_LIMIT
+    return " ".join(text.split())[:_CAPTURE_TITLE_LIMIT].strip() if isinstance(text, str) else ""
 
-    notes = list(found("concepts"))
+
+def _captured_notes(extraction: dict) -> list[dict]:
+    """Everything the extraction found, as arguments for a capture candidate.
+
+    A decision or question often is its own whole text, so that stands in for
+    a missing rationale or context.
+    """
+    def found(kind: str) -> list[dict]:
+        items = extraction.get(kind, [])
+        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+    links = [dict(link, from_title=_capture_title(link.get("from_title")),
+                  to_title=_capture_title(link.get("to_title")))
+             for link in found("connections")]
+    notes = []
+
+    def keep(title, content, node_type, item: dict) -> None:
+        # Keyword fallback emits title-only concepts (useful for linking,
+        # not worth staging) — never create content-empty candidates.
+        title = _capture_title(title)
+        if not title or not isinstance(content, str) or not content.strip():
+            return
+        key = title.casefold()
+        notes.append({
+            "title": title, "content": content, "node_type": node_type,
+            "domains": item.get("domains", []),
+            "connections": [link for link in links
+                            if key in (link["from_title"].casefold(), link["to_title"].casefold())]})
+
+    for item in found("concepts"):
+        keep(item.get("title"), item.get("content"), item.get("type", "concept"), item)
     for item in found("decisions"):
-        if isinstance(item, dict):
-            title = item.get("title") or ""
-            notes.append({"title": title, "type": "decision", "domains": item.get("domains", []),
-                          "content": item.get("statement") or item.get("rationale") or title})
+        title = item.get("title")
+        keep(title, item.get("statement") or item.get("rationale") or title, "decision", item)
     for item in found("questions"):
-        if isinstance(item, dict):
-            # Capture titles are limited, so a long question is whole in the content.
-            question = item.get("question") or ""
-            notes.append({"title": question[:200] if isinstance(question, str) else "",
-                          "type": "question", "domains": item.get("domains", []),
-                          "content": "\n\n".join(
-                              part for part in (question, item.get("context"))
-                              if isinstance(part, str) and part.strip())})
+        # The title is one line of limited length; the content has it all.
+        keep(item.get("question"), "\n\n".join(
+            part for part in (item.get("question"), item.get("context"))
+            if isinstance(part, str) and part.strip()), "question", item)
     return notes
+
+
+def _stage_captured(store, cfg, notes: list[dict]) -> tuple[list[str], list[dict], int]:
+    """Stage each note for review: the ids staged, the notes the store could not
+    take just now, and how many it refused for what they hold.
+
+    Host compaction must continue, and failure must never fall back to durable
+    node/edge creation.
+    """
+    staged: list[str] = []
+    waiting: list[dict] = []
+    refused = 0
+    instant = operation_now()
+    for note in notes:
+        try:
+            staged.append(store.add_capture_candidate(**note, now=instant))
+        except (OSError, sqlite3.Error) as exc:
+            waiting.append(note)
+            _record_capture_failure(exc, cfg)
+        except Exception as exc:
+            refused += 1
+            _record_capture_failure(exc, cfg)
+    return staged, waiting, refused
+
+
+def _record_capture_failure(exc: Exception, cfg) -> None:
+    try:
+        from .config import record_degraded
+        record_degraded("compact-hook-candidate", exc, config=cfg)
+    except Exception:
+        pass
 
 
 def _save_capture_state(store, key: str, topic: str, **fields) -> None:
     if topic:
         fields["topic"] = topic
+    if not fields.get("unstaged"):
+        fields.pop("unstaged", None)
     store.set_meta(key, json.dumps(fields))
+
+
+def _try_save_capture_state(store, cfg, key: str, topic: str, **fields) -> bool:
+    try:
+        _save_capture_state(store, key, topic, **fields)
+    except (OSError, sqlite3.Error) as exc:
+        _record_capture_failure(exc, cfg)
+        return False
+    return True
 
 
 def _topic_line(text: str) -> str:
@@ -7889,7 +7932,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--action", choices=["verify", "warn", "block"], help="Constraint action")
     s.add_argument("--scope", help="Directive scope (e.g. customer-communications)")
     s.add_argument("--owner", help="Person responsible (for watches/directives)")
-    s.add_argument("--expires", help="Last day the note holds, YYYY-MM-DD (saved as written, no extraction)")
+    s.add_argument("--expires", help="Last day the note holds, YYYY-MM-DD. The text is saved as written: "
+                        "nothing is extracted, merged by title or linked automatically")
     s.add_argument("--resets", help="Reset schedule (e.g. monday, monthly)")
     s.add_argument("--attention-trigger",
                    help="Comma-separated conversation trigger terms for attention injection")
