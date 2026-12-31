@@ -1026,3 +1026,83 @@ def test_last_admitted_context_word_counts_once(weather_config, context, brief, 
         assert ids(store, query, limit=1) == ["detailed"]
         assert ids(store, f"{prefix} {query}", limit=1) == ["detailed"]
         assert ids(store, f"extra {prefix} {query}", limit=1) == ["brief"]
+
+
+@pytest.mark.parametrize("count", [15, 16, 30])
+@pytest.mark.parametrize(("forms", "title", "slots"), [
+    (("\uf0b7Maß", "\uf0a7Maß"), "\uf0b7Weißﬁsch", 1),
+    (("\uf0b7Maß", "\uf0a7Maß"), "\uf0b7Weiß", 1),
+    (("Gru\u0308ß", "Gru\u0301ß"), "Gru\u0308ße", 2),
+], ids=["bulleted-ligature", "bulleted-word", "decomposed"])
+def test_marked_variants_leave_room_for_later_title(weather_config, count, forms, title, slots):
+    # Each pair adds one numbered term. The decomposed words also share "Gru".
+    prefix = " ".join(f"{form}{i}" for i in range(count) for form in forms)
+    query = f"{prefix} {title}"
+    with closing(Store(weather_config)) as store:
+        store.add_node("Bruma", node_id="fog", audience="private")
+        store.add_node(title.casefold(), node_id="folded", audience="team")
+        assert build_cues(store)["built"] == 2
+        store.update_node("fog", title=title)
+        assert ids(store, query) == ["folded"]
+        assert build_cues(store, node_ids=["fog"])["built"] == 1
+
+    with closing(Store(weather_config, read_only=True)) as reopened:
+        padding = " ".join(f"w{i}" for i in range(32 - count - slots))
+        last = f"{padding} {query}"
+        for _ in range(3):
+            assert ids(reopened, query) == ["fog", "folded"]
+            assert ids(reopened, last, limit=1) == ["fog"]
+        assert ids(reopened, f"extra {last}") == []
+
+
+@pytest.mark.parametrize("title", ["\uf0b7Weißﬁsch", "Weißﬁsch\uf0b7"])
+@pytest.mark.parametrize("count", [0, 16])
+def test_complete_folded_spelling_before_stripped_fallback(weather_config, title, count):
+    prefix = [f"{bullet}Maß{i}" for i in range(count) for bullet in "\uf0b7\uf0a7"]
+    query = " ".join([*prefix, title])
+    with closing(Store(weather_config)) as store:
+        store.add_node(title, node_id="exact", audience="private")
+        store.add_node(title.casefold(), node_id="complete", audience="team")
+        store.add_node("Weissfisch", node_id="bare", audience="team")
+        assert build_cues(store)["built"] == 3
+
+        def team(node):
+            return node["audience"] == "team"
+
+        assert ids(store, query, limit=1) == ["exact"]
+        assert ids(store, query, limit=1, node_filter=team) == ["complete"]
+        assert ids(store, query, node_filter=team) == ["complete", "bare"]
+
+
+@pytest.mark.parametrize(("other", "word"), [
+    ("\uf0a7Weiß🤍", "Weiß🤍"),
+    ("\uf0b7Weissﬁsch", "Weißﬁsch"),
+])
+def test_pasted_variants_keep_complete_spellings_first(weather_config, other, word):
+    title = "\uf0b7" + word
+    with closing(Store(weather_config)) as store:
+        store.add_node(title, node_id="marked")
+        store.add_node(word, node_id="bare")
+        store.add_node(title.casefold(), node_id="folded")
+        store.add_node(word.casefold(), node_id="stripped")
+        assert build_cues(store)["built"] == 4
+        prefix = " ".join(f"w{i}" for i in range(31))
+        for query in (f"{other} {title}", f"{title} {other}"):
+            assert ids(store, query) == ["marked", "bare", "folded", "stripped"]
+            assert ids(store, f"{prefix} {query}") == ["marked", "bare", "folded", "stripped"]
+            assert ids(store, f"extra {prefix} {query}") == []
+
+
+@pytest.mark.parametrize("context", ["İstanbul", "Μαΐου"])
+def test_rejected_sharp_s_keeps_folded_context_ranking(weather_config, context):
+    # The context splits into two folded words. Regen occupies slot 32.
+    prefix = " ".join(f"w{i}" for i in range(29))
+    query = f"{prefix} {context} Regen"
+    with closing(Store(weather_config)) as store:
+        store.add_node(context, node_id="short")
+        store.add_node(f"{context} mit Regen", node_id="detailed")
+        store.add_node("Weiß", node_id="extra")
+        assert build_cues(store)["built"] == 3
+        for suffix in ("", " Weiss", " Weiß", " WEIẞ"):
+            assert ids(store, query + suffix, limit=1) == ["detailed"]
+            assert ids(store, query + suffix) == ["detailed"]

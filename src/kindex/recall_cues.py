@@ -57,7 +57,7 @@ _LIGATURE_CORE = re.compile(rf"\w.*\w[{_DIACRITICS}]*")
 _PLAIN_WORD = re.compile(r"\w+")
 _MAX_QUERY_TERMS = 32
 _MAX_QUERY_SPAN = 240  # Maximum length of a cue.
-# Allow at most one additional OR batch per term slot for sharp-s spellings.
+# Bound extra literal spellings separately from the distinct query terms.
 _MAX_SHARP_VARIANTS = _MAX_QUERY_TERMS * _MAX_QUERY_TERMS
 
 
@@ -405,47 +405,82 @@ def _folded_words(words: Iterable[str], has_ligature: bool) -> list[str]:
     return list(dict.fromkeys(normalized))
 
 
+def _ordinary_groups(distinct: dict[str, str], has_ligature: bool) -> list[_SearchGroup]:
+    """Plain OR searches use the folded keys. Ligature searches start with the originals."""
+    if not has_ligature:
+        return [_SearchGroup(terms=list(distinct))]
+    tokens = list(distinct.values())
+    normalized = _folded_words(tokens, has_ligature)
+    fallback = [term for term in normalized if _term_key(term) not in distinct]
+    return [_SearchGroup(terms=tokens), _SearchGroup(terms=fallback[:_MAX_QUERY_TERMS])]
+
+
+class _Spellings(BaseModel):
+    """Search one spelling per term, then its variants before the next group."""
+
+    first: dict[str, str] = Field(default_factory=dict)
+    variants: dict[str, str] = Field(default_factory=dict)
+
+    def batches(self) -> Iterable[list[str]]:
+        if self.first:
+            yield list(self.first.values())
+        words = list(self.variants.values())
+        for start in range(0, len(words), _MAX_QUERY_TERMS):
+            yield words[start:start + _MAX_QUERY_TERMS]
+
+
 def _group_spellings(query: str, has_ligature: bool,
                      indexed_char: Callable[[str], str | None]) -> list[_SearchGroup]:
     """Reserve priority for sharp-s hits, counting Weiß and Weiss as one word."""
     admitted: dict[str, str] = {}
-    runs: dict[str, str] = {}
-    unmarked: dict[str, str] = {}
-    attached: dict[str, str] = {}
-    intact: dict[str, str] = {}
-    marked: dict[str, str] = {}
-    exact: dict[str, str] = {}
-    parts: dict[str, str] = {}
-    unmarked_parts: dict[str, str] = {}
+    ligature_keys: dict[str, str] = {}
+    runs = _Spellings()
+    unmarked = _Spellings()
+    attached = _Spellings()
+    intact = _Spellings()
+    marked = _Spellings()
+    exact = _Spellings()
+    parts = _Spellings()
+    unmarked_parts = _Spellings()
+    context = _Spellings()
     sharp_variants: dict[str, str] = {}
-    context: dict[str, str] = {}
     context_variants: dict[str, str] = {}
 
     def literal_key(word: str) -> str:
         return "".join(" " if part is None else part for part in map(indexed_char, word))
 
-    def remember(group: dict[str, str], spelling: str, key: str | None = None) -> None:
-        # Reserve one literal per admitted term before adding variants. For
-        # example, Großstraße, Grossstraße and Großstrasse share one slot.
+    def remember(group: _Spellings, spelling: str, key: str | None = None) -> None:
         if key is None:
-            key = _spelling_key(spelling, has_ligature)
-        first = group.get(key)
-        if first is None:
-            if len(group) < _MAX_QUERY_TERMS:
-                group[key] = spelling
+            # A pasted bullet or a combining mark can change the indexed
+            # spelling without adding a new sharp-s term to the query.
+            key = next(k for _, word, k in _sharp_s_terms(spelling, has_ligature)
+                       if _SHARP_S.search(word))
+        first = group.first.get(key)
+        if first is None and len(group.first) < _MAX_QUERY_TERMS:
+            group.first[key] = spelling
             return
 
-        # unicode61 can distinguish literals that Python folds together.
-        # Keep a separate, bounded set of alternatives, including both
-        # marked and bare spellings, without taking another word's slot.
+        if spelling == first:
+            return
+        literal = literal_key(spelling)
+        if first is not None and literal == literal_key(first):
+            return
+        # A spelling can belong to multiple groups. Count it once and
+        # let _cue_searches select its highest-priority occurrence.
         variants = context_variants if group is context else sharp_variants
         bound = _MAX_QUERY_TERMS if group is context else _MAX_SHARP_VARIANTS
-        if spelling != first and len(variants) < bound:
-            literal = literal_key(spelling)
-            if literal != literal_key(first):
-                variants.setdefault(literal, spelling)
+        if literal in variants or len(variants) < bound:
+            group.variants[literal] = variants.setdefault(literal, spelling)
 
     for start, word, key in _sharp_s_terms(query, has_ligature):
+        if has_ligature and _LIGATURE.search(word):
+            # Only the sharp-s form loses its outer bullets in _sharp_s_terms.
+            # Reuse the first slot for a marked Weissﬁsch / Weißﬁsch pair
+            # in either order, leaving unrelated ligature terms distinct.
+            core = _OUTER_MARKERS.sub("", key)
+            first_key = ligature_keys.setdefault(core, key)
+            if _SHARP_S.search(word) or first_key in exact.first:
+                key = first_key
         if len(admitted) == _MAX_QUERY_TERMS and key not in admitted:
             # A single marked span can include both the last accepted term
             # and the first rejected one. Never expand the rejected suffix.
@@ -459,7 +494,12 @@ def _group_spellings(query: str, has_ligature: bool,
         elif has_ligature or (len(key) != len(word) and _term_key(word) != key):
             # A ligature anywhere in the query preserves all literal context.
             # Python and unicode61 can disagree even on single-letter folds.
-            remember(context, word)
+            remember(context, word, _spelling_key(word, has_ligature))
+
+    if not exact.first:
+        # A sharp s beyond the cutoff must not promote literal context
+        # (e.g. İstanbul) ahead of the ordinary folded OR search.
+        return _ordinary_groups(admitted, has_ligature)
 
     for tokens, spellings in _word_parts(query, indexed_char):
         adjacent_words = set()
@@ -472,7 +512,10 @@ def _group_spellings(query: str, has_ligature: bool,
             if span != original and len(span) <= _MAX_QUERY_SPAN:
                 remember(intact, span)
             key = _spelling_key(original, has_ligature)
-            remember(exact if key in exact else marked, original, key)
+            if key in exact.first:
+                remember(exact, original, key)
+            else:
+                remember(marked, original)
         for primary, token in tokens:
             # A pasted marker can prefix a complete indexed compound.
             # Keep internal symbols and prefer the source with its marker.
@@ -482,44 +525,50 @@ def _group_spellings(query: str, has_ligature: bool,
             if bare != token and bare not in core_words:
                 remember(unmarked if primary else unmarked_parts, bare)
 
-    originals = [list(group.values()) for group in
-                 (runs, unmarked, attached, intact, marked, exact, parts, unmarked_parts)]
-    # Search variants before folding, in OR batches of at most 32 terms.
-    alternatives = list(sharp_variants.values())
-    originals.extend(alternatives[i:i + _MAX_QUERY_TERMS]
-                     for i in range(0, len(alternatives), _MAX_QUERY_TERMS))
     if has_ligature:
         # Reserve slots for new words before variants of context that has
         # its own literal search. Even those variants may differ in unicode61.
         normalized = _folded_words(admitted.values(), has_ligature)
-        folded = sorted(normalized, key=lambda term: term in context)[:_MAX_QUERY_TERMS]
-        sharp_keys = set(_folded_words(exact.values(), has_ligature))
+        folded = sorted(normalized, key=lambda term: term in context.first)[:_MAX_QUERY_TERMS]
         # Don't reintroduce terms beyond the cap through another spelling.
-        seen = set(normalized)
+        seen = set(normalized).difference(folded)
     else:
         # Plain terms were already split after case folding.
         folded = list(admitted)
-        sharp_keys = set(exact)
-        seen = set(folded)
-    fallbacks = []
-    for group in originals:
-        keys = _folded_words(group, has_ligature)
-        fallbacks.append([key for key in keys if key not in seen][:_MAX_QUERY_TERMS])
-        seen.update(keys)
+        seen = set()
 
     # Score each spelling with its neighbors. Keep the literal and folded
     # vocabularies separate so both fit even at the 32-term cutoff.
-    neighbors = tuple(dict.fromkeys(word for key, word in admitted.items() if key not in exact))
-    folded_sharp = [term for term in folded if term in sharp_keys]
-    other_folds = [term for term in folded if term not in sharp_keys]
-    groups = [_SearchGroup(terms=group, context=neighbors) for group in originals if group]
+    neighbors = tuple(dict.fromkeys(
+        word for key, word in admitted.items() if key not in exact.first
+    ))
+    groups = []
+    fallbacks = []
+
+    def add_fallback(terms: Iterable[str]) -> None:
+        batch = [term for term in terms if term not in seen][:_MAX_QUERY_TERMS]
+        if batch:
+            fallbacks.append(batch)
+            seen.update(batch)
+
+    for group in (runs, unmarked, attached, intact, marked, exact, parts, unmarked_parts):
+        # Mirror literal priority when folding. In particular, keep the
+        # complete marked spelling ahead of the stripped OR term.
+        if group is exact and not has_ligature:
+            # These keys preserve word boundaries introduced by case folding.
+            add_fallback(exact.first)
+        for batch in group.batches():
+            groups.append(_SearchGroup(terms=batch, context=neighbors))
+            add_fallback(_folded_words(batch, has_ligature))
+
     # Literal context (e.g. İstanbul) used to get a search before folding.
     # Prefer its matches within the folded results, never ahead of them.
-    preferred = neighbors if context else ()
+    other_folds = [term for term in folded if term not in seen]
+    preferred = neighbors if context.first else ()
     groups.extend(_SearchGroup(terms=group, context=tuple(other_folds), preferred_context=preferred)
-                  for group in [folded_sharp, *fallbacks] if group)
+                  for group in fallbacks)
     # Context-only hits can fill spare slots after both spellings.
-    for group in (list(context.values()), list(context_variants.values()), other_folds):
+    for group in (*context.batches(), other_folds):
         if group:
             groups.append(_SearchGroup(terms=group))
     return groups
@@ -546,12 +595,7 @@ def _cue_searches(query: str) -> list[str]:
             distinct.setdefault(key, word)
             if len(distinct) == _MAX_QUERY_TERMS:
                 break
-        tokens = list(distinct.values())
-        groups = [_SearchGroup(terms=tokens)]
-        if has_ligature:
-            normalized = _folded_words(tokens, has_ligature)
-            fallback = [term for term in normalized if _term_key(term) not in distinct]
-            groups.append(_SearchGroup(terms=fallback[:_MAX_QUERY_TERMS]))
+        groups = _ordinary_groups(distinct, has_ligature)
 
     # Prefer the complete phrase over a BM25 hit on a shared word. The
     # regex can omit indexed symbols even when it finds just one word.
