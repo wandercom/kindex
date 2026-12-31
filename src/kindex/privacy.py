@@ -54,32 +54,36 @@ _AUTH = re.compile(
     r"(?P<prefix>\b(?:Authorization|Proxy-Authorization)[\"']?\s*[:=]\s*"
     r"[\"']?(?:Bearer|Basic|Token)\s+)(?P<value>[A-Za-z0-9._~+/=-]+)", re.I,
 )
+# Match the start of the string or a line after CR, LF or CRLF. Keep
+# indentation separate so it can never consume the next header.
+_HEADER_START = r"(?<![^\r\n])[^\S\r\n]*"
+_LIST_MARKER = r"(?:[-*+]|[^\x00-\x7f\w\s])[^\S\r\n]+"
 _QUOTED_LABEL = r"""(?:'[^'=\\\r\n]+'|"[^"=\\\r\n]+")"""
 # Match a standalone empty heading first in both passes. Leave the following
 # paragraph available for independent credential checks. A leading cookie
 # pair, indented scalar or quoted scalar still belongs to the header.
 _EMPTY_COOKIE = (
-    r"(?P<heading>(?m:^[ \t]*Cookie:))"
+    rf"(?P<heading>{_HEADER_START}Cookie:)"
     r"(?=(?:[^\S\r\n]*\r?\n){2,}"
-    r"(?![ \t]+\S+[ \t]*(?:[\r\n]|\Z))[ \t]*"
+    # A pasted YAML list can wrap a scalar or a cookie pair. Always consume
+    # a marker if present so backtracking cannot mistake it for prose.
+    rf"(?![^\S\r\n]+(?:{_LIST_MARKER})?\S+[^\S\r\n]*(?:[\r\n]|\Z))"
+    rf"[^\S\r\n]*(?:{_LIST_MARKER}|(?!{_LIST_MARKER}))"
     r"""(?:(?![^\s=]+[^\S\r\n]*=)[^\s"']"""
     # Punctuation can join a quoted label to a word or another quoted label.
     # Require it outside the quotes and exclude assignment and escape syntax.
     rf"""|{_QUOTED_LABEL}[^\w\s='"\\]+(?:\w|{_QUOTED_LABEL}(?![^\S\r\n]*=))"""
     # Check the first word after a label and any blockquote, list or task markers.
-    rf"|{_QUOTED_LABEL}:?[ \t]*\r?\n[ \t]*(?:>[ \t]*)*"
-    # Unicode symbols such as bullets, dashes and arrows can mark an item.
-    # Keep ASCII markers explicit so assignments and escapes cannot qualify.
-    r"(?:(?:[-*+]|[^\x00-\x7f\w\s])[ \t]+(?:\[[ x]\][ \t]+)?)?"
-    # Allow a word, parenthesized observation or inline link after emphasis.
-    r"(?![^\s=]+[ \t]*=)\*{0,3}"
-    r"(?:\w|\(\w[^)\r\n]*\)|\[[^\]\r\n]+\]\([^\r\n)]*\))"
+    rf"|{_QUOTED_LABEL}:?[^\S\r\n]*\r?\n[^\S\r\n]*(?:>[^\S\r\n]*)*"
+    rf"(?:{_LIST_MARKER}(?:\[[ x]\][^\S\r\n]+)?)?"
+    r"(?![^\s=]+[^\S\r\n]*=)\*{0,3}"
+    rf"(?:\w|{_QUOTED_LABEL}(?![^\S\r\n]*=)|\(\w[^)\r\n]*\)|\[[^\]\r\n]+\]\([^\r\n)]*\))"
     # A second word can complete a cookie name ("session id=value").
     # Check both leading tokens for assignment, allowing measurements later.
-    r"|(?![^\s=]+(?:[^\S\r\n]+|\r?\n[ \t]*)[^\s=]+[^\S\r\n]*=)"
+    r"|(?![^\s=]+(?:[^\S\r\n]+|\r?\n[^\S\r\n]*)[^\s=]+[^\S\r\n]*=)"
     # A wrap can separate the first two words only inside an open quote.
     r"(?=[^\s=]+[^\S\r\n][^\w=\r\n]*\w"
-    r"""|(?:'[^'\s=]+|"[^"\s=]+)\r?\n[ \t]*\w)"""
+    r"""|(?:'[^'\s=]+|"[^"\s=]+)\r?\n[^\S\r\n]*\w)"""
     # Leading apostrophes in elisions and decades need no closing quote.
     r"(?:'(?:[^\W\d_]+|[0-9]0s)[^\S\r\n](?![^'\r\n]*'[^\S\r\n]*=)"
     # Allow a matching quote on a later line of the same paragraph.
@@ -89,8 +93,8 @@ _EMPTY_COOKIE = (
 )
 _HEADER = re.compile(
     _EMPTY_COOKIE + r"|"
-    r"^(?P<prefix>[^\S\r\n]*(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie):\s*)[^\r\n]+",
-    re.I | re.M,
+    rf"(?P<prefix>{_HEADER_START}(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie):\s*)[^\r\n]+",
+    re.I,
 )
 _KEY_DECLARATION = re.compile(
     r"(?P<prefix>\bAPI[ _-]?(?:key|token)\s+is\s+)"

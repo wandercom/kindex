@@ -40,6 +40,11 @@ def check_books(books):
 
 @pytest.mark.parametrize("label,note", [
     ("disk", "Cookie:\n\ndisk pleated outward"),
+    ("disk", "Cookie:\n\n\u00a0disk pleated outward"),
+    ("disk", "Cookie.\n\n\u00a0disk pleated outward"),
+    ("disk", 'Cookie:\n\n"Outward":\n- "disk pleated along the rim"'),
+    ("disk", 'Cookie.\n\n"Outward":\n- "disk pleated along the rim"'),
+    ("rosette", "Cookie:\r\n\r\n  - 'rosette folded clockwise'"),
     ("disk", 'Cookie:\n\n"Outward":\n→ disk pleated along the rim'),
     ("disk", 'Cookie.\n\n"Outward":\n→ disk pleated along the rim'),
     ("rosette", "Cookie:\r\n\r\n'Clockwise':\r\n  ↳ rosette folded at the center"),
@@ -149,21 +154,34 @@ def test_indented_cookie_scalar_is_redacted():
     assert redact_text(prefix + "paperfold") == prefix + REDACTED
 
 
-@pytest.mark.parametrize("separator", ["\n", "\n  ", "\n\n  ", "\r\n  \r\n\r\n    "])
-def test_continued_cookie_is_redacted(notebooks, separator):
+def check_cookie_edit(notebooks, text, expected):
     store, ids, notes = notebooks[0]
-    prefix = "Cookie:" + separator
-    paragraph = "\n\ndisk pleated outward"
-    text = prefix + "session=paperfold; other=sample" + paragraph
-    expected = prefix + REDACTED + paragraph
     store.update_node(ids["disk"], content=text, audience="public")
     notes["disk"] = expected
     check_books(notebooks)
     assert not store.fts_search("paperfold")
     node = store.get_node(ids["disk"])
-    assert export_record(node, [], {ids["disk"]}, public=True)["content"] == expected
     # Public export must also protect records written before filtering.
-    assert export_record(dict(node, content=text), [], {ids["disk"]}, public=True)["content"] == expected
+    for record in (node, dict(node, content=text)):
+        assert export_record(record, [], {ids["disk"]}, public=True)["content"] == expected
+
+
+@pytest.mark.parametrize("prefix,value", [
+    ("\rCookie: ", "theme=light; sid=paperfold"),
+    ("headers:\n  Cookie:\n\n    ", "- sid=paperfold"),
+    ("headers:\n  Cookie:\n\n    ", '- "session id=paperfold"'),
+    ("headers:\n  Cookie:\n\n    ", "- paperfold"),
+])
+def test_cookie_values_stay_private(notebooks, prefix, value):
+    check_cookie_edit(notebooks, prefix + value, prefix + REDACTED)
+
+
+@pytest.mark.parametrize("separator", ["\n", "\n  ", "\n\n  ", "\r\n  \r\n\r\n    "])
+def test_continued_cookie_is_redacted(notebooks, separator):
+    prefix = "Cookie:" + separator
+    paragraph = "\n\ndisk pleated outward"
+    text = prefix + "session=paperfold; other=sample" + paragraph
+    check_cookie_edit(notebooks, text, prefix + REDACTED + paragraph)
 
 
 @pytest.mark.parametrize("prefix,suffix", [
@@ -173,16 +191,8 @@ def test_continued_cookie_is_redacted(notebooks, separator):
     ("  Cookie:\n\n  ", ""),
 ])
 def test_cookie_pair_after_blank_line(notebooks, prefix, suffix):
-    store, ids, notes = notebooks[0]
     text = prefix + "sid=paperfold" + suffix
-    expected = prefix + REDACTED + suffix
-    store.update_node(ids["disk"], content=text, audience="public")
-    notes["disk"] = expected
-    check_books(notebooks)
-    assert not store.fts_search("paperfold")
-    node = store.get_node(ids["disk"])
-    for record in (node, dict(node, content=text)):
-        assert export_record(record, [], {ids["disk"]}, public=True)["content"] == expected
+    check_cookie_edit(notebooks, text, prefix + REDACTED + suffix)
 
 
 @pytest.mark.parametrize("paragraph,expected", [
@@ -193,13 +203,5 @@ def test_cookie_pair_after_blank_line(notebooks, prefix, suffix):
     ("'Twas folded outward at angle=30 degrees.", "'Twas folded outward at angle=30 degrees."),
 ])
 def test_cookie_paragraph_assignments(notebooks, paragraph, expected):
-    store, ids, notes = notebooks[0]
     prefix = "Cookie:\n\n"
-    text = prefix + paragraph
-    store.update_node(ids["disk"], content=text, audience="public")
-    notes["disk"] = prefix + expected
-    check_books(notebooks)
-    assert not store.fts_search("paperfold")
-    node = store.get_node(ids["disk"])
-    for record in (node, dict(node, content=text)):
-        assert export_record(record, [], {ids["disk"]}, public=True)["content"] == prefix + expected
+    check_cookie_edit(notebooks, prefix + paragraph, prefix + expected)
