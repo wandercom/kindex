@@ -155,25 +155,34 @@ def ingest_recent_commits(store: "Store", repo_path: str | Path = ".",
         raise ValueError(reason)
     repo_path = Path(repo_path).resolve()
 
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(repo_path), "log", f"--max-count={limit}",
-             "--pretty=format:%H|%s|%an|%aI"],
-            capture_output=True, text=True, timeout=10,
-        )
+    def read_log(separator: str) -> list[str]:
+        fields = separator.join(("%H", "%s", "%an", "%aI"))
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(repo_path), "log", f"--max-count={limit}",
+                 f"--pretty=format:{fields}"],
+                capture_output=True, text=True, timeout=10,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return []
         if result.returncode != 0:
-            return 0
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return 0
+            return []
+        return result.stdout.strip().split("\n")
+
+    separator = "|"
+    lines = read_log(separator)
+    # Both subject and author can contain pipes. Resolve the entire log before
+    # writing any nodes, since the store creates attribution links on insert.
+    if any(line.count(separator) > 3 for line in lines):
+        lines = read_log("%x00")
+        separator = "\0"
 
     count = 0
     repo_name = repo_path.name
 
-    for line in result.stdout.strip().split("\n"):
-        if not line:
-            continue
-        parts = line.split("|", 3)
-        if len(parts) < 4:
+    for line in lines:
+        parts = line.split(separator)
+        if len(parts) != 4:
             continue
 
         sha, subject, author, date = parts
