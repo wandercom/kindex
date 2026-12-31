@@ -625,3 +625,126 @@ def test_revert_after_replacement(tmp_vault, interrupted):
     source.connects_to.clear()
     tmp_vault.add_edge("a", "c", 0.4, "replacement")
     check(tmp_vault, notes, {("a", "c"): (0.4, "replacement")})
+
+
+def test_complete_tags_and_indented_delimiter_round_trip(tmp_vault):
+    path = tmp_vault.config.topics_dir / "a.md"
+    path.write_text(
+        "---\ntopic: id-a\ntitle: Notebook\ndescription: |-\n  up\n  ---\n  down\n"
+        "approved: !!bool true\ndate_filed: !!timestamp 2025-01-31\n"
+        "count: !!int 3\nrate: !!float 0.5\nexcerpt: First\n---\nFirst\n---\nSecond\n",
+        encoding="utf-8",
+    )
+    notes = {"a": Note("up\n---\ndown", "First\n---\nSecond", "First")}
+    check(tmp_vault.load(), notes, {})
+    tmp_vault.save_topic(tmp_vault.topics["a"])
+    check(tmp_vault, notes, {})
+    for view in (tmp_vault, Vault(tmp_vault.config).load()):
+        node = view.topics["a"]
+        assert node.approved is True
+        assert node.date_filed.isoformat() == "2025-01-31"
+        assert (node.count, node.rate) == (3, 0.5)
+
+
+@pytest.mark.parametrize("field", [
+    "approved: !!bool", "date_filed: !!timestamp 2025-", "count: !!int", "rate: !!float",
+])
+@pytest.mark.parametrize("committed", [False, True])
+def test_unfinished_yaml_tag_during_recovery(tmp_vault, field, committed):
+    for slug in "ab":
+        save(tmp_vault, slug, Note(slug, "Page", slug))
+    draft = tmp_vault.config.topics_dir / "draft.md"
+    text = f"---\n{field}\n---\nIn progress\n"
+    draft.write_text(text, encoding="utf-8")
+    replace = os.replace
+    interruption = OSError("interrupted")
+
+    def interrupt(src, dst):
+        if committed:
+            replace(src, dst)
+        raise interruption
+
+    with patch("kindex.vault.os.replace", interrupt), pytest.raises(OSError) as raised:
+        tmp_vault.add_edge("a", "b", 0.6, "split")
+    assert raised.value is interruption
+    fresh = Vault(tmp_vault.config).load()
+    assert fresh.topics["draft"].body == draft.read_text(encoding="utf-8") == text
+    expected = [Edge(target="b", weight=0.6, reason="split")] if committed else []
+    for view in (tmp_vault, fresh):
+        assert view.topics["a"].connects_to == view.edges_from("a") == expected
+        assert view.edges_to("b") == [("a", edge) for edge in expected]
+
+
+@pytest.mark.parametrize("before, after", [(0.4, None), (0.4, 0.8), (None, 0.8)])
+def test_retry_respects_other_writers_skill_links(tmp_vault, before, after):
+    for slug in "abc":
+        save(tmp_vault, slug, Note(slug, "Page", slug))
+
+    def save_skill(weight):
+        edges = [] if weight is None else [Edge(target="b", weight=weight, reason="skill")]
+        tmp_vault.save_skill(SkillNode(slug="a", skill="drawing", connects_to=edges))
+
+    if before is not None:
+        save_skill(before)
+    stale = Vault(tmp_vault.config).load()
+    save_skill(after)
+    skill_links = [] if after is None else [Edge(target="b", weight=after, reason="skill")]
+    topic_link = Edge(target="c", weight=0.6, reason="split")
+
+    interrupted_link(stale, "a", "c")
+    for view in (stale, Vault(tmp_vault.config).load()):
+        assert view.edges_from("a") == skill_links
+        assert view.edges_to("b") == [("a", edge) for edge in skill_links]
+        assert view.edges_to("c") == []
+
+    stale.add_edge("a", "c", 0.6, "split")
+    for view in (stale, Vault(tmp_vault.config).load()):
+        assert view.edges_from("a") == [topic_link, *skill_links]
+        assert view.edges_to("b") == [("a", edge) for edge in skill_links]
+        assert view.edges_to("c") == [("a", topic_link)]
+
+
+def test_skill_body_edit_keeps_shared_slug_link_order(tmp_vault):
+    from kindex.graph import build_nx
+
+    for slug in "ab":
+        save(tmp_vault, slug, Note(slug, "Page", slug))
+    topic = Edge(target="b", weight=0.3, reason="topic")
+    skill = Edge(target="b", weight=0.7, reason="skill")
+    tmp_vault.add_edge("a", "b", topic.weight, topic.reason)
+    tmp_vault.save_skill(SkillNode(slug="a", skill="drawing", connects_to=[skill]))
+    vault = Vault(tmp_vault.config).load()
+    assert build_nx(vault)["a"]["b"]["weight"] == 0.7
+    vault.skills["a"].body = "Updated practice notes"
+    vault.save_skill(vault.skills["a"])
+
+    for view in (vault, Vault(vault.config).load()):
+        assert view.skills["a"].body == "Updated practice notes"
+        assert build_nx(view)["a"]["b"]["weight"] == 0.7
+        assert view.edges_from("a") == [topic, skill]
+        assert view.edges_to("b") == [("a", topic), ("a", skill)]
+
+
+def test_shared_slug_retry_keeps_backlinks_in_load_order(tmp_vault):
+    for slug in "abc":
+        save(tmp_vault, slug, Note(slug, "Page", slug))
+    topic = Edge(target="b", weight=0.3, reason="topic")
+    skill = Edge(target="b", weight=0.7, reason="skill")
+    other = Edge(target="b", weight=0.5, reason="other")
+    tmp_vault.add_edge("a", "b", topic.weight, topic.reason)
+    tmp_vault.save_skill(SkillNode(slug="a", skill="drawing", connects_to=[skill]))
+    tmp_vault.add_edge("c", "b", other.weight, other.reason)
+    incoming = [("a", topic), ("c", other), ("a", skill)]
+    assert tmp_vault.edges_to("b") == incoming
+    tmp_vault.load()
+    tmp_vault.skills["a"].body = "Updated practice notes"
+    tmp_vault.save_skill(tmp_vault.skills["a"])
+    assert tmp_vault.edges_to("b") == incoming
+
+    interrupted_link(tmp_vault, "a", "b")
+    assert tmp_vault.edges_to("b") == incoming
+    tmp_vault.add_edge("a", "b", 0.6, "retry")
+    updated = Edge(target="b", weight=0.6, reason="retry")
+    for view in (tmp_vault, Vault(tmp_vault.config).load()):
+        assert view.edges_from("a") == [updated, skill]
+        assert view.edges_to("b") == [("a", updated), ("c", other), ("a", skill)]

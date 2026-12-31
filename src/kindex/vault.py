@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+from bisect import bisect_right
 from collections import defaultdict
 from pathlib import Path
 from threading import Lock, RLock
@@ -22,6 +23,7 @@ _registry_lock = Lock()
 
 _OPENING = re.compile(r"---(?:[ \t]+(?:#[^\n]*)?)?\n")
 _BOUNDARY = re.compile(r"^---[ \t]*(?:\r?\n|\Z)", re.MULTILINE)
+_LINK_ADAPTER = TypeAdapter(list[Edge])
 
 
 def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
@@ -47,8 +49,9 @@ def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
     header = content[opening.end():closing.start()]
     try:
         meta = yaml.safe_load(header)
-    except (yaml.YAMLError, ValueError, OverflowError):
-        # PyYAML can raise native conversion errors for invalid timestamps.
+    except (yaml.YAMLError, ValueError, OverflowError, LookupError, AttributeError):
+        # PyYAML's bool, numeric and timestamp constructors can raise native
+        # exceptions for incomplete tagged scalars in a draft.
         return {}, content
     # Empty documents and explicit YAML null both load as None.
     if meta is None and all(not line.strip() or line.lstrip().startswith("#")
@@ -160,6 +163,9 @@ class Vault:
         self.skills: dict[str, SkillNode] = {}
         self.forward: dict[str, list[Edge]] = defaultdict(list)
         self.reverse: dict[str, list[tuple[str, Edge]]] = defaultdict(list)
+        # A source slug alone cannot distinguish topic and skill backlinks.
+        # In each reverse list, all topic entries precede the skill entries.
+        self._topic_backlink_count: dict[str, int] = defaultdict(int)
         # Views of the same directory must serialize the entire read-modify-write.
         with _registry_lock:
             self._write_lock = _vault_locks.setdefault(self.data_path.resolve(), RLock())
@@ -183,6 +189,7 @@ class Vault:
             self.skills.clear()
             self.forward.clear()
             self.reverse.clear()
+            self._topic_backlink_count.clear()
 
             self._load_topics()
             self._load_skills()
@@ -218,28 +225,46 @@ class Vault:
 
     def _build_indexes(self) -> None:
         for node in self._baseline.values():
-            self._index_links(node.slug, node.connects_to)
+            self._index_links(node.slug, node.connects_to, skill=isinstance(node, SkillNode))
 
-    def _index_links(self, slug: str, links: list[Edge]) -> None:
+    def _index_links(self, slug: str, links: list[Edge], *, skill: bool) -> None:
         for saved in links:
             # Keep both indexes independent of drafts and the merge baseline.
             edge = saved.model_copy(deep=True)
             self.forward[slug].append(edge)
-            self.reverse[edge.target].append((slug, edge))
+            # Match load's filename order within each directory. Insert after
+            # equal names to retain the original order of parallel edges.
+            incoming = self.reverse[edge.target]
+            split = self._topic_backlink_count[edge.target]
+            lo, hi = (split, len(incoming)) if skill else (0, split)
+            pos = bisect_right(incoming, f"{slug}.md", lo, hi, key=lambda pair: f"{pair[0]}.md")
+            incoming.insert(pos, (slug, edge))
+            if not skill:
+                self._topic_backlink_count[edge.target] += 1
 
     def _publish_links(self, node: TopicNode | SkillNode) -> None:
         """Replace only this source's links after a successful save."""
         slug = node.slug
+        # A topic and skill can share a slug. Read the sibling's durable
+        # links, since its merge baseline can predate another writer's edit.
+        if isinstance(node, TopicNode):
+            topic_links = node.connects_to
+            skill_links = self._saved_links(self.config.skills_dir / f"{slug}.md")
+        else:
+            topic_links = self._saved_links(self.config.topics_dir / f"{slug}.md")
+            skill_links = node.connects_to
+
         for target in {edge.target for edge in self.forward.pop(slug, [])}:
             incoming = self.reverse[target]
-            incoming[:] = [pair for pair in incoming if pair[0] != slug]
-            if not incoming:
+            split = self._topic_backlink_count.pop(target)
+            topics = [pair for pair in incoming[:split] if pair[0] != slug]
+            incoming[:] = topics + [pair for pair in incoming[split:] if pair[0] != slug]
+            if incoming:
+                self._topic_backlink_count[target] = len(topics)
+            else:
                 del self.reverse[target]
-        self._index_links(node.slug, node.connects_to)
-        # A topic and skill can share a slug in separate directories.
-        other = self.skills if isinstance(node, TopicNode) else self.topics
-        if slug in other and other[slug].path in self._baseline:
-            self._index_links(slug, self._baseline[other[slug].path].connects_to)
+        self._index_links(slug, topic_links, skill=False)
+        self._index_links(slug, skill_links, skill=True)
 
     def get(self, slug: str) -> TopicNode | SkillNode | None:
         return self.topics.get(slug) or self.skills.get(slug)
@@ -297,25 +322,26 @@ class Vault:
             self._recover_links()
             raise
 
+    def _saved_links(self, path: Path) -> list[Edge]:
+        """Read links without validating unrelated draft fields."""
+        try:
+            meta, _ = parse_frontmatter(path)
+            return _LINK_ADAPTER.validate_python(meta.get("connects_to", []))
+        except FileNotFoundError:
+            return []
+        except (OSError, UnicodeError, ValidationError):
+            # Keep the last known links for an unreadable draft.
+            previous = self._baseline.get(path)
+            return previous.connects_to if previous is not None else []
+
     def _recover_links(self) -> None:
-        """Include other writers' links without validating unrelated draft fields."""
+        """Rebuild both indexes from disk, including other writers' links."""
         saved = Vault(self.config)
-        adapter = TypeAdapter(list[Edge])
-        for directory in (self.config.topics_dir, self.config.skills_dir):
+        for directory, skill in ((self.config.topics_dir, False), (self.config.skills_dir, True)):
             for path in sorted(directory.glob("*.md")):
-                try:
-                    meta, _ = parse_frontmatter(path)
-                    links = adapter.validate_python(meta.get("connects_to", []))
-                except FileNotFoundError:
-                    continue
-                except (OSError, UnicodeError, ValidationError):
-                    # Keep the last known links for an unreadable draft.
-                    previous = self._baseline.get(path)
-                    if previous is None:
-                        continue
-                    links = previous.connects_to
-                saved._index_links(path.stem, links)
+                saved._index_links(path.stem, self._saved_links(path), skill=skill)
         self.forward, self.reverse = saved.forward, saved.reverse
+        self._topic_backlink_count = saved._topic_backlink_count
 
     def save_topic(self, node: TopicNode) -> None:
         with self._write_lock:
