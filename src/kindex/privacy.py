@@ -69,14 +69,20 @@ _QUOTED_LABEL = (
 # parameters are checked separately. Keep checking assignments in the label.
 _INLINE_LINK = r"[*_]{0,3}!?\[[^\]=\r\n]*\]\([^\r\n)]*\)(?![*_]{0,3}[^\S\r\n]*=)"
 _COOKIE_PAIR = r"[^\s=]+[^\S\r\n]*="
-# A flat caption has multiple words, without flow delimiters or assignments.
+# At the heading's level a caption can join two phrases with punctuation.
+# Keep bare key/value pairs and short flow collections out of this exception.
 _CAPTION_WORD = r'[^\s\[\]{},:"=]+'
 _CAPTION_TEXT = rf"(?=\w){_CAPTION_WORD}(?:[^\S\r\n]+{_CAPTION_WORD})+"
-_BRACKETED_CAPTION = rf"\[{_CAPTION_TEXT}\][^\S\r\n]*(?:[\r\n]|\Z)"
-# Require both a unit and trailing prose to distinguish a measurement from
-# a numeric credential or a cookie pair immediately after the annotation.
-_MEASUREMENT = (
-    rf"\[{_CAPTION_TEXT}[^\S\r\n]*=[^\S\r\n]*[+-]?\d+(?:\.\d+)?[°%]\]"
+_BRACKETED_CAPTION = (
+    rf"\[{_CAPTION_TEXT}(?:[:,][^\S\r\n]+{_CAPTION_TEXT})*\][^\S\r\n]*(?:[\r\n]|\Z)"
+)
+# A closed label or task box followed by prose is not a YAML collection.
+# Match quoted words in full so a ']' inside a quoted item cannot end it.
+_LABEL_WORD = rf"(?:(?=\w){_CAPTION_WORD}|{_QUOTED_LABEL})"
+_ANNOTATED_PROSE = (
+    rf"\[(?: |{_LABEL_WORD}(?:[^\S\r\n]+{_LABEL_WORD})*"
+    # Measurements need a unit to distinguish them from numeric credentials.
+    rf"|{_CAPTION_TEXT}[^\S\r\n]*=[^\S\r\n]*[+-]?\d+(?:\.\d+)?[°%])\]"
     rf"[^\S\r\n]+(?!{_COOKIE_PAIR})\w"
 )
 # A flat sequence ends at the first ']'. An apostrophe following a word
@@ -127,7 +133,7 @@ _QUOTED_PROSE = (
 _EMPTY_COOKIE = (
     rf"(?P<heading>(?P<indent>{_HEADER_START})Cookie:)"
     rf"(?=(?:[^\S\r\n]*{_LINE_BREAK}){{2,}}"
-    rf"(?:[^\S\r\n]*(?:{_LIST_MARKER})?(?:{_INLINE_LINK}|{_MEASUREMENT})"
+    rf"(?:[^\S\r\n]*(?:{_LIST_MARKER})?(?:{_INLINE_LINK}|{_ANNOTATED_PROSE})"
     rf"|(?!(?P=indent)[^\S\r\n]+)[^\S\r\n]*{_BRACKETED_CAPTION}"
     # YAML permits a sequence dash aligned with its parent key. A mapping
     # without the dash still needs deeper indentation to belong to Cookie.
@@ -135,8 +141,9 @@ _EMPTY_COOKIE = (
     # A scalar, including an aligned sequence item, can end in a YAML comment.
     rf"(?!(?:[^\S\r\n]+(?:{_LIST_MARKER})?|(?P=indent)-[^\S\r\n]+)"
     r"\S+(?:[^\S\r\n]+#|[^\S\r\n]*(?:[\r\n]|\Z)))"
-    # Always consume a marker so backtracking cannot mistake it for prose.
-    rf"[^\S\r\n]*(?:{_LIST_MARKER}|(?!{_LIST_MARKER}))"
+    # Check before stripping a marker too: '-', '+' and '*' are cookie names
+    # even when whitespace separates them from the equals sign.
+    rf"[^\S\r\n]*(?!{_COOKIE_PAIR})(?:{_LIST_MARKER}|(?!{_LIST_MARKER}))"
     # A cookie name can contain apostrophes. Check the entire leading
     # name for an assignment before interpreting quotes as a label.
     rf"(?!{_YAML_VALUE}|{_COOKIE_PAIR})"

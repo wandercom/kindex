@@ -132,6 +132,10 @@ def test_one_edit(notebooks, label, note):
 @pytest.mark.parametrize("paragraph", [
     "disk pleated outward",
     "[Fig. 2 — disk pleated outward]",
+    "[Fig. 2: disk pleated outward]",
+    "[Fig. 2, disk pleated outward]",
+    '[disk "A"] pleated outward [figure 2]',
+    "  - [x] disk pleated outward: no cracks",
     "[fold angle = 30°] disk pleated outward",
     "[disk] pleated outward [figure 2]",
     "[disk's rim] pleated outward [figure 2]",
@@ -307,3 +311,13 @@ def test_apostrophes_in_cookie_name(notebooks, name):
     cookie[name] = "paperfold"
     prefix = "Cookie:\n\n"
     check_cookie_edit(notebooks, prefix + cookie[name].OutputString(), prefix + REDACTED)
+
+
+@pytest.mark.parametrize("name", ["-", "+", "*"])
+def test_cookie_name_with_space_before_equals(notebooks, name):
+    value = f"{name} =light; sid=paperfold"
+    cookie = SimpleCookie(value)
+    assert cookie[name].value == "light"
+    assert cookie["sid"].value == "paperfold"
+    prefix = "Cookie:\n\n"
+    check_cookie_edit(notebooks, prefix + value, prefix + REDACTED)
