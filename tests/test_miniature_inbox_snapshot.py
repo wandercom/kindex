@@ -25,8 +25,8 @@ def iso(timestamp):
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
 
 
-def check_version(snapshot, tied, reviews, timestamp):
-    assert snapshot["unread_count"] == len(tied) + 1
+def check_version(snapshot, tied, reviews, timestamp, *, unread_count):
+    assert snapshot["unread_count"] == unread_count
     expected = ["loft-table", *sorted(tied), "loft-seat-old"]
     assert [a["id"] for a in snapshot["alerts"]] == expected[:1000]
     empty = {"attempted_at": None, "accepted_at": None, "error": None}
@@ -58,10 +58,14 @@ def test_inbox_snapshot_during_receipt_change(tmp_path, seed):
     ):
         # WAL lets a caller hold its own read transaction across the writer's commit.
         writer.execute("PRAGMA journal_mode=WAL")
-        reader.row_factory = pinned.row_factory = sqlite3.Row
+        writer.row_factory = reader.row_factory = pinned.row_factory = sqlite3.Row
         notifications.ensure_schema(writer)
         extra = 1000 if seed == 9 else seed
         tied = ["loft-seat", "loft-seat-pad", "loft-desk", *(f"seat-{i}" for i in range(extra))]
+        unread_before = len(tied) + 1  # The newer loft-table is also unread.
+        # Acknowledge the last tied ID beyond the limit to change only the global total.
+        off_page = max(tied) if unread_before > 1000 else None
+        unread_after = unread_before - 1 if off_page is not None else unread_before
         rows = [(label, f"issue-{label}", T - 2, T, None, None, payload(label, 3)) for label in tied]
         rows.extend([
             ("loft-table", "issue-loft-table", T - 1, T, None, None, payload("loft-table", 2)),
@@ -91,24 +95,29 @@ def test_inbox_snapshot_during_receipt_change(tmp_path, seed):
                         "UPDATE health_alert_transports SET accepted_at=? "
                         "WHERE alert_id='loft-seat' AND name='desktop'", (T + 1,),
                     )
+                    if off_page is not None:
+                        ack = notifications.acknowledge(writer, off_page, T + 1)
+                        assert ack["ok"]
                     writer.commit()
                     self.committed = True
                 return result
 
         pinned.execute("BEGIN")
         original = notifications.inbox_snapshot(pinned)
+        if off_page is not None:
+            assert off_page not in {a["id"] for a in original["alerts"]}
         with closing(reader.cursor(factory=CommitAfterFetch)) as cursor:
             overlapping = notifications.inbox_snapshot(cursor)
             assert cursor.committed
         assert not reader.in_transaction
         following = notifications.inbox_snapshot(reader)
 
-        check_version(original, tied, 3, T)
+        check_version(original, tied, 3, T, unread_count=unread_before)
         assert notifications.inbox_snapshot(pinned) == original
         assert pinned.in_transaction
         pinned.rollback()
-        check_version(following, tied, 4, T + 1)
-        check_version(overlapping, tied, 3, T)
+        check_version(following, tied, 4, T + 1, unread_count=unread_after)
+        check_version(overlapping, tied, 3, T, unread_count=unread_before)
         assert overlapping == original
 
 
