@@ -45,6 +45,12 @@ class GlyphGrounding(TestCase):
         self.assertFalse(_is_grounded("ΤΥΠΟΣ", "ΤΥΠΟΣΒ.Α"))
         self.assertTrue(_is_grounded("τύπος", "ΤΥ\u0301ΠΟΣ.Α"))
 
+    def test_casefold_expansion_does_not_qualify_short_tokens(self):
+        source = "decision: fuß rotbraun.".ljust(199) + "!"
+        self.assertFalse(_is_grounded("Fuß rot", source))
+        self.assertTrue(_is_grounded("Fuß rotbraun", source))
+        self.assertTrue(_is_grounded("rotbraun Maß", source))
+
     def test_private_roundtrip(self):
         for separator in ("", " "):
             with self.subTest(separator=separator), TemporaryDirectory() as directory:

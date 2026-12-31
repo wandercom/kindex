@@ -169,7 +169,12 @@ def _is_grounded(item: str, haystack: str) -> bool:
         return False
     if _contains_whole_words(needle, haystack):
         return True
-    tokens = [t for t in needle.split() if len(t) > 3]
+    # Keep the original length cutoff even when folding expands a token (Fuß → fuss).
+    tokens = [
+        unicodedata.normalize("NFC", token.casefold())
+        for token in item.split()
+        if len(unicodedata.normalize("NFC", token.lower())) > 3
+    ]
     if not tokens:
         return False
     hits = sum(1 for t in tokens if _contains_whole_words(t, haystack))
