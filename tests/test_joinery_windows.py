@@ -176,3 +176,35 @@ def test_shifted_cutoff_backfill(env, second_match):
         assert json.loads(smaller)["entries"][0]["text"] == ".. elm"
     else:
         assert not smaller
+
+
+def test_equal_score_backfill_prefers_earlier_offset(env):
+    gap = "\n\u00a0\n"
+    body = "a" * 8 + gap + "." * 756 + "oak" + gap + "oak"
+    node = env.source(body)
+    store = env.ro()
+
+    def retrieve(limit):
+        result = prepare_query_context(
+            store, query="oak", project_path=env.project, evaluation_time=AT,
+            client_scope=TrustedClientScope(mode="unscoped_only"),
+            retrieval_max_bytes=limit,
+        )["retrieval"]
+        wire = result["text"].encode()
+        assert len(wire) == result["utf8_bytes"] <= limit
+        return wire
+
+    full = retrieve(8192)
+    whole, = json.loads(full)["entries"]
+    assert whole["source"]["node_id"] == node
+    # Both short matches cost the same, including three-digit byte offsets.
+    budget = len(full) - len(json.dumps(body)) + len(json.dumps("oak")) + 2
+    wire = retrieve(budget)
+    assert len(wire) == budget
+    entry, = json.loads(wire)["entries"]
+    assert entry["source"] == whole["source"]
+    assert entry["text"] == "oak"
+    assert entry["span"] == {
+        "start_byte": 768, "end_byte": 771, "sha256": sha256(b"oak").hexdigest(),
+    }
+    assert not retrieve(budget - 1)

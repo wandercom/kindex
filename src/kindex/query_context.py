@@ -535,13 +535,12 @@ def _baseline(store, request, graph, evaluation, scope):
             seen.add(whole_key)
             text = candidate
             continue
-        # Prefer the current paragraph cuts on equal scores. Former cuts
-        # can recover a stronger match or backfill an over-budget window.
+        # Prefer current cuts only when both score and source offset tie.
         cuts = [_windows(node["content"], tokens)]
         if re.search(r"[^\S \t\r\n]", node["content"]):
             cuts.append(_fallback_windows(node["content"], tokens))
         ranked = sorted(
-            (-score, priority, start, end, literal)
+            (-score, start, priority, end, literal)
             for priority, windows in enumerate(cuts)
             for start, end, literal, score in windows if score
         )
@@ -550,7 +549,7 @@ def _baseline(store, request, graph, evaluation, scope):
         # independent of that final ordering.
         selected = []
         attempted = set()
-        for _, _, start, end, literal in ranked:
+        for _, start, _, end, literal in ranked:
             if (start, end) in attempted or any(
                 start < piece["span"]["end_byte"] and end > piece["span"]["start_byte"]
                 for piece in selected
