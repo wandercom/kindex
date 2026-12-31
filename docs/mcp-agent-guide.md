@@ -117,8 +117,11 @@ constraints or previous decisions.
 `search` returns only the first 150 characters of each node, so `show` the 1-3
 relevant results before relying on them. To list a tag, use
 `list_nodes(tags=..., status="active")`: `search` applies `tags` after ranking and can
-miss matches. Without `status`, `list_nodes` includes archived and superseded nodes
-unmarked. It stops at `limit` (default 100, at most 200) without saying so.
+miss matches. `list_nodes` stops at `limit` (default 100, at most 200) without saying so.
+
+Active doesn't mean verified. Before a consequential step, search with
+`trusted_only=True`. It returns only verified nodes, so it is often empty: then search
+without it and check the claim at its source.
 
 ### Capture Knowledge
 

@@ -126,8 +126,8 @@ def test_lookup_steps_name_only_tools_this_server_has(isolated):
     guide = importlib.import_module("kindex.mcp_server").LOOKUP_GUIDE
     server = _server(isolated["repo"])
     assert server.instructions.startswith(guide)
-    arguments = {"top_k", "tags", "status", "limit"}
-    named = set(re.findall(r"`(\w+)", guide)) - arguments
+    not_tools = {"top_k", "State"}
+    named = set(re.findall(r"`(\w+)", guide)) - not_tools
     assert "show" in named
     assert named <= {tool.name for tool in asyncio.run(server.list_tools())}
 

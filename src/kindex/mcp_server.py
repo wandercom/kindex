@@ -52,27 +52,27 @@ except ImportError:
 # Shared with mcp_lite. Some clients cut long server instructions off, so this goes first.
 LOOKUP_GUIDE = (
     "## Looking things up\n"
-    "1. `search` with specific terms, such as a ticket ID or error text (`top_k` 5-8 is "
-    "usually enough). Already have a node ID? Go straight to `show`\n"
-    "2. `show` the 1-3 relevant results by ID before relying on them: `search` returns "
-    "only the first 150 characters of each node\n"
-    "- To list a tag, use `list_nodes(tags=..., status=\"active\")`; `search` applies `tags` "
-    "after ranking, so it can miss matches. Without `status`, `list_nodes` includes archived "
-    "and superseded nodes unmarked. It stops at `limit` (default 100, at most 200) without saying so\n"
-    "- Re-check a result marked `[verify: ...]` against its source\n"
+    "1. `search` with specific terms (`top_k` 5-8), then `show` the 1-3 relevant IDs: "
+    "results hold only the first 150 characters of a node\n"
+    "2. Given an ID? `show` it and read its `State` line, if any. If the note has ended and no "
+    "replacement is named, `search` its topic for a current one\n"
+    "3. To list a tag: `list_nodes(tags=..., status=\"active\")`; `search` can miss some\n"
+    "- Active doesn't mean verified. Before a consequential step, use "
+    "`search(..., trusted_only=True)`. It returns only verified nodes, so it is often empty: "
+    "then search without it and check the claim at its source\n"
 )
 
+# Claude Code cuts server instructions at 4,096 characters by default, so keep these under
+# that. Detail belongs in each tool's own description.
 mcp = FastMCP(
     "kindex",
     instructions=(
         "Kindex is a persistent knowledge graph that remembers across sessions. "
         "Use these tools proactively: the user depends on this graph as external memory.\n\n"
-
         + LOOKUP_GUIDE +
-        "- Omit `graph` unless you need one store; `global` needs a configured outer graph "
-        "and no active profile\n"
-        "- `ask` returns longer evidence, usually with standing directives: use it for broad "
-        "questions, not lookups\n\n"
+        "- Omit `graph` unless you need one store; `global` needs a configured outer graph and "
+        "no active profile\n"
+        "- `ask`: longer evidence for broad questions, not lookups\n\n"
 
         "## Session lifecycle\n"
         "1. START: `tag_start` or `tag_resume` to name this session\n"
@@ -83,66 +83,48 @@ mcp = FastMCP(
         "## What to capture (use `add` with the right node_type)\n"
         "- concept: patterns, facts, key files, domain terms, how things work\n"
         "- decision: architectural choices, trade-offs, why X over Y\n"
-        "- question: open problems, things to investigate later\n"
-        "- task: actionable work items — link to related concepts so they surface contextually\n"
+        "- question: open problems to investigate later\n"
+        "- task: actionable work items\n"
         "- skill: demonstrated abilities with evidence\n"
-        "- constraint: invariants that MUST hold (hard rules, with trigger/action: warn|verify|block)\n"
+        "- constraint: invariants that MUST hold (trigger/action: warn|verify|block)\n"
         "- directive: behavioral guidelines, style rules (soft rules with scope)\n"
-        "- watch: things that need monitoring — known instabilities, flaky tests, "
-        "APIs that might break, items needing periodic attention (set owner + expires)\n"
-        "- checkpoint: pre-flight checklists — things to verify before an event\n\n"
+        "- watch: known instabilities, flaky tests, APIs that might break (set owner + expires)\n"
+        "- checkpoint: things to verify before an event\n\n"
 
         "## When to use each tool\n"
-        "- `search`: before adding — if a matching node already exists, "
-        "prefer `edit`/`supersede` over `add` (edit, don't re-add)\n"
-        "- Retain either `project:<session>:<id>` or `global:<session>:<id>` "
-        "when returned; pass the full reference to follow-on reads and writes\n"
-        "- Source-free captures write to the selected store; `graph=\"auto\"` reads "
-        "include it and any allowed configured outer graph. Use `graph=\"project\"` "
-        "for reads contained to the selected store\n"
-        "- In graph-aware sessions, pass current qualified evidence references "
-        "in `source_refs` for derived captures; bare IDs are not valid `source_refs`\n"
+        "- `search`: before adding — if a matching node already exists, prefer "
+        "`edit`/`supersede` over `add` (edit, don't re-add)\n"
         "- `add`: capture NEW discoveries as they happen — don't batch, don't wait\n"
-        "- `edit`: correct or extend an EXISTING node instead of re-adding a near "
-        "duplicate (additive types — decision/constraint/directive/checkpoint/watch — "
+        "- `edit`: correct or extend a node (decision/constraint/directive/checkpoint/watch "
         "accept append/expires only)\n"
-        "- `supersede`: replace an additive node when its content must actually change — "
-        "creates a fresh node linked via a supersedes edge, history preserved\n"
-        "- `candidate_create`: stage a quarantined automatic capture; "
-        "`candidate_list`/`candidate_show`: inspect quarantined automatic captures; "
-        "use `candidate_accept` or `candidate_reject` only after explicit review\n"
-        "- `verify`/`invalidate`: assert verification and valid-time state; use "
-        "`trusted_only=True` on search/context for admission-controlled recall\n"
-        "- `link`: when you notice two concepts relate — specify the relationship type "
-        "(relates_to, depends_on, implements, contradicts, blocks, context_of)\n"
-        "- `learn`: after reading long files/outputs — bulk-extracts multiple concepts at once\n"
-        "- `task_add`: for work items — link them to relevant concepts with the link_to parameter\n"
-        "- `task_claim`/`task_release`: coordinate shared work with expiring task claims\n"
-        "- `task_done`/`task_list`: manage tasks — they surface contextually via graph proximity\n"
-        "- `coord_start`/`coord_post`/`coord_read`/`coord_end`: short-lived agent coordination "
-        "state; capture durable discoveries separately with `add` or `learn`\n"
-        "- `coord_join`: become a member of a conversation — members get a read cursor "
-        "(unread tracking) and receive standing messages in their session context\n"
-        "- `coord_attach`: share a graph node with a conversation as a resource — "
-        "members see who holds it when it is locked\n"
-        "- `coord_inject`: set/clear/list standing messages pushed into member sessions "
-        "until cleared (use for 'don't touch X until Y lands')\n"
+        "- `supersede`: replace one of those when its content must change; history is kept\n"
+        "- `learn`: bulk-extract concepts after reading long files/outputs\n"
+        "- Pass a returned `project:<session>:<id>` or `global:<session>:<id>` reference in full "
+        "to follow-on reads and writes\n"
+        "- Captures without `source_refs` write to the selected store; use `graph=\"project\"` "
+        "to keep reads to it\n"
+        "- In graph-aware sessions, derived captures need qualified references in `source_refs`, "
+        "not bare IDs\n"
+        "- `candidate_create`/`candidate_list`/`candidate_show`: quarantined automatic captures; "
+        "`candidate_accept` or `candidate_reject` only after explicit review\n"
+        "- `verify`/`invalidate`: assert verification and valid-time state\n"
+        "- `task_add`/`task_list`/`task_done`: work items; link them to concepts with link_to\n"
+        "- `task_claim`/`task_release`: expiring claims on shared work\n"
+        "- `coord_start`/`coord_post`/`coord_read`/`coord_end`: short-lived agent coordination; "
+        "capture durable discoveries with `add` or `learn`\n"
+        "- `coord_join`: get unread tracking and a conversation's standing messages\n"
+        "- `coord_attach`: share a node with a conversation, so members see who has it locked\n"
+        "- `coord_inject`: standing messages to members until cleared ('don't touch X until Y')\n"
         "- `lock_acquire`/`lock_release`: advisory node locks — `edit` refuses foreign "
-        "locks; locks expire by TTL, so an expired lock never blocks anyone\n"
-        "- `watch_add`: for ONGOING monitoring — flaky tests, unstable APIs, items to revisit. "
-        "Set owner and expires. Watches surface in every session's context automatically.\n"
-        "- `watch_resolve`: when a watched issue is fixed or no longer relevant\n"
-        "- `remind_create`: for TIME-BASED triggers — use `action` for shell commands, "
-        "`instructions` for Claude, or `wake` for Codex/OpenCode headless wakeups\n"
-        "- `suggest`: check for bridge opportunities between disconnected graph clusters\n"
-        "- `graph_heal`: diagnose graph health — find orphans, bridges, fading nodes\n"
-        "- `graph_merge`: merge duplicate nodes (moves edges, archives source)\n\n"
+        "locks; an expired lock never blocks anyone\n"
+        "- `watch_add`/`watch_resolve`: ONGOING monitoring; watches surface in every session\n"
+        "- `remind_create`: TIME-BASED triggers\n"
+        "- `suggest`/`graph_heal`/`graph_merge`: find bridges, check graph health, merge duplicates\n\n"
 
         "## Linking strategy\n"
-        "The graph's value is in connections: when you add a node, `link` it to the nodes it "
-        "relates to. Edge types: relates_to (general), depends_on (prerequisite), "
-        "implements (realization), contradicts (tension), blocks (impediment), "
-        "context_of (background), answers (resolves a question), supersedes (replaces)."
+        "The graph's value is in connections: `link` each new node to the nodes it relates to. "
+        "Edge types: relates_to (general), depends_on, implements, contradicts, blocks, "
+        "context_of (background), answers (resolves a question), supersedes."
     ),
 )
 
@@ -2259,8 +2241,8 @@ def list_nodes(
     Args:
         node_type: Filter by type (concept, decision, skill, person, project, etc.).
         status: Filter by status (active, archived, superseded, deprecated).
-            Empty returns every status, without marking which is which.
-            "active" can still include nodes past their expiry date.
+            Empty returns every status. A node that no longer holds is marked
+            `[ended: ...]`; "active" can still include one past its expiry date.
         audience: Filter by audience (private, team, org, public).
         tags: Filter by tags (comma-separated, AND logic — node must have all).
         limit: Maximum number of nodes to return, up to 200. A full page may

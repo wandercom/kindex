@@ -68,6 +68,18 @@ class TestMCPSearch:
         assert "ends with a rollback" not in found
         assert "ends with a rollback" in show(node_id)
 
+    def test_show_says_a_replaced_node_has_ended(self, patch_store):
+        from kindex.mcp_server import show, supersede
+        store, _ = patch_store
+        old = store.add_node("Old rule", content="old rule", node_type="decision")
+        supersede(old, "New rule", reason="changed")
+        state = next(line for line in show(old).splitlines() if line.startswith("State:"))
+        assert "ended" in state and "New rule" in state
+
+    def test_instructions_fit_where_claude_code_cuts_them(self):
+        from kindex.mcp_server import mcp
+        assert len(mcp.instructions) <= 4096
+
     def test_listing_a_tag_returns_every_live_node_and_no_retired_one(self, patch_store):
         from kindex.mcp_server import list_nodes, supersede
         store, _ = patch_store
