@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import sys
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import FrameType
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from weakref import WeakValueDictionary
@@ -72,23 +72,50 @@ class _IngestReceipts:
 
     def __init__(self, store: Store) -> None:
         self.store = store
+        self.writes = 0
+        self._conflicts = 0
         self._live: WeakValueDictionary[int, IngestResult] = WeakValueDictionary()
+        self._previews: WeakValueDictionary[int, IngestResult] = WeakValueDictionary()
 
-    def matches(self, frame: FrameType) -> bool:
-        """Match the store argument even if the plugin uses a different name."""
+    def target(self, frame: FrameType) -> bool | None:
+        """Distinguish a different store from an unknown receipt origin."""
         code = frame.f_code
         if code.co_name != "ingest":
-            return False
-        values = frame.f_locals
-        arguments = code.co_varnames[:code.co_argcount]
-        return any(values.get(arg) is self.store for arg in arguments)
+            return None
+        from ..store import Store
 
-    def record(self, result: IngestResult) -> None:
-        self._live[id(result)] = result
+        values = frame.f_locals
+        for name in code.co_varnames[:code.co_argcount]:
+            argument = values.get(name)
+            if argument is self.store:
+                return True
+            if isinstance(argument, Store):
+                return False
+        return None
+
+    def record(self, result: IngestResult, *, target: bool) -> None:
+        receipts = self._live if target else self._previews
+        receipts[id(result)] = result
+
+    def is_preview(self, result: IngestResult) -> bool:
+        """An explicit result can also predate the call, with no known store."""
+        return self._previews.get(id(result)) is result
 
     def take(self, result: IngestResult) -> bool:
         """Count a shared accumulator at most once."""
         return self._live.pop(id(result), None) is result
+
+    def record_write(self, replaced: bool) -> None:
+        self.writes += 1
+        if replaced:
+            self._conflicts += 1
+
+    def reconcile(self, result: IngestResult) -> IngestResult:
+        """Reclassify creations only for committed upserts missing from updates."""
+        if not self._conflicts or self._conflicts <= result.updated or not result.created:
+            return result
+        updates = min(result.created, self._conflicts - result.updated)
+        return replace(result, created=result.created - updates, updated=result.updated + updates)
 
 
 _active_receipts: ContextVar[_IngestReceipts | None] = ContextVar("ingest_receipts", default=None)
@@ -107,8 +134,10 @@ class IngestResult:
     def __post_init__(self) -> None:
         receipts = _active_receipts.get()
         # The generated dataclass __init__ sits between us and the caller.
-        if receipts is not None and receipts.matches(sys._getframe(2)):
-            receipts.record(self)
+        if receipts is not None:
+            target = receipts.target(sys._getframe(2))
+            if target is not None:
+                receipts.record(self, target=target)
 
     @property
     def total(self) -> int:

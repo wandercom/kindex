@@ -11,7 +11,7 @@ import os
 import re
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -377,6 +377,7 @@ class Store:
         old_db = config.data_path / "conv.db"
         self.db_path = old_db if old_db.exists() and not new_db.exists() else new_db
         self._conn: sqlite3.Connection | None = None
+        self._add_observer: tuple[str, Callable[[bool], None]] | None = None
         self._sqlite_timeout = max(0.0, float(sqlite_timeout))
         self._migration_step_hook = migration_step_hook
         self._migrate = migrate
@@ -2057,6 +2058,20 @@ class Store:
 
     # ── Node operations ────────────────────────────────────────────────
 
+    @contextmanager
+    def observe_node_adds(self, activity: str, on_commit: Callable[[bool], None]):
+        """Report whether each committed add_node replaced an existing ID.
+
+        Scope observation to one writer and provenance activity. Nested imports
+        account for their own writes before returning to the outer adapter.
+        """
+        previous = self._add_observer
+        self._add_observer = (activity, on_commit)
+        try:
+            yield
+        finally:
+            self._add_observer = previous
+
     def add_node(
         self,
         title: str,
@@ -2110,8 +2125,7 @@ class Store:
             raise ValueError("Node IDs must not contain recognizable credentials")
         now = _now()
         when = prov_when or now
-        self.conn.execute(
-            """INSERT INTO nodes
+        sql = """INSERT INTO nodes
                (id, type, title, content, aka, intent,
                 prov_who, prov_when, prov_activity, prov_why, prov_source,
                 weight, domains, status, audience,
@@ -2141,15 +2155,31 @@ class Store:
                    extra = excluded.extra,
                    referent = excluded.referent,
                    asserted_at = excluded.asserted_at,
-                   true_of = excluded.true_of""",
-            (nid, node_type, title, content,
-             _jdumps(aka or []), intent,
-             _jdumps(prov_who or []), when, prov_activity, prov_why, prov_source,
-             weight, _jdumps(domains or []), status, audience,
-             now, now, now, _jdumps(extra or {}),
-             referent_json, asserted_norm, true_of_norm, standing),
+                   true_of = excluded.true_of"""
+        params = (
+            nid, node_type, title, content,
+            _jdumps(aka or []), intent,
+            _jdumps(prov_who or []), when, prov_activity, prov_why, prov_source,
+            weight, _jdumps(domains or []), status, audience,
+            now, now, now, _jdumps(extra or {}),
+            referent_json, asserted_norm, true_of_norm, standing,
         )
-        self.conn.commit()
+        conn = self.conn
+        observer = self._add_observer
+        if observer is not None and prov_activity == observer[0]:
+            # An adapter's earlier lookup may be stale. Hold SQLite's writer
+            # lock from the existence check through the original upsert.
+            with nullcontext() if conn.in_transaction else conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                existed = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (nid,)).fetchone()
+                written = conn.execute(sql, params).rowcount
+                conn.commit()
+            if written:
+                observer[1](existed is not None)
+        else:
+            conn.execute(sql, params)
+            conn.commit()
         actor = (prov_who or [""])[0] if prov_who else ""
         self._log("add_node", nid, title, actor,
                   {"type": node_type, "activity": prov_activity})

@@ -3,9 +3,11 @@
 import csv
 import random
 import runpy
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from threading import Barrier, Event
 from types import SimpleNamespace
 
 import pytest
@@ -465,3 +467,195 @@ def test_registered_csv_retry_reports_only_this_attempt(tmp_path, monkeypatch, n
         assert run_adapter(adapter, store, path=str(path)) == IngestResult(created=1, skipped=2)
     with closing(Store(target)) as reopened:
         assert sorted(node["title"] for node in reopened.all_nodes()) == ["Grain", "Paste"]
+
+
+@pytest.mark.parametrize("save_first", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_explicit_preview_receipt_excludes_work_in_other_store(tmp_path, save_first, nested):
+    class Catalog:
+        meta = AdapterMeta(name="catalog", description="Import CSV rows")
+
+        def is_available(self):
+            return True
+
+        def ingest(self, store, *, path, **kwargs):
+            progress = IngestResult()
+            try:
+                with path.open(newline="", encoding="utf-8") as stream:
+                    for row in csv.DictReader(stream):
+                        title = row["title"]
+                        if store.get_node(title):
+                            progress.skipped += 1
+                        else:
+                            store.add_node(title, row["content"], node_id=title)
+                            progress.created += 1
+            except csv.Error as error:
+                error.result = progress
+                raise
+            return progress
+
+    class ValidatingCatalog(Catalog):
+        def ingest(self, store, *, path, **kwargs):
+            result = IngestResult()
+            if save_first:
+                result = super().ingest(store, path=first)
+            if nested:
+                check = run_adapter(Catalog(), preview, path=path)
+                if check.errors:
+                    error = ValueError(check.errors[0])
+                    error.result = check
+                    raise error
+            else:
+                super().ingest(preview, path=path)
+            batch = super().ingest(store, path=path)
+            result.created += batch.created
+            result.skipped += batch.skipped
+            return result
+
+    first = tmp_path / "first.csv"
+    first.write_text("title,content\nRoot,stem\n", encoding="utf-8")
+    path = tmp_path / "preview.csv"
+    oversized = "x" * (csv.field_size_limit() + 1)
+    path.write_text(f"title,content\nPaste,leaf\nPaste,leaf\nGrain,{oversized}\n", encoding="utf-8")
+    target = Config(data_dir=str(tmp_path / "target"))
+    with (
+        closing(Store(Config(data_dir=str(tmp_path / "preview")))) as preview,
+        closing(Store(target)) as store,
+    ):
+        receipt = run_adapter(ValidatingCatalog(), store, path=path)
+        assert [node["title"] for node in preview.all_nodes()] == ["Paste"]
+    with closing(Store(target)) as reopened:
+        assert [node["title"] for node in reopened.all_nodes()] == (["Root"] if save_first else [])
+    assert (receipt.created, receipt.updated, receipt.skipped) == (int(save_first), 0, 0)
+    assert len(receipt.errors) == 1
+    prefix = "catalog: ValueError: " if nested else ""
+    assert receipt.errors[0].startswith(prefix + "catalog: Error: field larger than field limit")
+
+
+@pytest.mark.parametrize("failed_first", [False, True])
+def test_overlapping_csv_imports_report_one_creation(tmp_path, failed_first):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    adapter = runpy.run_path(str(template / "kindex_adapter_csv.py"))["adapter"]
+    valid = tmp_path / "valid.csv"
+    interrupted = tmp_path / "interrupted.csv"
+    prefix = "title,content\nPaste,leaf\n"
+    valid.write_text(prefix, encoding="utf-8")
+    oversized = "x" * (csv.field_size_limit() + 1)
+    interrupted.write_text(f"{prefix}Grain,{oversized}\n", encoding="utf-8")
+    paths = (interrupted, valid) if failed_first else (valid, interrupted)
+    errors = [f"csv: Error: field larger than field limit ({csv.field_size_limit()})"]
+
+    target = Config(data_dir=str(tmp_path / "target"))
+    with closing(Store(target)) as empty:
+        assert empty.all_nodes() == []
+    ready = Barrier(2, timeout=5)
+    first_done = Event()
+
+    def import_file(path):
+        with closing(Store(target)) as store:
+            assert store.all_nodes() == []
+            synchronized = False
+
+            def interleave(statement):
+                # Both readers reach their first write transaction before
+                # either commits. Any prior duplicate check can now be stale.
+                nonlocal synchronized
+                if not synchronized and statement.startswith("BEGIN"):
+                    ready.wait()
+                    synchronized = path == paths[0] or first_done.wait(timeout=5)
+
+            store.conn.set_trace_callback(interleave)
+            result = run_adapter(adapter, store, path=str(path))
+            if path == paths[0]:
+                first_done.set()
+            assert synchronized
+            return result
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first, receipt = workers.map(import_file, paths)
+    assert first == IngestResult(created=1, errors=errors if failed_first else [])
+    with closing(Store(target)) as reopened:
+        (node,) = reopened.all_nodes()
+        assert (node["title"], node["content"]) == ("Paste", "leaf")
+        assert node["prov_source"] in (str(valid), str(interrupted))
+        updated = node["prov_source"] == str(paths[1])
+        retry = run_adapter(adapter, reopened, path=str(interrupted))
+    assert (receipt.created, receipt.updated, receipt.skipped) == (0, int(updated), int(not updated))
+    assert receipt.errors == ([] if failed_first else errors)
+    assert retry == IngestResult(skipped=1, errors=errors)
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_failed_csv_write_preserves_transaction_ownership(tmp_path, pending):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    adapter = runpy.run_path(str(template / "kindex_adapter_csv.py"))["adapter"]
+    path = tmp_path / "rows.csv"
+    path.write_text("title,content\nPaste,leaf\nGrain,seed\n", encoding="utf-8")
+    target = Config(data_dir=str(tmp_path / "target"))
+    with closing(Store(target)) as store:
+        assert run_adapter(adapter, store, IngestConfig(limit=1), path=str(path)).created == 1
+        store.conn.execute(
+            "CREATE TEMP TRIGGER reject_grain BEFORE INSERT ON nodes WHEN NEW.title = 'Grain' "
+            "BEGIN SELECT RAISE(ABORT, 'rejected row'); END"
+        )
+        if pending:
+            store.conn.execute("UPDATE nodes SET content = 'pending' WHERE title = 'Paste'")
+
+        receipt = run_adapter(adapter, store, path=str(path))
+        assert (receipt.created, receipt.updated, receipt.skipped) == (0, 0, 1)
+        assert len(receipt.errors) == 1
+        assert store.conn.in_transaction is pending
+        assert store.peek_node("csv-paste")["content"] == ("pending" if pending else "leaf")
+    with closing(Store(target)) as reopened:
+        (node,) = reopened.all_nodes()
+        assert (node["title"], node["content"]) == ("Paste", "leaf")
+
+
+def test_copied_csv_template_reports_progress_on_each_attempt(tmp_path):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    module = tmp_path / "catalog_reader.py"
+    module.write_bytes((template / "kindex_adapter_csv.py").read_bytes())
+    reader = runpy.run_path(str(module))["adapter"]
+    target = Config(data_dir=str(tmp_path / "target"))
+    path = tmp_path / "rows.csv"
+    oversized = "x" * (csv.field_size_limit() + 1)
+    path.write_text(f"title,content\nPaste,leaf\nPaste,leaf\nGrain,{oversized}\n", encoding="utf-8")
+
+    for created, skipped in [(1, 1), (0, 2)]:
+        with closing(Store(target)) as store:
+            result = run_adapter(reader, store, path=str(path))
+        with closing(Store(target)) as reopened:
+            (node,) = reopened.all_nodes()
+            assert (node["title"], node["content"]) == ("Paste", "leaf")
+        assert (result.created, result.updated, result.skipped) == (created, 0, skipped)
+        assert len(result.errors) == 1
+        assert result.errors[0].startswith("csv: Error: field larger than field limit")
+
+
+class CSVAdapter:
+    """Import a report whose columns describe work done by another process."""
+
+    meta = AdapterMeta(name="reports", description="Import job summaries")
+
+    def is_available(self):
+        return True
+
+    def ingest(self, store, *, path, **kwargs):
+        with path.open(newline="", encoding="utf-8") as stream:
+            row = next(csv.DictReader(stream))
+            created = int(row["created"])
+            skipped = int(row["skipped"])
+            failed = int(row["failed"])
+            store.add_node(row["title"], extra=dict(created=created, skipped=skipped, failed=failed))
+        return IngestResult(created=1)
+
+
+def test_csv_report_columns_are_not_import_progress(tmp_path):
+    path = tmp_path / "report.csv"
+    path.write_text("title,created,skipped,failed\nBatch,3,2,\n", encoding="utf-8")
+    with closing(Store(Config(data_dir=str(tmp_path / "target")))) as store:
+        result = run_adapter(CSVAdapter(), store, path=path)
+        assert store.all_nodes() == []
+    assert (result.created, result.updated, result.skipped) == (0, 0, 0)
+    assert len(result.errors) == 1
+    assert result.errors[0].startswith("reports: ValueError:")
