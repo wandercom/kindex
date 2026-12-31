@@ -95,6 +95,12 @@ def check_books(books):
     ("rosette", "Cookie:\n\n'paper rosette' twisted clockwise"),
     ("disk", "Cookie.\n\ndisk pleated outward"),
     ("rosette", "Cookie:\r\n\r\nrosette twisted clockwise"),
+    ("disk", "Cookie:\r\rdisk pleated outward"),
+    ("disk", "Cookie.\r\rdisk pleated outward"),
+    ("disk", 'Cookie:\n\n"Outward":\n- `disk` pleated along the rim'),
+    ("disk", 'Cookie.\n\n"Outward":\n- `disk` pleated along the rim'),
+    ("rosette", "Cookie:\r \r'Clockwise':\r- `rosette` folded at the center"),
+    ("disk", "Cookie:\n\n- [x] disk pleated outward at angle = 30 degrees"),
 ])
 def test_one_edit(notebooks, label, note):
     store, ids, notes = notebooks[0]
@@ -168,9 +174,15 @@ def check_cookie_edit(notebooks, text, expected):
 
 @pytest.mark.parametrize("prefix,value", [
     ("\rCookie: ", "theme=light; sid=paperfold"),
+    ("Cookie:\r", "paperfold"),
+    ("Cookie:\r\n", "paperfold"),
     ("headers:\n  Cookie:\n\n    ", "- sid=paperfold"),
     ("headers:\n  Cookie:\n\n    ", '- "session id=paperfold"'),
     ("headers:\n  Cookie:\n\n    ", "- paperfold"),
+    ("headers:\n  Cookie:\n\n    ", "&shared sid=paperfold"),
+    ("headers:\n  Cookie:\n\n    ", '[ "sid=paperfold" ]'),
+    ("headers:\n  Cookie:\n\n    ", "- !!str sid=paperfold"),
+    ("headers:\n  Cookie:\n\n    ", "{ sid: paperfold }"),
 ])
 def test_cookie_values_stay_private(notebooks, prefix, value):
     check_cookie_edit(notebooks, prefix + value, prefix + REDACTED)
