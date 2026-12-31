@@ -93,16 +93,17 @@ class ModeFingerprint:
     watches: list[str] = field(default_factory=list)
     style_observations: Optional[str] = None
 
-    def snapshot(self) -> ModeFingerprint:
-        """Own a copy of each note list, excluding subclass metadata."""
-        return ModeFingerprint(
-            concepts=self.concepts.copy(),
-            decisions=self.decisions.copy(),
-            questions=self.questions.copy(),
-            constraints=self.constraints.copy(),
-            watches=self.watches.copy(),
-            style_observations=self.style_observations,
-        )
+
+def _snapshot_fingerprint(notes: ModeFingerprint) -> ModeFingerprint:
+    """Own a copy of each note list, excluding subclass metadata."""
+    return ModeFingerprint(
+        concepts=notes.concepts.copy(),
+        decisions=notes.decisions.copy(),
+        questions=notes.questions.copy(),
+        constraints=notes.constraints.copy(),
+        watches=notes.watches.copy(),
+        style_observations=notes.style_observations,
+    )
 
 
 @dataclass
@@ -238,7 +239,7 @@ def parse_extraction_output(raw: str, name: str, fingerprint: ModeFingerprint) -
         primer=sections["primer"].strip(),
         boundary=sections["boundary"].strip(),
         permissions=sections["permissions"].strip(),
-        fingerprint=fingerprint.snapshot(),
+        fingerprint=_snapshot_fingerprint(fingerprint),
     )
 
 
@@ -247,7 +248,7 @@ class ExtractionRequest:
 
     def __init__(self, name: str, fingerprint: ModeFingerprint) -> None:
         self._name = name
-        self._notes = fingerprint.snapshot()
+        self._notes = _snapshot_fingerprint(fingerprint)
 
     @property
     def prompt(self) -> str:

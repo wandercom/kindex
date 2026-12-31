@@ -116,3 +116,25 @@ def test_subclass_metadata_stays_out_of_snapshot():
     notes = AnnotatedFingerprint(decisions=["Front row"])
     guide = parse_extraction_output(FULL, "Choir", notes)
     assert guide.fingerprint == ModeFingerprint(decisions=["Front row"])
+
+
+@pytest.mark.parametrize("prepare", [False, True])
+def test_snapshot_metadata_field(prepare):
+    @dataclass
+    class RecordedFingerprint(ModeFingerprint):
+        snapshot: str = "2026-12-30"
+
+    notes = RecordedFingerprint(decisions=["Front row"])
+    if prepare:
+        guide = ExtractionRequest("Choir", notes).parse(FULL)
+    else:
+        guide = parse_extraction_output(FULL, "Choir", notes)
+    notes.decisions.clear()
+    assert guide.fingerprint == ModeFingerprint(decisions=["Front row"])
+    assert guide.to_export() == {
+        "name": "Choir",
+        "primer": "Seat the choir.",
+        "boundary": "Keep aisles clear.",
+        "permissions": "Swap seats.",
+        "version": 1,
+    }
