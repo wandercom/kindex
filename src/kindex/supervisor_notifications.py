@@ -3,6 +3,7 @@
 Transport acceptance never proves a banner was visible or a person read it.
 """
 from datetime import datetime, timezone
+from itertools import groupby
 import json
 import math
 import shlex
@@ -270,6 +271,17 @@ def submit_desktop(alert, cfg):
 
 def _alert(conn, row):
     record = _record(AlertRecord, row)
+    transports = {}
+    for name in TRANSPORTS:
+        receipt = conn.execute(
+            "SELECT * FROM health_alert_transports WHERE alert_id=? AND name=?", (record.id, name)
+        ).fetchone()
+        if receipt is not None:
+            transports[name] = _record(TransportRecord, receipt)
+    return _format_alert(record, transports)
+
+
+def _format_alert(record: AlertRecord, transports: dict[str, TransportRecord]):
     value = record.payload.model_dump(mode="json", exclude_unset=True)
     value.update({"id": record.id, "issue_id": record.issue_id,
                   "created_at": _iso(record.created_at), "updated_at": _iso(record.updated_at),
@@ -278,30 +290,46 @@ def _alert(conn, row):
                            "acknowledged" if record.acknowledged_at is not None else "unread",
                   "transports": {}})
     for name in TRANSPORTS:
-        row = conn.execute("SELECT * FROM health_alert_transports WHERE alert_id=? AND name=?", (record.id, name)).fetchone()
-        transport = _record(TransportRecord, row) if row else None
+        transport = transports.get(name)
         value["transports"][name] = {"attempted_at": _iso(transport.attempted_at) if transport else None,
                                      "accepted_at": _iso(transport.accepted_at) if transport else None,
                                      "error": transport.error if transport else None}
     return value
 
 
+def _joined_record(model, row):
+    # A snapshot can predate the claim_token migration. Let the model apply
+    # defaults for absent columns and reject missing required fields.
+    fields = model.model_fields
+    return _record(model, {key: row[key] for key in row.keys() if key in fields})
+
+
 def inbox_snapshot(conn):
-    # Read the global count and bounded listing from the same SQLite snapshot.
+    # Limit occurrences before joining their receipts. One statement keeps the
+    # global count, evidence and receipts in the same SQLite snapshot.
     rows = conn.execute(
-        """SELECT *, (SELECT count(*) FROM health_alerts
-                      WHERE acknowledged_at IS NULL AND resolved_at IS NULL) AS unread_count
-           FROM health_alerts
-           ORDER BY (acknowledged_at IS NULL AND resolved_at IS NULL) DESC,
-                    created_at DESC, id
-           LIMIT 1000"""
+        """WITH page AS (
+               SELECT *, (acknowledged_at IS NULL AND resolved_at IS NULL) AS unread
+               FROM health_alerts
+               ORDER BY unread DESC, created_at DESC, id
+               LIMIT 1000
+           )
+           SELECT page.*, t.*,
+                  (SELECT count(*) FROM health_alerts
+                   WHERE acknowledged_at IS NULL AND resolved_at IS NULL) AS unread_count
+           FROM page LEFT JOIN health_alert_transports AS t
+             ON t.alert_id = page.id AND t.name IN (?, ?)
+           ORDER BY page.unread DESC, page.created_at DESC, page.id""",
+        TRANSPORTS,
     ).fetchall()
     unread = rows[0]["unread_count"] if rows else 0
     alerts = []
-    for row in rows:
-        record = dict(row)
-        del record["unread_count"]
-        alerts.append(_alert(conn, record))
+    for _, matches in groupby(rows, key=lambda row: row["id"]):
+        occurrence = list(matches)
+        record = _joined_record(AlertRecord, occurrence[0])
+        transports = {row["name"]: _joined_record(TransportRecord, row)
+                      for row in occurrence if row["name"] is not None}
+        alerts.append(_format_alert(record, transports))
     return {"alerts": alerts, "unread_count": unread}
 
 
