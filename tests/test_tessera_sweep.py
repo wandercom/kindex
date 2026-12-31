@@ -228,3 +228,44 @@ def test_sweep_rejects_observation_before_replacement(tmp_path, monkeypatch, sam
         assert report["fresh"] == report["checked"] == 1
         assert report["stale"] == []
         assert "referent_stale" not in store.get_node("a")["extra"]
+
+
+def test_sweep_keeps_missing_after_repeated_rebind(tmp_path, monkeypatch):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "a"
+    moved = tmp_path / "moved"
+    sketch.write_bytes(b"gold")
+    (tmp_path / "z").write_bytes(b"changed")
+    original = Path.is_file
+    inspections = []
+
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        for key in ("a", "z"):
+            store.add_node(
+                f"Sketch {key}", f"Note {key}", node_id=key, queue_embedding=False,
+                referent={"path": key, "digest_scope": "file", "content_digest": GOLD},
+            )
+
+        def inspect(path):
+            if path == sketch and len(inspections) < 2:
+                if inspections:
+                    moved.rename(sketch)
+                rebind(writer, "a", tmp_path)
+                sketch.rename(moved)
+                inspections.append(original(path))
+                return inspections[-1]
+            return original(path)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        report = stale_sweep(store, tmp_path)
+        assert inspections == [False, False]
+        assert report["checked"] == 2
+        assert [entry["id"] for entry in report["missing"]] == ["a"]
+        assert [entry["id"] for entry in report["stale"]] == ["z"]
+
+    with closing(Store(config)) as reopened:
+        node = reopened.get_node("a")
+        assert node["content"] == "Note a"
+        assert node["referent"]["content_digest"] == GOLD
+        assert node["extra"]["referent_stale"]["reason"] == "referent-missing"
+        assert reopened.get_node("z")["extra"]["referent_stale"]["reason"] == "digest-mismatch"

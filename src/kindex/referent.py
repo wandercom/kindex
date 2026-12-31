@@ -211,7 +211,12 @@ def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
     ).fetchall()
     for (node_id,) in ids:
         # Bound retries so concurrent writers cannot hold up later nodes.
-        for _ in range(2):
+        # Reserve a final observation for a contested marker write. Never
+        # carry a missing or stale result across a concurrent rebind.
+        attempts_left = 2
+        marker_retry = True
+        while attempts_left:
+            attempts_left -= 1
             row = store.conn.execute(
                 f"""SELECT nodes.*, data_version, total_changes() AS local_changes
                     FROM nodes CROSS JOIN pragma_data_version
@@ -233,7 +238,9 @@ def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
                 cleared = _update_marker(store, row, check)
                 break
             except _BindingChanged:
-                continue
+                if not attempts_left and marker_retry:
+                    attempts_left = 1
+                    marker_retry = False
         else:
             continue
         report["checked"] += 1
