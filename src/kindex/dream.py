@@ -213,8 +213,11 @@ def _merge_protected(node: dict) -> bool:
     )
 
 
-def _summary_title(store: Store, signature: str, title: str) -> str:
+def _summary_title(store: Store, signature: str, title: str, *, shared: bool = False) -> str:
     """Choose a display label that doesn't shadow a title, alias or node ID."""
+    if not shared and not store.peek_node(title) and not store.get_node_by_title(title):
+        return title
+
     if signature:
         marker = f"{signature[:8]} · "
         # Reuse the signed label when a later note copies a numbered title.

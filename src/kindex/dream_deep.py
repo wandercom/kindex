@@ -14,7 +14,9 @@ import json
 import logging
 import sqlite3
 import subprocess
+from collections import Counter
 from copy import copy
+from itertools import chain
 from typing import TYPE_CHECKING, AbstractSet
 
 if TYPE_CHECKING:
@@ -50,34 +52,39 @@ class _SummaryTransaction:
         """The writer commits the note, summary and audit row together."""
 
 
-def _reserve_summary_titles(store: Store, labels: dict[str, tuple[str, str]]) -> None:
+def _reserve_summary_titles(store: Store) -> None:
     """Keep labels unambiguous immediately for writes on this connection.
 
     Every Dream cycle protects summaries independently of these local triggers.
     """
-    owners: dict[str, set[str]] = {}
-    for nid, (signature, title) in labels.items():
-        if f"{signature[:8]} · " in title:
-            owners.setdefault(signature[:8].lower(), set()).add(nid)
+    # Replacing a SQLite function is forbidden while a cursor is active.
+    # The triggers and the function share the lifetime of this connection.
+    if store.conn.execute(
+        "SELECT 1 FROM sqlite_temp_master WHERE type = 'trigger' AND name = 'kindex_summary_insert'"
+    ).fetchone():
+        return
 
     def relocate(summary: dict, title: str, content: str) -> None:
         nid = summary["id"]
-        signature = labels[nid][0]
-        if (
-            summary["status"] != "active" or summary["type"] != "concept"
-            or summary["prov_source"] != CLUSTER_SUMMARY_SOURCE
-            or f"{signature[:8]} · " not in summary["title"]
-            or active_lock(summary) is not None
-            or edit_class_for("concept", store.config.edit_policy) != "editable"
-        ):
+        if active_lock(summary) is not None:
             return
-        if summary["title"].lower() != title.lower():
+        current = summary["title"].lower()
+        incoming = title.lower()
+        if current != incoming:
+            # A copy number or signature distinguishes otherwise identical
+            # labels. Never fuzzy-match across that part of a display title.
+            if current.rpartition(" · ")[0] != incoming.rpartition(" · ")[0]:
+                return
             note = {"title": title, "content": content}
             score = max(combined_similarity(summary, note), combined_similarity(note, summary))
             if score < DEFAULT_MERGE_THRESHOLD:
                 return
 
-        candidate = _summary_title(store, signature, summary["title"])
+        extra = summary["extra"]
+        signature = extra.get("cluster_signature") if isinstance(extra, dict) else None
+        candidate = _summary_title(
+            store, signature if isinstance(signature, str) else "", summary["title"],
+        )
         # The incoming write already holds the SQLite write lock. As in
         # coordination archival, let update_node share that transaction.
         writer = copy(store)
@@ -89,14 +96,18 @@ def _reserve_summary_titles(store: Store, labels: dict[str, tuple[str, str]]) ->
         )
 
     def disambiguate(title: str, content: str) -> None:
-        # Match the visible signature, allowing a leading copy number.
-        marker, _, rest = title.lower().partition(" · ")
-        if marker.isdecimal() and len(marker) < 8:
-            marker = rest.partition(" · ")[0]
-        ids = owners.get(marker)
-        if not ids:
+        if edit_class_for("concept", store.config.edit_policy) != "editable":
             return
-        candidates = store.peek_nodes(sorted(ids)).values()
+        # Look up current labels, including summaries created on later runs.
+        # Use the same initial candidate buckets as find_duplicates.
+        candidates = [
+            store._row_to_dict(row) for row in store.conn.execute(
+                """SELECT * FROM nodes
+                    WHERE status = 'active' AND type = 'concept' AND prov_source = ?
+                      AND lower(substr(title, 1, 4)) = lower(substr(?, 1, 4))""",
+                (CLUSTER_SUMMARY_SOURCE, title),
+            )
+        ]
         exact = [n for n in candidates if n["title"].lower() == title.lower()]
         for summary in exact or candidates:
             relocate(summary, title, content)
@@ -113,13 +124,16 @@ def _reserve_summary_titles(store: Store, labels: dict[str, tuple[str, str]]) ->
         """)
 
 
-def _link_members(store: Store, summary_id: str, members: AbstractSet[str]) -> None:
-    """Resume an interrupted series of individually committed edge writes."""
-    linked = {
+def _linked_members(store: Store, summary_id: str) -> frozenset[str]:
+    return frozenset(
         edge["to_id"] for edge in store.edges_from(summary_id)
         if edge["type"] == "context_of"
-    }
-    for member_id in sorted(members - linked):
+    )
+
+
+def _link_members(store: Store, summary_id: str, members: AbstractSet[str]) -> None:
+    """Resume an interrupted series of individually committed edge writes."""
+    for member_id in sorted(members - _linked_members(store, summary_id)):
         store.add_edge(
             summary_id, member_id,
             edge_type="context_of",
@@ -147,20 +161,19 @@ def dream_deep(
     summaries_created = 0
     summaries_by_members: dict[frozenset[str], str] = {}
     signatures_without_members: set[str] = set()
-    summary_labels: dict[str, tuple[str, str]] = {}
-    for row in store.conn.execute(
-        """SELECT id, type, title, extra FROM nodes
+    linked_only: set[frozenset[str]] = set()
+    summaries = store.conn.execute(
+        """SELECT id, extra FROM nodes
              WHERE status = 'active' AND prov_source = ? AND json_valid(extra)""",
         (CLUSTER_SUMMARY_SOURCE,),
-    ).fetchall():
+    ).fetchall()
+    for row in summaries:
         extra = json.loads(row["extra"] or "{}")
         if not isinstance(extra, dict):
             continue
         signature = extra.get("cluster_signature")
         if not isinstance(signature, str):
             signature = ""
-        if signature and row["type"] == "concept":
-            summary_labels[row["id"]] = signature, row["title"]
         members = extra.get("cluster_members")
         if isinstance(members, list) and members and all(isinstance(m, str) for m in members):
             summaries_by_members[frozenset(members)] = row["id"]
@@ -168,8 +181,14 @@ def dream_deep(
             # Preserve signature-only suppression, but never infer missing
             # edges from a digest without a recorded set of members.
             signatures_without_members.add(signature)
+        else:
+            # Graph transfers retain visible edges but omit cluster metadata.
+            # Only an exact match is evidence here: a filtered export can
+            # expose a subset, which must not suppress a larger cluster.
+            linked_only.add(_linked_members(store, row["id"]))
 
     attempts = 0
+    pending: dict[frozenset[str], tuple[str, dict, float]] = {}
     for cluster in clusters:
         # Failed calls cost too: attempts are bounded, not just successes.
         if summaries_created >= MAX_SUMMARIES or attempts >= MAX_SUMMARY_ATTEMPTS:
@@ -179,10 +198,12 @@ def dream_deep(
             if not dry_run:
                 _link_members(store, summaries_by_members[member_ids], member_ids)
             continue
+        if member_ids in linked_only:
+            continue
         signature = _cluster_signature(cluster)
         if signature in signatures_without_members or any(
             _clusters_overlap(member_ids, existing)
-            for existing in summaries_by_members
+            for existing in chain(summaries_by_members, pending)
         ):
             continue
         if dry_run:
@@ -195,7 +216,16 @@ def dream_deep(
         if not summary:
             continue
 
-        title = _summary_title(store, signature, summary["title"])
+        weight = max(n.get("weight", 0.5) for n in cluster)
+        pending[member_ids] = (signature, summary, weight)
+        summaries_created += 1
+
+    # Resolve a shared generated title for both clusters, independent of
+    # generation order. Keep an uncontested title usable for edits by name.
+    title_counts = Counter(summary["title"].lower() for _, summary, _ in pending.values())
+    for member_ids, (signature, summary, weight) in pending.items():
+        shared = title_counts[summary["title"].lower()] > 1
+        title = _summary_title(store, signature, summary["title"], shared=shared)
         nid = store.add_node(
             title=title,
             content=summary["content"],
@@ -203,21 +233,18 @@ def dream_deep(
             prov_activity="dream-cycle",
             prov_source=CLUSTER_SUMMARY_SOURCE,
             prov_why="Deep Dream grouped these connected members by shared domain.",
-            weight=max(n.get("weight", 0.5) for n in cluster),
+            weight=weight,
             extra={
                 "cluster_signature": signature,
                 "cluster_members": sorted(member_ids),
             },
         )
         _link_members(store, nid, member_ids)
-        summaries_created += 1
-        summaries_by_members[member_ids] = nid
-        summary_labels[nid] = signature, title
         if verbose:
-            print(f"  Cluster summary: {title} ({len(cluster)} members)")
+            print(f"  Cluster summary: {title} ({len(member_ids)} members)")
 
-    if not dry_run and summary_labels:
-        _reserve_summary_titles(store, summary_labels)
+    if not dry_run and (summaries or pending):
+        _reserve_summary_titles(store)
     results["cluster_summaries"] = summaries_created
     return results
 
