@@ -52,6 +52,7 @@ DEFAULT_MAX_DOMAIN_LINK_SUGGESTIONS = 50
 DOMAIN_SUGGESTION_SOURCE = "dream-cycle-domain"
 # Fuzzy near-miss pairs staged by dedup: weaker links kept for review.
 DEDUP_SUGGESTION_SOURCE = "dream-cycle"
+CLUSTER_SUMMARY_SOURCE = "dream-deep-cluster-summary"
 
 # Runaway-merge guards.
 #
@@ -203,6 +204,74 @@ def combined_similarity(node_a: dict, node_b: dict) -> float:
 # ── Core operations ──────────────────────────────────────────────────
 
 
+def _merge_protected(node: dict) -> bool:
+    # Summary identity comes from the cluster members. A matching title and
+    # body can belong to an unrelated note or a completely different cluster.
+    return (
+        node.get("type") in PROTECTED_TYPES
+        or node.get("prov_source") == CLUSTER_SUMMARY_SOURCE
+    )
+
+
+def _summary_title(store: Store, signature: str, title: str) -> str:
+    """Choose a display label that doesn't shadow a title, alias or node ID."""
+    if signature:
+        marker = f"{signature[:8]} · "
+        # Reuse the signed label when a later note copies a numbered title.
+        prefix, _, unprefixed = title.partition(" · ")
+        if prefix.isdecimal() and unprefixed.startswith(marker):
+            title = unprefixed
+        if not title.startswith(marker):
+            title = marker + title
+
+    # Older summaries can have recorded members but no signature.
+    candidate = title
+    number = 2
+    while store.peek_node(candidate) or store.get_node_by_title(candidate):
+        candidate = f"{number} · {title}"
+        number += 1
+    return candidate
+
+
+def _disambiguate_summary_titles(config: Config, store: Store) -> None:
+    """Keep an independently written note addressable after a copied title."""
+    from .store import EditPolicyError, LockHeldError
+
+    summaries = store.conn.execute(
+        """SELECT id, title, lower(title) AS label,
+                  json_extract(extra, '$.cluster_signature') AS signature
+             FROM nodes
+            WHERE status = 'active' AND type = 'concept' AND prov_source = ?
+              AND json_valid(extra) ORDER BY id""",
+        (CLUSTER_SUMMARY_SOURCE,),
+    ).fetchall()
+    if not summaries:
+        return
+
+    # Match the store's active-title lookup, independent of similarity, weight
+    # and the size limits of the fuzzy scan. Keep one owner of each title.
+    conflicts = {
+        row["label"]: row["copies"] for row in store.conn.execute(
+            """SELECT lower(title) AS label, count(*) - 1 AS copies
+                 FROM nodes WHERE status = 'active'
+                 GROUP BY lower(title) HAVING count(*) > 1"""
+        )
+    }
+    for row in summaries:
+        if not conflicts.get(row["label"]):
+            continue
+        signature = row["signature"] if isinstance(row["signature"], str) else ""
+        try:
+            store.edit_node(
+                row["id"], actor="dream-cycle", policy_overrides=config.edit_policy,
+                title=_summary_title(store, signature, row["title"]),
+            )
+        except (LockHeldError, EditPolicyError) as exc:
+            logger.info("Deferred summary rename for %s: %s", row["id"], exc)
+            continue
+        conflicts[row["label"]] -= 1
+
+
 def find_duplicates(
     store: Store,
     merge_threshold: float = DEFAULT_MERGE_THRESHOLD,
@@ -213,8 +282,7 @@ def find_duplicates(
     Returns {"merge": [(a, b, score)], "suggest": [(a, b, score)]}.
     """
     nodes = store.all_nodes(status="active", limit=5000)
-    # Filter out protected types
-    nodes = [n for n in nodes if n.get("type", "concept") not in PROTECTED_TYPES]
+    nodes = [n for n in nodes if not _merge_protected(n)]
 
     merge_pairs: list[tuple[str, str, float]] = []
     suggest_pairs: list[tuple[str, str, float]] = []
@@ -304,10 +372,8 @@ def merge_nodes(store: Store, source_id: str, target_id: str) -> bool:
     target = store.get_node(target_id)
     if not source or not target or source["id"] == target["id"]:
         return False
-    # Defense in depth: never merge protected types even if a caller bypasses
-    # find_duplicates' filter — subsystem-owned/history-bearing nodes survive.
-    if (source.get("type", "concept") in PROTECTED_TYPES
-            or target.get("type", "concept") in PROTECTED_TYPES):
+    # Recheck both endpoints even when a caller bypasses find_duplicates.
+    if _merge_protected(source) or _merge_protected(target):
         return False
 
     # Runaway guards, checked BEFORE any mutation so a refusal leaves both
@@ -561,6 +627,9 @@ def dream_lightweight(
     No LLM calls (CD003).
     """
     results: dict = {}
+
+    if not dry_run:
+        _disambiguate_summary_titles(config, store)
 
     # Fuzzy dedup
     dupes = find_duplicates(store)

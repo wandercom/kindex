@@ -578,3 +578,120 @@ def test_immediate_rename_is_audited_once(tmp_path, local_summary):
         assert changes[0]["details"]["diffs"]["title"] == {
             "old": summary["title"], "new": new_title,
         }
+
+
+@pytest.mark.parametrize("suffix", ["", " take"])
+def test_reopened_summary_is_never_a_fuzzy_duplicate(tmp_path, local_summary, suffix):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        summary = _moon_summary(config, store)
+
+    with closing(Store(config)) as store:
+        # An exact copy would merge. A slightly longer title would be suggested.
+        note_id = store.add_node(summary["title"] + suffix, summary["content"])
+        summary_id = summary["id"]
+        assert dream.find_duplicates(store) == {"merge": [], "suggest": []}
+        assert not dream.merge_nodes(store, note_id, summary_id)
+        assert not dream.merge_nodes(store, summary_id, note_id)
+        assert store.peek_node(note_id)["status"] == "active"
+        assert not store.edges_from(note_id)
+        assert store.peek_node(summary_id)["status"] == "active"
+        assert sorted(
+            e["to_id"] for e in store.edges_from(summary_id) if e["type"] == "context_of"
+        ) == ["cue", "light", "moon", "rope"]
+
+
+@pytest.mark.parametrize("mode", ["lightweight", "full"])
+def test_routine_dream_resolves_reopened_title_for_writes(tmp_path, local_summary, mode):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        summary = _moon_summary(config, store)
+
+    with closing(Store(config)) as store:
+        title = summary["title"].upper()
+        store.add_node(title, "Fold the velvet drape.", node_id="curtain")
+        assert dream.dream_cycle(config, store, mode=mode, dry_run=True)["merged"] == 0
+        assert store.peek_node(summary["id"])["title"] == summary["title"]
+        for _ in range(2):
+            assert dream.dream_cycle(config, store, mode=mode)["merged"] == 0
+            assert store.resolve_node_for_write(title)["id"] == "curtain"
+            assert store.peek_node("curtain")["title"] == title
+        edits = [
+            event for event in store.recent_activity()
+            if event["target_id"] == summary["id"] and event["action"] == "edit_node"
+        ]
+        assert len(edits) == 1
+        assert edits[0]["actor"] == "dream-cycle"
+        assert edits[0]["details"]["diffs"]["title"]["old"] == summary["title"]
+        store.check_fts_integrity()
+
+
+@pytest.mark.parametrize("protection", ["lock", "policy"])
+def test_reopened_protected_summary_survives_routine_dream(tmp_path, local_summary, protection):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        summary = _moon_summary(config, store)
+        if protection == "lock":
+            lock_node(store, summary["id"], "editor")
+
+    if protection == "policy":
+        config = Config(data_dir=str(tmp_path), edit_policy={"concept": "additive"})
+    with closing(Store(config)) as store:
+        store.add_node(summary["title"], summary["content"], node_id="curtain")
+        before = store.peek_node(summary["id"])
+        for mode in ("lightweight", "full", "deep"):
+            result = dream.dream_cycle(config, store, mode=mode)
+            assert result["merged"] == 0
+            assert result.get("cluster_summaries", 0) == 0
+            assert store.peek_node(summary["id"]) == before
+            assert store.peek_node("curtain")["status"] == "active"
+            assert not store.edges_from("curtain")
+
+
+def test_reopened_member_only_summary_keeps_note_addressable(tmp_path, local_summary):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        members = _add_moon_cluster(store)
+        # Older summaries can record the members without a digest.
+        store.add_node(
+            "Final beat", "Lift the moon.", node_id="earlier",
+            prov_source=dream_deep.CLUSTER_SUMMARY_SOURCE,
+            extra={"cluster_members": members},
+        )
+
+    with closing(Store(config)) as store:
+        store.add_node("Final beat", "Lower the curtain.", node_id="curtain")
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        assert store.resolve_node_for_write("Final beat")["id"] == "curtain"
+        assert store.peek_node("earlier")["extra"] == {"cluster_members": members}
+        assert sorted(
+            e["to_id"] for e in store.edges_from("earlier") if e["type"] == "context_of"
+        ) == members
+        assert not store.edges_from("curtain")
+
+
+def test_copying_one_label_leaves_similar_cluster_label_unchanged(tmp_path, monkeypatch):
+    config = Config(data_dir=str(tmp_path))
+    title = "Final beat for the moon lift and the closing curtain on the stage"
+    monkeypatch.setattr(
+        dream_deep, "_llm_summarise_cluster",
+        lambda cluster, timeout: {"title": title, "content": "Lift moon"},
+    )
+    with closing(Store(config)) as store:
+        # The two signatures begin with 6ef0, but their members are disjoint.
+        for group in (8, 469):
+            for index, name in enumerate(("Moon", "Cue", "Light", "Rope")):
+                key = f"g{group}-{index}"
+                store.add_node(f"{name} {group}", node_id=key, domains=[str(group)])
+                if index:
+                    store.add_edge(key, f"g{group}-0")
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 2
+        copied, other = [
+            n for n in store.all_nodes()
+            if n["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE
+        ]
+        store.add_node(copied["title"], copied["content"], node_id="curtain")
+        assert store.resolve_node_for_write(copied["title"])["id"] == "curtain"
+        assert store.peek_node(other["id"]) == other
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        assert store.peek_node(other["id"]) == other

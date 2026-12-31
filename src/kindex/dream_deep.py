@@ -22,64 +22,22 @@ if TYPE_CHECKING:
     from .store import Store
 
 from .dream import (
+    CLUSTER_SUMMARY_SOURCE,
     DEFAULT_MERGE_THRESHOLD,
     PROTECTED_TYPES,
+    _summary_title,
     combined_similarity,
     dream_full,
-    find_duplicates,
 )
 
 from .privacy import protect_logger, redact_text
 from .privacy import redacting_print as print
 from .schema import edit_class_for
-from .store import EditPolicyError, LockHeldError, active_lock
+from .store import active_lock
 
 logger = protect_logger(logging.getLogger(__name__))
 
 DEFAULT_CLUSTER_OVERLAP_THRESHOLD = 0.6
-CLUSTER_SUMMARY_SOURCE = "dream-deep-cluster-summary"
-
-
-class _DeepDreamStore:
-    """Keep summary concepts out of the full cycle's fuzzy duplicate scan.
-
-    Summary identity depends on cluster membership. Delegate all other
-    operations to the original store, including snapshots and writes.
-    """
-
-    def __init__(self, store: Store):
-        self._store = store
-
-    def __getattr__(self, name: str):
-        return getattr(self._store, name)
-
-    def all_nodes(self, *args, **kwargs) -> list[dict]:
-        return [
-            node for node in self._store.all_nodes(*args, **kwargs)
-            if node.get("prov_source") != CLUSTER_SUMMARY_SOURCE
-        ]
-
-
-def _summary_title(store: Store, signature: str, title: str) -> str:
-    """Avoid existing titles, aliases, IDs and routine dream's fuzzy-match buckets."""
-    # Reuse the signed label when reallocating a title after a later copy.
-    marker = f"{signature[:8]} · "
-    _, _, unprefixed = title.partition(" · ")
-    if unprefixed.startswith(marker):
-        title = unprefixed
-    base = title if title.startswith(marker) else marker + title
-    occupied = {
-        row["title"].lower()[:4]
-        for row in store.conn.execute("SELECT title FROM nodes WHERE status = 'active'")
-    }
-    for number in range(1, 0x10000):
-        prefix = str(number) if number < 10 else f"{number:04x}"
-        candidate = base if number == 1 else f"{prefix} · {base}"
-        if candidate.lower()[:4] in occupied:
-            continue
-        if not store.get_node_by_title(candidate) and not store.peek_node(candidate):
-            return candidate
-    raise ValueError("No available cluster summary title prefix")
 
 
 class _SummaryTransaction:
@@ -93,41 +51,33 @@ class _SummaryTransaction:
 
 
 def _reserve_summary_titles(store: Store, labels: dict[str, tuple[str, str]]) -> None:
-    """Disambiguate later copies made on the same connection.
+    """Keep labels unambiguous immediately for writes on this connection.
 
-    The next cycle can be a standalone lightweight run. Move the generated
-    label in the incoming note's transaction, before that run can merge the
-    two concepts. These triggers live only until the writer closes.
+    Every Dream cycle protects summaries independently of these local triggers.
     """
-    # Generated labels occupy separate buckets. An unrelated insert should
-    # neither scan the graph nor rename a summary just for sharing a prefix.
-    owners = {
-        title.lower()[:4]: nid for nid, (signature, title) in labels.items()
-        if f"{signature[:8]} · " in title
-    }
+    owners: dict[str, set[str]] = {}
+    for nid, (signature, title) in labels.items():
+        if f"{signature[:8]} · " in title:
+            owners.setdefault(signature[:8].lower(), set()).add(nid)
 
-    def disambiguate(title: str, content: str) -> None:
-        prefix = title.lower()[:4]
-        nid = owners.get(prefix)
-        if nid is None:
-            return
-        summary = store.peek_node(nid)
+    def relocate(summary: dict, title: str, content: str) -> None:
+        nid = summary["id"]
+        signature = labels[nid][0]
         if (
-            not summary or summary["status"] != "active" or summary["type"] != "concept"
+            summary["status"] != "active" or summary["type"] != "concept"
             or summary["prov_source"] != CLUSTER_SUMMARY_SOURCE
-            or summary["title"].lower()[:4] != prefix
+            or f"{signature[:8]} · " not in summary["title"]
             or active_lock(summary) is not None
             or edit_class_for("concept", store.config.edit_policy) != "editable"
         ):
             return
         if summary["title"].lower() != title.lower():
             note = {"title": title, "content": content}
-            # Either node can sort first by weight in the fuzzy scan.
             score = max(combined_similarity(summary, note), combined_similarity(note, summary))
             if score < DEFAULT_MERGE_THRESHOLD:
                 return
 
-        candidate = _summary_title(store, labels[nid][0], summary["title"])
+        candidate = _summary_title(store, signature, summary["title"])
         # The incoming write already holds the SQLite write lock. As in
         # coordination archival, let update_node share that transaction.
         writer = copy(store)
@@ -137,7 +87,19 @@ def _reserve_summary_titles(store: Store, labels: dict[str, tuple[str, str]]) ->
             store.conn, "update_node", nid, candidate, "dream-cycle",
             {"fields": ["title"], "diffs": {"title": {"old": summary["title"], "new": candidate}}},
         )
-        owners[candidate.lower()[:4]] = nid
+
+    def disambiguate(title: str, content: str) -> None:
+        # Match the visible signature, allowing a leading copy number.
+        marker, _, rest = title.lower().partition(" · ")
+        if marker.isdecimal() and len(marker) < 8:
+            marker = rest.partition(" · ")[0]
+        ids = owners.get(marker)
+        if not ids:
+            return
+        candidates = store.peek_nodes(sorted(ids)).values()
+        exact = [n for n in candidates if n["title"].lower() == title.lower()]
+        for summary in exact or candidates:
+            relocate(summary, title, content)
 
     store.conn.create_function("kindex_disambiguate_summary", 2, disambiguate)
     for event, operation in (("insert", "INSERT"), ("edit", "UPDATE OF title, content, status")):
@@ -178,9 +140,7 @@ def dream_deep(
 
     Uses claude -p for semantic analysis. Only invoked via --deep flag.
     """
-    results = dream_full(
-        config, _DeepDreamStore(store), verbose=verbose, dry_run=dry_run
-    )
+    results = dream_full(config, store, verbose=verbose, dry_run=dry_run)
 
     # Find dense clusters for summarisation
     clusters = _find_clusters(store, min_size=4, max_hops=2)
@@ -208,33 +168,6 @@ def dream_deep(
             # Preserve signature-only suppression, but never infer missing
             # edges from a digest without a recorded set of members.
             signatures_without_members.add(signature)
-
-    # A note added since the last deep cycle can match a generated title.
-    if summary_labels and not dry_run:
-        # Write resolution compares active titles regardless of the content
-        # or the bounded population and prefix buckets used by fuzzy dedup.
-        ambiguous = {
-            row["title"].lower() for row in store.conn.execute(
-                """SELECT title FROM nodes WHERE status = 'active'
-                     GROUP BY lower(title) HAVING count(*) > 1"""
-            )
-        }
-        at_risk = {
-            nid for left, right, _ in find_duplicates(store)["merge"]
-            for nid in (left, right)
-        }
-        for nid, (signature, title) in summary_labels.items():
-            if nid not in at_risk and title.lower() not in ambiguous:
-                continue
-            try:
-                renamed = store.edit_node(
-                    nid, actor="dream-cycle", policy_overrides=config.edit_policy,
-                    title=_summary_title(store, signature, title),
-                )
-            except (LockHeldError, EditPolicyError) as exc:
-                logger.info("Deferred summary rename for %s: %s", nid, exc)
-                continue
-            summary_labels[nid] = signature, renamed["title"]
 
     attempts = 0
     for cluster in clusters:
