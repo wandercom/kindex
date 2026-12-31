@@ -46,6 +46,18 @@ def test_successful_first_write():
     assert single_batch("p") == "2040-03-04T05:06:07+00:00 p"
 
 
+def test_rejected_newline_does_not_end_an_open_line():
+    buffer = Buffer()
+    stream = TimestampedStream(buffer, fixed_clock)
+    assert stream.write("p") == 1
+    buffer.reject_next = True
+    with pytest.raises(OSError, match="write rejected"):
+        stream.write("\n")
+    assert stream.write("q\n") == 2
+    assert stream.write("r") == 1
+    assert buffer.getvalue() == single_batch("pq\nr")
+
+
 def test_write_only_callback_continues_accepted_line():
     chunks = []
 
@@ -95,10 +107,16 @@ def test_write_only_callback_before_rejection():
     class WriteOnly:
         rejecting = True
 
+        def tell(self):
+            # A callback before acceptance can report that no text has
+            # reached the sink yet, even though it cannot read or seek.
+            return sum(map(len, chunks))
+
         def write(self, text):
             if self.rejecting:
                 self.rejecting = False
                 assert stream.write("diagnostic") == 10
+                assert "".join(chunks) == single_batch("diagnostic")
                 raise OSError("write rejected")
             chunks.append(text)
             return len(text)
@@ -111,7 +129,8 @@ def test_write_only_callback_before_rejection():
     assert "".join(chunks) == single_batch("diagnosticq")
 
 
-def test_buffered_line_before_rejected_callback_write():
+@pytest.mark.parametrize("seekable", [True, False])
+def test_buffered_line_before_rejected_callback_write(seekable):
     class CallbackBuffer(TextIOWrapper):
         def write(self, text):
             if text.endswith("p"):
@@ -119,15 +138,20 @@ def test_buffered_line_before_rejected_callback_write():
                 raise OSError("write rejected")
             return super().write(text)
 
-    with CallbackBuffer(BytesIO(), encoding="utf-8") as buffer:
+    raw = BytesIO() if seekable else NonseekableBuffer()
+    with CallbackBuffer(raw, encoding="utf-8") as buffer:
         stream = TimestampedStream(buffer, fixed_clock)
         stream.write("a\n")
         assert buffer.buffer.getvalue() == b""
         with pytest.raises(OSError, match="write rejected"):
             stream.write("p")
         stream.write("r")
-        buffer.seek(0)
-        assert buffer.read() == single_batch("a\nqr")
+        if seekable:
+            buffer.seek(0)
+            assert buffer.read() == single_batch("a\nqr")
+        else:
+            stream.flush()
+            assert raw.getvalue().decode() == single_batch("a\nqr")
 
 
 @pytest.mark.parametrize("flush_first", [False, True])
@@ -166,6 +190,63 @@ def test_buffered_line_before_overlapping_write(prior, flush_first, reject):
                 assert first.result() == 1
         buffer.seek(0)
         assert buffer.read() == single_batch(prior + ("q" if reject else "qp"))
+
+
+@pytest.mark.parametrize("first_returns_first", [False, True])
+@pytest.mark.parametrize(
+    "prior, first, second",
+    [
+        ("雪🙂\n", "first\n", "b"),
+        ("雪🙂", "first", "b\n"),
+        ("a\n", "p", "p"),
+        ("a\n", "p", "pq\n"),
+    ],
+)
+def test_buffered_writers_follow_acceptance_order(prior, first, second, first_returns_first):
+    # The second call reaches the buffer first. Either call may return first.
+    first_entered = Event()
+    second_accepted = Event()
+    release_first = Event()
+    release_second = Event()
+    attempts = []
+
+    class SharedBuffer(TextIOWrapper):
+        def write(self, text):
+            attempts.append(text)
+            attempt = len(attempts)
+            if attempt == 2:
+                first_entered.set()
+                assert release_first.wait(timeout=5)
+            written = super().write(text)
+            if attempt == 3:
+                second_accepted.set()
+                assert release_second.wait(timeout=5)
+            return written
+
+    with SharedBuffer(BytesIO(), encoding="utf-8") as buffer:
+        stream = TimestampedStream(buffer, fixed_clock)
+        assert stream.write(prior) == len(prior)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(stream.write, first)
+            try:
+                assert first_entered.wait(timeout=5)
+                b = pool.submit(stream.write, second)
+                assert second_accepted.wait(timeout=5)
+                if first_returns_first:
+                    release_first.set()
+                    assert a.result(timeout=5) == len(first)
+                else:
+                    release_second.set()
+                    assert b.result(timeout=5) == len(second)
+            finally:
+                release_first.set()
+                release_second.set()
+            assert a.result() == len(first)
+            assert b.result() == len(second)
+        assert stream.write("tail") == 4
+        buffer.seek(0)
+        assert buffer.read() == single_batch(prior + second + first + "tail")
+        assert len(attempts) == 4  # No writer was called twice to repair a stamp.
 
 
 @pytest.mark.parametrize("backend", [StringIO, TextIOWrapper])
@@ -228,24 +309,58 @@ def test_nonseekable_callback_retries_diagnostic_at_current_position():
 
 def test_failed_diagnostic_preserves_original_rejection():
     original = OSError("write rejected")
+    diagnostic = OSError("diagnostic rejected")
     attempts = []
+    accepted = StringIO()
 
     class WriteOnly:
+        def tell(self):
+            return accepted.tell()
+
         def write(self, text):
             attempts.append(text)
             if len(attempts) == 1:
-                stream.write("diagnostic")
+                with pytest.raises(OSError) as inner:
+                    stream.write("diagnostic")
+                assert inner.value is diagnostic
                 raise original
             if len(attempts) == 2:
-                raise OSError("diagnostic rejected")
-            return len(text)
+                raise diagnostic
+            return accepted.write(text)
 
     stream = TimestampedStream(WriteOnly(), fixed_clock)
     with pytest.raises(OSError) as caught:
         stream.write("p")
     assert caught.value is original
+    assert accepted.getvalue() == ""
     assert stream.write("p") == 1
     assert attempts == [single_batch(s) for s in ("p", "diagnostic", "p")]
+    assert accepted.getvalue() == single_batch("p")
+
+
+def test_unhandled_write_only_callback_error_reaches_outer_caller():
+    diagnostic = OSError("diagnostic rejected")
+    accepted = StringIO()
+
+    class WriteOnly:
+        rejecting = True
+
+        def write(self, text):
+            if self.rejecting:
+                self.rejecting = False
+                stream.write("diagnostic")
+                pytest.fail("the rejected callback returned successfully")
+            if text.endswith("diagnostic"):
+                raise diagnostic
+            return accepted.write(text)
+
+    stream = TimestampedStream(WriteOnly(), fixed_clock)
+    with pytest.raises(OSError) as caught:
+        stream.write("p")
+    assert caught.value is diagnostic
+    assert accepted.getvalue() == ""
+    assert stream.write("p") == 1
+    assert accepted.getvalue() == single_batch("p")
 
 
 def test_write_after_text_wrapper_iteration():

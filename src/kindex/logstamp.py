@@ -18,10 +18,10 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO, StringIO, TextIOWrapper
-from itertools import count
-from threading import RLock, local
+from threading import RLock, get_ident
 from typing import Callable, TextIO
 
 ENV_VAR = "KIN_LOG_TIMESTAMPS"
@@ -38,6 +38,19 @@ def _now() -> datetime:
     return datetime.now().astimezone()
 
 
+@dataclass(eq=False)
+class _Write:
+    """Track each sink call by identity, even when its text repeats."""
+
+    rendered: str
+    prefix: str
+    owner: int
+
+    @property
+    def ends_line(self) -> bool:
+        return self.rendered.endswith("\n")
+
+
 class TimestampedStream:
     """Text stream proxy that stamps the start of every line."""
 
@@ -46,179 +59,194 @@ class TimestampedStream:
         self._clock = clock
         self._state_lock = RLock()
         self._at_line_start = True
-        self._sequence = count()
-        self._pending: dict[int, tuple[int | None, bool]] = {}
+        self._pending: list[_Write] = []
+        self._cursor: int | None = None
         self._accepted_chars = 0
-        self._text_origin: int | None = None
-        self._callbacks = local()
 
-    def _position(self, *, observe_overlap: bool = False) -> int | None:
+    def _stamp(self) -> str:
+        return self._clock().isoformat(timespec="seconds") + " "
+
+    def _render(self, text: str, at_line_start: bool) -> _Write:
+        stamped = at_line_start
+        out = []
+        for line in text.splitlines(keepends=True):
+            if at_line_start:
+                out.append(self._stamp())
+            out.append(line)
+            at_line_start = line.endswith("\n")
+        return _Write("".join(out), out[0] if stamped else "", get_ident())
+
+    def _memory_buffer(self) -> bool:
         stream = self._stream
-        # TextIOWrapper.tell() drains buffered text. Only inspect its
-        # text cursor when overlapping writes need to be disambiguated.
-        if isinstance(stream, (StringIO, TextIOWrapper)) and stream.seekable():
-            try:
-                if isinstance(stream, TextIOWrapper):
-                    if not isinstance(stream.buffer, BytesIO):
-                        return None
-                    if not stream.write_through:
-                        # A raw byte cursor omits buffered text. Compare
-                        # character counts from the same origin on both
-                        # sides of an overlap, even for multibyte text.
-                        if self._text_origin is None:
-                            self._text_origin = stream.tell()
-                        if not observe_overlap:
-                            return self._accepted_chars
-                        end = stream.tell()
-                        try:
-                            stream.seek(self._text_origin)
-                            return len(stream.read())
-                        finally:
-                            stream.seek(end)
-                return stream.tell()
-            except OSError:
-                # Iteration can disable tell() while writes still work.
+        return (
+            isinstance(stream, StringIO)
+            or (isinstance(stream, TextIOWrapper) and isinstance(stream.buffer, BytesIO))
+        ) and stream.seekable() and stream.readable()
+
+    def _position(self) -> int | None:
+        stream = self._stream
+        # tell() flushes a TextIOWrapper. Never probe a file or pipe, and
+        # retain one origin for buffered text between observed overlaps.
+        if isinstance(stream, TextIOWrapper):
+            if not self._memory_buffer():
                 return None
-        # Nonseekable adapters can expose accepted text even when the
-        # underlying byte buffer hasn't received it yet.
-        snapshot = getattr(stream, "getvalue", None)
-        if callable(snapshot):
-            # A snapshot may flush the wrapper. For an append-only text
-            # sink, count accepted characters until a writer overlaps.
-            if not observe_overlap:
-                return self._accepted_chars
+            if self._cursor is not None:
+                return self._cursor
+        tell = getattr(stream, "tell", None)
+        if callable(tell):
             try:
-                value = snapshot()
+                return tell()
             except (OSError, ValueError):
-                return None
-            if isinstance(value, (str, bytes)):
-                return len(value)
-        if (
-            isinstance(stream, TextIOWrapper)
-            and isinstance(stream.buffer, BytesIO)
-        ):
-            if stream.write_through:
-                return len(stream.buffer.getvalue())
-            if not observe_overlap:
-                return self._accepted_chars
-            # A redirected wrapper may expose only its byte sink. Drain
-            # buffered text on overlap and compare characters, not bytes.
-            try:
-                stream.flush()
-                return len(stream.buffer.getvalue().decode(stream.encoding))
-            except (OSError, UnicodeError):
-                return None
-        # Append-only chunk collectors expose a record cursor even when
-        # they have no tell() or getvalue(). Only cursor movement matters.
+                # Iteration can disable tell() while writes still work.
+                pass
         chunks = getattr(stream, "chunks", None)
         if isinstance(chunks, list):
             return len(chunks)
-        # An append-only adapter can report its position without supporting
-        # seek. Keep callback writes synchronous when that cursor is available.
-        # Never probe a file-backed TextIOWrapper here: tell() can flush it.
-        if not isinstance(stream, TextIOWrapper):
-            tell = getattr(stream, "tell", None)
-            if callable(tell):
-                try:
-                    return tell()
-                except (OSError, ValueError):
-                    return None
         return None
 
-    def _correct_tail(self, start: int, rendered: str, prefix: str) -> None:
-        # Another write reached the buffer first. Only revise a verified
-        # in-memory tail, never seek back and rewrite a log file or pipe.
+    def _observe_buffer(self, completed: _Write | None = None) -> None:
+        """Account for complete writes in buffer order, independent of return order."""
         stream = self._stream
-        if not isinstance(stream, StringIO) and not (
-            isinstance(stream, TextIOWrapper) and isinstance(stream.buffer, BytesIO)
-        ):
-            return
-        if not stream.seekable():
+        if self._cursor is None:
             return
         end = stream.tell()
-        if self._text_origin is not None:
-            stream.seek(self._text_origin)
-            stream.read(start)
-            start = stream.tell()
-        if end <= start:
-            stream.seek(end)
-            return
-        stream.seek(start)
         try:
-            if stream.read() != rendered or stream.tell() != end:
+            stream.seek(self._cursor)
+            # A text cursor can be a byte offset or an opaque cookie. Advance
+            # by confirmed *characters*, including any buffered Unicode.
+            if self._accepted_chars:
+                stream.read(self._accepted_chars)
+            start = stream.tell()
+            tail = stream.read()
+            if not tail or stream.tell() != end:
                 return
         finally:
             stream.seek(end)
-        if prefix:
-            corrected = rendered[len(prefix):]
+
+        # A single completed write may be identical to the delayed one.
+        # Match the entire suffix before deciding which writer got there first.
+        if completed is not None and tail == completed.rendered:
+            accepted = [completed]
+        elif tail == "".join(w.rendered for w in self._pending):
+            accepted = self._pending.copy()
+        elif tail == "".join(w.rendered for w in reversed(self._pending)):
+            accepted = self._pending[::-1]
         else:
-            corrected = self._clock().isoformat(timespec="seconds") + " " + rendered
-        stream.seek(start)
-        stream.write(corrected)
-        stream.truncate()
-        self._accepted_chars += len(corrected) - len(rendered)
+            return
+
+        at_line_start = self._at_line_start
+        parts = []
+        for call in accepted:
+            # A writer can be overtaken after formatting but before its
+            # adapter appends. Only the first prefix can then be wrong.
+            if at_line_start == bool(call.prefix):
+                parts.append(call.rendered)
+            else:
+                if at_line_start:
+                    parts.append(self._stamp())
+                parts.append(call.rendered[len(call.prefix):])
+            at_line_start = call.ends_line
+        corrected = "".join(parts)
+        if corrected != tail:
+            # Edit the verified memory buffer without invoking the adapter's
+            # write callback (and its side effects or rejection) a second time.
+            stream.seek(start)
+            if isinstance(stream, StringIO):
+                StringIO.write(stream, corrected)
+            else:
+                TextIOWrapper.write(stream, corrected)
+            stream.truncate()
+        for call in accepted:
+            self._pending.remove(call)
+        self._at_line_start = at_line_start
+        self._cursor = stream.tell()
+        self._accepted_chars = 0
+
+    def _observe_pending(self) -> bool:
+        """Account for accepted writes and report whether progress is observable."""
+        stream = self._stream
+        if self._memory_buffer() and self._cursor is not None:
+            self._observe_buffer()
+            return True
+        if self._cursor is not None:
+            position = self._position()
+            advanced = position is not None and position > self._cursor
+        else:
+            # Nonseekable append-only adapters can expose their accepted
+            # text or chunks. Do not request a snapshot on ordinary writes.
+            snapshot = getattr(stream, "getvalue", None)
+            try:
+                if callable(snapshot):
+                    value = snapshot()
+                    if not isinstance(value, (str, bytes)):
+                        return False
+                elif isinstance(stream, TextIOWrapper) and isinstance(stream.buffer, BytesIO):
+                    stream.flush()
+                    value = stream.buffer.getvalue().decode(stream.encoding)
+                else:
+                    return False
+            except (OSError, ValueError):
+                return False
+            advanced = len(value) > self._accepted_chars
+        if advanced:
+            call = self._pending.pop()
+            self._at_line_start = call.ends_line
+            self._accepted_chars += len(call.rendered)
+        return True
+
+    def _finish(self, call: _Write, succeeded: bool, parent: _Write | None) -> None:
+        if call not in self._pending:
+            return  # Another writer has already observed this call's text.
+        if not succeeded:
+            self._pending.remove(call)
+            return
+        overlapped = len(self._pending) > 1 or bool(call.prefix) != self._at_line_start
+        if overlapped and self._memory_buffer():
+            self._observe_buffer(call)
+            if call not in self._pending:
+                return
+        self._pending.remove(call)
+        self._at_line_start = call.ends_line
+        self._accepted_chars += len(call.rendered)
+        if parent is not None and parent in self._pending:
+            self._pending.remove(parent)
+            self._accepted_chars += len(parent.rendered)
 
     def write(self, text: str) -> int:
         if not text:
             return 0
         with self._state_lock:
-            at_line_start = self._at_line_start
-            position = self._position(observe_overlap=bool(self._pending))
-            # A cursor advance shows that a pending write reached the
-            # sink before this callback or concurrent writer.
-            parent = getattr(self._callbacks, "token", None)
-            for key, (start, line_end) in reversed(self._pending.items()):
-                if start is None and key == parent:
-                    at_line_start = line_end
-                    break
-                if start is not None and position is not None and position > start:
-                    at_line_start = line_end
-                    break
-            stamped = at_line_start
-            out = []
-            for line in text.splitlines(keepends=True):
-                if at_line_start:
-                    out.append(self._clock().isoformat(timespec="seconds") + " ")
-                out.append(line)
-                at_line_start = line.endswith("\n")
-            rendered = "".join(out)
-            token = next(self._sequence)
-            self._pending[token] = (position, at_line_start)
+            # Serialize the standard buffered streams, including formatting
+            # and publication of the new state. A rejection publishes nothing.
+            if type(self._stream) in (StringIO, TextIOWrapper):
+                call = self._render(text, self._at_line_start)
+                self._stream.write(call.rendered)
+                self._at_line_start = call.ends_line
+                return len(text)
+
+            parent = None
+            if self._pending and not self._observe_pending():
+                # An opaque callback follows its caller's text. Keep that
+                # tentative state private to the callback until it succeeds.
+                parent = next(
+                    (w for w in reversed(self._pending) if w.owner == get_ident()), None
+                )
+            if not self._pending:
+                self._cursor = self._position()
+                if isinstance(self._stream, StringIO) and self._cursor is not None:
+                    self._accepted_chars = 0
+            call = self._render(text, parent.ends_line if parent else self._at_line_start)
+            self._pending.append(call)
+
+        # An adapter may synchronously log a diagnostic or wait for a second
+        # writer. Each caller must get its own result, without queuing writes.
         succeeded = False
         try:
-            # Without a cursor, a same-thread callback is assumed to
-            # follow acceptance. Keep this tentative state private to the
-            # callback so other writers cannot observe a rejected write.
-            self._callbacks.token = token
-            self._stream.write(rendered)
+            self._stream.write(call.rendered)
             succeeded = True
         finally:
-            self._callbacks.token = parent
             with self._state_lock:
-                if succeeded:
-                    self._accepted_chars += len(rendered)
-                pending = self._pending.pop(token, None)
-                if succeeded and pending is not None:
-                    start, _ = pending
-                    if (
-                        not self._pending
-                        and start is not None
-                        and start != position
-                        and stamped != self._at_line_start
-                    ):
-                        self._correct_tail(start, rendered, out[0] if stamped else "")
-                    self._at_line_start = at_line_start
-                    for earlier in list(self._pending):
-                        if earlier > token:
-                            break
-                        cursor, line_end = self._pending[earlier]
-                        if cursor is not None and cursor == start:
-                            # Still waiting to write at the old cursor.
-                            cursor = self._position(observe_overlap=True)
-                            self._pending[earlier] = (cursor, line_end)
-                        else:
-                            del self._pending[earlier]
-
+                self._finish(call, succeeded, parent)
         return len(text)
 
     def writelines(self, lines) -> None:
