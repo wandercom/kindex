@@ -144,6 +144,11 @@ def _contains_whole_words(text: str, haystack: str) -> bool:
     return False
 
 
+def _fold_for_grounding(text: str) -> str:
+    # Order combining marks before folding turns Greek ypogegrammeni into a letter.
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+
+
 def _is_grounded(item: str, haystack: str) -> bool:
     """Does this proposed item actually occur in the source text?
 
@@ -163,15 +168,15 @@ def _is_grounded(item: str, haystack: str) -> bool:
     >>> _is_grounded("[none]", "status[nonetheless]recorded")
     False
     """
-    needle = unicodedata.normalize("NFC", item.casefold().strip())
-    haystack = unicodedata.normalize("NFC", haystack.casefold())
+    needle = _fold_for_grounding(item.strip())
+    haystack = _fold_for_grounding(haystack)
     if not needle:
         return False
     if _contains_whole_words(needle, haystack):
         return True
     # Keep the original length cutoff even when folding expands a token (Fuß → fuss).
     tokens = [
-        unicodedata.normalize("NFC", token.casefold())
+        _fold_for_grounding(token)
         for token in item.split()
         if len(unicodedata.normalize("NFC", token.lower())) > 3
     ]

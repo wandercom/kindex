@@ -34,11 +34,22 @@ class GlyphGrounding(TestCase):
                     for title, suffix in (("ΤΥΠΟΣ", "Α"), ("ΚΥΚΛΟΣ", "Β"))
                 ]
                 random.Random(seed).shuffle(rows)
-                for row in [*rows, rows[0]]:
+                rows.append(rows[0])
+                for row in rows:
                     decision, = KeywordExtractor().extract(row["content"], []).decisions
                     self.assertEqual(decision["title"], row["title"])
-                    score = score_engine("keyword", [row])
-                    self.assertEqual((score.items_proposed, score.items_grounded), (1, 1))
+                score = score_engine("keyword", rows)
+                self.assertEqual((score.documents, score.items_proposed, score.items_grounded),
+                                 (3, 3, 3))
+
+    def test_canonical_equivalence_before_casefold(self):
+        composed = "ᾄδω"
+        reordered = "α\u0313\u0345\u0301δω"
+        for proposal, source in ((composed, reordered), (reordered, composed)):
+            with self.subTest(proposal=proposal):
+                self.assertTrue(_is_grounded(proposal, caption(source, "")))
+                # Reversing the words forces the longer caption through token overlap.
+                self.assertTrue(_is_grounded(f"{proposal}μεν amber", f"amber {source}μεν"))
 
     def test_word_edges(self):
         self.assertFalse(_is_grounded("ΤΥΠΟΣ", "ΑΤΥΠΟΣ.Β"))
