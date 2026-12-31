@@ -261,6 +261,7 @@ def extract_shell_command(payload: dict[str, Any] | None) -> str:
 
 
 _PYTHON_NAME = r"python(?:3(?:\.[0-9]+)?)?"
+_SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 # Match comments as a unit so operators in them cannot start commands.
 _SHELL_PARTS = re.compile(
     r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|"""
@@ -269,14 +270,52 @@ _SHELL_PARTS = re.compile(
 )
 
 
-def _writes_config(tokens: list[str]) -> bool:
-    # Wrappers may take arbitrary options and arguments before the executable.
-    for idx, token in enumerate(tokens):
-        if re.match(r"[A-Za-z_]\w*=", token):
+def _is_print_command(tokens: list[str]) -> bool:
+    """Suppress printed examples only at a known executable position.
+
+    A wrapper can take a word like `echo` as data (e.g. `env -u echo`).
+    For unknown prefixes, leave the whole command to the write scan.
+    """
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        idx += 1
+        if _SHELL_ASSIGNMENT.match(token) or token in {"command", "exec", "--"}:
             continue
         base = token.rsplit("/", 1)[-1]
-        if base in {"echo", "printf"}:
-            return False
+        if base == "env":
+            value_options = {"-u", "--unset", "-C", "--chdir"}
+            flags = {"-i", "--ignore-environment", "-"}
+        elif base == "uv" and tokens[idx:idx + 1] == ["run"]:
+            idx += 1
+            value_options = {"--project", "--directory"}
+            flags = {"--no-project", "--no-sync", "--isolated"}
+        elif base == "timeout" and idx < len(tokens) and not tokens[idx].startswith("-"):
+            idx += 1  # duration
+            continue
+        else:
+            return not token.startswith("-") and base in {"echo", "printf"}
+
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            option = tokens[idx]
+            idx += 1
+            if option == "--":
+                break
+            if option in value_options:
+                idx += 1
+            elif option not in flags and "=" not in option:
+                return False
+    return False
+
+
+def _writes_config(tokens: list[str]) -> bool:
+    if _is_print_command(tokens):
+        return False
+    # Wrappers may take arbitrary options and arguments before the executable.
+    for idx, token in enumerate(tokens):
+        if _SHELL_ASSIGNMENT.match(token):
+            continue
+        base = token.rsplit("/", 1)[-1]
         if base == "kin":
             action = idx + 1
         elif (
