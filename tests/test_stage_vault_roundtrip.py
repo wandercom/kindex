@@ -1341,3 +1341,164 @@ def test_other_view_body_save_keeps_recovered_markdown_link(tmp_vault, pending_b
     notes["c"] = notes["c"]._replace(body=draft.body)
     check(reader, notes, links)
     check(tmp_vault, notes, links)
+
+
+@pytest.mark.parametrize("selection", ["config", "symlink"])
+def test_reloaded_view_writes_only_to_selected_notebook(tmp_path, selection):
+    from kindex.config import Config
+
+    first, second = (Vault(Config(data_dir=str(tmp_path / name))) for name in ("one", "two"))
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    for vault, weight in ((first, 0.2), (second, 0.8)):
+        vault.ensure_dirs()
+        for slug, note in notes.items():
+            save(vault, slug, note)
+        vault.add_edge("a", "b", weight, "original")
+
+    selected = tmp_path / "selected"
+    if selection == "symlink":
+        selected.symlink_to(first.data_path, target_is_directory=True)
+        reader = Vault(Config(data_dir=str(selected))).load()
+        selected.unlink()
+        selected.symlink_to(second.data_path, target_is_directory=True)
+    else:
+        reader = Vault(first.config.model_copy()).load()
+        reader.config.data_dir = second.config.data_dir
+    reader.load()
+    interrupted_link(first, "a", "b")
+    reader.add_edge("a", "b", 0.9, "revised")
+    check(first, notes, {("a", "b"): (0.2, "original")})
+    for view in (second, reader):
+        assert view.topics["a"].path == second.config.topics_dir / "a.md"
+        check(view, notes, {("a", "b"): (0.9, "revised")})
+
+
+@pytest.mark.parametrize("obstruction", [False, True])
+def test_directory_move_during_replace(tmp_vault, obstruction):
+    for slug in "ab":
+        save(tmp_vault, slug, Note(slug, "Page", slug))
+    tmp_vault.add_edge("a", "b", 0.4, "original")
+    skill = Edge(target="b", weight=0.2, reason="skill")
+    tmp_vault.save_skill(SkillNode(slug="a", connects_to=[skill]))
+    reader = Vault(tmp_vault.config).load()
+    replace = os.replace
+
+    def move_then_replace(src, dst):
+        dst.parent.rename(dst.parent.with_name("moved"))
+        if obstruction:
+            dst.parent.write_text("Moving", encoding="utf-8")
+        replace(src, dst)
+
+    error = NotADirectoryError if obstruction else FileNotFoundError
+    with patch("kindex.vault.os.replace", move_then_replace), pytest.raises(error):
+        tmp_vault.add_edge("a", "b", 0.7, "revised")
+    for view in (tmp_vault, reader, Vault(tmp_vault.config).load()):
+        assert view.topics == {}
+        assert view.get("a") is view.skills["a"]
+        assert view.edges_from("a") == [skill]
+        assert view.edges_to("b") == [("a", skill)]
+
+
+@pytest.mark.parametrize("writer", ["editor", "vault"])
+@pytest.mark.parametrize("interrupted_source", ["a", "c"])
+def test_pending_parallel_link_order_survives_recovery(tmp_vault, writer, interrupted_source):
+    for slug in "abc":
+        save(tmp_vault, slug, Note(slug, "Page", slug))
+    source = tmp_vault.topics["a"]
+    first = Edge(target="b", weight=0.2, reason="first")
+    second = Edge(target="b", weight=0.4, reason="second")
+    other = Edge(target="c", weight=0.6, reason="other")
+    source.connects_to = [first.model_copy(), second.model_copy()]
+    tmp_vault.save_topic(source)
+    source.connects_to.reverse()
+    if writer == "editor":
+        source.path.write_text(
+            "---\ntopic: id-a\nconnects_to:\n"
+            "- {target: b, weight: 0.2, reason: first}\n"
+            "- {target: b, weight: 0.4, reason: second}\n"
+            "- {target: c, weight: 0.6, reason: other}\n---\nPage\n", encoding="utf-8",
+        )
+    else:
+        Vault(tmp_vault.config).load().add_edge("a", "c", other.weight, other.reason)
+    interrupted_link(tmp_vault, interrupted_source, "b")
+    assert tmp_vault.edges_from("a") == [first, second, other]
+    assert tmp_vault.edges_to("b") == [("a", first), ("a", second)]
+    assert source.edge_to("b") == second
+
+    revised = Edge(target="b", weight=0.9, reason="revised")
+    tmp_vault.add_edge("a", "b", revised.weight, revised.reason)
+    for view in (tmp_vault, Vault(tmp_vault.config).load()):
+        assert view.topics["a"].connects_to == view.edges_from("a") == [revised, first, other]
+        assert view.edges_to("b") == [("a", revised), ("a", first)]
+        assert view.edges_to("c") == [("a", other)]
+
+
+@pytest.mark.parametrize("number", [1, 2])
+def test_retry_preserves_editor_yaml_types(tmp_vault, number):
+    save(tmp_vault, "b", Note("right", "Second", "Second"))
+    path = tmp_vault.config.topics_dir / "a.md"
+    text = "---\ntopic: id-a\nflag: true\noptions: {flags: [true]}\n---\nFirst\n"
+    path.write_text(text, encoding="utf-8")
+    reader = Vault(tmp_vault.config).load()
+    tmp_vault.load()
+    path.write_text(text.replace("true", str(number)), encoding="utf-8")
+    interrupted_link(tmp_vault, "a", "b")
+    tmp_vault.add_edge("a", "b", 0.6, "retry")
+    for view in (tmp_vault, reader, Vault(tmp_vault.config).load()):
+        source = view.topics["a"]
+        for value in (source.flag, source.options["flags"][0]):
+            assert type(value) is int and value == number
+        assert view.edges_to("b") == [("a", Edge(target="b", weight=0.6, reason="retry"))]
+
+
+@pytest.mark.parametrize("alias", ["symlink", "hardlink"])
+def test_retry_updates_only_aliases_following_replacement(tmp_vault, alias):
+    for slug in "ab":
+        save(tmp_vault, slug, Note(slug, "Page", slug))
+    original = Edge(target="b", weight=0.4, reason="original")
+    revised = Edge(target="b", weight=0.7, reason="retry")
+    tmp_vault.add_edge("a", "b", original.weight, original.reason)
+    source = tmp_vault.topics["a"].path
+    alternate = source.with_name("alias.md")
+    if alias == "symlink":
+        alternate.symlink_to(source.name)
+    else:
+        alternate.hardlink_to(source)
+    reader = Vault(tmp_vault.config).load()
+    interrupted_link(tmp_vault, "a", "b")
+    tmp_vault.add_edge("a", "b", revised.weight, revised.reason)
+    expected = revised if alias == "symlink" else original
+    for view in (tmp_vault, reader, Vault(tmp_vault.config).load()):
+        assert view.topics["alias"].path == alternate
+        assert view.topics["alias"].connects_to == view.edges_from("alias") == [expected]
+        assert view.edges_from("a") == [revised]
+        assert view.edges_to("b") == [("a", revised), ("alias", expected)]
+
+
+@pytest.mark.parametrize("action", ["copy", "reuse", "register", "other_view"])
+def test_split_using_second_filename_keeps_source_independent(tmp_vault, action):
+    notes = {"a": Note("left", "First", "First"), "b": Note("right", "Second", "Second")}
+    save(tmp_vault, "a", notes["a"])
+    source = tmp_vault.load().topics["a"]
+    other = Vault(tmp_vault.config).load()
+    writer = other if action == "other_view" else tmp_vault
+    draft = source.model_copy(deep=True) if action == "copy" else source
+    draft.path = source.path.with_name("b.md")
+    draft.topic = "id-b"
+    draft.description, draft.body, draft.excerpt = notes["b"]
+    if action == "register":
+        draft.slug = "b"
+        tmp_vault.topics["b"] = draft
+    writer.save_topic(draft)
+    check(tmp_vault, notes, {})
+    replace = os.replace
+
+    def interrupt(src, dst):
+        replace(src, dst)
+        raise InterruptedError("after split")
+
+    with patch("kindex.vault.os.replace", interrupt), pytest.raises(InterruptedError):
+        tmp_vault.add_edge("a", "b", 0.6, "split")
+    assert tmp_vault.topics["a"] is not tmp_vault.topics["b"]
+    for view in (tmp_vault, other):
+        check(view, notes, {("a", "b"): (0.6, "split")})
