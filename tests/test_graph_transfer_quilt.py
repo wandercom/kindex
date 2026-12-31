@@ -281,3 +281,29 @@ def test_legacy_marker_repair_preserves_dated_snapshot(graph):
     before = graph.conn.total_changes
     assert import_records(graph, [snapshot])["skipped"] == 1
     assert graph.conn.total_changes == before
+
+
+@pytest.mark.parametrize("staged", [True, False], ids=["separate-marker", "title-after-provenance"])
+def test_dated_metadata_replay(graph, staged):
+    stamp = "2025-01-02T00:00:00Z"
+    decision = {"id": "x", "type": "decision", "title": "Binding", "updated_at": stamp}
+    marker = {"extra": {"superseded_by": "y"}}
+    if staged:
+        records = [decision, {"id": "x", **marker}]
+        import_records(graph, [decision])
+        assert [n["id"] for n in graph.fts_search("Binding")] == ["x"]
+        import_records(graph, records[1:])
+    else:
+        records = [decision, {"id": "x", "prov_source": "minutes"}, {"title": "Binding", **marker}]
+        import_records(graph, records)
+
+    before = graph.conn.total_changes
+    assert import_records(graph, records)["skipped"] == len(records)
+    assert graph.conn.total_changes == before
+    assert graph.fts_search("Binding") == []
+    history = graph.fts_search("Binding", include_archived=True)
+    assert [(n["id"], n["updated_at"], n["extra"]["superseded_by"]) for n in history] == [
+        ("x", stamp, "y")
+    ]
+    if not staged:
+        assert history[0]["prov_source"] == "minutes"

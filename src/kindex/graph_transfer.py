@@ -386,7 +386,6 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
         declared_updates = {item["id"]: fields["updated_at"] for item, fields in prepared
                             if item.get("id") in retired_ids and "updated_at" in fields}
         pending_reactivations = set()
-        supplied_clocks = set()
         for item, fields in prepared:
             node_id = item.get("id")
             successor = fields.get("extra", {}).get("superseded_by")
@@ -411,8 +410,6 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
             # Only the actual resolved ID can discharge a replay check.
             if successor:
                 retired_ids.add(node_id)
-            if "updated_at" in fields:
-                supplied_clocks.add(node_id)
             bindings.append((node_id, item.get("edges", [])))
             if existing:
                 old_extra = existing.get("extra") or {}
@@ -442,13 +439,8 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
                 if not replace and any(existing.get(k) not in (None, "", [], {}) for k in fields if k != "extra"):
                     raise ValueError(f"Import conflict for {node_id}; inspect evidence before using --mode replace")
 
-            # Only changes to imported evidence can advance its clock.
-            # Repairing a legacy status from an unchanged marker cannot.
-            if existing and fields and node_id not in declared_updates and not (
-                successor and node_id in supplied_clocks
-            ):
-                fields.setdefault("updated_at", _now())
-
+            # An omitted updated_at leaves the source clock untouched. Stamping
+            # partial records with import time would conflict on dated replay.
             # Apply the derived status after merge checks so adding a marker
             # to an active node is an additive update.
             if successor and (not existing or existing["status"] != "superseded"):
