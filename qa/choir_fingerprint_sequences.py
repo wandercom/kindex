@@ -2,11 +2,17 @@
 
 import json
 import random
-from dataclasses import asdict
+from copy import copy
+from dataclasses import asdict, dataclass
 
 import pytest
 
-from kindex.mode_primer import ModeFingerprint, build_extraction_input, parse_extraction_output
+from kindex.mode_primer import (
+    ExtractionRequest,
+    ModeFingerprint,
+    build_extraction_input,
+    parse_extraction_output,
+)
 
 FULL = "## Primer\nSeat the choir.\n## Boundary\nKeep aisles clear.\n## Permissions\nSwap seats."
 REVERSED = "## Permissions\nSwap seats.\n## Boundary\nKeep aisles clear.\n## Primer\nSeat the choir."
@@ -62,17 +68,51 @@ def test_choir_sequence(seed):
             assert json.loads(guide.to_json()) == expected, step
 
 
-def test_overlapping_preparations():
+@pytest.mark.parametrize("second_name", ["A", "B"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_overlapping_preparations(second_name, reverse):
     notes = ModeFingerprint(decisions=["Front row"], style_observations="Brief")
-    first = build_extraction_input("A", notes)
+    first = ExtractionRequest("A", notes)
     notes.decisions[0] = "Rear row"
     notes.style_observations = None
-    second = build_extraction_input("B", notes)
+    second = ExtractionRequest(second_name, notes)
 
-    for name, prompt in [("B", second), ("A", first)]:
-        guide = parse_extraction_output(FULL, name, notes)
+    requests = [("A", first, ["Front row"], "Brief"), (second_name, second, ["Rear row"], None)]
+    if reverse:
+        requests.reverse()
+    for name, request, decisions, style in requests:
+        guide = request.parse(FULL)
+        assert guide.name == name
+        assert guide.fingerprint.decisions == decisions
+        assert guide.fingerprint.style_observations == style
         restored = ModeFingerprint(**json.loads(guide.to_json())["fingerprint"])
-        assert build_extraction_input(name, restored) == prompt
+        assert build_extraction_input(name, restored) == request.prompt
 
     # A standalone parse after completion must see the current notes.
     assert parse_extraction_output(FULL, "A", notes).fingerprint == notes
+
+
+def test_preview_does_not_affect_standalone_parse():
+    notes = ModeFingerprint(decisions=["Front row"])
+    assert "Front row" in build_extraction_input("Choir", notes)
+    notes.decisions[0] = "Rear row"
+    assert parse_extraction_output(FULL, "Choir", notes).fingerprint.decisions == ["Rear row"]
+
+
+def test_shallow_copy_has_independent_preparation():
+    notes = ModeFingerprint(style_observations="Brief")
+    build_extraction_input("Choir", notes)
+    other = copy(notes)
+    other.style_observations = None
+    assert parse_extraction_output(FULL, "Choir", other).fingerprint.style_observations is None
+    assert parse_extraction_output(FULL, "Choir", notes).fingerprint.style_observations == "Brief"
+
+
+def test_subclass_metadata_stays_out_of_snapshot():
+    @dataclass
+    class AnnotatedFingerprint(ModeFingerprint):
+        annotation: str = "Draft"
+
+    notes = AnnotatedFingerprint(decisions=["Front row"])
+    guide = parse_extraction_output(FULL, "Choir", notes)
+    assert guide.fingerprint == ModeFingerprint(decisions=["Front row"])

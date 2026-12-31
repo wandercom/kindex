@@ -13,7 +13,7 @@ that shifts the AI's processing mode rather than specifying its behavior.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Optional
 
 # The extraction prompt is the most important artifact in this module.
@@ -93,12 +93,16 @@ class ModeFingerprint:
     watches: list[str] = field(default_factory=list)
     style_observations: Optional[str] = None
 
-    def __post_init__(self) -> None:
-        # Pending requests are transient, outside the dataclass fields copied by asdict.
-        self._pending: dict[str, ModeFingerprint] = {}
-
     def snapshot(self) -> ModeFingerprint:
-        return ModeFingerprint(**asdict(self))
+        """Own a copy of each note list, excluding subclass metadata."""
+        return ModeFingerprint(
+            concepts=self.concepts.copy(),
+            decisions=self.decisions.copy(),
+            questions=self.questions.copy(),
+            constraints=self.constraints.copy(),
+            watches=self.watches.copy(),
+            style_observations=self.style_observations,
+        )
 
 
 @dataclass
@@ -170,12 +174,7 @@ class ModePrimer:
 
 
 def build_extraction_input(name: str, fingerprint: ModeFingerprint) -> str:
-    """Save the notes for the next response with this name on this fingerprint.
-
-    Preparing the same name again replaces its outstanding request.
-    """
-    source = fingerprint
-    fingerprint = source.snapshot()
+    """Format a preview without reserving notes for a future response."""
     parts = [f"Mode name: {name}", ""]
 
     if fingerprint.concepts:
@@ -211,12 +210,11 @@ def build_extraction_input(name: str, fingerprint: ModeFingerprint) -> str:
     if fingerprint.style_observations:
         parts.append(f"Communication style: {fingerprint.style_observations}")
 
-    source._pending[name] = fingerprint
     return "\n".join(parts)
 
 
 def parse_extraction_output(raw: str, name: str, fingerprint: ModeFingerprint) -> ModePrimer:
-    """Use the prepared snapshot, or copy current notes for standalone parsing."""
+    """Give the completed primer its own copy of the supplied notes."""
     sections = {"primer": "", "boundary": "", "permissions": ""}
     current = None
 
@@ -240,5 +238,20 @@ def parse_extraction_output(raw: str, name: str, fingerprint: ModeFingerprint) -
         primer=sections["primer"].strip(),
         boundary=sections["boundary"].strip(),
         permissions=sections["permissions"].strip(),
-        fingerprint=fingerprint._pending.pop(name, None) or fingerprint.snapshot(),
+        fingerprint=fingerprint.snapshot(),
     )
+
+
+class ExtractionRequest:
+    """Keep this request with its response, even when mode names repeat."""
+
+    def __init__(self, name: str, fingerprint: ModeFingerprint) -> None:
+        self._name = name
+        self._notes = fingerprint.snapshot()
+
+    @property
+    def prompt(self) -> str:
+        return build_extraction_input(self._name, self._notes)
+
+    def parse(self, raw: str) -> ModePrimer:
+        return parse_extraction_output(raw, self._name, self._notes)
