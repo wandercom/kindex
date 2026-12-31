@@ -23,6 +23,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from itertools import count
 from pathlib import Path
@@ -179,12 +180,25 @@ _WATCH_EVENTS = (
 )
 
 
-def _begin_watch_change(store: "Store") -> bool:
+def _watch_lock(store: "Store") -> sqlite3.Connection:
+    """Open the lock file shared by all sweeps of this library.
+
+    SQLite releases readers' locks on process exit. Using an empty, separate
+    rollback-journal database keeps those reads off the library's WAL.
+    """
+    # Use SQLite's opened filename so a symlink to the same library shares
+    # the lock with clients that opened the database directly.
+    database = Path(store.conn.execute(
+        "SELECT file FROM pragma_database_list WHERE name = 'main'"
+    ).fetchone()[0])
+    path = database.with_name(f".{database.name}.referent-watch.lock")
+    return sqlite3.connect(path, timeout=0)
+
+
+def _try_begin(conn: sqlite3.Connection, statement: str) -> bool:
     """A busy writer must not prevent a read-only result or deferred cleanup."""
-    if store.read_only:
-        return False
     try:
-        store.conn.execute("BEGIN IMMEDIATE")
+        conn.execute(statement)
     except sqlite3.OperationalError as exc:
         # Python 3.10 does not expose sqlite_errorname.
         if (getattr(exc, "sqlite_errorname", None) == "SQLITE_BUSY"
@@ -194,25 +208,46 @@ def _begin_watch_change(store: "Store") -> bool:
     return True
 
 
-def _release_watches(store: "Store", keys: list[str]) -> None:
-    if not keys or not _begin_watch_change(store):
+def _delete_watches(conn: sqlite3.Connection, keys: list[str]) -> None:
+    """Remove watches inside the caller's write transaction."""
+    conn.executemany("DELETE FROM meta WHERE key = ?", [(key,) for key in keys])
+    if not conn.execute(
+        "SELECT 1 FROM meta WHERE key GLOB ? LIMIT 1", (_WATCH_PATTERN,)
+    ).fetchone():
+        for name, _, _ in _WATCH_EVENTS:
+            conn.execute(f"DROP TRIGGER IF EXISTS main.kindex_referent_watch_{name}")
+
+
+def _release_watches(store: "Store", keys: list[str], *, recover: bool = False) -> None:
+    """Release our own watches, or reclaim abandoned ones if no reader is live."""
+    if not keys or store.read_only or store.conn.in_transaction:
         return
-    conn = store.conn
-    with conn:
-        conn.executemany("DELETE FROM meta WHERE key = ?", [(key,) for key in keys])
-        if not conn.execute(
-            "SELECT 1 FROM meta WHERE key GLOB ? LIMIT 1", (_WATCH_PATTERN,)
-        ).fetchone():
-            for name, _, _ in _WATCH_EVENTS:
-                conn.execute(f"DROP TRIGGER IF EXISTS main.kindex_referent_watch_{name}")
+    if not _try_begin(store.conn, "BEGIN IMMEDIATE"):
+        return
+    with store.conn as conn:
+        if recover:
+            # Registration also takes the library write lock first. No new
+            # watch can appear between this liveness check and the deletion.
+            with closing(_watch_lock(store)) as guard:
+                if not _try_begin(guard, "BEGIN EXCLUSIVE"):
+                    return
+        _delete_watches(conn, keys)
 
 
-def _watch_binding(store: "Store", node_id: str) -> str | None:
+def _watch_binding(
+    store: "Store", node_id: str, keys: list[str], lifetime: ExitStack
+) -> str | None:
     """Issue a one-use generation revoked in the binding writer's transaction."""
     # Empty text is the revoked state even on legacy NOT NULL meta tables.
-    if not node_id or not _begin_watch_change(store):
+    if not node_id or store.read_only or not _try_begin(store.conn, "BEGIN IMMEDIATE"):
         return None
     with store.conn as conn:
+        if not keys:
+            guard = lifetime.enter_context(closing(_watch_lock(store)))
+            guard.execute("BEGIN")
+            # A deferred transaction acquires its shared lock on the first read.
+            guard.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            lifetime.callback(_release_watches, store, keys)
         key = _WATCH_PREFIX + uuid4().hex
         conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (key, node_id))
         for name, event, target in _WATCH_EVENTS:
@@ -223,6 +258,7 @@ def _watch_binding(store: "Store", node_id: str) -> str | None:
                     WHERE key GLOB '{_WATCH_PATTERN}' AND value = {target};
                 END
             """)
+    keys.append(key)
     return key
 
 
@@ -312,7 +348,11 @@ def _file_version(node: dict, base: Path | None) -> tuple[int, ...] | None:
 
 
 def _update_marker(
-    store: "Store", row: Row, check: ReferentCheck, validate: Callable[[Row], Row | None]
+    store: "Store",
+    row: Row,
+    check: ReferentCheck,
+    validate: Callable[[Row], Row | None],
+    watches: list[str],
 ) -> tuple[Row, bool]:
     """Apply a check to its original binding and return the row and clear flag."""
     from .store import _utc_now
@@ -340,36 +380,44 @@ def _update_marker(
             cleared = extra.pop("referent_stale", None) is not None
         else:
             extra["referent_stale"] = marker
+        # Release the validated watches before another writer can take the
+        # lock. A rollback restores them for the normal exit cleanup.
+        if watches:
+            _delete_watches(store.conn, watches)
 
     try:
         store.atomic_extra_update(node_id, mutate)
     except KeyError as exc:
         # The node disappeared before the mutator acquired the write lock.
         raise _BindingChanged from exc
+    watches.clear()
     if marker is not None:
         store._log("referent_stale", node_id, "", "", details=marker)
     elif cleared:
         store._log("referent_fresh", node_id, "", "",
                    details={"cleared": "referent_stale"})
+    # atomic_extra_update committed the marker. A failed best-effort INSERT
+    # can leave just the log's implicit transaction open on this connection.
+    if store.conn.in_transaction:
+        store.conn.rollback()
     return row, cleared
 
 
 def _sweep_node(
-    store: "Store", node_id: str, base: Path | None, watches: list[str]
+    store: "Store", node_id: str, base: Path | None, lifetime: ExitStack
 ) -> tuple[Row, ReferentCheck, bool] | None:
     """Retry interrupted reads and marker writes without blocking later nodes."""
     # Only retry a new binding twice. A burst of touches on the same file
     # must not exhaust the retries for a pending marker clear.
     binding_attempts = 3
+    watches: list[str] = []
     watch_next = False
     generation: str | None = None
     pending: Row | None = None
     settle_by: float | None = None
     for attempt in count():
         if watch_next:
-            generation = _watch_binding(store, node_id)
-            if generation is not None:
-                watches.append(generation)
+            generation = _watch_binding(store, node_id, watches, lifetime)
             watch_next = False
         if attempt < binding_attempts:
             row = store.conn.execute(_OBSERVATION, (node_id,)).fetchone()
@@ -385,7 +433,8 @@ def _sweep_node(
         before = _file_version(node, base) if attempt or marker else None
         check = check_node_referent(node, base)
         clearing = check.status == "fresh" and bool(marker)
-        needs_marker = check.status in ("stale", "missing") or clearing
+        demoting = check.status in ("stale", "missing")
+        needs_marker = demoting or clearing
 
         # A touch and a same-size rewrite look alike to stat(). If a clear
         # keeps racing the file, allow a short window for a stable re-read
@@ -417,13 +466,16 @@ def _sweep_node(
             elif not clearing:
                 return observed
 
-            if not _marker_conflict(store, observed, current, marker, check):
-                # A growing file can yield a different digest on every read.
-                # Use the latest observation after the last interruption, but
-                # never restore trust unless the file stays stable through
-                # the marker write.
-                if final_attempt and not clearing:
-                    return current
+            conflict = _marker_conflict(store, observed, current, marker, check)
+            # A growing file can yield a different digest on every read.
+            # Keep the latest observation unless it would restore trust or
+            # replace a concurrent finding.
+            if final_attempt and not clearing and not conflict:
+                return current
+            # Another workspace can keep reporting different bytes for the
+            # same relative path. After retries, a stable local observation
+            # can still demote the watched binding. Never clear on conflict.
+            if not conflict or (final_attempt and demoting):
                 after = _file_version(node, base)
                 if before == after and (before is not None or not clearing):
                     return current
@@ -436,10 +488,13 @@ def _sweep_node(
             if attempt and not needs_marker and pending is None:
                 return None
             continue
+        # A concurrent sweep may have recorded or cleared the finding.
+        if current["extra"] != row["extra"]:
+            marker = _stale_marker(store._row_to_dict(current))
         if not needs_marker or (attempt and _same_finding(marker, check)):
             return current, check, False
         try:
-            row, cleared = _update_marker(store, current, check, validate)
+            row, cleared = _update_marker(store, current, check, validate, watches)
             return row, check, cleared
         except _BindingChanged:
             continue
@@ -458,22 +513,12 @@ def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
         "checked": 0, "fresh": 0, "unhashable": 0,
         "stale": [], "missing": [], "cleared": [],
     }
-    # Reclaim watches left by an interrupted process. Readers that overlap
-    # this sweep must recheck if their generation disappears.
-    previous = [] if store.read_only else [
-        key for (key,) in store.conn.execute(
-            "SELECT key FROM meta WHERE key GLOB ?", (_WATCH_PATTERN,)
-        )
-    ]
     ids = store.conn.execute(
         f"SELECT id FROM nodes WHERE {_ACTIVE} ORDER BY id"
     ).fetchall()
     for (node_id,) in ids:
-        watches: list[str] = []
-        try:
-            result = _sweep_node(store, node_id, base, watches)
-        finally:
-            _release_watches(store, watches)
+        with ExitStack() as lifetime:
+            result = _sweep_node(store, node_id, base, lifetime)
         if result is None:
             continue
         node, check, cleared = result
@@ -492,7 +537,12 @@ def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
             report["unhashable"] += 1
         else:
             report[check.status].append(entry)
-    _release_watches(store, previous)
+    remaining = [] if store.read_only else [
+        key for (key,) in store.conn.execute(
+            "SELECT key FROM meta WHERE key GLOB ?", (_WATCH_PATTERN,)
+        )
+    ]
+    _release_watches(store, remaining, recover=True)
     return report
 
 

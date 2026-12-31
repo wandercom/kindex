@@ -1,6 +1,7 @@
 """Inspection failures must leave both branches of an imported diamond intact."""
 
 import errno
+import json
 import os
 import sqlite3
 import subprocess
@@ -1836,3 +1837,141 @@ def test_contested_clear_does_not_block_later_sketch(tmp_path, monkeypatch, save
             assert writes == saves
             assert [row["id"] for row in report["cleared"]] == ["a"]
             assert "referent_stale" not in store.peek_node("a")["extra"]
+
+
+@pytest.mark.parametrize("target,other_data,client", [
+    pytest.param("a", b"gold", "store", id="inaccessible"),
+    pytest.param("z", b"gold", "store", id="changed"),
+    pytest.param("z", b"gold", "cli", id="separate-process"),
+    pytest.param("z", b"gold", "alias", id="shared-database-link"),
+    pytest.param("a", b"silver", "store", id="inaccessible-vs-changed"),
+    pytest.param("z", b"silver", "store", id="different-changes"),
+])
+def test_overlapping_sweeps_report_files_in_their_own_workspace(
+    tmp_path, monkeypatch, inspection_error, target, other_data, client
+):
+    config = Config(data_dir=str(tmp_path / "library"))
+    paths = {"a": tmp_path / "blocked", "z": tmp_path / "changed"}
+    paths["z"].write_bytes(b"lead")
+    other_root = tmp_path / "other"
+    other_root.mkdir()
+    # The second workspace always records a finding on the other note.
+    # It can also see a different revision of the target at the same path.
+    (other_root / paths[target].name).write_bytes(other_data)
+    if target == "a":
+        (other_root / "changed").write_bytes(b"lead")
+    original = Path.is_file
+    overlaps = []
+    other_config = config
+    if client == "alias":
+        other_config = Config(data_dir=str(tmp_path / "linked"))
+        other_config.data_path.mkdir()
+        (other_config.data_path / "kindex.db").symlink_to(config.data_path / "kindex.db")
+    with closing(Store(config)) as store, closing(Store(other_config)) as other:
+        for key, path in paths.items():
+            _add_sketch(store, key, path)
+            store.verify_node(key, verified_by="reviewer", prov_method="source-check")
+            assert node_trust_decision(store, store.peek_node(key)).eligible
+        before = _library_state(store)
+
+        def other_sweep():
+            if client != "cli":
+                return stale_sweep(other, other_root)
+            result = subprocess.run(
+                [sys.executable, "-m", "kindex.cli", "stale", "--json",
+                 "--base-dir", str(other_root), "--data-dir", config.data_dir],
+                capture_output=True, text=True, timeout=10,
+            )
+            assert result.returncode == 0, result.stderr
+            return json.loads(result.stdout)
+
+        def inspect(path):
+            if path == paths[target] and len(overlaps) < 5:
+                overlaps.append(other_sweep())
+            return original(path)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        report = stale_sweep(store, tmp_path)
+        assert inspection_error and overlaps
+        for nested in overlaps:
+            assert nested["checked"] == 2
+            assert nested["fresh"] == int(other_data == b"gold")
+            if other_data != b"gold":
+                digests = {row["id"]: row["actual_digest"] for row in nested["stale"]}
+                assert digests[target] == sha256(other_data).hexdigest()
+        assert report["checked"] == 2
+        assert [row["id"] for row in report["missing"]] == ["a"]
+        assert [row["id"] for row in report["stale"]] == ["z"]
+
+    with closing(Store(config)) as reopened:
+        assert _library_state(reopened)[1:] == before[1:]
+        for key, reason in (("a", "referent-missing"), ("z", "digest-mismatch")):
+            node = reopened.peek_node(key)
+            assert node["content"] == f"Note {key}"
+            assert node["referent"]["content_digest"] == GOLD
+            assert node["extra"]["referent_stale"]["reason"] == reason
+            assert node["extra"]["referent_stale"]["expected_digest"] == GOLD
+            expected = sha256(b"lead").hexdigest() if key == "z" else None
+            assert node["extra"]["referent_stale"]["actual_digest"] == expected
+            assert node_trust_decision(reopened, node).reason == "stale_referent"
+
+
+@pytest.mark.parametrize("hold_lock", [False, True], ids=["during-log", "through-sweep"])
+@pytest.mark.parametrize("clear", [False, True], ids=["mark", "clear"])
+def test_locked_activity_log_does_not_interrupt_sweep(
+    tmp_path, monkeypatch, inspection_error, hold_lock, clear
+):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / ("restored" if clear else "blocked")
+    fresh = tmp_path / "fresh"
+    fresh.write_bytes(b"gold")
+    original = Path.is_file
+    with closing(Store(config, sqlite_timeout=0)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", sketch)
+        if clear:
+            assert stale_sweep(store, tmp_path)["missing"]
+            sketch.write_bytes(b"gold")
+        _add_sketch(store, "z", fresh)
+        before = _library_state(store)
+        log = store._log
+        attempted = []
+
+        def inspect(path):
+            if path == sketch:
+                writer.atomic_extra_update("z", lambda extra: extra.update(progress=True))
+            elif path == fresh:
+                assert not store.conn.in_transaction
+            return original(path)
+
+        def log_while_busy(action, *args, **kwargs):
+            attempted.append(action)
+            writer.conn.execute("BEGIN IMMEDIATE")
+            log(action, *args, **kwargs)
+            if not hold_lock:
+                writer.conn.rollback()
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        monkeypatch.setattr(store, "_log", log_while_busy)
+        try:
+            report = stale_sweep(store, tmp_path)
+            assert writer.conn.in_transaction == hold_lock
+        finally:
+            writer.conn.rollback()
+        action = "referent_fresh" if clear else "referent_stale"
+        assert attempted == [action]
+        assert not store.conn.in_transaction
+        assert report["checked"] == 2 and report["fresh"] == 1 + int(clear)
+        assert [entry["id"] for entry in report["cleared" if clear else "missing"]] == ["a"]
+        assert not store.conn.execute(
+            "SELECT 1 FROM activity_log WHERE action = ?", (action,)
+        ).fetchone()
+
+    with closing(Store(config)) as reopened:
+        node, metadata, triggers = _library_state(reopened)
+        assert (metadata, triggers) == before[1:]
+        if clear:
+            assert "referent_stale" not in node["extra"]
+        else:
+            assert inspection_error
+            assert node["extra"]["referent_stale"]["reason"] == "referent-missing"
+        assert node["referent"] == before[0]["referent"]
