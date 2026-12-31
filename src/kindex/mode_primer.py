@@ -13,6 +13,7 @@ that shifts the AI's processing mode rather than specifying its behavior.
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -203,7 +204,7 @@ def build_extraction_input(name: str, fingerprint: ModeFingerprint) -> str:
 
 
 def parse_extraction_output(raw: str, name: str, fingerprint: ModeFingerprint) -> ModePrimer:
-    """Parse the LLM's primer extraction into a ModePrimer."""
+    """Parse the extraction and snapshot its notes so the caller can reuse them."""
     sections = {"primer": "", "boundary": "", "permissions": ""}
     current = None
 
@@ -227,5 +228,5 @@ def parse_extraction_output(raw: str, name: str, fingerprint: ModeFingerprint) -
         primer=sections["primer"].strip(),
         boundary=sections["boundary"].strip(),
         permissions=sections["permissions"].strip(),
-        fingerprint=fingerprint,
+        fingerprint=deepcopy(fingerprint),
     )
