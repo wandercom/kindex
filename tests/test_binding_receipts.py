@@ -711,13 +711,125 @@ def test_csv_receipt_through_an_instrumented_store(tmp_path):
             operations.append("write")
             return super().add_node(*args, **kwargs)
 
+    def trace_lookup(statement):
+        # The collision-aware reader looks up both candidate IDs directly.
+        # Observe that read as well as the older reader's get_node call.
+        sql = " ".join(statement.upper().split())
+        if sql.startswith("SELECT ") and "FROM NODES WHERE ID IN (" in sql and "'CSV-PASTE'" in sql:
+            operations.append("lookup")
+
     path = tmp_path / "rows.csv"
     oversized = "x" * (csv.field_size_limit() + 1)
     path.write_text(f"title,content\nPaste,leaf\nPaste,leaf\nGrain,{oversized}\n", encoding="utf-8")
     with closing(TrackedStore(Config(data_dir=str(tmp_path / "target")))) as store:
+        store.conn.set_trace_callback(trace_lookup)
         receipt = run_adapter(reader, store, path=str(path))
         assert [node["title"] for node in store.all_nodes()] == ["Paste"]
     assert operations == ["lookup", "write", "lookup"]
     assert (receipt.created, receipt.updated, receipt.skipped) == (1, 0, 1)
     assert len(receipt.errors) == 1
     assert "field larger than field limit" in receipt.errors[0]
+
+
+def _import_parts(directory, reader, batches, *, count_changes=False):
+    """Close the connection after each call and check the final persisted titles."""
+    directory.mkdir()
+    config = Config(data_dir=str(directory))
+    totals = IngestResult()
+    for index, batch in enumerate(batches):
+        path = directory / f"part-{index}.csv"
+        with path.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["title", "content"])
+            writer.writerows(batch)
+        with closing(Store(config)) as store:
+            if count_changes:
+                store.conn.execute("PRAGMA count_changes = ON")
+            receipt = run_adapter(reader, store, path=str(path))
+            if count_changes:
+                assert store.conn.execute("PRAGMA count_changes").fetchone()[0] == 1
+        totals.created += receipt.created
+        totals.updated += receipt.updated
+        totals.skipped += receipt.skipped
+        totals.errors.extend(receipt.errors)
+        totals.warnings.extend(receipt.warnings)
+        if receipt.errors:
+            break
+    with closing(Store(config)) as reopened:
+        return totals, sorted(node["title"] for node in reopened.all_nodes())
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_csv_matches_reopened_stages(tmp_path, seed):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    reader = runpy.run_path(str(template / "kindex_adapter_csv.py"))["adapter"]
+    valid = [("Paste", "leaf"), ("Stem", 'two, "parts"\nnext line'), ("Root", "sprout 🌱")]
+    random.Random(seed).shuffle(valid)
+    malformed = ("Grain", "x" * (csv.field_size_limit() + 1))
+    for order, rows in enumerate((valid, valid[::-1])):
+        prefix = [*rows, rows[0], rows[-1]]
+        for first in (True, False):
+            sequence = [malformed, *prefix] if first else [*prefix, malformed, ("Late", "seed")]
+            completed = [] if first else prefix
+            titles = {title for title, _ in completed}
+            expected = IngestResult(
+                created=len(titles), skipped=len(completed) - len(titles),
+                errors=[f"csv: Error: field larger than field limit ({csv.field_size_limit()})"],
+            )
+            combined = _import_parts(tmp_path / f"single-{order}-{first}", reader, [sequence])
+            staged = _import_parts(
+                tmp_path / f"staged-{order}-{first}", reader, [[row] for row in sequence]
+            )
+            assert combined == staged == (expected, sorted(titles))
+
+
+def test_csv_receipt_with_sqlite_change_counts(tmp_path):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    reader = runpy.run_path(str(template / "kindex_adapter_csv.py"))["adapter"]
+    rows = [("Paste", "leaf"), ("Paste", "leaf"), ("Grain", "x" * (csv.field_size_limit() + 1))]
+    staged = _import_parts(tmp_path / "staged", reader, [[row] for row in rows], count_changes=True)
+    combined = _import_parts(tmp_path / "combined", reader, [rows], count_changes=True)
+    expected = IngestResult(
+        created=1, skipped=1,
+        errors=[f"csv: Error: field larger than field limit ({csv.field_size_limit()})"],
+    )
+    assert staged == (expected, ["Paste"])
+    assert combined == staged
+
+
+@pytest.mark.parametrize("reuse_first", [False, True], ids=["new-total", "first-receipt"])
+def test_split_csv_keeps_totals_across_completed_files(tmp_path, reuse_first):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    reader = runpy.run_path(str(template / "kindex_adapter_csv.py"))["CSVAdapter"]
+
+    class SplitCSV(reader):
+        def ingest(self, store, *, paths, **kwargs):
+            if reuse_first:
+                totals = super().ingest(store, path=str(paths[0]), **kwargs)
+                paths = paths[1:]
+            else:
+                totals = IngestResult()
+            for path in paths:
+                result = super().ingest(store, path=str(path), **kwargs)
+                totals.created += result.created
+                totals.skipped += result.skipped
+            return totals
+
+    batches = [
+        [("Paste", "leaf"), ("Paste", "leaf")],
+        [("Root", "stem")],
+        [("Paste", "leaf"), ("Grain", "x" * (csv.field_size_limit() + 1))],
+    ]
+    staged = _import_parts(tmp_path / "staged", reader(), batches)
+    expected = IngestResult(
+        created=2, skipped=2,
+        errors=[f"csv: Error: field larger than field limit ({csv.field_size_limit()})"],
+    )
+    assert staged == (expected, ["Paste", "Root"])
+    paths = sorted((tmp_path / "staged").glob("part-*.csv"))
+    config = Config(data_dir=str(tmp_path / "combined"))
+    with closing(Store(config)) as store:
+        result = run_adapter(SplitCSV(), store, paths=paths)
+    with closing(Store(config)) as reopened:
+        assert sorted(node["title"] for node in reopened.all_nodes()) == staged[1]
+    assert result == expected

@@ -77,6 +77,7 @@ class _IngestReceipts:
         self.matches: Counter[CodeType] = Counter()
         self._conflicts = 0
         self._live: WeakValueDictionary[int, IngestResult] = WeakValueDictionary()
+        self._owned: WeakValueDictionary[int, IngestResult] = WeakValueDictionary()
         self._previews: WeakValueDictionary[int, IngestResult] = WeakValueDictionary()
 
     def target(self, frame: FrameType) -> bool | None:
@@ -96,13 +97,14 @@ class _IngestReceipts:
         return None
 
     def record(
-        self, result: IngestResult, *, target: bool, reader: CodeType | None = None,
+        self, result: IngestResult, *, target: bool, reader: FrameType | None = None,
     ) -> None:
         if target and reader is not None:
+            self._owned[id(reader)] = result
             # A completed batch has its own receipt. Its operations cannot
             # substantiate scalar counters in a later call to the same reader.
-            self.writes.pop(reader, None)
-            self.matches.pop(reader, None)
+            self.writes.pop(reader.f_code, None)
+            self.matches.pop(reader.f_code, None)
         receipts = self._live if target else self._previews
         receipts[id(result)] = result
 
@@ -110,9 +112,19 @@ class _IngestReceipts:
         """An explicit result can also predate the call, with no known store."""
         return self._previews.get(id(result)) is result
 
-    def take(self, result: IngestResult) -> bool:
-        """Count a shared accumulator at most once."""
-        return self._live.pop(id(result), None) is result
+    def take(self, frame: FrameType) -> IngestResult | None:
+        """Count the current call's accumulator once, even if shared by wrappers."""
+        held = {id(value) for value in frame.f_locals.values()}
+        # The wrapper's own accumulator includes all completed files. A
+        # delegate's last return may still be bound while the next call fails.
+        owned = self._owned.get(id(frame))
+        if owned is not None and id(owned) in held:
+            return self._live.pop(id(owned), None)
+
+        # A wrapper can instead accumulate into the first batch's result.
+        # Use receipt creation order even if it still holds the latest batch.
+        first = next((key for key in self._live if key in held), None)
+        return self._live.pop(first) if first is not None else None
 
     @staticmethod
     def _observe(counts: Counter[CodeType]) -> None:
@@ -162,7 +174,7 @@ class IngestResult:
             caller = sys._getframe(2)
             target = receipts.target(caller)
             if target is not None:
-                receipts.record(self, target=target, reader=caller.f_code)
+                receipts.record(self, target=target, reader=caller)
 
     @property
     def total(self) -> int:

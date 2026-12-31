@@ -40,21 +40,22 @@ def _legacy_receipt(frame: FrameType, receipts: _IngestReceipts) -> IngestResult
     """Recover one target batch from an adapter without an explicit receipt."""
     if not receipts.target(frame):
         return None
-    values = frame.f_locals
-    result = values.get("result")
-    if isinstance(result, IngestResult):
-        return result if receipts.take(result) else None
+    result = receipts.take(frame)
+    if result is not None:
+        return result
 
-    # The legacy CSV template builds its receipt only on return. Every
-    # creation requires a committed add and every skip a duplicate match.
-    # Use those as upper bounds so source columns cannot invent progress.
+    # The CSV template builds its receipt only on return. Older versions
+    # check duplicates via get_node. The newer _import_id resolver checks
+    # SQLite and archived titles directly, without a get_node call.
     # A failure on row i leaves i completed rows, or i + 1 on the next read.
+    values = frame.f_locals
     csv_ingest = getattr(frame.f_globals.get("CSVAdapter"), "ingest", None)
     created, skipped, index = values.get("created"), values.get("skipped"), values.get("i")
     if (
         getattr(csv_ingest, "__code__", None) is frame.f_code
         and type(created) is int and 0 <= created <= receipts.writes[frame.f_code]
-        and type(skipped) is int and 0 <= skipped <= receipts.matches[frame.f_code]
+        and type(skipped) is int and skipped >= 0
+        and (skipped <= receipts.matches[frame.f_code] or "_import_id" in frame.f_code.co_names)
         and type(index) is int and created + skipped in (index, index + 1)
     ):
         return IngestResult(created=created, skipped=skipped)

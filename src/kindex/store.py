@@ -2186,9 +2186,13 @@ class Store:
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
                 existed = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (nid,)).fetchone()
-                written = conn.execute(sql, params).rowcount
+                cursor = conn.execute(sql, params)
+                # PRAGMA count_changes returns a row. SQLite finalizes rowcount
+                # only after that result is consumed, including for upserts.
+                if cursor.description is not None:
+                    cursor.fetchall()
                 conn.commit()
-            if written:
+            if cursor.rowcount > 0:
                 observer.on_commit(existed is not None)
         else:
             conn.execute(sql, params)
