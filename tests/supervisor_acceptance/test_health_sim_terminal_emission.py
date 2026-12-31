@@ -1056,3 +1056,234 @@ def test_interrupted_recovery_does_not_count_quiet_results_twice(b, monkeypatch,
         for _ in range(2):
             sim_queue.flush_receipts(store)
             assert session(b.check(offset=901))["completed_reviews"] == 2
+
+
+@pytest.mark.parametrize("advisory", [False, True], ids=["quiet", "pending-discard"])
+@pytest.mark.parametrize("masking", ["dry-run", "distinct-labels", "same-label", "before-drain", "interrupted"])
+def test_masked_review_ids_preserve_unsettled_events(b, monkeypatch, advisory, masking):
+    """Successive scans can replace two generated review IDs with the same label."""
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    from kindex import sim, sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.secret_mask import SecretMask
+    from kindex.secret_scan import scan
+    from kindex.store import Store
+
+    monkeypatch.setenv("KIN_HEALTH_DIR", str(b.state))
+    cfg = Config(data_dir=str(b.root / "sim-store"), llm={"enabled": True},
+                 sim={"enabled": True, "tick_interval": 1, "grounding_chars": 0,
+                      "adaptive": {"enabled": False}})
+    result = sim._SimResult(rating=0.95 if advisory else 0.1, note="Check input", basis="Parser review")
+    provider = Mock(return_value=(result, {"status": "ok"}))
+    monkeypatch.setattr(sim, "call_sim", provider)
+    record = supervisor.record_health
+    available = False
+    ids, settled = [], []
+
+    def observe(scope, kind, **details):
+        worker = details["source"] == "worker"
+        if worker and not available and (not advisory or details["state"] == "discarded"):
+            return False
+        ok = record(scope, kind, **details)
+        if worker and ok:
+            settled.append(details)
+        return ok
+
+    def scan_review(store, index, review_id):
+        profile = b.root / "synthetic.env"
+        label = f"API_REVIEW_{index}" if masking == "distinct-labels" else "API_REVIEW"
+        profile.write_text(f"{label}={review_id}\n")
+        report = scan(store, SecretMask([profile]), apply=masking != "dry-run")
+        assert report.by_location["meta.value"] > 0
+        assert report.applied is (masking != "dry-run")
+
+    monkeypatch.setattr(supervisor, "record_health", observe)
+    with closing(Store(cfg)) as store:
+        for tick in (1, 2):
+            assert sim.enqueue_sim_review(store, cfg, "c", f"Check parser errors in revision {tick}",
+                                          tick=tick, scope=b.scope)
+            ids.append(json.loads(store.get_meta(sim_queue.QUEUE_META))[0]["review_id"])
+            if masking == "before-drain":
+                scan_review(store, tick, ids[-1])
+            assert sim.drain_sim_queue(store, cfg)["reviewed"] == 1
+        # Give the replacement a chance to settle while its discard still fails.
+        sim_queue.flush_receipts(store)
+        assert [d["state"] for d in settled] == (["completed", "completed"] if advisory else [])
+        assert json.loads(store.get_meta("sim.receipt.c"))["health_pending"]
+        assert ids[0] != ids[1]
+        if masking != "before-drain":
+            for index, review_id in enumerate(ids):
+                scan_review(store, index, review_id)
+
+    available = True
+    settled.clear()
+    if masking == "interrupted":
+        # Health commits first. A restarted worker must use the same event ID
+        # even though the review ID has been erased by the scan.
+        def interrupt(scope, kind, **details):
+            assert observe(scope, kind, **details)
+            raise SystemExit
+
+        with closing(Store(cfg)) as store, monkeypatch.context() as worker:
+            worker.setattr(supervisor, "record_health", interrupt)
+            with pytest.raises(SystemExit):
+                sim_queue.flush_receipts(store)
+        interrupted_id = settled.pop()["event_id"]
+
+    with closing(Store(cfg)) as store:
+        sim_queue.flush_receipts(store)
+        assert not json.loads(store.get_meta("sim.receipt.c"))["health_pending"]
+        summary = session(b.check(offset=901))
+        assert summary["completed_reviews"] == 2
+        assert summary["counts"]["review"] == (5 if advisory else 4)
+        if masking == "interrupted":
+            assert interrupted_id in {d["event_id"] for d in settled}
+        assert sim.drain_sim_queue(store, cfg)["reviewed"] == 0
+        assert provider.call_count == 2
+    if advisory:
+        assert [(d["state"], d["reason"]) for d in settled] == [("discarded", "superseded")]
+        assert settled[0]["event_id"].endswith(":discarded:superseded")
+    else:
+        assert [d["state"] for d in settled] == ["reviewed_quiet", "reviewed_quiet"]
+        assert len({d["event_id"] for d in settled}) == 2
+        assert all(d["event_id"].endswith(":result") for d in settled)
+    if masking == "dry-run":
+        expected = [ids[0] + ":discarded:superseded"] if advisory else [rid + ":result" for rid in ids]
+        assert sorted(d["event_id"] for d in settled) == sorted(expected)
+    else:
+        assert all(rid not in json.dumps(settled) for rid in ids)
+
+
+@pytest.mark.parametrize(("suffix", "state"), [
+    (":discarded:superseded", "discarded"),
+    (":result", "completed"),
+])
+def test_legacy_retry_uses_surviving_suffix_when_labels_match(b, monkeypatch, suffix, state):
+    """Earlier workers saved the complete event ID, which still identifies its role."""
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    from kindex import sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.store import Store
+
+    receipt = json.loads(pending_advisory_receipt(b, "$API_REVIEW" + suffix))
+    receipt["review_id"] = receipt["discarded"][0]["review_id"] = "$API_REVIEW"
+    record = Mock(return_value=True)
+    monkeypatch.setattr(supervisor, "record_health", record)
+    with closing(Store(Config(data_dir=str(b.root / "sim-store")))) as store:
+        store.set_meta("sim.receipt.c", json.dumps(receipt))
+        sim_queue.flush_receipts(store)
+        sim_queue.flush_receipts(store)
+    assert record.call_count == 1
+    assert record.call_args.kwargs["state"] == state
+    assert record.call_args.kwargs["event_id"].endswith(suffix)
+
+
+def test_masking_retry_identifiers_during_an_outage_keeps_both_results(b, monkeypatch):
+    """A later scan can also mask the opaque ID from an unsuccessful replay."""
+    from contextlib import closing
+
+    from kindex import sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.secret_mask import SecretMask
+    from kindex.secret_scan import scan
+    from kindex.store import Store
+
+    monkeypatch.setenv("KIN_HEALTH_DIR", str(b.state))
+    cfg = Config(data_dir=str(b.root / "sim-store"))
+    profile = b.root / "synthetic.env"
+    with closing(Store(cfg)) as store, monkeypatch.context() as outage:
+        outage.setattr(supervisor, "record_health", lambda *args, **kwargs: False)
+        for review_id in ("a" * 64, "b" * 64):
+            complete_quiet_review(store, "c", review_id, scope=b.scope)
+            profile.write_text(f"API_REVIEW={review_id}\n")
+            assert scan(store, SecretMask([profile]), apply=True).applied
+            sim_queue.flush_receipts(store)
+            receipt = json.loads(store.get_meta("sim.receipt.c"))
+            profile.write_text(f"API_RETRY={receipt['health_nonce']}\n")
+            assert scan(store, SecretMask([profile]), apply=True).applied
+
+    with closing(Store(cfg)) as store:
+        sim_queue.flush_receipts(store)
+        sim_queue.flush_receipts(store)
+    assert session(b.check(offset=901))["completed_reviews"] == 2
+
+
+def test_multiple_active_masks_cannot_expose_retry_keys(tmp_path, monkeypatch):
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    from kindex import secret_mask, sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.secret_scan import scan
+    from kindex.store import Store
+
+    profile = tmp_path / "synthetic.env"
+    profile.write_text("API_QUEUE=health_retry\nAPI_FALLBACK=sim.r.\n")
+    mask = secret_mask.SecretMask([profile], min_length=6)
+    monkeypatch.setattr(secret_mask, "_active", mask)
+    record = Mock(return_value=False)
+    monkeypatch.setattr(supervisor, "record_health", record)
+    cfg = Config(data_dir=str(tmp_path / "store"))
+    with closing(Store(cfg)) as store:
+        for review_id in ("r1", "r2"):
+            complete_quiet_review(store, "c", review_id)
+            sim_queue.flush_receipts(store)
+        assert "meta.key" not in scan(store, mask).unmaskable
+
+    record.reset_mock()
+    record.return_value = True
+    with closing(Store(cfg)) as store:
+        sim_queue.flush_receipts(store)
+        sim_queue.flush_receipts(store)
+        assert sorted(call.kwargs["event_id"] for call in record.call_args_list) == ["r1:result", "r2:result"]
+
+
+def test_failed_replacement_commit_keeps_both_reviews(b, monkeypatch):
+    """Roll back the displacement and resume the checkpoint without spending twice."""
+    import sqlite3
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    from kindex import sim, sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.store import Store
+
+    cfg = Config(data_dir=str(b.root / "sim-store"), llm={"enabled": True},
+                 sim={"enabled": True, "tick_interval": 1, "grounding_chars": 0,
+                      "adaptive": {"enabled": False}})
+    quiet = sim._SimResult(rating=0.1, note="", basis="No findings")
+    provider = Mock(return_value=(quiet, {"status": "ok"}))
+    monkeypatch.setattr(sim, "call_sim", provider)
+    record = Mock(return_value=False)
+    monkeypatch.setattr(supervisor, "record_health", record)
+    put = sim_queue._put
+
+    def fail_receipt(store, key, value):
+        if key == "sim.receipt.c":
+            raise sqlite3.OperationalError("Synthetic write failure")
+        put(store, key, value)
+
+    with closing(Store(cfg)) as store:
+        assert sim.enqueue_sim_review(store, cfg, "c", "Check parser errors in revision one", tick=1, scope=b.scope)
+        assert sim.drain_sim_queue(store, cfg)["reviewed"] == 1
+        first = json.loads(store.get_meta("sim.receipt.c"))["review_id"]
+        assert sim.enqueue_sim_review(store, cfg, "c", "Check parser errors in revision two", tick=2, scope=b.scope)
+        with monkeypatch.context() as failure:
+            failure.setattr(sim_queue, "_put", fail_receipt)
+            with pytest.raises(sim_queue.ReviewPersistenceError, match="review_terminal_commit_failed"):
+                sim.drain_sim_queue(store, cfg)
+        assert json.loads(store.get_meta("sim.receipt.c"))["review_id"] == first
+        second = json.loads(store.get_meta(sim_queue.CLAIM_META))["job"]["review_id"]
+
+    record.reset_mock()
+    record.return_value = True
+    with closing(Store(cfg)) as store:
+        assert sim.drain_sim_queue(store, cfg)["reviewed"] == 0
+        assert sim_queue.claim_next(store) == (None, False)
+        sim_queue.flush_receipts(store)
+        assert [call.kwargs["event_id"] for call in record.call_args_list] == [first + ":result", second + ":result"]
+        assert provider.call_count == 2

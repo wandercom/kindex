@@ -3,21 +3,24 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Collection
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_serializer, field_validator
 
-from .privacy import redact, redact_text
+from .privacy import REDACTED, redact, redact_text
 
 CLAIM_META = "sim.claim"
 QUEUE_META = "sim.queue"
 PENDING_META = "sim.pending"
 HEALTH_RETRY_PREFIX = "sim.health_retry."
-_OPAQUE_RETRY_PREFIX = "sim.r."
+_RETRY_PREFIXES = (HEALTH_RETRY_PREFIX, "sim.r.", "sim.$")
 HEALTH_BATCH_SIZE = 8  # Maximum failed health writes per flush.
+
+
+def _masked(value: str) -> bool:
+    return "$" in value or REDACTED in value
 
 
 class SavedSim(BaseModel):
@@ -76,8 +79,12 @@ class ReviewReceipt(BaseModel):
     # Keep the instant in Unix seconds since masking can rewrite the ISO date.
     health_at: float | None = None
     health_failed_at: float | None = None
-    # Review IDs (or the fallback attempt ID) in retry order. None means all.
+    # Older workers saved review or event IDs. A scan can give several of
+    # those the same label. New receipts track positions in the immutable
+    # sequence of discards followed by the result.
     pending_health_ids: list[str] | None = None
+    pending_health_slots: list[int] | None = None
+    health_nonce: str | None = None
 
     @field_serializer("health_at", "health_failed_at", when_used="unless-none")
     def _serialize_health_time(self, value: float) -> str:
@@ -85,28 +92,37 @@ class ReviewReceipt(BaseModel):
         # Quote Unix times so even a partial replacement leaves valid JSON.
         return str(value)
 
-    @field_validator("health_at", "health_failed_at", mode="before")
+    @field_validator("health_at", "health_failed_at", "health_nonce", mode="before")
     @classmethod
-    def _read_health_time(cls, value: Any) -> Any:
-        # Treat masked times as absent. Older receipts can still hold numbers.
-        return None if isinstance(value, str) and "$" in value else value
+    def _read_health_value(cls, value: Any) -> Any:
+        # A masked timestamp is unusable and a masked nonce is no longer unique.
+        return None if isinstance(value, str) and _masked(value) else value
 
-    def health_retry_order(self, identities: Collection[str]) -> list[str]:
-        """Resolve outstanding reviews, including receipts with masked event IDs."""
+    def health_retry_order(self) -> list[int]:
+        """Resolve legacy retry lists once, preserving partial settlement."""
+        if self.pending_health_slots is not None:
+            return self.pending_health_slots
+        slots = list(range(len(self.discarded) + 1))
         if self.pending_health_ids is None:
-            return list(identities)
+            return slots
+        identities = [item.review_id for item in self.discarded] + [self.review_id or self.attempt_id]
         pending = []
         for saved in self.pending_health_ids:
-            if saved in identities:
-                pending.append(saved)
+            # A surviving suffix can distinguish a discard from the result
+            # even when both review IDs have been replaced by the same label.
+            if saved.endswith(":result"):
+                pending.append(len(self.discarded))
                 continue
-            # Older workers stored the full event ID. A scan can replace
-            # the suffix, including its leading colon, with $NAME.
-            identity = next((key for key in identities if saved.startswith((key + ":", key + "$"))), None)
-            if identity is None:
-                # With no surviving prefix, rely on health's event deduplication.
-                return list(identities)
-            pending.append(identity)
+            if ":discarded:" in saved and len(self.discarded) == 1:
+                pending.append(0)
+                continue
+            # A scan can also replace the suffix, including its leading colon.
+            matches = [i for i, key in enumerate(identities)
+                       if saved == key or saved.startswith((key + ":", key + "$"))]
+            if len(matches) != 1:
+                # No unique surviving prefix. Rely on health's event deduplication.
+                return slots
+            pending.append(matches[0])
         return pending
 
     def ensure_health_timestamp(self) -> str:
@@ -215,6 +231,15 @@ def park_claim(store, claim, config):
             raise
 
 
+def _retry_key() -> str:
+    """Metadata keys cannot be rewritten by a mask scan. Check every candidate."""
+    for prefix in _RETRY_PREFIXES:
+        key = prefix + uuid4().hex
+        if redact_text(key) == key:
+            return key
+    raise ValueError("No unmasked metadata key for a pending health receipt")
+
+
 def _put_receipt(store, receipt: ReviewReceipt) -> None:
     """Keep unsettled health work when replacing the latest receipt in this transaction."""
     key = "sim.receipt." + receipt.conversation_id
@@ -224,12 +249,8 @@ def _put_receipt(store, receipt: ReviewReceipt) -> None:
         if old.health_pending:
             # Separate scans can replace distinct attempt IDs with the same
             # $NAME. Allocate a fresh key and never overwrite another retry.
-            retry_key = HEALTH_RETRY_PREFIX + uuid4().hex
-            if redact_text(retry_key) != retry_key:
-                # The configured mask can also match the prefix itself.
-                retry_key = _OPAQUE_RETRY_PREFIX + uuid4().hex
             payload = json.dumps(redact(old.model_dump(exclude={"result"})))
-            store.conn.execute("INSERT INTO meta(key,value) VALUES (?,?)", (retry_key, payload))
+            store.conn.execute("INSERT INTO meta(key,value) VALUES (?,?)", (_retry_key(), payload))
     _put(store, key, receipt.model_dump())
 
 
@@ -256,8 +277,11 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
         pending = _list(store, PENDING_META)
         superseded = []
         if claim.pending is not None:
+            # A new admission gets a fresh review ID. Matching mask labels
+            # cannot establish that the pending advice belongs to this claim.
+            masked_id = _masked(receipt.review_id or "")
             superseded = [p for p in pending if p.get("conversation_id") == conv
-                          and p.get("review_id") != job.get("review_id")]
+                          and (masked_id or p.get("review_id") != receipt.review_id)]
             pending = [p for p in pending if p.get("conversation_id") != conv] + [claim.pending]
             receipt.discarded = [DiscardedReview(review_id=p["review_id"], scope=p.get("scope"))
                                  for p in superseded if isinstance(p.get("review_id"), str) and p["review_id"]]
@@ -308,19 +332,28 @@ def _invalid_health_scope(scope: dict[str, Any] | None) -> bool:
     return False
 
 
+def _save_health_progress(store, key: str, receipt: ReviewReceipt) -> None:
+    # A newly configured mask can match an existing metadata key.
+    # Update only the redacted value, never reinsert the identifier.
+    store.conn.execute("UPDATE meta SET value=? WHERE key=?",
+                       (json.dumps(redact(receipt.model_dump())), key))
+    store.conn.commit()
+
+
 def flush_receipts(store) -> None:
     """Replay terminal health output after an interrupted post-commit handoff."""
     from .supervisor import record_health
     # Snapshot the keys before updating or deleting receipts. Try new work
     # first, then the oldest failures, at most once per flush.
+    retry_filter = " OR ".join("key GLOB ?" for _ in _RETRY_PREFIXES)
     rows = store.conn.execute(
-        """SELECT key, displaced FROM (
+        f"""SELECT key, displaced FROM (
                SELECT key, value, 0 AS displaced FROM meta
                WHERE key GLOB 'sim.receipt.*' AND COALESCE(json_extract(value, '$.health_pending'), 1)
                UNION ALL
-               SELECT key, value, 1 FROM meta WHERE key GLOB ? OR key GLOB ?
+               SELECT key, value, 1 FROM meta WHERE {retry_filter}
            ) ORDER BY CAST(json_extract(value, '$.health_failed_at') AS REAL)""",
-        (HEALTH_RETRY_PREFIX + "*", _OPAQUE_RETRY_PREFIX + "*"),
+        tuple(prefix + "*" for prefix in _RETRY_PREFIXES),
     ).fetchall()
     # Invalid scopes fail before the health database is opened. After one
     # rejection, defer all such scopes together, even across projects. Only
@@ -340,25 +373,32 @@ def flush_receipts(store) -> None:
         receipt = ReviewReceipt.model_validate_json(store.get_meta(receipt_key))
         needs_timestamp = receipt.health_at is None
         timestamp = receipt.ensure_health_timestamp()
-        # Acknowledgment only discards other reviews, so each identity has
-        # one event. Append its suffix only when sending it to health.
-        events = {
-            item.review_id: (item.scope, item.review_id, "discarded", "superseded", ":discarded:superseded")
+        events = [
+            (item.scope, item.review_id, "discarded", "superseded", ":discarded:superseded")
             for item in receipt.discarded
-        }
-        events[receipt.review_id or receipt.attempt_id] = (
-            receipt.scope, receipt.review_id, receipt.health_state, receipt.health_reason, ":result"
-        )
+        ]
+        events.append((receipt.scope, receipt.review_id, receipt.health_state, receipt.health_reason, ":result"))
         # A discard and its replacement can belong to different scopes. Keep
-        # only unfinished IDs, with untried events ahead of slow failures.
-        pending = receipt.health_retry_order(events.keys())
+        # only unfinished slots, with untried events ahead of slow failures.
+        pending = receipt.health_retry_order()
+        receipt.pending_health_ids = None
+        receipt.pending_health_slots = pending
         deferred, failed = [], []
-        for key in pending:
-            scope, review_id, state, reason, suffix = events[key]
+        for slot in pending:
+            scope, review_id, state, reason, suffix = events[slot]
             if (scope in failed_scopes or retries_exhausted()
                     or (invalid_rejected and _invalid_health_scope(scope))):
-                deferred.append(key)
-            elif record_health(
+                deferred.append(slot)
+                continue
+            key = review_id or receipt.attempt_id
+            if _masked(key):
+                # A mask label is not a unique event ID. Pin an opaque ID
+                # before sending so a crash or displacement cannot change it.
+                if receipt.health_nonce is None:
+                    receipt.health_nonce = uuid4().hex
+                    _save_health_progress(store, receipt_key, receipt)
+                key = f"{receipt.health_nonce}:{slot}"
+            if record_health(
                 scope, "review", source="worker", state=state, reason=reason,
                 review_id=review_id, timestamp=timestamp, event_id=key + suffix,
             ) is False:
@@ -366,19 +406,16 @@ def flush_receipts(store) -> None:
                     invalid_rejected = True
                 else:
                     failed_scopes.append(scope)
-                failed.append(key)
+                failed.append(slot)
         # A deferred legacy receipt still needs its first observation pinned.
         if deferred and deferred == pending and not needs_timestamp:
             continue
-        receipt.pending_health_ids = deferred + failed
-        receipt.health_pending = bool(receipt.pending_health_ids)
+        receipt.pending_health_slots = deferred + failed
+        receipt.health_pending = bool(receipt.pending_health_slots)
         if failed:
             receipt.health_failed_at = time.time()
         if displaced and not receipt.health_pending:
             store.conn.execute("DELETE FROM meta WHERE key=?", (receipt_key,))
+            store.conn.commit()
         else:
-            # A newly configured mask can match an existing metadata key.
-            # Update only the redacted value, never reinsert the identifier.
-            store.conn.execute("UPDATE meta SET value=? WHERE key=?",
-                               (json.dumps(redact(receipt.model_dump())), receipt_key))
-        store.conn.commit()
+            _save_health_progress(store, receipt_key, receipt)
