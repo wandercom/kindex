@@ -176,6 +176,9 @@ _WATCH_PATTERN = _WATCH_PREFIX + "[0-9a-f]" * 32
 _WATCH_EVENTS = (
     ("insert", "INSERT", "NEW.id"),
     ("update", "UPDATE OF id, referent", "OLD.id"),
+    # Imports omit unchanged columns. A new claim or observation can keep
+    # the same referent, even when the import restores the original clocks.
+    ("claim", "UPDATE OF content, created_at, asserted_at, true_of", "OLD.id"),
     ("delete", "DELETE", "OLD.id"),
 )
 
@@ -281,10 +284,14 @@ def _watch_binding(
     return key
 
 
-def _watch_current(store: "Store", key: str | None, node_id: str) -> bool:
-    return key is not None and store.conn.execute(
-        "SELECT 1 FROM meta WHERE key = ? AND value = ?", (key, node_id)
-    ).fetchone() is not None
+def _watched_binding(store: "Store", key: str | None, node_id: str) -> Row | None:
+    """Read the active row and its generation in the same SQLite snapshot."""
+    if key is None:
+        return None
+    return store.conn.execute(
+        _OBSERVATION + " AND EXISTS (SELECT 1 FROM meta WHERE key = ? AND value = nodes.id)",
+        (node_id, key),
+    ).fetchone()
 
 
 def _same_binding(store: "Store", row: Row) -> Row | None:
@@ -426,8 +433,8 @@ def _sweep_node(
     store: "Store", node_id: str, base: Path | None, lifetime: ExitStack
 ) -> tuple[Row, ReferentCheck, bool] | None:
     """Retry interrupted reads and marker writes without blocking later nodes."""
-    # Only retry a new binding twice. A burst of touches on the same file
-    # must not exhaust the retries for a pending marker clear.
+    # After the initial attempts, retry only a contested generation or
+    # a file that changed during inspection, within the limits below.
     binding_attempts = 3
     watches: list[str] = []
     watch_next = False
@@ -435,10 +442,10 @@ def _sweep_node(
     pending: Row | None = None
     settle_by: float | None = None
     for attempt in count():
-        if watch_next:
-            generation = _watch_binding(store, node_id, watches, lifetime)
-            watch_next = False
-        if attempt < binding_attempts:
+        if attempt < binding_attempts or watch_next:
+            if watch_next:
+                generation = _watch_binding(store, node_id, watches, lifetime)
+                watch_next = False
             row = store.conn.execute(_OBSERVATION, (node_id,)).fetchone()
         elif pending is not None:
             row = _same_binding(store, pending)
@@ -471,16 +478,14 @@ def _sweep_node(
             if not _snapshot_current(store, observed):
                 if not attempt:
                     return None
-                current = _same_binding(store, observed)
+                if needs_marker or generation is not None:
+                    # The upsert and its log commit separately. Only the
+                    # generation distinguishes a replacement from a late log.
+                    current = _watched_binding(store, generation, node_id)
+                    watch_next = current is None and not final_attempt
+                else:
+                    current = _same_binding(store, observed)
                 if current is None:
-                    return None
-                # Neither matching fields nor an unchanged file prove that
-                # an inspection error belongs to the current record. Retry
-                # without holding a write lock across the file read.
-                if needs_marker and not _watch_current(store, generation, node_id):
-                    if not final_attempt:
-                        watch_next = True
-                        pending = current
                     return None
             elif not clearing:
                 return observed
@@ -504,7 +509,7 @@ def _sweep_node(
 
         current = validate(row)
         if current is None:
-            if attempt and not needs_marker and pending is None:
+            if attempt and not needs_marker and pending is None and not watch_next:
                 return None
             continue
         # A concurrent sweep may have recorded or cleared the finding.

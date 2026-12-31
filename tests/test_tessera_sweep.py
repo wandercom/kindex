@@ -600,6 +600,97 @@ def test_retry_discards_inspection_error_after_identical_replacement(
         assert reopened.peek_node("z")["extra"]["referent_stale"]["reason"] == "digest-mismatch"
 
 
+@pytest.mark.parametrize("replacement", [
+    "upsert", "delete-recreate", "content", "created_at", "asserted_at", "true_of",
+])
+@pytest.mark.parametrize("during", ["after-read", "before-mark"])
+def test_contested_sweep_rechecks_replacement(tmp_path, monkeypatch, replacement, during):
+    from kindex import referent
+
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"gold")
+    changed = tmp_path / "changed"
+    changed.write_bytes(b"lead")
+    monkeypatch.setattr("kindex.store._now", lambda: "2026-01-01T00:00:00")
+    monkeypatch.setattr("kindex.store._utc_now", lambda: "2026-01-01T00:00:00Z")
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "z", changed)
+        _add_sketch(store, "a", sketch)  # Last insert allows rowid reuse.
+        original = store.peek_node("a")
+        is_file = Path.is_file
+        inspections = []
+        replaced = False
+
+        def inspect(path):
+            if path == sketch:
+                inspections.append("replacement" if replaced else "original")
+                # Unrelated commits interrupt the first two observations.
+                step = len(inspections)
+                if step <= 2:
+                    writer.atomic_extra_update("z", lambda extra: extra.update(step=step))
+                if not replaced and (step <= 2 or during == "before-mark"):
+                    raise OSError(errno.EIO, "temporary inspection failure")
+            return is_file(path)
+
+        def replace():
+            nonlocal replaced
+            if replacement in ("upsert", "delete-recreate"):
+                if replacement == "delete-recreate":
+                    writer.delete_node("a")
+                _add_sketch(writer, "a", sketch)
+            else:
+                # Import omits an unchanged referent from the SQL update.
+                # Two records can even restore the original binding clock.
+                record = {"id": "a", "referent": original["referent"]}
+                if replacement == "content":
+                    records = [dict(record, content="Replacement claim")]
+                else:
+                    records = [
+                        {**record, replacement: "2025-01-01T00:00:00Z"},
+                        {**record, replacement: original[replacement]},
+                    ]
+                assert import_records(writer, records, replace=True)["updated"] == len(records)
+            replaced = True
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        if during == "after-read":
+            hash_file = referent.hash_file
+
+            def replace_after_read(path):
+                digest = hash_file(path)
+                if path == sketch and not replaced:
+                    replace()
+                return digest
+
+            monkeypatch.setattr(referent, "hash_file", replace_after_read)
+        else:
+            update = store.atomic_extra_update
+
+            def replace_before_mark(key, mutate):
+                if key == "a" and not replaced:
+                    replace()
+                return update(key, mutate)
+
+            monkeypatch.setattr(store, "atomic_extra_update", replace_before_mark)
+        report = stale_sweep(store, tmp_path)
+        assert report["missing"] == []
+        assert report["checked"] == 2 and report["fresh"] == 1
+        assert [entry["id"] for entry in report["stale"]] == ["z"]
+        assert inspections[0] == "original" and inspections[-1] == "replacement"
+
+    with closing(Store(config)) as reopened:
+        node = reopened.peek_node("a")
+        for field in ("referent", "created_at", "asserted_at", "true_of"):
+            assert node[field] == original[field]
+        assert node["content"] == ("Replacement claim" if replacement == "content" else "Note a")
+        assert "referent_stale" not in node["extra"]
+        assert not reopened.conn.execute(
+            "SELECT 1 FROM activity_log WHERE action = 'referent_stale' AND target_id = 'a'"
+        ).fetchone()
+        assert reopened.peek_node("z")["extra"]["referent_stale"]["reason"] == "digest-mismatch"
+
+
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_contested_inspection_preserves_rolled_back_binding(tmp_path, monkeypatch, interrupt):
     config = Config(data_dir=str(tmp_path / "library"))
@@ -1993,6 +2084,41 @@ def _check_contested_sweep(config, report, before):
         marker = changed["extra"]["referent_stale"]
         assert marker["reason"] == "digest-mismatch"
         assert marker["actual_digest"] == sha256(b"lead").hexdigest()
+
+
+def test_delayed_upsert_log_keeps_the_replacement_inspection(
+    tmp_path, monkeypatch, inspection_error
+):
+    config = Config(data_dir=str(tmp_path / "library"))
+    blocked = tmp_path / "blocked"
+    changed = tmp_path / "changed"
+    changed.write_bytes(b"lead")
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", blocked)
+        _add_sketch(store, "z", changed)
+        # The upsert commits before the sweep starts. Its separate activity
+        # insert can arrive after the sweep has inspected the replacement.
+        pending = []
+        with monkeypatch.context() as delayed:
+            delayed.setattr(writer, "_log", lambda *args: pending.append(args))
+            _add_sketch(writer, "a", blocked)
+        assert [args[0] for args in pending] == ["add_node"]
+        before = _library_state(store)
+        is_file = Path.is_file
+
+        def inspect(path):
+            if path == blocked:
+                if len(inspection_error) < 2:
+                    writer.atomic_extra_update("z", lambda extra: extra.update(progress=True))
+                elif pending:
+                    writer._log(*pending.pop())
+            return is_file(path)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        report = stale_sweep(store, tmp_path)
+        assert inspection_error and not pending
+
+    _check_contested_sweep(config, report, before)
 
 
 @pytest.mark.parametrize("length,busy", [
