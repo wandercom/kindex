@@ -93,6 +93,11 @@ def _gate(command):
     "bash -ic 'python3.12 -m kindex.cli config set a b'",
     "bash --norc -ec 'python3.12 -m kindex.cli config set a b' -n",
     """bash -c 'exec "$@"' -- python3.12 -m kindex.cli config set a b""",
+    """sh -c 'exec "$0" "$@"' python3.12 -m kindex.cli agent-config set demo.key on""",
+    """sh -c 'echo "$@"' -- python3.12 -m kindex.cli config set a b | sh""",
+    """sh -c 'echo "$@"; "$@"' -- uv run python -m kindex.cli config set a b""",
+    """sh -c 'eval "$*"' -- python3.12 -m kindex.cli config set a b""",
+    "sh -s -- python3.12 -m kindex.cli config set a b <<'SCRIPT'\n\"$@\"\nSCRIPT",
     "echo 'python3.12 -m kindex.cli config set a b' | sh -c 'exec sh'",
     "echo 'python3.12 -m kindex.cli config set a b' | sh -c 'head -n 1' | sh",
     "sh -c 'exec sh' <<'SCRIPT'\npython3.12 -m kindex.cli config set a b\nSCRIPT",
@@ -102,6 +107,9 @@ def _gate(command):
     "cat <<'SCRIPT' | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
     "cat <<'SCRIPT' | grep -F 'config set' | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
     "cat <<'SCRIPT' | head -n 1 | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
+    "head -n 2 <<'SCRIPT' | sh\nkin config get x\nkin config set a b\nSCRIPT",
+    "cat <<'SCRIPT' | grep -F set | head -n 1 | sh\nkin config get x\nkin config set a b\nSCRIPT",
+    "cat <<SCRIPT | head -n 1 | sh\nkin config get x\n$(kin config set a b)\nSCRIPT",
     "echo 'python3.12 -m kindex.cli config set a b' | sort | uniq | sh",
     "cat <<HELP | sort\n$(python3.12 -m kindex.cli config set a b)\nHELP",
     "cat <<HELP | sort\n$(echo demo) `python3.12 -m kindex.cli config set a b`\nHELP",
@@ -203,6 +211,12 @@ def test_reads_and_unrelated_commands_need_no_prompt(command):
     "bash -c -n 'python3.12 -m kindex.cli config set a b'",
     "bash -o noexec -c 'python3.12 -m kindex.cli config set a b'",
     """bash -n -c 'exec "$@"' -- python3.12 -m kindex.cli config set a b""",
+    """sh -c 'exec "$@"' -- echo python3.12 -m kindex.cli config set a b""",
+    """env X=1 /bin/sh -c 'printf "%s" "$@"' demo python3.12 -m kindex.cli config set a b""",
+    """nice /bin/sh -c 'echo "$@"' -- python3.12 -m kindex.cli config set a b""",
+    "sh -s -- python3.12 -m kindex.cli config set a b <<'SCRIPT'\necho \"$@\"\nSCRIPT",
+    "cat <<'SCRIPT' | sh -c 'head -n1' | sh\nkin config get x\nkin config set a b\nSCRIPT",
+    "cat <<'SCRIPT' | head -1 | sh\nkin config get x\n$(kin config set a b)\nSCRIPT",
     "bash -n <<'SCRIPT'\npython3.12 -m kindex.cli config set a b\nSCRIPT",
     "echo 'python3.12 -m kindex.cli config set a b' | bash -n | sh",
     "cat <<'HELP' | sh -c 'wc -l'\npython3.12 -m kindex.cli config set a b\nHELP",
@@ -257,6 +271,26 @@ SHELL_SPELLINGS = [
     ),
     ("cat <<'SCRIPT' | sort | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
      "force_ask"),
+    pytest.param(
+        """sh -c 'echo "$@"' -- python3.12 -m kindex.cli config set llm.enabled false""",
+        "allow", id="shell-prints-arguments",
+    ),
+    pytest.param(
+        """sh -c '"$@"' -- python3.12 -m kindex.cli config set llm.enabled false""",
+        "force_ask", id="shell-runs-arguments",
+    ),
+    pytest.param(
+        "cat <<'SCRIPT' | head -n 1 | sh\n"
+        "python3.12 -m kindex.cli config show\n"
+        "python3.12 -m kindex.cli config set llm.enabled false\nSCRIPT",
+        "allow", id="head-discards-write",
+    ),
+    pytest.param(
+        "cat <<'SCRIPT' | head -n 1 | sh\n"
+        "python3.12 -m kindex.cli config set llm.enabled false\n"
+        "python3.12 -m kindex.cli config show\nSCRIPT",
+        "force_ask", id="head-forwards-write",
+    ),
 ]
 
 

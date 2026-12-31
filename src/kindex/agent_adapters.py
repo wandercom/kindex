@@ -287,7 +287,11 @@ _PRINTERS = {"echo", "printf"}
 _TEXT_FILTERS = {"cat", "grep", "head", "sed", "sort", "tail"}
 _SHELLS = {"sh", "ash", "bash", "csh", "dash", "fish", "ksh", "mksh", "tcsh", "zsh"}
 _COMMAND_PREFIXES = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}
-_ShellEffect = Literal["write", "run_stdin", "pass_stdin"] | None
+# A filter we cannot model may remove or reorder lines. Keep its possible
+# output for downstream shells, but only apply line counts to known text.
+_ShellOutput = tuple[Literal["literal", "filtered", "write"], str]
+_EMPTY: _ShellOutput = ("literal", "")
+_WRITE: _ShellOutput = ("write", "")
 
 
 def _join_continuation(match: re.Match[str]) -> str:
@@ -347,9 +351,9 @@ def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
     return "", []
 
 
-def _shell_invocation_effect(args: list[str]) -> _ShellEffect:
+def _shell_invocation_output(args: list[str], stdin: _ShellOutput) -> _ShellOutput:
     """Determine whether the shell checks syntax, runs a -c script, or reads stdin."""
-    noexec = has_command = False
+    noexec = has_command = stdin_script = False
     idx = 0
     while idx < len(args) and args[idx].startswith(("-", "+")):
         option = args[idx]
@@ -372,16 +376,43 @@ def _shell_invocation_effect(args: list[str]) -> _ShellEffect:
                     noexec = enabled
                 elif flag == "c":
                     has_command = True
+                elif flag == "s":
+                    stdin_script = enabled
 
     # A syntax check consumes its input without executing or forwarding it.
     if noexec:
-        return None
-    # A script can forward its positional arguments as a command.
-    if _writes_config(args[idx:]):
-        return "write"
+        return _EMPTY
     if has_command:
-        return _shell_effect(args[idx]) if idx < len(args) else None
-    return "run_stdin"
+        if idx >= len(args):
+            return _EMPTY
+        # The word after the script is $0. Only the script can turn the
+        # remaining arguments into a command, for example via exec "$@".
+        return _shell_output(args[idx], stdin, args[idx + 1:])
+    _, script = stdin
+    if stdin_script and script:
+        # With -s the shell keeps its own $0 and the first operand is $1.
+        return _shell_output(script, positional=["", *args[idx:]])
+    if _writes_config(args[idx:]):
+        return _WRITE
+    return _shell_output(script) if script else _EMPTY
+
+
+def _shell_words(word: str, positional: list[str] | None) -> list[str]:
+    """Expand standalone positional parameters without reparsing data as shell syntax."""
+    if positional is None or "$" not in word:
+        return shlex.split(word)
+    quoted = word.startswith('"') and word.endswith('"')
+    parameter = word[1:-1] if quoted else word
+    if parameter in {"$@", "${@}", "$*", "${*}"}:
+        values = positional[1:]
+        if quoted and "*" in parameter:
+            return [" ".join(values)]
+    elif match := re.fullmatch(r"\$(?:([0-9])|\{([0-9]+)\})", parameter):
+        idx = int(match[1] or match[2])
+        values = positional[idx:idx + 1]
+    else:
+        return shlex.split(word)
+    return values if quoted else [part for value in values for part in value.split()]
 
 
 def _writes_config(tokens: list[str]) -> bool:
@@ -402,79 +433,114 @@ def _writes_config(tokens: list[str]) -> bool:
     return False
 
 
-def _after_heredocs(
-    command: str, start: int, pending: list[tuple[str, bool, bool, bool]],
-) -> int | None:
-    """Return the next command offset, or None if a document runs a write."""
-    for delimiter, strip_tabs, quoted, as_script in pending:
-        pos = start
-        while pos < len(command):
-            end = command.index("\n", pos)
-            line = command[pos:end]
-            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
-                break
-            pos = end + 1
-        else:
-            # A << without a matching delimiter may be an arithmetic shift.
+def _read_heredoc(
+    command: str, start: int, delimiter: str, strip_tabs: bool, quoted: bool,
+    positional: list[str] | None,
+) -> tuple[_ShellOutput, int]:
+    """Read one document and check substitutions before any pipeline filtering."""
+    pos = start
+    while pos < len(command):
+        end = command.index("\n", pos)
+        line = command[pos:end]
+        if (line.lstrip("\t") if strip_tabs else line) == delimiter:
             break
-        if as_script and _shell_effect(command[start:pos]) == "write":
-            return None
-        if not quoted:
-            for sub in _HEREDOC_SUBSTITUTIONS.finditer(command, start, pos):
-                if sub.lastgroup == "open":
-                    # Let the shell scanner handle a nested expression.
-                    return sub.end()
-                if sub.lastgroup and _shell_effect(sub[sub.lastgroup]) == "write":
-                    return None
-        start = end + 1
-    return start
+        pos = end + 1
+    else:
+        # A << without a matching delimiter may be an arithmetic shift.
+        return _EMPTY, start
+    body = command[start:pos]
+    if strip_tabs:
+        body = re.sub(r"^\t+", "", body, flags=re.MULTILINE)
+    if not quoted:
+        for sub in _HEREDOC_SUBSTITUTIONS.finditer(command, start, pos):
+            if sub.lastgroup == "open":
+                # Let the shell scanner handle a nested expression.
+                return _EMPTY, sub.end()
+            if sub.lastgroup and _shell_output(sub[sub.lastgroup], positional=positional) == _WRITE:
+                return _WRITE, end + 1
+        if any(c in body for c in "$`\\"):
+            return ("filtered", body), end + 1
+    return ("literal", body), end + 1
+
+
+def _head_output(args: list[str], text: str) -> _ShellOutput:
+    """Restrict literal input to the lines forwarded by a simple head command."""
+    if not args or args == ["-"]:
+        count = 10
+    elif match := re.fullmatch(r"(?:-n ?|--lines[= ]|-)([0-9]+)(?: -)?", " ".join(args)):
+        digits = match[1].lstrip("0") or "0"
+        # A count larger than the input cannot truncate it. Avoid converting
+        # arbitrarily long decimal arguments to integers.
+        if len(digits) > len(str(len(text))):
+            return "literal", text
+        count = int(digits)
+    else:
+        return "filtered", text
+    end = 0
+    for _ in range(count):
+        newline = text.find("\n", end)
+        if newline < 0:
+            return "literal", text
+        end = newline + 1
+    return "literal", text[:end]
 
 
 def is_kindex_config_write(payload: dict[str, Any] | None) -> bool:
     """True when a tool call is trying to mutate Kindex configuration."""
-    return _shell_effect(extract_shell_command(payload)) == "write"
+    return _shell_output(extract_shell_command(payload)) == _WRITE
 
 
-def _pipeline_stage(tokens: list[str]) -> tuple[_ShellEffect, str]:
-    """Return the stage's effect and any script text printed by its arguments."""
+def _pipeline_stage(tokens: list[str], stdin: _ShellOutput) -> _ShellOutput:
+    """Check one command and carry its possible output to the next stage."""
+    kind, text = stdin
     name, args = _unwrap_command(tokens)
     if name in _PRINTERS:
-        return None, " ".join(args)
+        if name == "echo" and not (args and args[0].startswith("-")):
+            return "literal", " ".join(args) + "\n"
+        return "filtered", " ".join(args)
     if not tokens or name == "wc":
-        return None, ""
+        return _EMPTY
+    if name == "cat" and (not args or args == ["-"]):
+        return stdin
+    if name == "head" and kind == "literal":
+        return _head_output(args, text)
     if name in _TEXT_FILTERS:
-        return "pass_stdin", ""  # Filter arguments are data, too.
+        return "filtered", text
     if name in _SHELLS:
-        return _shell_invocation_effect(args), ""
+        return _shell_invocation_output(args, stdin)
+    if name == "eval" and args:
+        return _shell_output(" ".join(args), stdin)
+
+    # A shell can follow an unfamiliar wrapper. Its positional parameters
+    # still belong to the script, so only scan the prefix for a direct write.
+    start = len(tokens) - len(args) if name else 0
+    for idx in range(start, len(tokens)):
+        if tokens[idx].rsplit("/", 1)[-1] in _SHELLS:
+            if _writes_config(tokens[:idx]):
+                return _WRITE
+            return _shell_invocation_output(tokens[idx + 1:], stdin)
     if _writes_config(tokens):
-        return "write", ""
+        return _WRITE
     # These commands can evaluate input without an explicit shell stage.
     if name in {"parallel", "ssh", "eval"} or (
         name in {".", "source"} and args and args[0] in {"/dev/stdin", "/dev/fd/0"}
     ):
-        return "run_stdin", ""
-
-    # A shell can follow an unfamiliar wrapper. Otherwise the stage
-    # may pass text downstream, but does not itself make it a script.
-    words = args if name else tokens
-    for idx, word in enumerate(words):
-        if word.rsplit("/", 1)[-1] in _SHELLS:
-            return _shell_invocation_effect(words[idx + 1:]), ""
-    return "pass_stdin", ""
+        return _shell_output(text) if text else _EMPTY
+    return "filtered", text
 
 
-def _shell_effect(command: str) -> _ShellEffect:
-    """Detect a write, or whether a script executes or forwards its caller's stdin."""
+def _shell_output(
+    command: str, stdin: _ShellOutput = _EMPTY, positional: list[str] | None = None,
+) -> _ShellOutput:
+    """Detect a write or collect text that a later shell could execute."""
     command += "\n"
-    effect = None
+    output = []
+    filtered = False
     start = pos = 0
     tokens = []
     redirect = None
-    # None is inherited stdin. An empty string means an earlier pipeline
-    # stage consumed it without passing on any script text.
-    piped_text: str | None = None
-    pipeline_docs = []
-    pending = []
+    documents = []
+    stages = []
     while part := _SHELL_PARTS.search(command, pos):
         pos = part.end()
         if not part.lastgroup:
@@ -485,8 +551,8 @@ def _shell_effect(command: str) -> _ShellEffect:
             word = _SHELL_QUOTES.sub(_join_continuation, word)
         if "$(" in word or "`" in word:
             for sub in _SHELL_SUBSTITUTIONS.finditer(word):
-                if sub.lastgroup and _shell_effect(sub[sub.lastgroup]) == "write":
-                    return "write"
+                if sub.lastgroup and _shell_output(sub[sub.lastgroup], positional=positional) == _WRITE:
+                    return _WRITE
         # Only bare prefixes before the command have shell syntax. Check
         # before unquoting so "build=debug/bin/python3" stays an executable.
         if not tokens and not redirect and (
@@ -495,14 +561,14 @@ def _shell_effect(command: str) -> _ShellEffect:
             word = ""
         if word:
             try:
-                words = shlex.split(word)
+                words = shlex.split(word) if redirect else _shell_words(word, positional)
             except ValueError:
-                return effect
+                break
             if redirect:
                 target = words.pop(0)
                 if redirect in {"<<", "<<-"}:
                     quoted = any(c in word for c in "'\"\\")
-                    pipeline_docs.append((target, redirect == "<<-", quoted))
+                    documents.append((target, redirect == "<<-", quoted))
                 redirect = None
             tokens.extend(words)
         if part["boundary"] or part["comment"]:
@@ -511,37 +577,29 @@ def _shell_effect(command: str) -> _ShellEffect:
         if redirect:
             continue
 
-        stage, printed = _pipeline_stage(tokens)
-        tokens.clear()
-        if stage == "write":
-            return "write"
-        if stage == "run_stdin":
-            if piped_text and _shell_effect(piped_text) == "write":
-                return "write"
-            if piped_text is None and not pipeline_docs:
-                effect = "run_stdin"
-        # Quotes around a printed script belong to the outer command. Parse
-        # its text as a command only when the pipeline feeds a shell.
-        piped = part["separator"] in {"|", "|&"}
-        if not piped:
-            if piped_text is None and not pipeline_docs and effect is None:
-                effect = stage
-            piped_text = None
-        elif stage != "pass_stdin":
-            piped_text = printed
-
-        # Resolve each document at the end of its pipeline. Several bodies
-        # can follow one newline, each with a different consumer.
-        if pipeline_docs and not (piped and stage == "pass_stdin"):
-            pending.extend((*doc, stage == "run_stdin") for doc in pipeline_docs)
-            pipeline_docs.clear()
-        if pending and part["separator"] == "\n":
-            after = _after_heredocs(command, pos, pending)
-            if after is None:
-                return "write"
-            start = pos = after
-            pending.clear()
-    return effect
+        # All here-documents on a line begin after its newline, in declaration
+        # order. Associate each with its own stage before following the pipes.
+        stages.append((tokens, documents, part["separator"] in {"|", "|&"}))
+        tokens, documents = [], []
+        if part["separator"] != "\n":
+            continue
+        stream = stdin
+        for argv, docs, piped in stages:
+            for doc in docs:
+                stream, pos = _read_heredoc(command, pos, *doc, positional)
+                if stream == _WRITE:
+                    return _WRITE
+            stream = _pipeline_stage(argv, stream)
+            if stream == _WRITE:
+                return _WRITE
+            if not piped:
+                kind, text = stream
+                filtered |= kind == "filtered"
+                output.append(text)
+                stream = stdin
+        stages.clear()
+        start = pos
+    return ("filtered" if filtered else "literal"), "".join(output)
 
 
 def permission_gate_output(
