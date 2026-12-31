@@ -2581,3 +2581,142 @@ def test_lookup_during_body_save_keeps_unchanged_link(tmp_vault, monkeypatch, di
         assert reading.result() == ([edge] if direction == "from" else [("a", edge)])
     assert reader.get("a").body == "Revised"
     assert Vault(reader.config).load().edges_to("b") == [("a", edge)]
+
+
+@pytest.mark.parametrize("model", [TopicNode, SkillNode])
+@pytest.mark.parametrize("outcome", ["before", "after", "success"])
+def test_edge_uses_edited_slug_after_path_reset(tmp_vault, model, outcome):
+    write = tmp_vault.save_topic if model is TopicNode else tmp_vault.save_skill
+    write(model(slug="a", title="Notebook", body="First"))
+    save(tmp_vault, "b", Note("right", "Second", "Second"))
+    draft = tmp_vault.load().get("a")
+    reader = Vault(tmp_vault.config).load()
+    original = draft.path
+    contents = original.read_bytes()
+    draft.slug, draft.path, draft.body = "part", None, "Split"
+    link = Edge(target="b", weight=0.6, reason="split")
+    with replacement(outcome):
+        tmp_vault.add_edge("a", "b", link.weight, link.reason)
+
+    assert original.read_bytes() == contents
+    split = original.with_name("part.md")
+    assert split.exists() is (outcome != "before")
+    for view in (tmp_vault, reader, Vault(tmp_vault.config).load()):
+        assert view.get("a").body == "First"
+        assert view.get("a").connects_to == view.edges_from("a") == []
+        if outcome == "before":
+            assert view.get("part") is None
+            assert view.edges_to("b") == []
+        else:
+            page = view.get("part")
+            assert (page.slug, page.path, page.body) == ("part", split, "Split")
+            assert page.connects_to == view.edges_from("part") == [link]
+            assert view.edges_to("b") == [("part", link)]
+
+
+@pytest.mark.parametrize("outcome", ["before", "after", "success"])
+@pytest.mark.parametrize("initial_weight, staged_weight", [
+    (0.2, 0.2), (0.2, 0.4), (None, 0.4),
+], ids=["saved", "revised", "added"])
+def test_independent_link_edit_during_replace(tmp_vault, outcome, initial_weight, staged_weight):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    links = {}
+    if initial_weight is not None:
+        links["a", "b"] = (initial_weight, "original")
+        tmp_vault.add_edge("a", "b", *links["a", "b"])
+    reader = Vault(tmp_vault.config).load()
+    draft = tmp_vault.get("a")
+    if initial_weight is None:
+        draft.connects_to.append(Edge(target="b", reason="original"))
+    existing = draft.edge_to("b")
+    existing.weight = staged_weight
+    with replacement(outcome):
+        replace = os.replace
+
+        def edit(src, dst):
+            existing.reason = "pending"
+            replace(src, dst)
+
+        with patch("kindex.vault.os.replace", edit):
+            tmp_vault.add_edge("a", "c", 0.6, "split")
+
+    if outcome != "before":
+        links["a", "b"] = (staged_weight, "original")
+        links["a", "c"] = (0.6, "split")
+    check(reader, notes, links)
+    assert tmp_vault.edges_from("a") == reader.edges_from("a")
+    for target in ("b", "c"):
+        assert tmp_vault.edges_to(target) == reader.edges_to(target)
+    assert tmp_vault.get("a").edge_to("b") is existing
+    weight = initial_weight if outcome == "before" and initial_weight is not None else staged_weight
+    assert existing == Edge(target="b", weight=weight, reason="pending")
+    tmp_vault.save_topic(draft)
+    links["a", "b"] = (weight, "pending")
+    check(tmp_vault, notes, links)
+    check(reader, notes, links)
+
+
+@pytest.mark.parametrize("outcome", ["before", "after", "success"])
+@pytest.mark.parametrize("backing_state", ["new", "existing", "redirected"])
+def test_save_through_topic_symlink(tmp_vault, outcome, backing_state):
+    notes = {"b": Note("right", "Second", "Second")}
+    save(tmp_vault, "b", notes["b"])
+    alias = tmp_vault.config.topics_dir / "a.md"
+    backing = tmp_vault.config.inbox_dir / "backing.md"
+    if backing_state != "new":
+        notes["a"] = Note("left", "First", "First")
+        save(tmp_vault, "a", notes["a"])
+    reader = Vault(tmp_vault.config).load()
+    if backing_state == "existing":
+        alias.rename(backing)
+    elif backing_state == "redirected":
+        alias.rename(backing.with_name("previous.md"))
+        del notes["a"]
+    alias.symlink_to(backing)
+    link = Edge(target="b", weight=0.6, reason="split")
+    draft = TopicNode(path=backing, topic="id-a", title="Notebook", body="Split",
+                      description="up---down", excerpt="Split", connects_to=[link])
+    with replacement(outcome):
+        tmp_vault.save_topic(draft)
+
+    assert alias.is_symlink()
+    assert backing.exists() is (backing_state == "existing" or outcome != "before")
+    links = {}
+    if outcome != "before":
+        notes["a"] = Note("up---down", "Split", "Split")
+        links["a", "b"] = (0.6, "split")
+    for view in (tmp_vault, reader):
+        check(view, notes, links)
+        assert view.edges_from("backing") == []
+        if not backing.exists():
+            assert view.get("a") is None
+            assert view.edges_from("a") == []
+
+
+@pytest.mark.parametrize("outcome", ["before", "after", "success"])
+@pytest.mark.parametrize("location", ["inbox", "topics"])
+def test_add_edge_creates_backing_file(tmp_vault, outcome, location):
+    save(tmp_vault, "b", Note("right", "Second", "Second"))
+    reader = Vault(tmp_vault.config).load()
+    backing = tmp_vault.data_path / location / "part.md"
+    alias = tmp_vault.config.topics_dir / "a.md"
+    alias.symlink_to(Path("..") / location / backing.name)
+    slug = "part" if location == "topics" else "a"
+    tmp_vault.topics[slug] = TopicNode(slug=slug, path=backing, body="Split")
+    link = Edge(target="b", weight=0.6, reason="split")
+    with replacement(outcome):
+        tmp_vault.add_edge(slug, "b", link.weight, link.reason)
+
+    assert alias.is_symlink()
+    assert backing.exists() is (outcome != "before")
+    sources = ["a", "part"] if location == "topics" else ["a"]
+    if outcome == "before":
+        sources = []
+    for view in (tmp_vault, reader, Vault(tmp_vault.config).load()):
+        assert view.edges_to("b") == [(source, link) for source in sources]
+        for name in ("a", "part"):
+            assert view.edges_from(name) == ([link] if name in sources else [])
+            if name in sources:
+                assert view.get(name).connects_to == [link]

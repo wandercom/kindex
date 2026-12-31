@@ -176,13 +176,20 @@ def _same_entry(page: Path, destination: Path) -> bool:
 
 
 def _writes_page(page: Path, destination: Path) -> bool:
-    """A client can resolve a page that became a symlink after load."""
+    """Match a page or its backing entry, even before the first write."""
     if _same_entry(page, destination):
         return True
     try:
-        return page.is_symlink() and _same_entry(page.resolve(strict=True), destination)
-    except OSError:
+        if not page.is_symlink():
+            return False
+        # The link can precede the file. Resolve only the page, since
+        # replace() overwrites a destination symlink rather than its target.
+        target = page.resolve(strict=False)
+    except (OSError, RuntimeError):  # Older pathlib raises RuntimeError for a loop.
         return False
+    return _same_entry(target, destination) or (
+        target.name == destination.name and _same_directory(target.parent, destination.parent)
+    )
 
 
 def _redact_frontmatter(meta: dict) -> dict:
@@ -304,14 +311,10 @@ def _align_links(previous: list[Edge], edges: list[Edge]) -> dict[_LinkKey, Edge
     return aligned
 
 
-def _merge_links(
-    previous: list[Edge], pending: list[Edge], saved: list[Edge], *,
-    order_only: bool, protect_edits: bool,
-) -> list[Edge] | None:
-    """Merge by link slot, returning None for incompatible edits to one link."""
-    if not order_only and saved == previous:
-        return pending
-
+def _ordered_links(
+    previous: list[Edge], pending: list[Edge], saved: list[Edge],
+) -> tuple[dict[_LinkKey, Edge], dict[_LinkKey, Edge]]:
+    """Align both lists and apply the draft's order to shared links."""
     local = _align_links(previous, pending)
     current = _align_links(previous, saved)
     # A draft can reorder parallel links, changing which one edge_to() edits.
@@ -322,11 +325,18 @@ def _merge_links(
         reordered = iter(order)
         keys = [next(reordered) if key in shared else key for key in current]
         current = {key: current[key] for key in keys}
-    if order_only:
-        # Roll back an interrupted add_edge without changing the draft's
-        # choice of first link. The indexes always use the on-disk order.
-        return list(current.values())
+    return local, current
 
+
+def _merge_links(
+    previous: list[Edge], pending: list[Edge], saved: list[Edge], *,
+    protect_edits: bool, rollback: bool = False,
+) -> list[Edge] | None:
+    """Merge by link slot, returning None for incompatible edits to one link."""
+    if saved == previous:
+        return pending
+
+    local, current = _ordered_links(previous, pending, saved)
     for key, old in enumerate(previous):
         edit = local.pop(key, None)
         remote = current.get(key)
@@ -344,6 +354,10 @@ def _merge_links(
                 remote.reason = edit.reason
             if edit.weight != old.weight:
                 remote.weight = edit.weight
+        elif rollback and edit != old:
+            # A staged addition revised during the write is now a new
+            # pending link, even though it has no durable slot to restore.
+            current[key] = edit
     # Only additions remain. Append unmatched drafts after saved additions.
     current.update(local)
     return list(current.values())
@@ -415,9 +429,25 @@ def _sync_links(node: _Node, links: list[Edge]) -> None:
     node.connects_to[:] = aligned.values()
 
 
+def _rollback_links(node: _Node, before: _Node, path: Path) -> None:
+    """Undo staged link changes while retaining edits made during the write."""
+    base = _draft_base(before, path)
+    if base is None or before.connects_to == base.connects_to:
+        return
+    # Keep the draft's choice of first link when parallel links were reordered.
+    # Only changes since the write snapshot are still pending.
+    _, restored = _ordered_links(base.connects_to, before.connects_to, base.connects_to)
+    links = _merge_links(
+        before.connects_to, node.connects_to, list(restored.values()),
+        protect_edits=False, rollback=True,
+    )
+    if links is not None:
+        _sync_links(node, links)
+
+
 def _sync_node(
     node: _Node, previous: _Node | None, current: _Node, *,
-    force_links: bool = False, protect_edits: bool = False, update_base: bool = True,
+    protect_edits: bool = False, update_base: bool = True,
 ) -> bool:
     """Refresh a draft. Return False if competing edits need resolution."""
     if _draft_base(node, current.path) is None:
@@ -435,8 +465,7 @@ def _sync_node(
         links = deepcopy(current.connects_to)
         if node.connects_to != previous.connects_to:
             links = _merge_links(
-                previous.connects_to, node.connects_to, links,
-                order_only=force_links, protect_edits=protect_edits,
+                previous.connects_to, node.connects_to, links, protect_edits=protect_edits,
             )
         if links is None:
             base = current.model_copy(update={"connects_to": previous.connects_to})
@@ -570,31 +599,27 @@ class Vault:
             self.reverse.clear()
             self._topic_backlink_count.clear()
 
-            self._load_topics()
-            self._load_skills()
+            self._load_pages(self._paths.topics_dir, TopicNode)
+            self._load_pages(self._paths.skills_dir, SkillNode)
             self._build_indexes()
             self._group.aliases = {path for path in self._baseline if path.is_symlink()}
             self._group.views.add(self)
             self._loaded = True
         return self
 
-    def _load_topics(self) -> None:
-        td = self._paths.topics_dir
-        if not td.exists():
-            return
-        for f in sorted(td.glob("*.md")):
-            node = _node_from_fields(TopicNode, f, *parse_frontmatter(f))
-            self.topics[node.slug] = _new_draft(node)
-            self._baseline[f] = node
-
-    def _load_skills(self) -> None:
-        sd = self._paths.skills_dir
-        if not sd.exists():
-            return
-        for f in sorted(sd.glob("*.md")):
-            node = _node_from_fields(SkillNode, f, *parse_frontmatter(f))
-            self.skills[node.slug] = _new_draft(node)
-            self._baseline[f] = node
+    def _load_pages(self, directory: Path, model: type[_Node]) -> None:
+        pages = self.topics if model is TopicNode else self.skills
+        for path in sorted(directory.glob("*.md")):
+            try:
+                fields = parse_frontmatter(path)
+            except FileNotFoundError:
+                # A link without a backing file has no saved page yet.
+                if path.is_symlink():
+                    continue
+                raise
+            node = _node_from_fields(model, path, *fields)
+            pages[node.slug] = _new_draft(node)
+            self._baseline[path] = node
 
     def _build_indexes(self) -> None:
         for node in self._baseline.values():
@@ -655,7 +680,7 @@ class Vault:
                     continue
             except OSError:
                 # The alias itself moved or became unreadable since load.
-                self._recover_from_disk(node.path, force_links=False)
+                self._recover_from_disk(node.path)
                 return
             model = TopicNode if alias.parent == self._paths.topics_dir else SkillNode
             page = _node_from_fields(model, alias, *parse_frontmatter(alias))
@@ -678,9 +703,7 @@ class Vault:
                 view._observe_node(node)
                 view._replace_links(node, sibling)
 
-    def _observe_node(
-        self, saved: _Node, *, writer: _Node | None = None, force_links: bool = False,
-    ) -> None:
+    def _observe_node(self, saved: _Node, *, writer: _Node | None = None) -> None:
         """Merge a durable page into this view, including pages created since load."""
         collection = self.topics if isinstance(saved, TopicNode) else self.skills
         previous = self._baseline.get(saved.path)
@@ -692,7 +715,7 @@ class Vault:
             base = _draft_base(draft, saved.path, previous)
             # Recovery may be the first observation of an editor's changes
             # to an unrelated page. Preserve its conflicts just as on save.
-            _sync_node(draft, base, saved, force_links=force_links, protect_edits=True)
+            _sync_node(draft, base, saved, protect_edits=True)
 
     def _replace_links(self, node: _Node, sibling: list[Edge]) -> None:
         slug = node.slug
@@ -781,7 +804,9 @@ class Vault:
             # their caller-held references for in-place synchronization.
             node.connects_to = deepcopy(node.connects_to)
 
-    def _refresh_for_write(self, node: _Node, path: Path, *, replace_unseen: bool) -> None:
+    def _refresh_for_write(
+        self, node: _Node, path: Path, destination: Path, *, replace_unseen: bool,
+    ) -> None:
         """Merge another writer's durable changes under the directory lock."""
         previous = _draft_base(node, path, self._baseline.get(path))
         if previous is None:
@@ -802,11 +827,15 @@ class Vault:
         try:
             current = _node_from_fields(type(node), path, *parse_frontmatter(path))
         except (FileNotFoundError, NotADirectoryError):
+            # A page redirected to a new backing entry still exists as a
+            # symlink. An explicit write to that entry creates its contents.
+            if path.is_symlink() and not _same_entry(path, destination):
+                return
             # Don't recreate a page removed or moved since the draft was read.
-            self._recover_from_disk(path, force_links=False)
+            self._recover_from_disk(path)
             raise
         if not _sync_node(node, previous, current, protect_edits=True):
-            self._recover_from_disk(path, force_links=False)
+            self._recover_from_disk(path)
             raise ValueError(f"Edit conflict for {path.name}. Reload and reconcile the draft.")
 
     def _page_for_write(self, directory: Path, destination: Path, slug: str) -> Path | None:
@@ -823,13 +852,20 @@ class Vault:
                 return page
         return None
 
-    def _save_node(self, node: _Node, destination: Path, *, edge: Edge | None = None) -> None:
+    def _save_node(self, node: _Node, *, edge: Edge | None = None, source: str = "") -> None:
         directory = self._paths.topics_dir if isinstance(node, TopicNode) else self._paths.skills_dir
+        if node.path is None:
+            # A cleared path selects the edited slug, including for a split
+            # still registered under its original lookup name.
+            node.path = directory / f"{node.slug or source}.md"
+        destination = node.path
         page = self._page_for_write(directory, destination, node.slug)
         path = page or destination
         self._detach_other_names(node, directory, path)
         if page is not None:
-            self._refresh_for_write(node, path, replace_unseen=edge is None and not self._loaded)
+            self._refresh_for_write(
+                node, path, destination, replace_unseen=edge is None and not self._loaded,
+            )
 
         # Preserve edits made to the caller's draft during replacement.
         before = node.model_copy(deep=True)
@@ -849,15 +885,22 @@ class Vault:
         # An unindexed spelling may already open a page on a case-insensitive
         # filesystem. Only the directory listing after replacement determines
         # which name survives and which backlinks must be removed.
-        reconcile_names = destination != path or (path not in self._baseline and path.exists())
+        new_page = path not in self._baseline
+        reconcile_names = destination != path or (new_page and path.exists())
         try:
             self._atomic_write(destination, content)
             self._record_save(node, before, snapshot, indexed=page is not None)
             if page is None:
                 return
             if reconcile_names:
-                self._recover_from_disk(path, force_links=False)
+                self._recover_from_disk(path)
             else:
+                if new_page:
+                    # A previously dangling alias can now be read under a
+                    # second Markdown name, even if it was added after load.
+                    self._group.aliases.update(
+                        alias for alias in self._page_paths(directory) if alias.is_symlink()
+                    )
                 self._publish_links(snapshot)
         except BaseException:
             # Cancellation can arrive after replacement or during publication.
@@ -870,8 +913,10 @@ class Vault:
                     persisted = None
                 if persisted == content.encode("utf-8"):
                     self._record_save(node, before, snapshot, indexed=page is not None)
+                elif edge is not None and page is not None:
+                    _rollback_links(node, before, page)
             if page is not None:
-                self._recover_from_disk(path, force_links=edge is not None)
+                self._recover_from_disk(path)
             raise
 
     def _record_save(
@@ -896,7 +941,7 @@ class Vault:
             previous = self._baseline.get(path)
             return previous.connects_to if previous is not None else []
 
-    def _recover_from_disk(self, attempted: Path, *, force_links: bool) -> None:
+    def _recover_from_disk(self, attempted: Path) -> None:
         """Reconcile every open view with one scan of the durable pages."""
         views = {self, *self._group.views}
         missing = {path for view in views for path in view._baseline}
@@ -929,11 +974,8 @@ class Vault:
                 if previous is not None:
                     collection = view.topics if isinstance(previous, TopicNode) else view.skills
                     collection.pop(previous.slug, None)
-            for path, current in saved._baseline.items():
-                # Only the interrupted add_edge discards its staged links.
-                # All other drafts retain edits relative to their own baseline.
-                restore = view is self and force_links and path == attempted
-                view._observe_node(current, force_links=restore)
+            for current in saved._baseline.values():
+                view._observe_node(current)
             # A subsequent incremental save mutates these indexes in place.
             view.forward, view.reverse, view._topic_backlink_count = (
                 indexes if view is self else deepcopy(indexes)
@@ -942,16 +984,12 @@ class Vault:
     def save_topic(self, node: TopicNode) -> None:
         self._bind_directory()
         with self._write_lock, self._file_lock():
-            if node.path is None:
-                node.path = self._paths.topics_dir / f"{node.slug}.md"
-            self._save_node(node, node.path)
+            self._save_node(node)
 
     def save_skill(self, node: SkillNode) -> None:
         self._bind_directory()
         with self._write_lock, self._file_lock():
-            if node.path is None:
-                node.path = self._paths.skills_dir / f"{node.slug}.md"
-            self._save_node(node, node.path)
+            self._save_node(node)
 
     def add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
         self._bind_directory()
@@ -959,9 +997,6 @@ class Vault:
             node = self.get(source)
             if node is None:
                 raise KeyError(f"Node '{source}' not found")
-            directory = (self._paths.topics_dir if isinstance(node, TopicNode)
-                         else self._paths.skills_dir)
-            path = node.path or directory / f"{source}.md"
             edge = Edge(target=target, weight=weight, reason=reason)
             with self._file_lock():
-                self._save_node(node, path, edge=edge)
+                self._save_node(node, edge=edge, source=source)
