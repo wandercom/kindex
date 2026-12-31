@@ -221,6 +221,38 @@ def test_text_wrapper_keeps_fragments_buffered_until_flush():
         assert raw.getvalue().decode() == single_batch("pq")
 
 
+def test_overlapping_write_only_rejections_reach_their_callers():
+    pending = Event()
+    release = Event()
+    first_error = OSError("first rejected")
+    second_error = OSError("second rejected")
+    accepted = StringIO()
+
+    class RejectingSink:
+        def write(self, text):
+            if text.endswith("p"):
+                pending.set()
+                assert release.wait(timeout=5)
+                raise first_error
+            if text.endswith("q"):
+                raise second_error
+            return accepted.write(text)
+
+    stream = TimestampedStream(RejectingSink(), fixed_clock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(stream.write, "p")
+        try:
+            assert pending.wait(timeout=5)
+            with pytest.raises(OSError) as second:
+                stream.write("q")
+            assert second.value is second_error
+        finally:
+            release.set()
+        assert first.exception() is first_error
+    assert stream.write("r") == 1
+    assert accepted.getvalue() == single_batch("r")
+
+
 class WriteOnlySink:
     def __init__(self):
         self.chunks = []
