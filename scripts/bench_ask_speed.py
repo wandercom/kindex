@@ -196,6 +196,8 @@ def main() -> None:
         root = Path(tmp)
         questions, workload = conversation_files(a.locomo, a.conversation, root / "conversations")
         questions = questions[: a.questions]
+        if not questions:
+            raise SystemExit("no questions to benchmark after excluding category 5 and applying --questions")
         (root / "questions.json").write_text(json.dumps(questions))
         report["workload"] = {"locomo_conversation": a.conversation, "sha256": workload,
                               "sessions": len(list((root / "conversations").iterdir())),
