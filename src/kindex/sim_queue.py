@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Collection
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
@@ -74,8 +75,26 @@ class ReviewReceipt(BaseModel):
     # Keep the instant in Unix seconds since masking can rewrite the ISO date.
     health_at: float | None = None
     health_failed_at: float | None = None
-    # None means all events are outstanding, including on legacy receipts.
+    # Review IDs (or the fallback attempt ID) in retry order. None means all.
     pending_health_ids: list[str] | None = None
+
+    def health_retry_order(self, identities: Collection[str]) -> list[str]:
+        """Resolve outstanding reviews, including receipts with masked event IDs."""
+        if self.pending_health_ids is None:
+            return list(identities)
+        pending = []
+        for saved in self.pending_health_ids:
+            if saved in identities:
+                pending.append(saved)
+                continue
+            # Older workers stored the full event ID. A scan can replace
+            # the suffix, including its leading colon, with $NAME.
+            identity = next((key for key in identities if saved.startswith((key + ":", key + "$"))), None)
+            if identity is None:
+                # With no surviving prefix, rely on health's event deduplication.
+                return list(identities)
+            pending.append(identity)
+        return pending
 
     def ensure_health_timestamp(self) -> str:
         """Pin the event time across retries, including for older receipts."""
@@ -268,28 +287,28 @@ def flush_receipts(store) -> None:
     for row in rows:
         receipt = ReviewReceipt.model_validate_json(row["value"])
         timestamp = receipt.ensure_health_timestamp()
+        # Acknowledgment only discards other reviews, so each identity has
+        # one event. Append its suffix only when sending it to health.
         events = {
-            item.review_id + ":discarded:superseded": (item.scope, item.review_id, "discarded", "superseded")
+            item.review_id: (item.scope, item.review_id, "discarded", "superseded", ":discarded:superseded")
             for item in receipt.discarded
         }
-        events[(receipt.review_id or receipt.attempt_id) + ":result"] = (
-            receipt.scope, receipt.review_id, receipt.health_state, receipt.health_reason
+        events[receipt.review_id or receipt.attempt_id] = (
+            receipt.scope, receipt.review_id, receipt.health_state, receipt.health_reason, ":result"
         )
         # A discard and its replacement can belong to different scopes. Keep
         # only unfinished IDs, with untried events ahead of slow failures.
-        if receipt.pending_health_ids is None:
-            receipt.pending_health_ids = list(events)
         deferred, failed = [], []
-        for event_id in receipt.pending_health_ids:
-            scope, review_id, state, reason = events[event_id]
+        for key in receipt.health_retry_order(events.keys()):
+            scope, review_id, state, reason, suffix = events[key]
             if scope in failed_scopes or (failed_scopes and time.monotonic() >= retry_deadline):
-                deferred.append(event_id)
+                deferred.append(key)
             elif record_health(
                 scope, "review", source="worker", state=state, reason=reason,
-                review_id=review_id, timestamp=timestamp, event_id=event_id,
+                review_id=review_id, timestamp=timestamp, event_id=key + suffix,
             ) is False:
                 failed_scopes.append(scope)
-                failed.append(event_id)
+                failed.append(key)
         receipt.pending_health_ids = deferred + failed
         if receipt.pending_health_ids:
             receipt.health_failed_at = time.time()

@@ -488,3 +488,130 @@ def test_quiet_worker_recovers_both_results_once(b, monkeypatch, available_from,
     report = b.check(offset=901)
     assert session(report)["completed_reviews"] == 2
     assert not issues(report, "undelivered_review")
+
+
+@pytest.mark.parametrize("suffix", ["result", "superseded"])
+@pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
+def test_health_replay_after_masking_event_suffix(b, monkeypatch, suffix, apply):
+    """A maintenance scan during an outage must not change which events settle."""
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    from kindex import sim, sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.secret_mask import SecretMask
+    from kindex.secret_scan import scan
+    from kindex.store import Store
+
+    cfg = Config(data_dir=str(b.root / "sim-store"), llm={"enabled": True},
+                 sim={"enabled": True, "tick_interval": 1, "grounding_chars": 0,
+                      "adaptive": {"enabled": False}})
+    advisory = suffix == "superseded"
+    result = sim._SimResult(rating=0.95 if advisory else 0.1, note="Check inputs" if advisory else "",
+                            basis="Synthetic parser review")
+    provider = Mock(return_value=(result, {"status": "ok"}))
+    monkeypatch.setattr(sim, "call_sim", provider)
+    available = False
+    ids, settled = [], []
+
+    def record(scope, kind, **details):
+        if details["source"] == "worker":
+            if not available and details["event_id"].endswith(":" + suffix):
+                return False
+            settled.append(details["event_id"])
+        return True
+
+    monkeypatch.setattr(supervisor, "record_health", record)
+    with closing(Store(cfg)) as store:
+        for tick in (1, 2):
+            assert sim.enqueue_sim_review(store, cfg, "c", f"Check parser errors in revision {tick}",
+                                          tick=tick, scope=b.scope)
+            assert sim.drain_sim_queue(store, cfg)["reviewed"] == 1
+            ids.append(json.loads(store.get_meta("sim.receipt.c"))["review_id"])
+        # Give the replacement result a turn even if its discard failed first.
+        sim_queue.flush_receipts(store)
+        results = [review_id + ":result" for review_id in ids]
+        assert settled == (results if advisory else [])
+        assert json.loads(store.get_meta("sim.receipt.c"))["health_pending"]
+        profile = b.root / "synthetic.env"
+        profile.write_text(f"API_LABEL={suffix}\n")
+        mask = SecretMask([profile]) if advisory else SecretMask([profile], min_length=6)
+        report = scan(store, mask, apply=apply)
+        assert report.by_location["meta.value"] > 0
+        assert report.applied is apply
+
+    available = True
+    with closing(Store(cfg)) as store:
+        sim_queue.flush_receipts(store)
+        expected = results + ([ids[0] + ":discarded:superseded"] if advisory else [])
+        assert sorted(settled) == sorted(expected)
+        assert not json.loads(store.get_meta("sim.receipt.c"))["health_pending"]
+        assert sim.drain_sim_queue(store, cfg)["reviewed"] == 0
+        assert sorted(settled) == sorted(expected)
+        assert provider.call_count == 2
+
+
+def pending_advisory_receipt(b, saved_id):
+    """An older worker saved one full event ID after the other event settled."""
+    return json.dumps({
+        "attempt_id": "a2", "conversation_id": "c", "review_id": "r2", "scope": b.scope,
+        "state": "queued", "reason": "review_complete_pending_delivery",
+        "health_state": "completed", "health_reason": "advisory", "completed_at": b.iso(-1),
+        "discarded": [{"review_id": "r1", "scope": b.scope}],
+        "health_pending": True, "pending_health_ids": [saved_id],
+    })
+
+
+@pytest.mark.parametrize(("saved_id", "event_id"), [
+    ("r2:$API_LABEL", "r2:result"),
+    ("r1:discarded:$API_LABEL", "r1:discarded:superseded"),
+    ("r1$API_LABEL", "r1:discarded:superseded"),
+])
+def test_masked_legacy_retry_preserves_partial_settlement(b, monkeypatch, saved_id, event_id):
+    """Older workers stored the whole event ID, including the maskable suffix."""
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    from kindex import sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.store import Store
+
+    cfg = Config(data_dir=str(b.root / "sim-store"))
+    record = Mock(side_effect=[False, True])
+    monkeypatch.setattr(supervisor, "record_health", record)
+    with closing(Store(cfg)) as store:
+        store.set_meta("sim.receipt.c", pending_advisory_receipt(b, saved_id))
+        sim_queue.flush_receipts(store)
+        assert json.loads(store.get_meta("sim.receipt.c"))["health_pending"]
+
+    with closing(Store(cfg)) as store:
+        sim_queue.flush_receipts(store)
+        sim_queue.flush_receipts(store)
+        assert not json.loads(store.get_meta("sim.receipt.c"))["health_pending"]
+    assert [call.kwargs["event_id"] for call in record.call_args_list] == [event_id, event_id]
+
+
+def test_fully_masked_legacy_id_recovers_discard_without_counting_result_twice(b, monkeypatch):
+    from contextlib import closing
+
+    from kindex import sim_queue
+    from kindex.config import Config
+    from kindex.store import Store
+
+    monkeypatch.setenv("KIN_HEALTH_DIR", str(b.state))
+    b.record("activity", active=True, source="explicit")
+    for review_id, offset in (("r1", -2), ("r2", -1)):
+        b.record("review", offset, state="completed", reason="advisory", source="worker",
+                 review_id=review_id, event_id=review_id + ":result")
+    b.record("delivery", source="hook", review_id="r2", event_id="r2")
+    assert issues(b.check(offset=901), "undelivered_review")
+
+    with closing(Store(Config(data_dir=str(b.root / "sim-store")))) as store:
+        # A configured value can match all of "r1:discarded:superseded".
+        store.set_meta("sim.receipt.c", pending_advisory_receipt(b, "$API_LABEL"))
+        sim_queue.flush_receipts(store)
+        assert not json.loads(store.get_meta("sim.receipt.c"))["health_pending"]
+
+    report = b.check(offset=901)
+    assert not issues(report, "undelivered_review")
+    assert session(report)["completed_reviews"] == 2
