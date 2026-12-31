@@ -15,6 +15,7 @@ from kindex.adapters.understand_anything import adapter
 from kindex.code_map import ingest_understand_anything
 from kindex.config import Config
 from kindex.locks import lock_node
+from kindex.retrieve import hybrid_search
 from kindex.store import Store
 
 
@@ -594,3 +595,57 @@ def test_file_path_change_is_logged_on_reimport(tmp_path, mode):
         assert updates[0]["details"]["fields"] == [
             "title", "content", "domains", "extra", "prov_source",
         ]
+
+
+def test_same_graph_path_rechecks_snapshot_and_cutoff(tmp_path):
+    path = write_graph(tmp_path / "repo", 3, ["rail", "leg"])
+    replacement = write_graph(tmp_path / "replacement", 2, ["leg", "rail"])
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        assert adapter.ingest(store, directory=path, since="2024-02-02").created == 3
+        replacement.replace(path)
+        before = store.conn.total_changes
+        result = adapter.ingest(store, directory=path, since="2024-02-02")
+        assert not result.errors
+        assert (result.created, result.updated, result.skipped) == (0, 0, 3)
+        assert store.conn.total_changes == before
+        assert_snapshot(store, path, 3)
+
+        result = adapter.ingest(store, directory=path, since="2024-02-01")
+        assert not result.errors
+        assert (result.created, result.updated, result.skipped) == (0, 3, 0)
+        assert_snapshot(store, path, 2)
+
+
+@pytest.mark.parametrize(
+    "since", [None, "2024-02-02"], ids=["unfiltered_reimport", "eligible_reimport"]
+)
+@pytest.mark.parametrize("reserved_writer", [False, True])
+def test_reimport_restores_search_visibility_like_direct_import(tmp_path, since, reserved_writer):
+    first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
+    incoming = write_graph(tmp_path / "next", 3, ["leg", "rail"])
+
+    def visible_base(store):
+        hits = hybrid_search(store, "base", expand_graph=False, use_vectors=False)
+        return [node["content"] for node in hits if node["title"] == "base"]
+
+    with (
+        closing(Store(Config(data_dir=str(tmp_path / "direct")))) as direct,
+        closing(Store(Config(data_dir=str(tmp_path / "adapted")))) as adapted,
+    ):
+        for store in (direct, adapted):
+            assert ingest_understand_anything(store, first).created == 3
+            base = store.get_node_by_title("base")
+            store.edit_node(base["id"], expires="2024-02-02")
+            assert visible_base(store) == []
+            if reserved_writer:
+                store.conn.execute("BEGIN IMMEDIATE")
+
+        expected = ingest_understand_anything(direct, incoming)
+        actual = adapter.ingest(adapted, directory=incoming, since=since)
+        assert actual == expected
+        assert not actual.errors
+        assert (actual.created, actual.updated, actual.skipped) == (0, 3, 0)
+        assert visible_base(direct) == ["base version 3"]
+        assert visible_base(adapted) == ["base version 3"]
+        assert graph_facts(adapted) == graph_facts(direct)
+        assert_snapshot(adapted, incoming, 3)

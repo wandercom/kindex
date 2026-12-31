@@ -133,6 +133,15 @@ def _snapshot_time(graph: dict[str, Any], mtime_ns: int) -> datetime:
     return datetime.fromtimestamp(mtime_ns // 1_000_000_000, timezone.utc)
 
 
+def _replacement_extra(current: dict, imported: dict) -> dict:
+    """Replace document metadata, retaining only state owned by the store."""
+    from ..store import RESERVED_EXTRA_KEYS
+
+    # Carrying an old document's expiry forward would hide the new version
+    # from search. Locks and other reserved state belong to the node itself.
+    return imported | {key: value for key, value in current.items() if key in RESERVED_EXTRA_KEYS}
+
+
 class _ImportStore:
     """Keep the original provenance and store-owned metadata during an import."""
 
@@ -157,7 +166,7 @@ class _ImportStore:
             if node is None:
                 raise KeyError(f"No node with id '{node_id}'")
             if isinstance(node["extra"], dict):
-                fields["extra"] = node["extra"] | fields["extra"]
+                fields["extra"] = _replacement_extra(node["extra"], fields["extra"])
             self._store.update_node(node_id, **fields)
             return
 
@@ -196,9 +205,9 @@ class _DocumentUpdate:
         # fresh metadata so a lock or claim acquired after lookup survives.
         self.store._conn = self.connection
 
-        def write(current: dict) -> None:
+        def write(current: dict) -> dict:
             self.connection.execute(statement, values)
-            current.update(self.extra)
+            return _replacement_extra(current, self.extra)
 
         self.store.atomic_extra_update(self.node_id, write)
 
