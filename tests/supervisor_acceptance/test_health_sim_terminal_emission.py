@@ -192,8 +192,64 @@ def test_quiet_reviews_survive_health_outage_for_same_conversation(tmp_path, mon
         store.close()
 
 
-def test_replay_preserves_completion_order_and_bounds_busy_writes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sessions", ["abcdefghi", "ccabdefgh"], ids=["distinct", "repeated"])
+def test_empty_drain_recovers_all_quiet_reviews_after_outage(b, monkeypatch, sessions):
+    """An empty worker has no queued job to trigger a follow-up drain."""
+    from collections import Counter
+    from contextlib import closing
     from datetime import datetime, timezone
+    from unittest.mock import Mock
+
+    from kindex import llm, sim, sim_queue, supervisor, supervisor_health
+    from kindex.config import Config
+    from kindex.store import Store
+
+    monkeypatch.setenv("KIN_HEALTH_DIR", str(b.state))
+    cfg = Config(data_dir=str(b.root / "sim-store"), llm={"enabled": True},
+                 sim={"enabled": True, "tick_interval": 1, "drain_on_tick": False,
+                      "grounding_chars": 0, "triage_banter": False})
+    quiet = sim._SimResult(rating=0.1, note="", basis="No findings")
+    reviewer = Mock(return_value=(quiet, {"status": "ok"}))
+    monkeypatch.setattr(llm, "is_configured", lambda config: True)
+    monkeypatch.setattr(sim, "call_sim", reviewer)
+    record = supervisor.record_health
+
+    def fail_worker(scope, kind, **details):
+        if details["source"] == "worker":
+            return False
+        return record(scope, kind, **details)
+
+    with monkeypatch.context() as outage, closing(Store(cfg)) as store:
+        outage.setattr(supervisor, "record_health", fail_worker)
+        for revision, sid in enumerate(sessions):
+            scope = {**b.scope, "session_id": sid}
+            supervisor_health.record(scope, "activity", {"active": True, "source": "explicit"})
+            tick = supervisor.supervisor_tick(store, cfg, scope, text=f"Check parser revision {revision}")
+            assert tick["supervisor"]["state"] == "queued"
+            assert sim.drain_sim_queue(store, cfg)["reviewed"] == 1
+        assert reviewer.call_count == len(sessions)
+        assert sim_queue.claim_next(store) == (None, False)
+
+    expected = Counter(sessions)
+    b.now = datetime.now(timezone.utc)
+    assert len(issues(b.check(offset=901), "undelivered_review")) == len(expected)
+    for _ in range(2):
+        result = subprocess.run(
+            [sys.executable, "-m", "kindex.cli", "sim", "drain", "--data-dir", cfg.data_dir],
+            cwd=b.project, env=b.env, text=True, capture_output=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        drain = json.loads(result.stdout)
+        assert drain["status"] == "ok" and drain["reviewed"] == 0
+        report = b.check(offset=901)
+        assert {sid: session(report, sid)["completed_reviews"] for sid in expected} == expected
+        assert not issues(report, "undelivered_review")
+
+
+@pytest.mark.parametrize("shared_scope", [True, False], ids=["one-scope", "distinct-scopes"])
+def test_replay_preserves_completion_order_and_bounds_busy_writes(tmp_path, monkeypatch, shared_scope):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
 
     from kindex import sim_queue, supervisor
     from kindex.config import Config
@@ -213,6 +269,9 @@ def test_replay_preserves_completion_order_and_bounds_busy_writes(tmp_path, monk
 
     monkeypatch.setattr(supervisor, "record_health", record)
     monkeypatch.setattr(sim_queue, "datetime", Clock)
+    # Simulate immediate rejections so the count limit applies before the deadline.
+    clock = SimpleNamespace(monotonic=lambda: 0, time=lambda: completed.timestamp())
+    monkeypatch.setattr(sim_queue, "time", clock)
     store = Store(Config(data_dir=str(tmp_path)))
     expected = {}
     try:
@@ -220,7 +279,9 @@ def test_replay_preserves_completion_order_and_bounds_busy_writes(tmp_path, monk
             completed = datetime(2026, 1, 1, microsecond=i + 1, tzinfo=timezone.utc)
             review_id = f"r{i}"
             expected[review_id + ":result"] = completed
-            job = {"conversation_id": "c", "review_id": review_id, "scope": {}}
+            conv = "c" if shared_scope else f"c{i}"
+            scope = {"project_path": str(tmp_path), "session_id": conv, "agent": "unknown"}
+            job = {"conversation_id": conv, "review_id": review_id, "scope": scope}
             store.set_meta(sim_queue.QUEUE_META, json.dumps([job]))
             claim, _ = sim_queue.claim_next(store)
             quiet = i == sim_queue.HEALTH_BATCH_SIZE + 1
@@ -231,11 +292,11 @@ def test_replay_preserves_completion_order_and_bounds_busy_writes(tmp_path, monk
                                   health_reason="no_findings" if quiet else "review_failed")
 
         sim_queue.flush_receipts(store)
-        assert len(attempts) == 1
+        assert len(attempts) == (1 if shared_scope else sim_queue.HEALTH_BATCH_SIZE)
         attempts.clear()
         available = True
         sim_queue.flush_receipts(store)
-        assert 0 < len(attempts) <= sim_queue.HEALTH_BATCH_SIZE
+        assert len(attempts) == len(expected)
         sim_queue.flush_receipts(store)
         sim_queue.flush_receipts(store)
         assert len(attempts) == len(expected)

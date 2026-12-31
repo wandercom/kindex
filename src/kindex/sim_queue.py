@@ -16,7 +16,7 @@ CLAIM_META = "sim.claim"
 QUEUE_META = "sim.queue"
 PENDING_META = "sim.pending"
 HEALTH_RETRY_PREFIX = "sim.health_retry."
-HEALTH_BATCH_SIZE = 8
+HEALTH_BATCH_SIZE = 8  # Maximum unsettled receipts processed per flush.
 
 
 class SavedSim(BaseModel):
@@ -285,19 +285,22 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
 def flush_receipts(store) -> None:
     """Replay terminal health output after an interrupted post-commit handoff."""
     from .supervisor import record_health
-    # Give untried receipts priority, then rotate failures so even a full
-    # batch of rejected scopes cannot indefinitely hide another session.
+    # Snapshot just the keys before updating or deleting receipts. Try new
+    # work first, then the oldest failures, at most once per flush.
     rows = store.conn.execute(
-        "SELECT key,value FROM (SELECT key,value FROM meta WHERE key GLOB 'sim.receipt.*' "
+        "SELECT key FROM (SELECT key,value FROM meta WHERE key GLOB 'sim.receipt.*' "
         "AND COALESCE(json_extract(value, '$.health_pending'), 1) "
         "UNION ALL SELECT key,value FROM meta WHERE key GLOB ?) "
-        "ORDER BY CAST(json_extract(value, '$.health_failed_at') AS REAL) LIMIT ?",
-        (HEALTH_RETRY_PREFIX + "*", HEALTH_BATCH_SIZE),
+        "ORDER BY CAST(json_extract(value, '$.health_failed_at') AS REAL)",
+        (HEALTH_RETRY_PREFIX + "*",),
     ).fetchall()
+    # An empty review queue won't schedule another drain. Only unsettled
+    # receipts consume the retry budget so recovery can finish in one pass.
+    unsettled = 0
     failed_scopes = []
     retry_deadline = time.monotonic() + 1
-    for row in rows:
-        receipt = ReviewReceipt.model_validate_json(row["value"])
+    for (receipt_key,) in rows:
+        receipt = ReviewReceipt.model_validate_json(store.get_meta(receipt_key))
         timestamp = receipt.ensure_health_timestamp()
         # Acknowledgment only discards other reviews, so each identity has
         # one event. Append its suffix only when sending it to health.
@@ -324,14 +327,15 @@ def flush_receipts(store) -> None:
         receipt.pending_health_ids = deferred + failed
         if receipt.pending_health_ids:
             receipt.health_failed_at = time.time()
-            store.set_meta(row["key"], receipt.model_dump_json())
+            store.set_meta(receipt_key, receipt.model_dump_json())
             # Avoid paying repeated database timeouts under the worker lock.
-            if time.monotonic() >= retry_deadline:
+            unsettled += 1
+            if unsettled >= HEALTH_BATCH_SIZE or time.monotonic() >= retry_deadline:
                 return
             continue
-        if row["key"].startswith(HEALTH_RETRY_PREFIX):
-            store.conn.execute("DELETE FROM meta WHERE key=?", (row["key"],))
+        if receipt_key.startswith(HEALTH_RETRY_PREFIX):
+            store.conn.execute("DELETE FROM meta WHERE key=?", (receipt_key,))
             store.conn.commit()
         else:
             receipt.health_pending = False
-            store.set_meta(row["key"], receipt.model_dump_json())
+            store.set_meta(receipt_key, receipt.model_dump_json())
