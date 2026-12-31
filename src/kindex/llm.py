@@ -395,7 +395,7 @@ def _read_stream(response, on_text) -> dict:
                 on_text(buffer[:cut])
                 buffer = buffer[cut:]
         elif kind == "response.completed":
-            final = event.get("response") or {}
+            final = event.get("response")
         elif kind in ("response.failed", "error", "response.incomplete"):
             raise RuntimeError("OpenAI API stream ended without a response")
     if buffer:
