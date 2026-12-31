@@ -147,8 +147,9 @@ def uninstall_hooks(repo_path: str | Path) -> list[str]:
 
 
 def ingest_recent_commits(store: "Store", repo_path: str | Path = ".",
-                          limit: int = 20, verbose: bool = False) -> int:
-    """Ingest recent git commits from a local repository."""
+                          limit: int = 20, verbose: bool = False,
+                          *, since: str | None = None) -> int:
+    """Ingest up to ``limit`` local Git commits matching the optional date cutoff."""
     from ..project_store import content_indexing_refusal
     reason = content_indexing_refusal(store.config, source_paths=(repo_path,))
     if reason:
@@ -178,7 +179,11 @@ def ingest_recent_commits(store: "Store", repo_path: str | Path = ".",
             output = output.decode("utf-8")
         return output.split("\n")
 
-    lines = read_git("log", f"--max-count={limit}", "--pretty=format:%H|%s|%an|%aI")
+    # Ordinary --since can stop at a backdated tip and miss newer ancestors.
+    date_filter = [f"--since-as-filter={since}"] if since else []
+    lines = read_git(
+        "log", *date_filter, f"--max-count={limit}", "--pretty=format:%H|%s|%an|%aI"
+    )
     revisions = [line.split("|", 4) for line in lines]
     if any(len(parts) > 4 for parts in revisions):
         # Both subject and author may contain pipes. Read the selected objects
@@ -258,7 +263,7 @@ class CommitsAdapter:
     def ingest(self, store, *, limit=50, since=None, verbose=False, **kwargs):
         repo_path = kwargs.get("repo_path", ".")
         created = ingest_recent_commits(
-            store, repo_path=repo_path, limit=limit, verbose=verbose
+            store, repo_path=repo_path, limit=limit, since=since, verbose=verbose
         )
         return IngestResult(created=created)
 
