@@ -14,8 +14,8 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timezone
 from typing import TYPE_CHECKING, Callable, Iterable
 
 if TYPE_CHECKING:
@@ -59,12 +59,14 @@ def parse_rfc3339(value: str, *, field: str) -> datetime:
         )
     try:
         parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
-        offset = parsed.utcoffset()
+        if parsed.utcoffset() is None:
+            raise InvalidIntervalError(f"{field} must include a timezone offset")
+        # An offset can carry a date near year 1 or 9999 out of range.
+        return parsed.astimezone(timezone.utc)
+    except InvalidIntervalError:
+        raise
     except (TypeError, ValueError, OverflowError) as exc:
         raise InvalidIntervalError(f"{field} is not a valid RFC 3339 instant") from exc
-    if parsed.tzinfo is None or offset is None:
-        raise InvalidIntervalError(f"{field} must include a timezone offset")
-    return parsed.astimezone(timezone.utc)
 
 
 def normalize_rfc3339(value: str | datetime, *, field: str) -> str:
@@ -254,6 +256,10 @@ CHECK = "check"
 RETIRED_STATUSES = frozenset({"archived", "superseded", "deprecated"})
 
 
+#: How a state speaks of a note that the read itself would not return.
+WITHHELD = "another note, not shown here"
+
+
 @dataclass(frozen=True)
 class NodeRef:
     """Another note a state points at."""
@@ -277,6 +283,8 @@ class NoteState:
     date: str = ""
     reason: str = ""
     refs: tuple[NodeRef, ...] = ()
+    after: str = ""
+    until: str = ""
 
     @property
     def holds(self) -> bool:
@@ -286,21 +294,23 @@ class NoteState:
     def text(self, show_id: Callable[[str], str] = str) -> str:
         """One line, for example ``ended 2026-07-01: withdrawn, reason: pump sold``."""
         head = f"{self.name} {self.date}".rstrip()
-        detail = self.detail
+        detail = "; ".join(filter(None, (f"until {self.until}" if self.until else "", self.detail)))
         if self.refs:
             detail = f"{detail} {' and '.join(ref.text(show_id) for ref in self.refs)}".strip()
-        if self.name == DISPUTED:
-            detail += "; neither is settled"
         if self.reason:
             detail += f"{', ' if detail else ''}reason: {self.reason}"
+        detail += self.after
         return f"{head}: {detail}" if detail else head
 
-    def mark(self, show_id: Callable[[str], str] = str, *, brief: bool = False) -> str:
+    def mark(self, show_id: Callable[[str], str] = str, *, brief: bool = False,
+             end_date: bool = True) -> str:
         """The state in brackets for the end of a line, or "" when there is
-        nothing a reader needs to be told. ``brief`` keeps only the state's name."""
-        if self == NoteState(CURRENT) or (brief and self.name == CURRENT):
+        nothing a reader needs to be told. ``brief`` keeps only the state's
+        name; ``end_date=False`` is for a line that prints the date itself."""
+        shown = self if end_date else replace(self, until="")
+        if shown == NoteState(CURRENT) or (brief and self.name == CURRENT):
             return ""
-        return f" [{self.name if brief else self.text(show_id)}]"
+        return f" [{self.name if brief else shown.text(show_id)}]"
 
 
 def _extra_of(node: dict) -> dict:
@@ -313,9 +323,34 @@ def _extra_of(node: dict) -> dict:
     return extra if isinstance(extra, dict) else {}
 
 
+def _day(moment: datetime) -> str:
+    """The date of ``moment`` on the reader's own calendar."""
+    try:
+        return moment.astimezone().date().isoformat()
+    except (OverflowError, ValueError, OSError):  # the first or last day a date can name
+        return moment.date().isoformat()
+
+
+def _last_day(extra: dict) -> str:
+    """The ``expires`` day, or "" when there is none or it can't be read."""
+    value = extra.get("expires")
+    if not isinstance(value, str) or not re.match(r"\d{4}-\d{2}-\d{2}(?!\d)", value):
+        return ""
+    try:
+        return date.fromisoformat(value[:10]).isoformat()
+    except ValueError:
+        return ""
+
+
+def _successor_id(extra: dict) -> str:
+    value = extra.get("superseded_by")
+    return value if isinstance(value, str) else ""
+
+
 def _bounds(node: dict, extra: dict, now: datetime) -> tuple[str, str]:
     """``(name, date)`` from the note's own dates: ended, not yet, or current
-    with the day it will end. An unreadable end date counts as ended."""
+    with the day it will end. Never raises on a stored date: a withdrawal date
+    that can't be read counts as ended, and a start date that can't as not yet."""
     starts, ends = [node.get("valid_at")], [node.get("invalid_at")]
     imported = extra.get("kinbase")
     if isinstance(imported, dict):
@@ -328,23 +363,23 @@ def _bounds(node: dict, extra: dict, now: datetime) -> tuple[str, str]:
         except ValueError:
             return ENDED, ""
         if end <= now:
-            return ENDED, end.date().isoformat()
+            return ENDED, _day(end)
         upcoming.append(end)
     expires = extra.get("expires")
     if isinstance(expires, str) and expires:
         # The day itself still counts, by the local calendar the user wrote it in.
-        if expires < now.astimezone().date().isoformat():
-            return ENDED, expires
+        if expires < _day(now):
+            return ENDED, _last_day(extra)
     for value in filter(None, starts):
         try:
             start = parse_rfc3339(value, field="valid_at")
         except ValueError:
             return NOT_YET, ""
         if now < start:
-            return NOT_YET, start.date().isoformat()
-    until = [end.date().isoformat() for end in upcoming]
-    if isinstance(expires, str) and expires:
-        until.append(expires)
+            return NOT_YET, _day(start)
+    until = [_day(end) for end in upcoming]
+    if last_day := _last_day(extra):
+        until.append(last_day)
     return CURRENT, min(until, default="")
 
 
@@ -368,14 +403,15 @@ def _retired(node: dict, extra: dict) -> bool:
 
 
 def replacement(store: Store, node: dict) -> dict | None:
-    """The note that now stands in this one's place: the end of the chain of
-    replacements, or the last one that can still be read. None for a note
-    that was not replaced."""
+    """The end of this note's chain of replacements, or the last one that can
+    still be read; it may itself have ended. None for a note that was not
+    replaced. Only a note already retired is followed: a `supersedes` link
+    alone retires nothing."""
     extra = _extra_of(node)
     if not extra.get("superseded_by") and node.get("status") != "superseded":
         return None
     seen = {node.get("id")}
-    current, found = extra.get("superseded_by"), None
+    current, found = _successor_id(extra), None
     if not current:
         row = store.conn.execute(
             # `link` writes a weaker edge back the other way; that one is not a replacement.
@@ -390,7 +426,7 @@ def replacement(store: Store, node: dict) -> dict | None:
         if following is None:
             break
         found = following
-        current = _extra_of(following).get("superseded_by")
+        current = _successor_id(_extra_of(following))
     return found
 
 
@@ -415,53 +451,85 @@ def _one_line(value: object) -> str:
     return text if len(text) <= 240 else text[:237].rstrip() + "..."
 
 
-def _ended_state(store: Store, node: dict, extra: dict, dated: tuple[str, str]) -> NoteState:
-    name, date = dated
+def _ended_state(store: Store, node: dict, extra: dict, dated: tuple[str, str], at: datetime,
+                 admits: Callable[[dict], bool] | None) -> NoteState:
+    name, ended_on = dated
     status = (node.get("status") or "").strip()
     if extra.get("superseded_by") or status == "superseded":
         successor = replacement(store, node)
         if successor is None:
-            return NoteState(ENDED, "replaced; the note that replaced it can't be read")
-        first = store.peek_node(extra.get("superseded_by") or "") or successor
+            return NoteState(ENDED, "replaced, but there is no current replacement: "
+                                    "the note that replaced it can't be read")
+        first = store.peek_node(_successor_id(extra)) or successor
+        when = str(first.get("created_at") or "")[:10]
+        reason = "" if admits and not admits(first) else _one_line(_extra_of(first).get("supersede_reason"))
+        current = holds(successor, at)
+        if admits and not admits(successor):
+            return NoteState(ENDED, f"replaced by {WITHHELD}" if current else
+                             "replaced, but there is no current replacement", when, reason)
         return NoteState(
-            ENDED, "replaced by", str(first.get("created_at") or "")[:10],
-            _one_line(_extra_of(first).get("supersede_reason")),
-            (NodeRef(successor["id"], successor.get("title") or successor["id"]),))
+            ENDED, "replaced by", when, reason,
+            (NodeRef(successor["id"], successor.get("title") or successor["id"]),),
+            "" if current else "; that note does not hold now, so there is no current replacement")
     if name == ENDED:
-        if date and date == extra.get("expires"):
-            return NoteState(ENDED, "that was its last day", date)
+        if ended_on and ended_on == _last_day(extra):
+            return NoteState(ENDED, "that was its last day", ended_on)
         withdrawn = node.get("invalid_at")
-        return NoteState(ENDED, "withdrawn" if date else "its end date can't be read", date,
+        return NoteState(ENDED, "withdrawn" if ended_on else "its end date can't be read", ended_on,
                          _one_line(_recorded_reason(store, node, extra)) if withdrawn else "")
     return NoteState(ENDED, status)
 
 
-def state_of(store: Store, node: dict, now: datetime | str | None = None) -> NoteState:
+def state_of(store: Store, node: dict, now: datetime | str | None = None, *,
+             admits: Callable[[dict], bool] | None = None) -> NoteState:
     """What a reader must know about whether ``node`` holds; the first that
-    applies: ended, not yet, disputed, its file changed, current."""
+    applies: ended, not yet, disputed, its file changed, current.
+
+    ``admits`` is the filter the read puts on its own results. A note it keeps
+    out is never named here, and does not make this one disputed: the state
+    says only that such a note exists."""
     at = _operation_time(now)
     extra = _extra_of(node)
     dated = _bounds(node, extra, at)
     if _retired(node, extra) or dated[0] == ENDED:
-        return _ended_state(store, node, extra, dated)
+        return _ended_state(store, node, extra, dated, at, admits)
     if dated[0] == NOT_YET:
         return NoteState(NOT_YET, f"starts {dated[1]}" if dated[1] else "its start date can't be read")
 
-    until = f"until {dated[1]}" if dated[1] else ""
     node_id = node.get("id")
     rivals: list[NodeRef] = []
+    withheld = False
     for row in store.conn.execute(
             """SELECT DISTINCT CASE WHEN from_id = ? THEN to_id ELSE from_id END AS other_id
                  FROM edges WHERE type = 'contradicts' AND (from_id = ? OR to_id = ?)
                 ORDER BY other_id""", (node_id, node_id, node_id)).fetchall():
         other = store.peek_node(row["other_id"]) if row["other_id"] != node_id else None
-        if other is not None and holds(other, at):
+        if other is None or not holds(other, at):
+            continue
+        if admits and not admits(other):
+            withheld = True
+        else:
             rivals.append(NodeRef(other["id"], other.get("title") or other["id"]))
     if rivals:
-        return NoteState(DISPUTED, "contradicts", refs=tuple(rivals[:3]))
+        return NoteState(DISPUTED, "contradicts", refs=tuple(rivals[:3]), after="; neither is settled")
     marker = extra.get("referent_stale")
     if marker:
         missing = isinstance(marker, dict) and marker.get("reason") == "referent-missing"
         return NoteState(CHECK, "the file it describes can't be read from here" if missing
                          else "the file it describes has changed since")
-    return NoteState(CURRENT, until)
+    if extra.get("expires") and not _last_day(extra):
+        return NoteState(CHECK, "its end date can't be read")
+    return NoteState(CURRENT, f"{WITHHELD}, contradicts it" if withheld else "", until=dated[1])
+
+
+def with_state(store: Store, nodes: Iterable[dict],
+               show_id: Callable[[str], str] = str) -> list[dict]:
+    """The nodes, each with its state's text under ``state``, for a formatter
+    that has no store to ask."""
+    return [{**node, "state": state_of(store, node).text(show_id)} for node in nodes]
+
+
+def state_mark(node: dict) -> str:
+    """The state ``with_state`` recorded, in brackets, or "" for a current note."""
+    text = node.get("state") or CURRENT
+    return "" if text == CURRENT else f" [{text}]"

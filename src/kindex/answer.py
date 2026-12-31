@@ -621,7 +621,7 @@ def _with_state(store: Store, nodes: list[dict]) -> list[dict]:
     """Records on each node what a reader must know about whether it holds
     (that it is disputed, or its file changed) for `assemble` to print."""
     for node in nodes:
-        node["state_note"] = state_of(store, node).mark()
+        node["state_note"] = state_of(store, node, admits=_SCOPE.get()).mark()
     return nodes
 
 

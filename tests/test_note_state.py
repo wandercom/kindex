@@ -20,8 +20,8 @@ from kindex.config import Config
 from kindex.store import Store
 
 QUERY = "pump rule valve opens before pump starts"
-LONG_AGO = "2026-07-01T00:00:00Z"
-FAR_OFF = "2999-01-01T00:00:00Z"
+LONG_AGO = "2026-07-01T12:00:00Z"
+FAR_OFF = "2999-01-01T12:00:00Z"
 YESTERDAY = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
 
 LIVE = ("current", "verified", "replacing")

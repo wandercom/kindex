@@ -53,7 +53,7 @@ def prime_context(
     Returns a string suitable for CLAUDE.md injection.
     """
     from .agent_adapters import adapter_scoped_out
-    from .retrieve import detect_domain_from_path, hybrid_search
+    from .retrieve import admission, detect_domain_from_path, hybrid_search
     from .trust import holds, state_of
 
     # Section shields: a failure in one section degrades that section and
@@ -81,9 +81,11 @@ def prime_context(
             # Use the directory name as a fallback search term
             topic = os.path.basename(cwd)
 
+    admits = admission(store, adapter)
+
     def mark(node: dict) -> str:
         """What a reader must know about whether the note holds, if anything."""
-        text = state_of(store, node).mark()
+        text = state_of(store, node, admits=admits).mark()
         return " " + graph_text(redact_text(text), 300, single_line=True) if text else ""
 
     # Search for relevant nodes (ended and other-client nodes never
@@ -449,7 +451,8 @@ def prime_context(
         context_tasks = nearby_tasks(store, seed_ids, max_hops=2) if seed_ids else []
 
         # Also include global tasks
-        global_tasks = list_tasks(store, status="open", scope="global", limit=5)
+        global_tasks = [t for t in list_tasks(store, status="open", scope="global", limit=None)
+                        if holds(t)][:5]
         seen_ids = {t["id"] for t in context_tasks}
         for gt in global_tasks:
             if gt["id"] not in seen_ids:

@@ -226,11 +226,14 @@ def cmd_search(args):
 
     # Matches that no longer hold are named, never quietly left out.
     # Trusted-only recall admits none; its own note counts what it withheld.
-    from .retrieve import ended_matches, ended_section
+    from .retrieve import admission, ended_lines, ended_matches, ended_section
     from .trust import state_of
-    ended_text = "" if trusted_only else ended_section(store, ended_matches(
+    admits = admission(store, tags=(args.tags or "").split(",") if hasattr(args, "tags") else (),
+                       trusted_at=evaluation_time if trusted_only else None)
+    ended = [] if trusted_only else ended_matches(
         store, query, results, top_k=args.top_k,
-        node_filter=lambda r: all(match(r) for match in post_filters)))
+        node_filter=lambda r: all(match(r) for match in post_filters))
+    ended_text = ended_section(ended_lines(store, ended, admits=admits), len(ended))
 
     if not results:
         print("No current notes match." if ended_text else "No results.", file=sys.stderr)
@@ -249,7 +252,7 @@ def cmd_search(args):
         out = [{
             "id": r["id"], "type": r["type"], "title": r["title"],
             "weight": r["weight"], "rrf_score": r.get("rrf_score", 0),
-            "state": state_of(store, r).text(),
+            "state": state_of(store, r, admits=admits).text(),
             "standing": r.get("standing", "unruled"),
             "kinbase": (r.get("extra") or {}).get("kinbase"),
             "kinbase_unknowns": r.get("kinbase_unknowns", []),
@@ -271,7 +274,7 @@ def cmd_search(args):
             content = (r.get("content") or "")[:200]
             edges = r.get("edges_out", [])
 
-            print(f"## [{ntype}] {title} (w={weight:.2f}){state_of(store, r).mark()}")
+            print(f"## [{ntype}] {title} (w={weight:.2f}){state_of(store, r, admits=admits).mark()}")
             if content:
                 print(f"  {content}")
             from .kinbase import evidence_note
@@ -1062,16 +1065,18 @@ def cmd_list(args):
         nodes = [n for n in nodes if me in (n.get("prov_who") or [])
                  or (n.get("extra") or {}).get("owner") == me]
 
+    from .retrieve import admission
     from .trust import state_of
+    admits = admission(store, tags=tag_list or (), every_tag=True)
     if args.json:
         print(_dumps([{"id": n["id"], "type": n["type"], "title": n["title"],
                         "weight": n["weight"], "status": n["status"],
-                        "state": state_of(store, n).text()}
+                        "state": state_of(store, n, admits=admits).text()}
                        for n in nodes], indent=2))
     else:
         for n in nodes:
             print(f"  [{n['type'][:4]:4s}] {n['title'][:50]:50s} w={n['weight']:.2f}  {n['id']}"
-                  f"{state_of(store, n).mark()}")
+                  f"{state_of(store, n, admits=admits).mark()}")
 
     store.close()
 
@@ -3987,11 +3992,13 @@ def cmd_ask(args):
     # Once the answer pipeline has run, its failure is not followed by another
     # model call: that would charge again and repeat any text already shown.
     attempted = cfg.llm.enabled
-    from .retrieve import ended_matches, ended_section, format_context_block, hybrid_search
+    from .retrieve import (ended_lines, ended_matches, ended_section, format_context_block,
+                           hybrid_search)
     if result is not None:
         print("" if result.streamed else result.answer)
-        if ended_text := ended_section(store, ended_matches(store, question, [])):
-            print(f"\n{ended_text}")
+        ended = ended_matches(store, question, [])
+        if ended:
+            print(f"\n{ended_section(ended_lines(store, ended), len(ended))}")
         if result.omitted or result.truncated:
             print(f"Note: {result.omitted} retrieved item(s) did not fit in the context"
                   f"{f' and {result.truncated} were shortened' if result.truncated else ''} "
@@ -4012,11 +4019,12 @@ def cmd_ask(args):
 
     results = hybrid_search(store, question, top_k=top_k)
     ended = ended_matches(store, question, results, top_k=top_k)
+    ended_text = ended_section(ended_lines(store, ended), len(ended))
 
     if not results:
         if ended:
             print("No current notes match.", file=sys.stderr)
-            print(ended_section(store, ended))
+            print(ended_text)
         else:
             print("No relevant knowledge found.", file=sys.stderr)
         store.close()
@@ -4029,7 +4037,7 @@ def cmd_ask(args):
     if answer:
         print(answer)
         if ended:
-            print(f"\n{ended_section(store, ended)}")
+            print(f"\n{ended_text}")
     else:
         # Fallback: show classified context
         level_map = {
@@ -4710,6 +4718,8 @@ def _cmd_task(args, store):
             max_priority=getattr(args, "priority", None),
             limit=getattr(args, "limit", 20),
         )
+        from .trust import with_state
+        tasks = with_state(store, tasks)
         if getattr(args, "json", False):
             print(_dumps(tasks))
         elif not tasks:
@@ -4724,6 +4734,8 @@ def _cmd_task(args, store):
             raise ValueError("Usage: kin task show --task-id <id>")
         node = store.get_node(task_id)
         if node and node.get("type") == "task":
+            from .trust import with_state
+            [node] = with_state(store, [node])
             if getattr(args, "json", False):
                 print(_dumps(node))
             else:
@@ -4858,6 +4870,8 @@ def _cmd_task(args, store):
         seed_ids = [r["id"] for r in results]
 
         tasks = nearby_tasks(store, seed_ids, max_hops=2)
+        from .trust import with_state
+        tasks = with_state(store, tasks)
         if getattr(args, "json", False):
             print(_dumps(tasks))
         elif not tasks:
@@ -5139,7 +5153,9 @@ def cmd_mode(args):
             print("Usage: kin mode show <name>", file=sys.stderr)
             store.close()
             return
+        from .trust import with_state
         mode = get_mode(store, name)
+        [mode] = with_state(store, [mode]) if mode else [None]
         default = DEFAULT_MODES.get(name) if not mode else None
         print(format_mode_detail(name, mode=mode, default=default))
 
@@ -5808,7 +5824,8 @@ def cmd_prompt_check(args):
         from .retrieve import graph_text
         from .scoping import item_matches_conversation
         from .tasks import list_tasks
-        urgent_tasks = list_tasks(store, status="open", limit=5)
+        from .trust import holds
+        urgent_tasks = [t for t in list_tasks(store, status="open", limit=None) if holds(t)][:5]
         for t in urgent_tasks:
             if not item_matches_conversation(
                 t,

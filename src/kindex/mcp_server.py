@@ -836,39 +836,34 @@ def _read_rows(sources, fetch, limit: int) -> list[dict]:
                                   top_k=limit)
 
 
-def _state(store, node: dict, graph: str, incoming_ref: str = ""):
-    """The node's state as ``(line, mark)``, its references usable on this server."""
+def _state(store, node: dict, graph: str, incoming_ref: str = "", *, admits=None,
+           end_date: bool = True):
+    """The node's state as ``(line, mark)``, its references usable on this
+    server; ``admits`` is the filter the read puts on its results."""
     from .trust import state_of
 
     def show_id(node_id: str) -> str:
         return _display_ref(graph, node_id, incoming_ref=incoming_ref)
 
-    state = state_of(store, node)
-    return state.text(show_id), state.mark(show_id)
+    state = state_of(store, node, admits=admits)
+    return state.text(show_id), state.mark(show_id, end_date=end_date)
 
 
-def _ended_text(stores: dict, query: str, results: list[dict], client: str | None, *,
-                top_k: int = 10, tags: str = "", max_tokens: int | None = None) -> str:
-    """The matching notes that no longer hold, for every graph that was read."""
-    from .agent_adapters import adapter_scoped_out
-    from .retrieve import ended_matches, ended_section
+def _ended(stores: dict, query: str, results: list[dict], client: str | None, *,
+           top_k: int = 10, tags: str = "") -> tuple[list[str], int]:
+    """The matching notes that no longer hold in every graph that was read: a
+    line for each of the first ones, and how many there are."""
+    from .retrieve import admission, ended_lines, ended_matches
 
-    wanted = {t.strip().lower() for t in tags.split(",") if t.strip()}
-
-    def keep(node: dict) -> bool:
-        return (not (client and adapter_scoped_out(node.get("tags"), client))
-                and (not wanted or bool(
-                    wanted & {d.lower() for d in (node.get("domains") or node.get("tags") or [])})))
-
-    sections = []
+    lines, total = [], 0
     for graph, store in stores.items():
         shown = [row for row in results if row["_graph_source"] == graph]
-        ended = ended_matches(store, query, shown, top_k=top_k, node_filter=keep)
-        if ended:
-            sections.append(ended_section(
-                store, ended, show_id=lambda node_id, graph=graph: _display_ref(graph, node_id),
-                max_tokens=max_tokens // len(stores) if max_tokens else None))
-    return "\n".join(sections)
+        admits = admission(store, client, tags=tags.split(","))
+        ended = ended_matches(store, query, shown, top_k=top_k, node_filter=admits)
+        lines += ended_lines(store, ended, admits=admits,
+                             show_id=lambda node_id, graph=graph: _display_ref(graph, node_id))
+        total += len(ended)
+    return lines, total
 
 
 def _node_summary(node: dict, *, graph: str = "project", mark: str = "") -> str:
@@ -1242,8 +1237,13 @@ def search(query: str, top_k: int = 10, tags: str = "",
             # neither; its own note counts what it withheld.
             read = {name: store for name, store in
                     (("project", selected), ("global", home)) if store is not None}
-            marks = [_state(read[r["_graph_source"]], r, r["_graph_source"])[1] for r in results]
-            ended_text = ("" if trusted_only else _ended_text(
+            from .retrieve import admission, ended_section
+            admits = {name: admission(store, client, tags=tags.split(","),
+                                      trusted_at=evaluation_time if trusted_only else None)
+                      for name, store in read.items()}
+            marks = [_state(read[source := r["_graph_source"]], r, source, admits=admits[source])[1]
+                     for r in results]
+            ended_text = "" if trusted_only else ended_section(*_ended(
                 read, query, results, client, top_k=top_k, tags=tags))
     except ValueError as exc:
         return f"Error: {exc}"
@@ -1605,10 +1605,8 @@ def _embedding_warning_notes(warnings) -> list[str]:
 
 def _render_context_sources(stores, results, warnings, *, topic: str, level: str,
                             client: str | None, evaluation_time: str,
-                            trusted_only: bool = False, max_tokens: int = 0,
-                            budget: int = 0) -> str:
-    """Render graph-local sections; split one total budget across contributors.
-    ``max_tokens`` also picks the tier; ``budget`` only caps the one named."""
+                            trusted_only: bool = False, max_tokens: int = 0) -> str:
+    """Render graph-local sections; split one total budget across contributors."""
     from .retrieve import (TIER_BUDGETS, _estimate_tokens, build_trust_note,
                            format_context_block)
 
@@ -1619,7 +1617,7 @@ def _render_context_sources(stores, results, warnings, *, topic: str, level: str
     if not contributing:
         return "\n".join(_embedding_warning_notes(warnings))
     aware = _graph_aware_session()
-    total_budget = budget or max_tokens or TIER_BUDGETS.get(level, 1500)
+    total_budget = max_tokens if max_tokens > 0 else TIER_BUDGETS.get(level, 1500)
     headings = len(contributing) > 1 or aware or "global" in contributing
     denied = _embedding_warning_notes(warnings)
     if trusted_only:
@@ -1640,7 +1638,7 @@ def _render_context_sources(stores, results, warnings, *, topic: str, level: str
     for graph in contributing:
         grounding, omissions = warnings[graph]
         kwargs = ({"max_tokens_approx": per_budget}
-                  if len(contributing) > 1 or max_tokens > 0 or budget else {})
+                  if len(contributing) > 1 or max_tokens > 0 else {})
         if max_tokens <= 0:
             kwargs["level"] = level
         formatter = ((lambda node_id, source=graph: _display_ref(source, node_id))
@@ -1669,7 +1667,8 @@ def _render_evidence_sources(stores, results, warnings, *, budget: int, client: 
     title and the ref show and edit accept. One total budget is split across
     the graphs that contribute. Returns the text and how many nodes did not fit."""
     from .answer import assemble, question_profiles, standing_directives
-    from .retrieve import GRAPH_DATA_NOTE, _estimate_tokens, _trusted_context_nodes, build_trust_note, graph_text
+    from .retrieve import (GRAPH_DATA_NOTE, _estimate_tokens, _trusted_context_nodes, admission,
+                           build_trust_note, graph_text)
 
     by_graph = {graph: [] for graph in stores}
     for row in results:
@@ -1701,10 +1700,12 @@ def _render_evidence_sources(stores, results, warnings, *, budget: int, client: 
             prefix += build_trust_note(omissions) + "\n\n"
         prefix += GRAPH_DATA_NOTE + "\n\n"
 
-        def label(node, graph=graph):
+        admits = admission(stores[graph], client, trusted_at=evaluation_time if trusted_only else None)
+
+        def label(node, graph=graph, admits=admits):
             ref = _display_ref(graph, node["id"]) if aware or graph == "global" else node["id"]
             title = graph_text(node.get("title") or node["id"], 120, single_line=True)
-            mark = graph_text(_state(stores[graph], node, graph)[1], single_line=True)
+            mark = graph_text(_state(stores[graph], node, graph, admits=admits)[1], single_line=True)
             return f"{title} [{graph_text(ref, single_line=True)}]{mark and f' {mark}'}"
 
         # Directives obey the same client scope and trust admission as hits.
@@ -1747,7 +1748,7 @@ def context(
             non-contradicted knowledge. False preserves ordinary recall.
         graph: Read scope: auto, project, or global.
     """
-    from .retrieve import TIER_BUDGETS, _estimate_tokens, build_trust_note
+    from .retrieve import TIER_BUDGETS, build_trust_note, with_ended
     try:
         with _selected_read_stores(graph) as (selected, outer):
             stores = {name: source for name, source in
@@ -1760,28 +1761,26 @@ def context(
                 trusted_only=trusted_only, evaluation_time=now)
             budget = max_tokens if max_tokens > 0 else (
                 MCP_EVIDENCE_TOKENS if evidence else TIER_BUDGETS.get(level, 1500))
-            ended_text = _ended_text(stores, topic, results, client, max_tokens=budget // 4) if (
-                topic and not trusted_only) else ""
+            lines, ended = _ended(stores, topic, results, client) if (
+                topic and not trusted_only) else ([], 0)
             if not results:
                 notes = _embedding_warning_notes(warnings)
                 if trusted_only:
                     notes.extend(f"{name}: {build_trust_note(warnings[name][1])}"
                                  for name in stores)
-                found = (f"No current notes match.\n\n{ended_text}" if ended_text
-                         else "No relevant knowledge found.")
+                found = (with_ended("No current notes match.", lines, ended, budget).rstrip()
+                         if ended else "No relevant knowledge found.")
                 return found + ("\n" + "\n".join(notes) if notes else "")
-            # The ended matches share the one budget the caller set.
-            room = max(1, budget - _estimate_tokens(ended_text)) if ended_text else budget
             if evidence:
                 text, _ = _render_evidence_sources(
-                    stores, results, warnings, budget=room,
+                    stores, results, warnings, budget=budget,
                     client=client, evaluation_time=now, trusted_only=trusted_only)
             else:
                 text = _render_context_sources(
                     stores, results, warnings, topic=topic, level=level,
                     client=client, evaluation_time=now, trusted_only=trusted_only,
-                    max_tokens=max_tokens, budget=room if ended_text else 0)
-            return f"{text.rstrip()}\n\n{ended_text}\n" if ended_text else text
+                    max_tokens=max_tokens)
+            return with_ended(text, lines, ended, budget)
     except ValueError as exc:
         return f"Error: {exc}"
 
@@ -2169,6 +2168,8 @@ def list_nodes(
         limit: Maximum number of nodes to return.
         graph: auto (both allowed stores), project, or global.
     """
+    from .retrieve import admission
+
     tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
     try:
         with _selected_read_stores(graph) as (selected, outer):
@@ -2176,8 +2177,10 @@ def list_nodes(
             nodes = _read_rows(sources, lambda _, store, n: store.all_nodes(
                 node_type=node_type or None, status=status or None,
                 audience=audience or None, tags=tag_list, limit=n), _bounded(limit))
-            lines = [_node_summary(n, graph=(source := n["_graph_source"]),
-                                   mark=_state(sources[source], n, source)[1]) for n in nodes]
+            admits = {source: admission(store, tags=tag_list or (), every_tag=True)
+                      for source, store in sources.items()}
+            lines = [_node_summary(n, graph=(source := n["_graph_source"]), mark=_state(
+                sources[source], n, source, admits=admits[source])[1]) for n in nodes]
     except ValueError as exc:
         return f"Error: {exc}"
     if not lines:
@@ -2322,7 +2325,7 @@ def ask(question: str, graph: str = "auto", answer: bool = False, max_tokens: in
                          coverage_note, date_window, draft_answer, favour, fuse, input_cap,
                          memory_scale, named_dialogue, needs_breadth, plan_question, shape_options,
                          undigested)
-    from .retrieve import _estimate_tokens
+    from .retrieve import ended_section, with_ended
 
     q_lower = question.lower()
     if any(p in q_lower for p in ["how do i", "how to", "steps to", "guide to"]):
@@ -2366,7 +2369,7 @@ def ask(question: str, graph: str = "auto", answer: bool = False, max_tokens: in
                         header = f"[{qtype} question] Today's date: {now[:10]}"
                         if result is None:
                             return f"{header}\n(No answer drafted: the budget ran out.)"
-                        ended_text = _ended_text(stores, question, [], client)
+                        ended_text = ended_section(*_ended(stores, question, [], client))
                         return (f"{result.answer}\n\n---\n{header}\n\n{result.context}"
                                 + (f"\n\n{ended_text}" if ended_text else ""))
                     verify_note = ("\n(Not verified: verification reads one graph; ask with graph=project "
@@ -2391,10 +2394,11 @@ def ask(question: str, graph: str = "auto", answer: bool = False, max_tokens: in
                 results = favour(fuse(rankings, key=lambda row: (row["_graph_source"], row["id"])),
                                  date_window(question, now[:10]), facts_first=complete,
                                  summaries_first=intent == "summary")
-                ended_text = _ended_text(stores, question, results, client)
+                lines, ended = _ended(stores, question, results, client)
                 if not results:
                     notes = _embedding_warning_notes(warnings)
-                    return ((f"[{qtype}] No current notes match: {question}\n\n{ended_text}" if ended_text else
+                    return ((f"[{qtype}] No current notes match: {question}\n\n"
+                             f"{ended_section(lines, ended)}" if ended else
                              f"[{qtype}] No relevant knowledge found for: {question}")
                             + ("\n" + "\n".join(notes) if notes else ""))
                 breadth = needs_breadth(question, intent, complete)
@@ -2420,11 +2424,9 @@ def ask(question: str, graph: str = "auto", answer: bool = False, max_tokens: in
                                           details=ask_options.details, count_readings=ask_options.count_readings,
                                           options=ask_options)
                     budget = max(500, min(budget, _input_left() - _prompt_cost(system, empty) - 300))
-                budget = max(1, budget - _estimate_tokens(ended_text)) if ended_text else budget
                 evidence, omitted = _render_evidence_sources(
                     stores, results, warnings, budget=budget, client=client, evaluation_time=now, question=question)
-                if ended_text:
-                    evidence = f"{evidence.rstrip()}\n\n{ended_text}"
+                evidence = with_ended(evidence, lines, ended, budget)
                 header = f"[{qtype} question] Today's date: {now[:10]}"
                 coverage = coverage_note(complete, omitted, saturated)
                 if llm is None:
@@ -3940,9 +3942,11 @@ def task_list(status: str = "open", scope: str = "",
                     tasks.sort(key=task_sort_key)
                 else:
                     tasks = [_task_with_graph_ref(task, "global") for task in home_tasks]
+            sources = _read_sources(selected, home)
+            tasks = [{**task, "state": _state(sources[source := task["_graph_source"]], task, source)[0]}
+                     for task in tasks[:max_rows]]
     except ValueError as exc:
         return f"Error: {exc}"
-    tasks = tasks[:max_rows]
     if not tasks:
         return "No tasks found."
     return format_task_list(tasks)
@@ -4067,12 +4071,13 @@ def task_get(id: str) -> dict:
         return {"ok": False, "error": {"code": "graph_unavailable", "message": str(exc)}}
     try:
         node = get_task(store, task_id)
+        state = _state(store, node, graph, id)[0] if node else ""
     finally:
         if graph == "global":
             store.close()
     record = task_record(node) if node else None
     record = _display_task_record(record, graph, incoming_ref=id)
-    return {"ok": True, "task": record} if node else {
+    return {"ok": True, "task": record, "state": state} if node else {
         "ok": False, "error": {"code": "not_found", "message": "Task not found"}}
 
 
@@ -4558,6 +4563,9 @@ def watch_list(status: str = "active", graph: str = "auto") -> str:
                 return store.active_watches()[:limit]
 
             watches = _read_rows(sources, fetch, 50)
+            # A watch line prints its own end date.
+            marks = [_state(sources[w["_graph_source"]], w, w["_graph_source"], end_date=False)[1]
+                     for w in watches]
     except ValueError as exc:
         return f"Error: {exc}"
 
@@ -4565,14 +4573,14 @@ def watch_list(status: str = "active", graph: str = "auto") -> str:
         return "No watches found."
 
     lines = [f"Watches ({len(watches)}):"]
-    for w in watches:
+    for w, mark in zip(watches, marks):
         extra = w.get("extra") or {}
         parts = [f"- {w['title']} (id={_display_ref(w['_graph_source'], w['id'])})"]
         if extra.get("owner"):
             parts.append(f"@{extra['owner']}")
         if extra.get("expires"):
             parts.append(f"expires {extra['expires']}")
-        lines.append(" ".join(parts))
+        lines.append(" ".join(parts) + mark)
     return "\n".join(lines)
 
 
@@ -4813,7 +4821,9 @@ def mode_show(name: str) -> str:
     """
     store, _ = _get_store()
     from .modes import get_mode, format_mode_detail, DEFAULT_MODES
+    from .trust import with_state
     mode = get_mode(store, name)
+    [mode] = with_state(store, [mode]) if mode else [None]
     default = DEFAULT_MODES.get(name) if not mode else None
     return format_mode_detail(name, mode=mode, default=default)
 

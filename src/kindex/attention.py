@@ -27,6 +27,7 @@ from .agent_adapters import (
 from .budget import BudgetLedger
 from .config import Config
 from .privacy import protect_logger, redact, redact_text, safe_error
+from .trust import holds
 
 if False:  # pragma: no cover - type checking without runtime imports
     from .store import Store
@@ -775,7 +776,6 @@ def select_candidates(
     from .reminders import reminder_matches_conversation
     from .scoping import item_matches_conversation
     from .store import unconfirmed_digest_directive
-    from .trust import holds
 
     by_id: dict[str, AttentionCandidate] = {}
     include_legacy_scoped_items = conversation_id is None
@@ -818,8 +818,6 @@ def select_candidates(
                 by_id[candidate.id] = candidate
 
     for node in store.active_watches()[:100]:
-        if not holds(node):
-            continue
         if adapter_scoped_out(node.get("tags"), adapter):
             continue
         candidate = _node_to_candidate(node, snippet, config)
@@ -1555,10 +1553,16 @@ def pop_pending_attention_injections(
             store.set_meta(ATTENTION_PENDING_META, json.dumps(keep[-_ATTENTION_QUEUE_MAX:]))
         if not chosen:
             return []
-        return [
+        injections = [
             AttentionInjection(**item)
             for item in chosen.get("injections") or []
             if isinstance(item, dict)
+        ]
+        # A note can be withdrawn between the judgement and its delivery.
+        return [
+            item for item in injections
+            if not item.id.startswith("node:")
+            or ((node := store.get_node(item.id.removeprefix("node:"))) and holds(node))
         ]
     except Exception:
         return []

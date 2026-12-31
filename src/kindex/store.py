@@ -4704,46 +4704,37 @@ class Store:
         return self._row_to_dict(row) if row is not None else None
 
     def active_watches(self) -> list[dict]:
-        """Get all active watches that haven't expired."""
-        now = _now()[:10]  # YYYY-MM-DD
+        """Get all active watches that still hold."""
+        from .trust import holds
+
         rows = self.conn.execute(
             """SELECT * FROM nodes WHERE type = 'watch' AND status = 'active'
                ORDER BY weight DESC"""
         ).fetchall()
-        result = []
-        for r in rows:
-            d = self._row_to_dict(r)
-            extra = d.get("extra")
-            expires = extra.get("expires", "") if isinstance(extra, dict) else ""
-            # Include if no (valid) expiry or not yet expired — a watch
-            # with malformed extra still surfaces rather than crashing
-            # every operational pull.
-            if not isinstance(expires, str) or not expires or expires >= now:
-                result.append(d)
-        return result
+        return [watch for row in rows if holds(watch := self._row_to_dict(row))]
 
     def active_constraints(self, trigger: str | None = None) -> list[dict]:
-        """Get active constraints, optionally filtered by trigger."""
-        if trigger:
-            return self.nodes_by_trigger(trigger, node_type="constraint")
-        return self.all_nodes(node_type="constraint", status="active")
+        """Get active constraints that still hold, optionally filtered by trigger."""
+        return self._holding("constraint", trigger)
 
     def active_checkpoints(self, trigger: str | None = None) -> list[dict]:
-        """Get active checkpoints, optionally filtered by trigger."""
-        if trigger:
-            return self.nodes_by_trigger(trigger, node_type="checkpoint")
-        return self.all_nodes(node_type="checkpoint", status="active")
+        """Get active checkpoints that still hold, optionally filtered by trigger."""
+        return self._holding("checkpoint", trigger)
+
+    def _holding(self, node_type: str, trigger: str | None = None) -> list[dict]:
+        from .trust import holds
+
+        rows = (self.nodes_by_trigger(trigger, node_type=node_type) if trigger
+                else self.all_nodes(node_type=node_type, status="active"))
+        return [node for node in rows if holds(node)]
 
     def operational_summary(self, trigger: str | None = None,
                             owner: str | None = None) -> dict:
         """Summary of all active operational nodes that still hold."""
-        from .trust import holds
-
-        constraints = [n for n in self.active_constraints(trigger) if holds(n)]
-        checkpoints = [n for n in self.active_checkpoints(trigger) if holds(n)]
-        watches = [n for n in self.active_watches() if holds(n)]
-        directives = [d for d in self.all_nodes(node_type="directive", status="active")
-                      if holds(d) and not unconfirmed_digest_directive(d)]
+        constraints = self.active_constraints(trigger)
+        checkpoints = self.active_checkpoints(trigger)
+        watches = self.active_watches()
+        directives = [d for d in self._holding("directive") if not unconfirmed_digest_directive(d)]
 
         if owner:
             watches = [w for w in watches if (w.get("extra") or {}).get("owner") == owner]

@@ -13,6 +13,8 @@ import sqlite3
 from copy import copy
 from typing import TYPE_CHECKING
 
+from .trust import holds, state_mark, state_of, with_state
+
 if TYPE_CHECKING:
     from .store import Store
 
@@ -244,8 +246,8 @@ def list_conversations(
     rows = _conversation_rows(
         store, status=status, project_path=project_path, task_id=task_id)
     if status == "active":
-        rows = [row for row in rows if _is_live(row)]
-    return rows[:limit]
+        rows = [row for row in rows if _is_live(row) and holds(row)]
+    return with_state(store, rows[:limit])
 
 
 def _conversation_rows(
@@ -458,6 +460,7 @@ def read_messages(
         "status": extra.get("coord_status", "active"),
         "task_id": extra.get("task_id", ""),
         "expires_at": extra.get("expires_at", ""),
+        "state": state_of(store, node).text(),
         "messages": returned,
         "total": total,
         "remaining": total - len(returned),
@@ -833,6 +836,7 @@ def format_conversations(conversations: list[dict]) -> str:
             f"  [{extra.get('coord_status', '?')}] {extra.get('name', conv['title'])}"
             f"{task} messages:{len(messages)} expires:{extra.get('expires_at', '')}"
             f" {conv['id'][:12]}"
+            f"{state_mark(conv) if extra.get('coord_status') != 'ended' else ''}"
         )
     return "\n".join(lines)
 
@@ -848,7 +852,8 @@ def format_messages(payload: dict, *, since_flag: str = "since_id=") -> str:
                     f"pass {since_flag}0 to read them again).")
         return "No messages."
     lines = [
-        f"Conversation: {payload.get('name')} ({payload.get('status')})",
+        f"Conversation: {payload.get('name')} ({payload.get('status')})"
+        f"{state_mark(payload) if payload.get('status') != 'ended' else ''}",
         f"Expires: {payload.get('expires_at', '')}",
     ]
     for msg in messages:

@@ -22,14 +22,14 @@ from contextvars import ContextVar
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Iterable
 
 from .agent_adapters import adapter_scoped_out
 
 from .graph_transfer import canonical_status
 from .privacy import protect_logger
 from .schema import SEARCH_FENCE
-from .trust import CURRENT, RETIRED_STATUSES, holds, in_force, replacement, state_of
+from .trust import RETIRED_STATUSES, holds, in_force, replacement, state_of
 
 _log = protect_logger(logging.getLogger(__name__))
 
@@ -916,25 +916,68 @@ def ended_matches(store: Store, query: str, results: list[dict], *, top_k: int =
     return ended
 
 
-def ended_section(store: Store, ended: list[dict], *,
-                  show_id: Callable[[str], str] = str, max_tokens: int | None = None) -> str:
-    """The ended matches as text: what each said, when and why it ended, and
-    what replaced it. Within ``max_tokens`` it names fewer, and counts the rest."""
-    if not ended:
-        return ""
-    lines = [f"- [{graph_text(node.get('type') or 'concept', 40, single_line=True)}] "
+def admission(store: Store, client: str | None = None, *, tags: Iterable[str] = (),
+              every_tag: bool = False, trusted_at: str | datetime | None = None,
+              ) -> Callable[[dict], bool] | None:
+    """The filter a read puts on its results, for the notes named beside them
+    too: the client's scope, the tags asked for, trusted-only recall at
+    ``trusted_at``. None when the read filters nothing."""
+    from .agent_adapters import adapter_scoped_out
+    from .trust import node_trust_decision
+
+    wanted = {tag.strip().lower() for tag in tags if tag.strip()}
+    if not client and not wanted and trusted_at is None:
+        return None
+
+    def admits(node: dict) -> bool:
+        if client and adapter_scoped_out(node.get("tags"), client):
+            return False
+        carried = {str(tag).lower() for tag in node.get("domains") or []}
+        if wanted and not (wanted <= carried if every_tag else wanted & carried):
+            return False
+        return trusted_at is None or node_trust_decision(store, node, at=trusted_at).eligible
+
+    return admits
+
+
+def ended_lines(store: Store, ended: list[dict], *, show_id: Callable[[str], str] = str,
+                admits: Callable[[dict], bool] | None = None) -> list[str]:
+    """One line for each of the first ended matches: what it said, when and why
+    it ended, and what replaced it."""
+    return [f"- [{graph_text(node.get('type') or 'concept', 40, single_line=True)}] "
              f"{graph_text(node.get('title') or node['id'], 200, single_line=True)} "
              f"(id={show_id(node['id'])}): "
-             f"{graph_text(state_of(store, node).text(show_id), single_line=True)}"
-             for node in ended[:ENDED_SHOWN]]
+            f"{graph_text(state_of(store, node, admits=admits).text(show_id), single_line=True)}"
+            for node in ended[:ENDED_SHOWN]]
+
+
+def ended_section(lines: list[str], total: int,
+                  fits: Callable[[str], bool] = lambda text: True) -> str:
+    """The ended matches as text: the most that ``fits``, from every line down
+    to a count. The count is never dropped, so a match is never lost without a
+    word; that is the few tokens a read can go over its budget by."""
+    if not total:
+        return ""
     for count in range(len(lines), 0, -1):
-        rest = len(ended) - count
+        rest = total - count
         text = "\n".join([ENDED_HEADING, *lines[:count],
                           *([f"- and {rest} more"] if rest else [])])
-        if max_tokens is None or _estimate_tokens(text) <= max_tokens:
+        if fits(text):
             return text
-    return (f"{len(ended)} matching note{'s' if len(ended) != 1 else ''} no longer in force; "
+    text = (f"{total} matching note{'s' if total != 1 else ''} no longer in force; "
             "search names them.")
+    return text if fits(text) else f"[{total} ended]"
+
+
+def with_ended(text: str, lines: list[str], total: int, budget: int) -> str:
+    """``text``, then the ended matches in what it leaves of ``budget``. What
+    holds comes first: nothing in ``text`` makes room for what does not."""
+    if not total:
+        return text
+    body = text.rstrip()
+    section = ended_section(lines, total,
+                            lambda added: _estimate_tokens(f"{body}\n\n{added}\n") <= budget)
+    return f"{body}\n\n{section}\n"
 
 
 def build_fence_note(
@@ -1091,8 +1134,10 @@ class _GraphTextStore:
     carries safe text and its state; everything else passes through."""
 
     def __init__(self, store: Store, reference_formatter: Callable[[str], str] | None = None,
-                 now: str | datetime | None = None, *, brief: bool = False) -> None:
+                 now: str | datetime | None = None, *, brief: bool = False,
+                 admits: Callable[[dict], bool] | None = None) -> None:
         self._store = store
+        self._admits = admits
         self._brief = brief
         self._reference_formatter = reference_formatter
         self._now = now
@@ -1101,10 +1146,9 @@ class _GraphTextStore:
         return getattr(self._store, name)
 
     def display(self, node: dict, *, end_date: bool = True) -> dict:
-        state = state_of(self._store, node, self._now)
-        mark = state.mark(self._reference_formatter or str, brief=self._brief)
-        return _graph_node(node, self._reference_formatter,
-                           "" if state.name == CURRENT and not end_date else mark)
+        state = state_of(self._store, node, self._now, admits=self._admits)
+        return _graph_node(node, self._reference_formatter, state.mark(
+            self._reference_formatter or str, brief=self._brief, end_date=end_date))
 
     def all_nodes(self, *args, **kwargs):
         return [self.display(node) for node in self._store.all_nodes(*args, **kwargs)]
@@ -1153,23 +1197,20 @@ def format_context_block(
     remember to honour is a comment, not a gate. Callers that omit it get the
     legacy behaviour, so the note is additive, never a silent drop.
 
-    ``ended`` is what ``ended_matches`` found: named after the block, inside
-    the same budget, taking at most a quarter of it.
+    ``ended`` is what ``ended_matches`` found: named after the block, in the
+    room the block leaves (see ``with_ended``).
     """
     if ended:
         if level is None:
             level = auto_select_tier(max_tokens_approx)
-        budget = max_tokens_approx or TIER_BUDGETS.get(level, 1500)
-        section = ended_section(store, ended, show_id=reference_formatter or str,
-                                max_tokens=budget // 4)
-        if not results:
-            return f"## Kindex: No current notes match.\n\n{section}\n"
         block = format_context_block(
-            store, results, query=query, level=level,
-            max_tokens_approx=max(1, budget - _estimate_tokens(section)), adapter=adapter,
-            trusted_only=trusted_only, evaluation_time=evaluation_time, grounding=grounding,
-            reference_formatter=reference_formatter, trust_omissions=trust_omissions)
-        return f"{block.rstrip()}\n\n{section}\n"
+            store, results, query=query, level=level, max_tokens_approx=max_tokens_approx,
+            adapter=adapter, trusted_only=trusted_only, evaluation_time=evaluation_time,
+            grounding=grounding, reference_formatter=reference_formatter,
+            trust_omissions=trust_omissions) if results else "## Kindex: No current notes match.\n"
+        lines = ended_lines(store, ended, show_id=reference_formatter or str,
+                            admits=admission(store, adapter))
+        return with_ended(block, lines, len(ended), max_tokens_approx or TIER_BUDGETS.get(level, 1500))
     if not results:
         return "## Kindex: No relevant context found.\n"
 
@@ -1218,7 +1259,9 @@ def format_context_block(
     display_store = _GraphTextStore(store, reference_formatter,
                                     evaluation_time if trusted_only else None,
                                     # The two smallest tiers have room for the word, not the story.
-                                    brief=level in ("executive", "index"))
+                                    brief=level in ("executive", "index"),
+                                    admits=admission(store, adapter, trusted_at=(
+                                        evaluation_time if trusted_only else None)))
     display_results = [display_store.display(node) for node in results]
 
     def annotated(count):
