@@ -158,6 +158,10 @@ def _is_grounded(item: str, haystack: str) -> bool:
     True
     >>> _is_grounded("Amber\\nnone", source)
     True
+    >>> _is_grounded("[none]", "status[none]recorded")
+    True
+    >>> _is_grounded("[none]", "status[nonetheless]recorded")
+    False
     """
     needle = unicodedata.normalize("NFC", item.lower().strip())
     haystack = unicodedata.normalize("NFC", haystack)
@@ -197,11 +201,43 @@ def build_sample(store: "Store", *, limit: int = 200,
     return [dict(r) for r in rows]
 
 
+def _keyword_title(title: str, source: str) -> str:
+    """Undo a mid-word display cut in keyword_extract's 60-character titles.
+
+    >>> phrase = "use " * 14 + "nonetheless"
+    >>> _keyword_title(phrase[:60], phrase) == ("use " * 14).strip()
+    True
+    >>> _keyword_title(phrase[:60], phrase[:60] + ".") == phrase[:60]
+    True
+    >>> _keyword_title("a" * 60, "a" * 65) == "a" * 65
+    True
+    """
+    if len(title) != 60 or not _ends_in_word(title, len(title)):
+        return title
+    if _contains_whole_words(title, source):
+        return title
+    start = source.find(title)
+    while start >= 0 and _word_char(title[0]) and _ends_in_word(source, start):
+        start = source.find(title, start + 1)
+    if start < 0:
+        return title
+    cut = len(title)
+    while cut and _word_char(title[cut - 1]):
+        cut -= 1
+    if title[:cut].strip():
+        return title[:cut].rstrip()
+    # A single long word has no shorter nonempty prefix at a boundary.
+    end = start + len(title)
+    while end < len(source) and _word_char(source[end]):
+        end += 1
+    return source[start:end]
+
+
 def score_engine(engine_name: str, sample: list[dict], *,
                  config: "Config" | None = None,
                  ledger=None) -> EngineScore:
     """Run one engine over the sample and score it."""
-    from .extractors import get_extractor
+    from .extractors import KeywordExtractor, get_extractor
 
     extractor = get_extractor(engine_name, config=config, ledger=ledger)
     score = EngineScore(engine=engine_name)
@@ -221,6 +257,8 @@ def score_engine(engine_name: str, sample: list[dict], *,
             for item in (result.concepts + result.decisions + result.questions)
         ]
         proposed = [p for p in proposed if p.strip()]
+        if isinstance(extractor, KeywordExtractor):
+            proposed = [_keyword_title(p, row["content"]) for p in proposed]
         score.items_proposed += len(proposed)
 
         haystack = row["content"].lower()
@@ -244,6 +282,24 @@ def run_eval(store: "Store", config: "Config", *, engines: tuple[str, ...],
     beats the keyword baseline on recall — the comparison is the whole point,
     because an absolute number from someone else's corpus predicts nothing
     about this one.
+
+    A real keyword baseline must still reject an invented title when the
+    decision's display limit falls inside its final word.
+
+    >>> from unittest.mock import Mock, patch
+    >>> from kindex.extractors import ExtractionResult, KeywordExtractor
+    >>> text = "We decided to " + "use " * 14 + "nonetheless. " + "details. " * 20
+    >>> sample = [{"id": "a", "title": "none", "content": text}]
+    >>> trial = Mock()
+    >>> trial.extract.return_value = ExtractionResult(concepts=[{"title": "none"}])
+    >>> with patch(__name__ + ".build_sample", return_value=sample), patch(
+    ...     "kindex.extractors.get_extractor", side_effect=[KeywordExtractor(), trial]
+    ... ):
+    ...     report = run_eval(None, None, engines=("keyword", "trial"))
+    >>> report["baseline_grounding"], report["gate"]["trial"]["beats_title_recall"]
+    (1.0, True)
+    >>> report["passes_gate"]
+    False
     """
     sample = build_sample(store, limit=limit)
     if not sample:
