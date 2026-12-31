@@ -7,12 +7,14 @@ Validator owns execution; no implementation source was read to author tests.
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from uuid import uuid4
 from unittest.mock import Mock
@@ -23,13 +25,38 @@ from kindex.config import Config
 from kindex import subscription_review as native
 
 
-pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="Local transport qualification requires tmux")
+requires_tmux = pytest.mark.skipif(shutil.which("tmux") is None, reason="Local transport qualification requires tmux")
+pytestmark = requires_tmux
+
+
+def worker_directory(path, request):
+    """Keep the entire job path representable on disk and in UTF-8 receipts."""
+    # pytest can receive a surrogate-escaped --basetemp. Recover the native
+    # spelling of the same bytes before deriving the executable and workspace.
+    path = os.fsdecode(os.fsencode(path))
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError as error:
+        # On an ASCII filesystem even the native spelling has surrogates.
+        # Use a private sibling of the first unrepresentable directory.
+        parent = os.path.dirname(path[:error.start])
+        scratch = tempfile.TemporaryDirectory(dir=parent)
+        request.addfinalizer(scratch.cleanup)
+        return Path(scratch.name)
+    return Path(path)
+
+
+@pytest.fixture
+def tmp_path(tmp_path, request):
+    return worker_directory(tmp_path, request)
 
 
 @pytest.fixture(autouse=True)
 def isolated_health_registry(tmp_path, monkeypatch):
     root = tmp_path / "health"
     monkeypatch.setenv("KIN_HEALTH_DIR", str(root))
+    # Registration also prepends the source directory on ordinary tmux runs.
+    monkeypatch.setattr(sys, "path", sys.path.copy())
     return root
 
 
@@ -63,6 +90,37 @@ else:
 '''
 
 
+def render_script(source, **values):
+    """Substitute once so tokens inside literal paths never get expanded."""
+    return re.sub(r"__([A-Z_]+)__", lambda match: repr(values[match.group(1)]), source)
+
+
+def install_executable(executable, source, monkeypatch, *, interpreter=sys.executable):
+    """Write a stand-in and expose it even under a timestamped --basetemp."""
+    # Kernels split a shebang at whitespace, even inside quotes. Let sh
+    # exec the exact interpreter, preserving the provider PID, argv and stdin.
+    script = executable.with_name(executable.name + ".script")
+    script.write_text(source, encoding="utf-8")
+    command = shlex.join([str(interpreter), str(script)])
+    executable.write_bytes(os.fsencode(f'#!/bin/sh\nexec {command} "$@"\n'))
+    executable.chmod(0o755)
+    if os.pathsep not in str(executable.parent):
+        monkeypatch.setenv("PATH", str(executable.parent), prepend=os.pathsep)
+    else:
+        # PATH cannot quote its separator. Let which check the absolute filename
+        # for just this command and keep normal lookup for everything else.
+        which = shutil.which
+
+        def lookup(command, *args, **kwargs):
+            if command == executable.name:
+                command = str(executable)
+            return which(command, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "which", lookup)
+
+    assert shutil.which(executable.name) == str(executable)
+
+
 def install_fake(tmp_path, monkeypatch, *, block=False, first_timeout=False):
     binary_dir = tmp_path / "fake-bin"
     binary_dir.mkdir()
@@ -70,14 +128,9 @@ def install_fake(tmp_path, monkeypatch, *, block=False, first_timeout=False):
     receipts.mkdir()
     session_id = str(uuid4())
     marker = "kindex-transport-child-" + str(uuid4())
-    source = FAKE_CODEX.replace("__ROOT__", repr(str(receipts)))
-    source = source.replace("__BLOCK__", repr(block)).replace("__SESSION__", repr(session_id))
-    source = source.replace("__FIRST_TIMEOUT__", repr(first_timeout))
-    source = source.replace("__MARKER__", repr(marker))
-    executable = binary_dir / "codex"
-    executable.write_text("#!" + sys.executable + "\n" + source)
-    executable.chmod(0o755)
-    monkeypatch.setenv("PATH", str(binary_dir) + os.pathsep + os.environ.get("PATH", ""))
+    source = render_script(FAKE_CODEX, ROOT=str(receipts), SESSION=session_id,
+                           BLOCK=block, FIRST_TIMEOUT=first_timeout, MARKER=marker)
+    install_executable(binary_dir / "codex", source, monkeypatch)
     cfg = Config(data_dir=str(tmp_path / "data"), sim={
         "enabled": True, "backend": "codex", "agent_timeout": 1 if block or first_timeout else 10,
         "max_conversation_reviews": 5, "max_daily_reviews": 10,
@@ -86,7 +139,7 @@ def install_fake(tmp_path, monkeypatch, *, block=False, first_timeout=False):
 
 
 def rows(path):
-    return [json.loads(line) for line in path.read_text().splitlines() if line]
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
 
 
 def test_a4_real_tmux_preserves_literal_prompt_filters_environment_and_resumes_exact_id(tmp_path, monkeypatch):
@@ -242,18 +295,15 @@ if "new-session" in sys.argv[1:]:
     pathlib.Path(__RECEIPT__).write_text(json.dumps(changed))
 sys.exit(subprocess.run([__TMUX__, *sys.argv[1:]]).returncode)
 '''
-    substitutions = {"__ROOT__": str(cfg.data_path / "subscription-review"),
-                     "__FIELD__": field, "__BAD__": bad,
-                     "__RECEIPT__": str(mutation_receipt), "__TMUX__": actual_tmux}
-    for key, value in substitutions.items():
-        shim = shim.replace(key, repr(value))
-    executable = tmp_path / "fake-bin" / "tmux"
-    executable.write_text("#!" + sys.executable + "\n" + shim)
-    executable.chmod(0o755)
+    shim = render_script(shim, ROOT=str(cfg.data_path / "subscription-review"),
+                         FIELD=field, BAD=bad, RECEIPT=str(mutation_receipt), TMUX=actual_tmux)
+    install_executable(tmp_path / "fake-bin" / "tmux", shim, monkeypatch)
     result = native.run_review(cfg, "malformed-worker-job", "Synthetic worker job validation")
     assert mutation_receipt.exists() and json.loads(mutation_receipt.read_text()), \
         "Fixture must mutate the actual saved worker job before tmux starts it"
-    assert result.get("status") != "ok", "Malformed worker payload must visibly fail closed"
+    # The shim mutates the job before tmux opens its socket. A launch failure
+    # would also leave no provider calls, without ever validating the job.
+    assert result.get("status") == "subscription_provider_failed", result
     assert not (receipts / "calls.jsonl").exists(), "Malformed worker jobs cannot dispatch a native client"
 
 
@@ -283,11 +333,9 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
     "session_id": sid, "result": json.dumps({"rating": 0.91, "note": "CLAUDE_STREAM_CONTRACT_NOTE"}),
     "usage": {"input_tokens": 13, "output_tokens": 7}}), flush=True)
 '''
-    source = source.replace("__ROOT__", repr(str(receipts))).replace("__SESSION__", repr(expected_id))
+    source = render_script(source, ROOT=str(receipts), SESSION=expected_id)
     executable = binary_dir / "claude"
-    executable.write_text("#!" + sys.executable + "\n" + source)
-    executable.chmod(0o755)
-    monkeypatch.setenv("PATH", str(binary_dir) + os.pathsep + os.environ.get("PATH", ""))
+    install_executable(executable, source, monkeypatch)
     # The first turn must time out after init (the fixture then sleeps two
     # minutes); a loaded runner can take a second just to start Python, so
     # neither turn is held to one second.
@@ -327,59 +375,132 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
 
 def test_claude_missing_native_conversation_preserves_checkpoint_without_new_identity_fallback(tmp_path, monkeypatch, utc_calendar):
     """Native init can precede provider persistence; failed resumes stay exact."""
-    binary_dir = tmp_path / "fake-claude-bin"
-    receipts = tmp_path / "fake-claude-receipts"
-    binary_dir.mkdir()
-    receipts.mkdir()
-    expected_id = str(uuid4())
+    check_missing_conversation(tmp_path, monkeypatch)
+
+
+# The worker runs in a separate interpreter. Advance only its process clock
+# once the real init handler has committed the checkpoint. Keep the real
+# selector, process cleanup, worker status mapping and tmux dispatch.
+CHECKPOINT_WORKER = r'''
+import os, signal, sys
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, __SOURCE__)
+from kindex import subscription_review as native
+
+receipts = Path(__RECEIPTS__)
+register = native._register_native
+bounded = native._bounded_process
+
+def expired():
+    (receipts / "checkpoint").touch()
+    return float("inf")
+
+def register_init(backend, line, workspace):
+    register(backend, line, workspace)
+    if (workspace / "observed-native.json").exists():
+        native.time = SimpleNamespace(monotonic=expired)
+
+def run_process(argv, prompt, env, workspace, timeout, backend=None):
+    if not backend:
+        return bounded(argv, prompt, env, workspace, timeout)
+    if "--resume" not in argv:
+        native._register_native = register_init
+    try:
+        result = bounded(argv, prompt, env, workspace, timeout, backend)
+        with (receipts / "exit-codes").open("a", encoding="utf-8") as log:
+            print(result[0], file=log)
+        return result
+    finally:
+        pid_file = receipts / "provider.pid"
+        if pid_file.exists() and "--resume" not in argv:
+            pid = int(pid_file.read_text(encoding="utf-8"))
+            try:
+                waited, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                (receipts / "reaped").touch()
+            else:
+                if not waited:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    os.waitpid(pid, 0)
+
+native._bounded_process = run_process
+native._worker(Path(sys.argv[2]))
+'''
+
+
+def missing_conversation_source(receipts, expected_id, slow_admission=None):
     source = r'''
 import json, os, pathlib, sys, time
 if sys.argv[1:3] == ["auth", "status"]:
     print(json.dumps({"authMethod": "claude.ai", "subscriptionType": "max"}))
     sys.exit(0)
 root = pathlib.Path(__ROOT__)
-with (root / "calls.jsonl").open("a") as log:
+calls = root / "calls.jsonl"
+admission = 1 + (len(calls.read_text(encoding="utf-8").splitlines()) if calls.exists() else 0)
+if admission == __SLOW_ADMISSION__:
+    time.sleep(5.5)
+    (root / "delayed").write_text(str(admission), encoding="utf-8")
+with calls.open("a", encoding="utf-8") as log:
     log.write(json.dumps({"argv": sys.argv[1:], "env_names": sorted(os.environ)}) + "\n")
 sys.stdin.read()
-if len((root / "calls.jsonl").read_text().splitlines()) == 1:
-    (root / "provider.pid").write_text(str(os.getpid()))
+if admission == 1:
+    (root / "provider.pid").write_text(str(os.getpid()), encoding="utf-8")
     print(json.dumps({"type": "system", "subtype": "init", "session_id": __SESSION__}), flush=True)
     time.sleep(120)
 print("No conversation found with session ID: " + __SESSION__, file=sys.stderr, flush=True)
 sys.exit(1)
 '''
-    source = source.replace("__ROOT__", repr(str(receipts))).replace("__SESSION__", repr(expected_id))
-    executable = binary_dir / "claude"
-    executable.write_text("#!" + sys.executable + "\n" + source)
-    executable.chmod(0o755)
-    monkeypatch.setenv("PATH", str(binary_dir) + os.pathsep + os.environ.get("PATH", ""))
+    return render_script(source, ROOT=str(receipts), SESSION=expected_id, SLOW_ADMISSION=slow_admission)
+
+
+def check_missing_conversation(tmp_path, monkeypatch, slow_admission=None):
+    binary_dir = tmp_path / "fake-claude-bin"
+    receipts = tmp_path / "fake-claude-receipts"
+    binary_dir.mkdir()
+    receipts.mkdir()
+    expected_id = str(uuid4())
+    source = missing_conversation_source(receipts, expected_id, slow_admission)
+    install_executable(binary_dir / "claude", source, monkeypatch)
+    worker = tmp_path / "checkpoint-worker.py"
+    script = render_script(CHECKPOINT_WORKER, SOURCE=str(Path(native.__file__).resolve().parents[1]),
+                           RECEIPTS=str(receipts))
+    worker.write_text(script, encoding="utf-8")
     cfg = Config(data_dir=str(tmp_path / "data"), sim={
-        "enabled": True, "backend": "claude", "agent_timeout": 1,
+        "enabled": True, "backend": "claude", "agent_timeout": 60,
         "max_conversation_reviews": 5, "max_daily_reviews": 10,
     })
-    try:
-        first = native.run_review(cfg, "claude-init-before-flush", "Initial review interrupted before native persistence")
-        assert first.get("status") != "ok", first
-        assert (receipts / "provider.pid").exists(), "Fixture must emit init and enter the timeout path"
-        assert len(rows(receipts / "calls.jsonl")) == 1
-        for admission in (2, 3):
-            result = native.run_review(Config(**cfg.model_dump()), "claude-init-before-flush",
-                                       f"Fresh admission {admission} with explicit known identity")
-            assert result.get("status") != "ok", result
-            calls = rows(receipts / "calls.jsonl")
-            assert len(calls) == admission, "Each admission permits one attempt, with no retry or new-session fallback"
-            resumed = calls[-1]["argv"]
-            assert "--resume" in resumed and resumed[resumed.index("--resume") + 1] == expected_id
-            assert not {"--continue", "--last"}.intersection(resumed)
-        allowance = native.allowance_status(cfg, "claude-init-before-flush")
-        assert allowance["conversation"]["used"] == allowance["day"]["used"] == 3
-    finally:
-        pid_file = receipts / "provider.pid"
-        if pid_file.exists():
-            pid = int(pid_file.read_text())
-            command = subprocess.run(["ps", "-p", str(pid), "-o", "command="], text=True, capture_output=True).stdout
-            if str(executable) in command:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+    # Parent-side registration prepends a directory derived from __file__.
+    # Restore both globals together, including when an admission fails.
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "path", sys.path.copy())
+        patch.setattr(native, "__file__", str(worker))
+        check_admissions(cfg, receipts, expected_id)
+
+
+def check_admissions(cfg, receipts, expected_id):
+    # Only the worker owns the child. Its finally block checks and repairs
+    # reaping before publishing the result, without a parent-side PID lookup.
+    first = native.run_review(cfg, "claude-init-before-flush", "Initial review interrupted before native persistence")
+    assert first.get("status") != "ok", first
+    assert first.get("status") == "subscription_timeout", first
+    assert (receipts / "provider.pid").exists(), "Fixture must emit init and enter the timeout path"
+    assert len(rows(receipts / "calls.jsonl")) == 1
+    assert (receipts / "checkpoint").exists(), "Timeout must follow durable init"
+    assert (receipts / "reaped").exists(), "Worker must reap the interrupted provider"
+    for admission in (2, 3):
+        result = native.run_review(Config(**cfg.model_dump()), "claude-init-before-flush",
+                                   f"Fresh admission {admission} with explicit known identity")
+        assert result.get("status") != "ok", result
+        assert result.get("status") == "subscription_provider_failed", result
+        calls = rows(receipts / "calls.jsonl")
+        assert len(calls) == admission, "Each admission permits one attempt, with no retry or new-session fallback"
+        resumed = calls[-1]["argv"]
+        assert "--resume" in resumed and resumed[resumed.index("--resume") + 1] == expected_id
+        assert not {"--continue", "--last"}.intersection(resumed)
+    allowance = native.allowance_status(cfg, "claude-init-before-flush")
+    assert allowance["conversation"]["used"] == allowance["day"]["used"] == 3
