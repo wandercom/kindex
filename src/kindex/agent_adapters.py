@@ -272,10 +272,18 @@ _SHELL_PARTS = re.compile(
     r"(?P<separator>[;&|]+|\n)",
     re.DOTALL,
 )
+# Single quotes and escapes keep substitution examples literal. Double
+# quotes still allow the shell to run a command before calling a printer.
+_SHELL_SUBSTITUTIONS = re.compile(
+    r"""\\.|'[^']*'|\$\((?P<command>[^()]*)\)|`(?P<backtick>[^`]*)`""", re.DOTALL,
+)
+_PRINTERS = {"echo", "printf"}
+_TEXT_FILTERS = {"cat", "grep"}
+_SHELLS = {"sh", "ash", "bash", "dash", "ksh", "zsh", "fish"}
 
 
-def _is_print_command(tokens: list[str]) -> bool:
-    """Suppress printed examples only at a known executable position.
+def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
+    """Return the executable basename and arguments after known wrappers.
 
     A wrapper can take a word like `echo` as data (e.g. `env -u echo`).
     For unknown prefixes, leave the whole command to the write scan.
@@ -284,7 +292,7 @@ def _is_print_command(tokens: list[str]) -> bool:
     while idx < len(tokens):
         token = tokens[idx]
         idx += 1
-        if _SHELL_ASSIGNMENT.match(token) or token in {"exec", "--"}:
+        if _SHELL_ASSIGNMENT.match(token) or token in {"builtin", "exec", "--"}:
             continue
         base = token.rsplit("/", 1)[-1]
         if token == "command":
@@ -301,7 +309,7 @@ def _is_print_command(tokens: list[str]) -> bool:
             idx += 1  # duration
             continue
         else:
-            return not token.startswith("-") and base in {"echo", "printf", "cat"}
+            return ("", []) if token.startswith("-") else (base, tokens[idx:])
 
         while idx < len(tokens) and tokens[idx].startswith("-"):
             option = tokens[idx]
@@ -311,8 +319,8 @@ def _is_print_command(tokens: list[str]) -> bool:
             if option in value_options:
                 idx += 1
             elif option not in flags and "=" not in option:
-                return False
-    return False
+                return "", []
+    return "", []
 
 
 def _writes_config(tokens: list[str]) -> bool:
@@ -364,10 +372,15 @@ def _after_printed_heredocs(
 
 def is_kindex_config_write(payload: dict[str, Any] | None) -> bool:
     """True when a tool call is trying to mutate Kindex configuration."""
-    command = extract_shell_command(payload) + "\n"
+    return _shell_writes_config(extract_shell_command(payload))
+
+
+def _shell_writes_config(command: str) -> bool:
+    command += "\n"
     start = pos = 0
     tokens = []
     redirect = None
+    piped_text = ""
     pipeline_docs = []
     pending = []
     while part := _SHELL_PARTS.search(command, pos):
@@ -375,6 +388,10 @@ def is_kindex_config_write(payload: dict[str, Any] | None) -> bool:
         if not part.lastgroup:
             continue
         chunk = command[start:part.start()]
+        if "$(" in chunk or "`" in chunk:
+            for sub in _SHELL_SUBSTITUTIONS.finditer(chunk):
+                if sub.lastgroup and _shell_writes_config(sub[sub.lastgroup]):
+                    return True
         try:
             words = shlex.split(chunk)
         except ValueError:
@@ -390,17 +407,27 @@ def is_kindex_config_write(payload: dict[str, Any] | None) -> bool:
         if redirect or part["comment"]:
             continue
 
-        printed = _is_print_command(tokens)
+        name, args = _unwrap_command(tokens)
+        printed = name in _PRINTERS or name in _TEXT_FILTERS
+        if piped_text and name in _SHELLS and _shell_writes_config(piped_text):
+            return True
         if not printed and _writes_config(tokens):
             return True
+        # Quotes around a printed script belong to the outer command. Parse
+        # its text as a command only when the pipeline feeds a shell.
+        piped = part["separator"] in {"|", "|&"}
+        if not piped:
+            piped_text = ""
+        elif name not in _TEXT_FILTERS:
+            piped_text = " ".join(args) if name in _PRINTERS else ""
         tokens.clear()
 
-        # Keep following a printing pipeline: cat may feed a shell. Bodies
-        # begin at the next newline, after all commands on the opening line.
+        # Follow the whole pipeline: even filtered text can feed a shell.
+        # Bodies start at the newline after all commands on the opening line.
         if pipeline_docs:
             if not printed:
                 pending.append(None)  # Later bodies must not hide script input.
-            elif part["separator"] in {"|", "|&"}:
+            elif piped:
                 continue
             else:
                 pending.extend(pipeline_docs)

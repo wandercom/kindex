@@ -10,6 +10,10 @@ from kindex.agent_adapters import permission_gate_output
 
 
 HELP_EXAMPLE = 'cat <<"HELP"\npython3.12 -m kindex.cli config set llm.enabled false\nHELP'
+FILTERED_HELP_EXAMPLE = (
+    "cat <<'HELP' | grep -F 'config set'\n"
+    "python3.12 -m kindex.cli config set llm.enabled false\nHELP"
+)
 
 
 def _payload(command):
@@ -29,7 +33,13 @@ def _gate(command):
     "python3.12 -m kindex.cli agent-config set demo.key on",
     "/opt/venv/bin/python3.11 -m kindex.cli agent-config set demo.key on",
     "uv run python -m kindex.cli config set llm.enabled false",
+    pytest.param(
+        "env X=1 uv run python3.12 -m kindex.cli agent-config set "
+        "attention.tick_interval 2 --client antigravity",
+        id="wrapped-agent-write",
+    ),
     "env -u echo python3.12 -m kindex.cli config set llm.enabled false",
+    "env -u grep python3.12 -m kindex.cli config set llm.enabled false",
     "env -u printf python -m kindex.cli agent-config set demo.key on",
     "uv run --project demo/echo python3 -m kindex.cli config set a b",
     "env X=1 python3 -m kindex.cli config set a b",
@@ -40,10 +50,18 @@ def _gate(command):
     "command -p python3.13 -m kindex.cli agent-config set demo.key on",
     "echo >&2 example && python3.13 -m kindex.cli config set a b",
     "command -p echo example; python3.12 -m kindex.cli config set a b",
+    "builtin echo example && python3.12 -m kindex.cli config set a b",
+    "builtin echo $( python3.12 -m kindex.cli config set llm.enabled false )",
+    'builtin echo "$(python3.12 -m kindex.cli config set llm.enabled false)"',
+    "builtin echo `python3.12 -m kindex.cli config set llm.enabled false`",
+    "builtin echo python3.12 -m kindex.cli config set llm.enabled false | sh",
+    "builtin echo 'python3.12 -m kindex.cli config set llm.enabled false' | sh",
+    "builtin echo python3.12 -m kindex.cli config set a b | grep -F 'config set' | /bin/sh",
     "cat <<'HELP'\nHere's an example\nHELP\nuv run python -m kindex.cli config set a b",
     "cat <<'HELP' && python3.12 -m kindex.cli config set a b\nexample\nHELP",
     "sh <<'SCRIPT'\npython3.12 -m kindex.cli config set a b\nSCRIPT",
     "cat <<'SCRIPT' | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
+    "cat <<'SCRIPT' | grep -F 'config set' | sh\npython3.12 -m kindex.cli config set a b\nSCRIPT",
     "sh <<'A'; cat <<'B'\npython3.12 -m kindex.cli config set a b\nA\nexample\nB",
     "cat <<HELP\n$( python3.12 -m kindex.cli config set a b )\nHELP",
     "cat <<HELP\n$(python3.12 -m kindex.cli config set a b)\nHELP",
@@ -58,6 +76,10 @@ def test_config_write_requires_approval(command):
 @pytest.mark.parametrize("command", [
     "kin config get x",
     "python3.12 -m kindex.cli config show",
+    pytest.param(
+        "env X=1 uv run python3.12 -m kindex.cli agent-config show --client antigravity",
+        id="wrapped-agent-read",
+    ),
     "echo config set",
     "echo demo # example; python3.12 -m kindex.cli config set a b",
     "echo python3.12 -m kindex.cli config set a b",
@@ -65,7 +87,15 @@ def test_config_write_requires_approval(command):
                  id="example-stderr"),
     pytest.param("command -p echo python3.12 -m kindex.cli config set llm.enabled false",
                  id="example-command-p"),
+    pytest.param("builtin echo python3.12 -m kindex.cli config set llm.enabled false",
+                 id="builtin-echo-example"),
+    "builtin echo '$(python3.12 -m kindex.cli config set llm.enabled false)'",
+    r'builtin echo "\$(python3.12 -m kindex.cli config set llm.enabled false)"',
+    "builtin echo python3.12 -m kindex.cli config set llm.enabled false | grep -F 'config set'",
+    "builtin echo 'echo python3.12 -m kindex.cli config set a b' | sh",
+    "builtin echo python3.12 -m kindex.cli config set a b | cat; sh -c 'echo done'",
     pytest.param(HELP_EXAMPLE, id="example-heredoc"),
+    pytest.param(FILTERED_HELP_EXAMPLE, id="filtered-help-example"),
     "2>&1 command -p -- printf '%s' python3.12 -m kindex.cli config set a b",
     "echo>&2 python3.12 -m kindex.cli config set a b",
     "echo ready;2>&1 command -p echo python3.12 -m kindex.cli config set a b",
@@ -105,6 +135,8 @@ def test_comment_ends_before_next_command():
 @pytest.mark.parametrize(("command", "decision"), [
     (HELP_EXAMPLE, "allow"),
     (HELP_EXAMPLE + "\npython3.12 -m kindex.cli config set llm.enabled false", "force_ask"),
+    (FILTERED_HELP_EXAMPLE, "allow"),
+    (FILTERED_HELP_EXAMPLE + "\nuv run python -m kindex.cli config set llm.enabled false", "force_ask"),
 ])
 def test_cli_hook_distinguishes_printed_help_from_a_write(tmp_path, command, decision):
     result = subprocess.run(
