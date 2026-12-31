@@ -37,7 +37,7 @@ _vault_views = WeakValueDictionary()
 _registry_lock = Lock()
 
 _OPENING = re.compile(r"---(?:[ \t]+(?:#[^\n]*)?)?\n")
-_BOUNDARY = re.compile(r"^---[ \t]*(?:\r?\n|\Z)", re.MULTILINE)
+_BOUNDARY = re.compile(r"(?<=[\r\n])---[ \t]*(?:\r\n?|\n|\Z)")
 _LINK_ADAPTER = TypeAdapter(list[Edge])
 _Node = TopicNode | SkillNode
 
@@ -86,8 +86,9 @@ def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
         return {}, content
     # Remove only the final newline added by serialize_frontmatter.
     body = content[closing.end():]
-    if closing.group().endswith("\r\n"):
-        body = body.replace("\r\n", "\n")
+    if "\r" in header or "\r" in closing.group():
+        # Mixed line endings in the framing also identify an imported file.
+        body = body.replace("\r\n", "\n").replace("\r", "\n")
     return meta, body.removesuffix("\n")
 
 
@@ -355,7 +356,7 @@ def _new_draft(saved: _Node) -> _Node:
     return draft
 
 
-def _draft_base(node: _Node, path: Path, fallback: _Node | None) -> _Node | None:
+def _draft_base(node: _Node, path: Path, fallback: _Node | None = None) -> _Node | None:
     # A Save As copy belongs to a different page from its original.
     base = vars(node).get("_vault_base")
     return base if isinstance(base, type(node)) and base.path == path else fallback
@@ -378,6 +379,10 @@ def _sync_node(
     force_links: bool = False, protect_edits: bool = False,
 ) -> bool:
     """Refresh a draft. Return False if competing edits need resolution."""
+    if _draft_base(node, current.path) is None:
+        # A registered shallow copy may still share another notebook's
+        # links. Detach them on first sync, even if another view initiated it.
+        node.connects_to = deepcopy(node.connects_to)
     if previous is None:
         # Two splits can independently choose the same new page. Neither
         # draft was based on the other, so compare both with a blank page.
@@ -447,13 +452,16 @@ class Vault:
     """A knowledge graph backed by a Markdown directory.
 
     Changes to the configured directory or its symlink take effect on load().
-    Writers coordinate through an advisory .vault.lock file. Edits to
-    different fields merge on save. Divergent edits to the same field raise
-    ValueError and leave the draft available for reconciliation.
+    Writers coordinate through an advisory .vault.lock file. A full save
+    without a prior load or page snapshot replaces the existing page.
+    For drafts based on earlier reads, edits to different fields merge on
+    save. Divergent edits to the same field raise ValueError and leave the
+    draft available for reconciliation.
     """
 
     def __init__(self, config: Config | None = None, config_path: str | None = None):
         self.config = config or load_config(config_path)
+        self._loaded = False
         self._baseline: dict[Path, _Node] = {}
         self.topics: dict[str, TopicNode] = {}
         self.skills: dict[str, SkillNode] = {}
@@ -522,6 +530,7 @@ class Vault:
             self._build_indexes()
             self._group.aliases = {path for path in self._baseline if path.is_symlink()}
             self._group.views.add(self)
+            self._loaded = True
         return self
 
     def _load_topics(self) -> None:
@@ -705,7 +714,7 @@ class Vault:
             # their caller-held references for in-place synchronization.
             node.connects_to = deepcopy(node.connects_to)
 
-    def _refresh_for_write(self, node: _Node, path: Path) -> None:
+    def _refresh_for_write(self, node: _Node, path: Path, *, replace_unseen: bool) -> None:
         """Merge another writer's durable changes under the directory lock."""
         previous = _draft_base(node, path, self._baseline.get(path))
         if previous is None:
@@ -719,6 +728,10 @@ class Vault:
                 if not known.exists() or known.samefile(path):
                     previous = page.model_copy(update={"slug": path.stem, "path": path})
                     break
+            if previous is None and replace_unseen:
+                # A full export without a prior read replaces all fields, even
+                # empty ones. Only a loaded view has observed this page absent.
+                return
         try:
             current = _node_from_fields(type(node), path, *parse_frontmatter(path))
         except (FileNotFoundError, NotADirectoryError):
@@ -748,7 +761,7 @@ class Vault:
         if edge is None:
             self._detach_other_names(node, directory, path)
         if member:
-            self._refresh_for_write(node, path)
+            self._refresh_for_write(node, path, replace_unseen=edge is None and not self._loaded)
 
         # Preserve edits made to the caller's draft during replacement.
         before = node.model_copy(deep=True)

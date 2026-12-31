@@ -2042,3 +2042,116 @@ def test_missing_edge_source_does_not_initialize_a_notebook(tmp_path):
     with pytest.raises(KeyError, match="not found"):
         vault.add_edge("a", "b", 0.6, "split")
     assert not directory.exists()
+
+
+@pytest.mark.parametrize("before, after", [
+    ("\n", "\n"), ("\r", "\n"), ("\n", "\r"), ("\r", "\r"), ("\r\n", "\r\n"),
+])
+def test_import_mixed_fence_endings(tmp_vault, before, after):
+    notes = {"a": Note("left", "First\n---\nSecond", "First"), "b": Note("right", "End", "End")}
+    save(tmp_vault, "b", notes["b"])
+    path = tmp_vault.config.topics_dir / "a.md"
+    path.write_bytes((
+        "---\ntopic: id-a\ntitle: Notebook\ndescription: left\nexcerpt: First\n"
+        "connects_to: [{target: b, weight: 0.6, reason: split}]"
+        f"{before}---{after}First{after}---\nSecond{after}"
+    ).encode())
+    links = {("a", "b"): (0.6, "split")}
+    check(tmp_vault.load(), notes, links)
+    tmp_vault.save_topic(tmp_vault.topics["a"])
+    check(tmp_vault, notes, links)
+
+
+@pytest.mark.parametrize("replacement", [
+    Note("left", "First", "First"), Note("left", "", "First"), Note("revised", "First", "First"),
+], ids=["unchanged", "clear-body", "change-description"])
+def test_fresh_vault_replaces_complete_topic(tmp_vault, replacement):
+    for note in (Note("left", "First", "First"), replacement):
+        page = TopicNode(slug="a", topic="id-a", title="Notebook", **note._asdict())
+        writer = Vault(tmp_vault.config)
+        writer.save_topic(page)
+        check(writer, {"a": note}, {})
+        check(tmp_vault, {"a": note}, {})
+
+
+def test_full_export_can_clear_links_after_writing_another_page(tmp_vault):
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    tmp_vault.add_edge("a", "b", 0.6, "split")
+    writer = Vault(tmp_vault.config)
+    notes["c"] = Note("next", "Third", "Third")
+    save(writer, "c", notes["c"])
+    writer.save_topic(TopicNode(
+        slug="a", topic="id-a", title="Notebook", connects_to=[], **notes["a"]._asdict(),
+    ))
+    check(writer, notes, {})
+    check(tmp_vault, notes, {})
+
+
+@pytest.mark.parametrize("prior_read", ["absent", "copied"])
+def test_complete_save_still_checks_prior_reads(tmp_vault, prior_read):
+    path = tmp_vault.config.topics_dir / "a.md"
+    if prior_read == "absent":
+        # load() already observed that the proposed split didn't exist.
+        writer = tmp_vault
+        draft = TopicNode(slug="a", topic="id-a", title="Notebook")
+    else:
+        save(tmp_vault, "a", Note("left", "First", "First"))
+        writer = Vault(tmp_vault.config)
+        draft = tmp_vault.topics["a"].model_copy(deep=True)
+    draft.body = "Unpublished"
+    path.write_text(
+        "---\ntopic: id-a\ntitle: Notebook\ndescription: left\nexcerpt: First\n---\nPublished\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="conflict.*a.md"):
+        writer.save_topic(draft)
+    assert draft.body == "Unpublished"
+    check(writer, {"a": Note("left", "Published", "First")}, {})
+
+
+@pytest.mark.parametrize("outcome", ["before", "after", "success"])
+@pytest.mark.parametrize("mode", ["saved", "unsaved", "shared-edge", "direct"])
+def test_registered_split_across_notebooks(tmp_vault, mode, outcome):
+    from kindex.config import Config
+
+    other = Vault(Config(data_dir=str(tmp_vault.data_path / "second")))
+    other.ensure_dirs()
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    links = {("a", "b"): (0.2, "original")} if mode == "shared-edge" else {}
+    for vault in (tmp_vault, other):
+        for slug, note in notes.items():
+            save(vault, slug, note)
+        if links:
+            vault.add_edge("a", "b", *links["a", "b"])
+
+    original = tmp_vault.topics["a"]
+    split = original.model_copy(update={"path": other.topics["a"].path})
+    if links:
+        split.connects_to = list(original.connects_to)
+    other.topics["a"] = split
+    if mode in ("saved", "shared-edge"):
+        other.save_topic(split)
+    writer = other if mode == "direct" else Vault(other.config).load()
+    replace = os.replace
+
+    def interrupt(src, dst):
+        if outcome == "after":
+            replace(src, dst)
+        raise InterruptedError("split")
+
+    if outcome == "success":
+        writer.add_edge("a", "b", 0.6, "split")
+    else:
+        with patch("kindex.vault.os.replace", interrupt), pytest.raises(InterruptedError):
+            writer.add_edge("a", "b", 0.6, "split")
+    expected = links if outcome == "before" else {("a", "b"): (0.6, "split")}
+    check(writer, notes, expected)
+    check(other, notes, expected)
+    check(tmp_vault, notes, links)
+    revised = notes["a"]._replace(body="Local revision")
+    original.body = revised.body
+    tmp_vault.save_topic(original)
+    check(tmp_vault, {**notes, "a": revised}, links)
+    check(other, notes, expected)
