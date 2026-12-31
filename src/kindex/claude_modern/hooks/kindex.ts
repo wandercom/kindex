@@ -90,12 +90,12 @@ async function superviseRecentWork($: EngineInterface, state: SessionState) {
 }
 
 async function captureTurn($: EngineInterface, state: SessionState, answer: string) {
-  // Background and main turns can overlap. Start supervision with this turn's
-  // history and keep captures in the order the turns arrived.
-  const previous = state.pendingCapture;
+  // Overlapping turns must extend and send the lookback in arrival order.
+  // A late, shorter snapshot would be appended as new work by the supervisor.
+  if (state.pendingCapture) await state.pendingCapture;
+  if (!state.current) return;
   state.recentWork = (state.recentWork + "\nASSISTANT: " + answer).slice(-12000);
   await superviseRecentWork($, state);
-  if (previous) await previous;
   if (!state.current) return;
   try {
     const r = await rpc($, state, {action: "capture", text: answer});
