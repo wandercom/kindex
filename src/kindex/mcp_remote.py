@@ -25,6 +25,8 @@ from . import mcp_lite, mcp_server
 
 log = logging.getLogger("kindex.remote")
 
+_DEFAULT_HOST = "127.0.0.1"
+
 # Opt-in, like kindex-lite. Reminders (shell actions), ingestion, modes,
 # maintenance, merges, Kinbase (a local executable) and task_execute stay off,
 # as does graph_stats: whole-graph analytics would hold the one worker for minutes.
@@ -144,10 +146,19 @@ def _guard(name: str, handler):
     return handler
 
 
-def create_server(*, public_host: str, port: int):
+def _loopback_address(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    address = ipaddress.ip_address(host)
+    if not address.is_loopback:
+        raise ValueError("host must be a loopback IP address")
+    return address
+
+
+def create_server(*, public_host: str, port: int, host: str = _DEFAULT_HOST):
     from mcp.server.fastmcp import FastMCP
     from mcp.server.transport_security import TransportSecuritySettings
 
+    address = _loopback_address(host)
+    local_host = f"[{host}]" if address.version == 6 else host
     server = FastMCP(
         "kindex",
         instructions=(
@@ -155,10 +166,10 @@ def create_server(*, public_host: str, port: int):
             "tag_start/tag_resume and tag_update to frame sessions. Tools that run "
             "commands, read host paths or ingest from the host are not available here."
         ),
-        host="127.0.0.1", port=port, stateless_http=True, json_response=True, log_level="WARNING",
+        host=host, port=port, stateless_http=True, json_response=True, log_level="WARNING",
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
-            allowed_hosts=[public_host, f"127.0.0.1:{port}", f"localhost:{port}"],
+            allowed_hosts=[public_host, f"{local_host}:{port}", f"localhost:{port}"],
             allowed_origins=[f"https://{public_host}"]),
     )
     for name in REMOTE_TOOLS:
@@ -169,9 +180,9 @@ def create_server(*, public_host: str, port: int):
     return server
 
 
-def create_app(*, public_host: str, port: int, verifier: AccessVerifier):
-    return AccessMiddleware(create_server(public_host=public_host, port=port).streamable_http_app(),
-                            verifier)
+def create_app(*, public_host: str, port: int, verifier: AccessVerifier, host: str = _DEFAULT_HOST):
+    server = create_server(public_host=public_host, port=port, host=host)
+    return AccessMiddleware(server.streamable_http_app(), verifier)
 
 
 def main() -> None:
@@ -181,21 +192,19 @@ def main() -> None:
                         help="Zero Trust team domain, e.g. example.cloudflareaccess.com")
     parser.add_argument("--access-aud", required=True, help="Access application audience (AUD) tag")
     parser.add_argument("--public-host", required=True, help="Public hostname, e.g. app.example.com")
-    parser.add_argument("--host", default="127.0.0.1", help="Loopback address to listen on")
+    parser.add_argument("--host", default=_DEFAULT_HOST, help="Loopback address to listen on")
     parser.add_argument("--port", type=int, default=8767)
     parser.add_argument("--profile", help="Kindex profile to serve (default: normal resolution)")
     args = parser.parse_args()
     try:
-        loopback = ipaddress.ip_address(args.host).is_loopback
+        _loopback_address(args.host)
     except ValueError:
-        loopback = False
-    if not loopback:
         parser.error("--host must be a loopback IP address; publish through the tunnel")
     if args.profile:
         os.environ["KIN_PROFILE"] = args.profile
     import uvicorn
 
-    app = create_app(public_host=args.public_host, port=args.port,
+    app = create_app(public_host=args.public_host, port=args.port, host=args.host,
                      verifier=AccessVerifier(args.access_team_domain, args.access_aud))
     # FastMCP installs its own handler on import; replace it so the log holds
     # warnings plus one audit line per request, not every library INFO line.
