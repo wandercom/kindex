@@ -260,11 +260,12 @@ def extract_shell_command(payload: dict[str, Any] | None) -> str:
     return str(tool_input or "")
 
 
+_PYTHON_NAME = r"python(?:3(?:\.[0-9]+)?)?"
 _CONFIG_WRITE_RE = re.compile(
     r"(?:^|[;&|]\s*)"
     r"(?:"
     r"(?:[A-Za-z0-9_./-]*kin)|"
-    r"(?:python3?|[A-Za-z0-9_./-]*python3?)\s+-m\s+kindex\.cli"
+    rf"(?:[A-Za-z0-9_./-]*/)?{_PYTHON_NAME}\s+-m\s+kindex\.cli"
     r")\s+"
     r"(?:agent-config\s+set|config\s+set)\b"
 )
@@ -281,16 +282,16 @@ def is_kindex_config_write(payload: dict[str, Any] | None) -> bool:
         tokens = []
     for idx, token in enumerate(tokens):
         base = token.rsplit("/", 1)[-1]
-        if base == "kin" and tokens[idx + 1:idx + 3] == ["agent-config", "set"]:
-            return True
-        if base == "kin" and tokens[idx + 1:idx + 3] == ["config", "set"]:
-            return True
-        if (
-            base in {"python", "python3"}
-            and tokens[idx + 1:idx + 4] == ["-m", "kindex.cli", "agent-config"]
-            and len(tokens) > idx + 4
-            and tokens[idx + 4] == "set"
+        if base == "kin":
+            start = idx + 1
+        elif (
+            re.fullmatch(_PYTHON_NAME, base)
+            and tokens[idx + 1:idx + 3] == ["-m", "kindex.cli"]
         ):
+            start = idx + 3
+        else:
+            continue
+        if tokens[start:start + 2] in (["config", "set"], ["agent-config", "set"]):
             return True
     return bool(_CONFIG_WRITE_RE.search(command))
 
