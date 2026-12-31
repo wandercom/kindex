@@ -256,12 +256,21 @@ def cue_candidates(store, query: str, *, limit: int = 20,
     has_expansion = has_sharp_s or has_ligature
     words = (_mixed_words(query) if has_expansion else
              (match[0] for match in _PLAIN_WORD.finditer(query.casefold())))
-    # Send the first spelling to FTS5 unchanged.
+    # Count Weiß and Weiss once for both searches. Keep expanding originals
+    # separately so even a plain spelling seen first cannot hide an exact hit.
     distinct: dict[str, str] = {}
+    exact: dict[str, str] = {}
     for word in words:
-        key = _term_key(word) if has_expansion else word
+        if has_sharp_s:
+            key = word.casefold()
+            if len(distinct) == 32 and key not in distinct:
+                break
+            if len(key) != len(word) and len(exact) < 32:
+                exact.setdefault(_term_key(word), word)
+        else:
+            key = _term_key(word) if has_ligature else word
         distinct.setdefault(key, word)
-        if len(distinct) == 32:
+        if not has_sharp_s and len(distinct) == 32:
             break
     tokens = list(distinct.values())
     if not tokens:
@@ -275,22 +284,10 @@ def cue_candidates(store, query: str, *, limit: int = 20,
         # NUL separates indexed words but terminates the FTS5 MATCH expression.
         searches.append([query.replace("\x00", " ")])
     if has_sharp_s:
-        # Reserve priority for original expanding spellings. Score shared
-        # context together with the folded spelling in the next BM25 pass.
-        # Other letters such as Greek ΐ also expand into multiple code points.
-        exact = [word for word in tokens if len(word.casefold()) != len(word)]
         if exact:
-            searches.append(exact)
-        # Start from the full query: Weiß and Weiss use one folded slot.
-        # Tokenize before folding so combining marks stay attached to
-        # sharp-s and ligature words in both searches.
-        folded: dict[str, None] = {}
-        for word in _mixed_words(query):
-            folded[word.casefold()] = None
-            if len(folded) == 32:
-                break
-        if folded:
-            searches.append(list(folded))
+            searches.append(list(exact.values()))
+        # Score shared context together with the folded fallback.
+        searches.append(list(distinct))
     else:
         searches.append(tokens)
     if has_ligature and not has_sharp_s:

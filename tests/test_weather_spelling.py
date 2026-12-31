@@ -155,3 +155,19 @@ def test_last_word_after_pasted_bullet(tmp_path, monkeypatch, title):
         assert ids(store, "\uf0b7Weiß") == ["note"]
         assert ids(store, f"{prefix} \uf0b7Weiß") == ["note"]
         assert ids(store, f"extra {prefix} \uf0b7Weiß") == []
+
+
+@pytest.mark.parametrize("pair", ["Weiß Weiss", "Weiss Weiß"])
+def test_final_folded_slot_keeps_its_original_spelling(tmp_path, monkeypatch, pair):
+    for key in ("KIN_PROFILE", "KIN_PROJECT", "KIN_PROJECT_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        store.add_node("Straße", node_id="exact", audience="private")
+        store.add_node("Strasse", node_id="plain", audience="private")
+        build_cues(store)
+        terms = " ".join(f"term{i}" for i in range(30))
+        query = f"{pair} {terms} Straße"
+        assert ids(store, query) == ["exact", "plain"]
+        assert ids(store, query, limit=1) == ["exact"]
+        assert ids(store, f"extra {query}") == []
