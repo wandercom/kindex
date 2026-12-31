@@ -47,9 +47,25 @@ def check_diamond(store):
 
 @pytest.mark.parametrize("seed", range(10))
 def test_sweep(tmp_path, seed, inspection_error):
+    stem = "fresh"
+    (tmp_path / stem).write_bytes(b"gold")
+    check_sweep(tmp_path, Random(seed), stem, inspection_error)
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_sweep_long_filename(tmp_path, seed):
     rng = Random(seed)
     stem = rng.choice("abcdefghij") * 255
-    (tmp_path / stem).write_bytes(b"gold")
+    try:
+        (tmp_path / stem).write_bytes(b"gold")
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG:
+            pytest.skip("Temporary filesystem cannot create a 255-byte filename")
+        raise
+    check_sweep(tmp_path, rng, stem)
+
+
+def check_sweep(tmp_path, rng, stem, inspection_error=None):
     changed = rng.randbytes(32)
     (tmp_path / "changed").write_bytes(changed)
     (tmp_path / "directory").mkdir()
@@ -75,9 +91,11 @@ def test_sweep(tmp_path, seed, inspection_error):
 
         with closing(Store(config)) as store:
             check_diamond(store)
-            inspection_error.clear()
+            if inspection_error is not None:
+                inspection_error.clear()
             report = stale_sweep(store, base_dir=tmp_path)
-            assert inspection_error
+            if inspection_error is not None:
+                assert inspection_error
             assert report["checked"] == 6
             assert report["fresh"] == 1
             assert [row["id"] for row in report["missing"]] == list("abde")
