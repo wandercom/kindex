@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import socket
 import statistics
 import sys
@@ -42,20 +43,25 @@ def digest(path):
 
 
 def read_manifest(path):
-    lines = path.read_text().splitlines()
-    if not any(line.strip() for line in lines):
+    contents = path.read_text()
+    if not contents.strip():
         raise ValueError(f'Empty freeze manifest: {path.name}')
-    return lines
+    entries = []
+    for number, line in enumerate(contents.splitlines(), 1):
+        fields = line.split()
+        if len(fields) != 2 or not re.fullmatch(r'[0-9a-f]{64}', fields[0]):
+            raise ValueError(f'Invalid freeze manifest entry in {path.name} at line {number}')
+        entries.append(fields)
+    return entries
 
 
 def check_manifest(path):
     return _verify_entries(path, read_manifest(path))
 
 
-def _verify_entries(path, lines):
+def _verify_entries(path, entries):
     result = {}
-    for line in lines:
-        expected, name = line.split()
+    for expected, name in entries:
         actual = digest(path.parent / name)
         if actual != expected:
             raise ValueError(f'Frozen fixture mismatch: {name}')
@@ -149,13 +155,13 @@ def run(args):
     if os.environ.get('PYTHONHASHSEED') != '0':
         raise ValueError('Launch with PYTHONHASHSEED=0; runtime assignment cannot fix set iteration')
     # Verify bytes before opening any Kindex store. Queries are parsed only after index freeze.
-    # Require both manifests before hashing any corpus bytes.
-    main = FIXTURE/'FREEZE.sha256'
-    stress = FIXTURE/'STRESS_FREEZE.sha256'
-    main_lines = read_manifest(main)
-    stress_lines = read_manifest(stress)
-    fixture_hashes = _verify_entries(main, main_lines)
-    stress_hashes = _verify_entries(stress, stress_lines)
+    # Parse both manifests completely before hashing any corpus bytes.
+    main_path = FIXTURE/'FREEZE.sha256'
+    stress_path = FIXTURE/'STRESS_FREEZE.sha256'
+    main_entries = read_manifest(main_path)
+    stress_entries = read_manifest(stress_path)
+    fixture_hashes = _verify_entries(main_path, main_entries)
+    stress_hashes = _verify_entries(stress_path, stress_entries)
     sources = json.loads((FIXTURE/'sources.json').read_text())['sources']
     args.work_dir.mkdir(parents=True, exist_ok=False)
     # Never inspect or resolve user config/profiles; force disposable paths before imports.
