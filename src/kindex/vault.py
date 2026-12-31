@@ -27,7 +27,8 @@ from .models import Edge, SkillNode, TopicNode
 class _VaultViews:
     """Serialize writes and track live views of one directory without retaining them."""
 
-    def __init__(self):
+    def __init__(self, directory: Path):
+        self.directory = directory
         self.lock = RLock()
         self.views: WeakSet[Vault] = WeakSet()
         self.aliases: set[Path] = set()
@@ -42,11 +43,26 @@ _LINK_ADAPTER = TypeAdapter(list[Edge])
 _Node = TopicNode | SkillNode
 
 
+def _same_directory(left: Path, right: Path) -> bool:
+    if left == right:
+        return True
+    try:
+        return left.samefile(right)
+    except OSError:
+        return False
+
+
 def _views_for(directory: Path) -> _VaultViews:
     with _registry_lock:
         group = _vault_views.get(directory)
         if group is None:
-            group = _VaultViews()
+            # resolve() can retain alternate case or Unicode spellings. Use
+            # one spelling for all baseline keys, but keep distinct directories
+            # separate on filesystems where those spellings are significant.
+            for existing in _vault_views.values():
+                if _same_directory(directory, existing.directory):
+                    return existing
+            group = _VaultViews(directory)
             _vault_views[directory] = group
         return group
 
@@ -231,7 +247,7 @@ def _redact_frontmatter(meta: dict) -> dict:
     return result
 
 
-def _serialize_node(node: _Node, path: Path) -> tuple[_Node, str]:
+def _serialize_node(node: _Node, page: Path | None) -> tuple[_Node, str]:
     """Build the saved model and Markdown from the same sanitized values."""
     # A header match in serialized YAML can consume the scalar's closing quote.
     # Redact individual values before YAML supplies its own quoting and framing.
@@ -241,7 +257,11 @@ def _serialize_node(node: _Node, path: Path) -> tuple[_Node, str]:
     for record, edge in zip(meta.get("connects_to", []), node.connects_to):
         if edge.weight == 0:
             record["weight"] = edge.weight
-    saved = _node_from_fields(type(node), path, meta, body)
+    if page is None:
+        # An export has no indexed filename from which to infer an identity.
+        saved = type(node)(slug=node.slug, path=node.path, body=body, **meta)
+    else:
+        saved = _node_from_fields(type(node), page, meta, body)
     return saved, serialize_frontmatter(meta, body)
 
 
@@ -397,7 +417,7 @@ def _sync_links(node: _Node, links: list[Edge]) -> None:
 
 def _sync_node(
     node: _Node, previous: _Node | None, current: _Node, *,
-    force_links: bool = False, protect_edits: bool = False,
+    force_links: bool = False, protect_edits: bool = False, update_base: bool = True,
 ) -> bool:
     """Refresh a draft. Return False if competing edits need resolution."""
     if _draft_base(node, current.path) is None:
@@ -465,14 +485,16 @@ def _sync_node(
             prior = {key: previous.model_extra.get(key, missing) for key in inherited}
             if not _same_yaml_value(prior, inherited):
                 node.model_extra.update(deepcopy(inherited))
-    node._vault_base = base
+    if update_base:
+        node._vault_base = base
     return base is current
 
 
 class Vault:
     """A knowledge graph backed by a Markdown directory.
 
-    Changes to the configured directory or its symlink take effect on load().
+    The first load or write selects the configured directory. A later load()
+    picks up changes to the configuration or its symlink.
     Writers coordinate through an advisory .vault.lock file. A full save
     without a prior load or page snapshot replaces the existing page.
     For drafts based on earlier reads, edits to different fields merge on
@@ -491,19 +513,27 @@ class Vault:
         # A source slug alone cannot distinguish topic and skill backlinks.
         # In each reverse list, all topic entries precede the skill entries.
         self._topic_backlink_count: dict[str, int] = defaultdict(int)
-        self._bind_directory(self.config.data_path)
+        self._paths = self.config
+        self._group = None
+        self._write_lock = RLock()
 
-    def _bind_directory(self, directory: Path) -> None:
-        # Keep the paths, lock and readers bound to one resolved directory.
-        # A symlink or config change selects another notebook only on load().
-        self._paths = self.config.model_copy(update={"data_dir": str(directory)})
-        self._group = _views_for(directory)
-        self._write_lock = self._group.lock
+    def _bind_directory(self, *, reload: bool = False) -> None:
+        """Pin paths and readers together once the vault starts using a notebook."""
+        if self._group is not None and not reload:
+            return
+        group = _views_for(self.config.data_path)
+        if group is self._group:
+            return
+        with self._write_lock:
+            if self._group is not None:
+                self._group.views.discard(self)
+            self._paths = self.config.model_copy(update={"data_dir": str(group.directory)})
+            self._group = group
+            self._write_lock = group.lock
 
     @property
     def data_path(self) -> Path:
-        # The stored path is already absolute and resolved at binding time.
-        return Path(self._paths.data_dir)
+        return self.config.data_path if self._group is None else self._group.directory
 
     def ensure_dirs(self) -> None:
         """Create data directories if they don't exist."""
@@ -529,13 +559,7 @@ class Vault:
 
     def load(self) -> Vault:
         """Load all topics and skills from disk, build indexes."""
-        # Config.data_path resolves the selected directory on each access.
-        # A changed setting or a retargeted symlink can move this view.
-        directory = self.config.data_path
-        if directory != self.data_path:
-            with self._write_lock:
-                self._group.views.discard(self)
-                self._bind_directory(directory)
+        self._bind_directory(reload=True)
 
         # Never rebuild between file replacement and edge publication.
         with self._write_lock:
@@ -686,18 +710,22 @@ class Vault:
         self._index_links(slug, sibling if topic else node.connects_to, skill=True)
 
     def get(self, slug: str) -> TopicNode | SkillNode | None:
-        return self.topics.get(slug) or self.skills.get(slug)
+        with self._write_lock:
+            return self.topics.get(slug) or self.skills.get(slug)
 
     def all_slugs(self) -> list[str]:
-        return sorted(set(list(self.topics.keys()) + list(self.skills.keys())))
+        with self._write_lock:
+            return sorted(self.topics.keys() | self.skills.keys())
 
     def edges_from(self, slug: str) -> list[Edge]:
         """Return a snapshot. Edit the node's connects_to list to change links."""
-        return deepcopy(self.forward.get(slug, []))
+        with self._write_lock:
+            return deepcopy(self.forward.get(slug, []))
 
     def edges_to(self, slug: str) -> list[tuple[str, Edge]]:
         """Return a snapshot so callers cannot retarget an indexed backlink."""
-        return deepcopy(self.reverse.get(slug, []))
+        with self._write_lock:
+            return deepcopy(self.reverse.get(slug, []))
 
     def _atomic_write(self, path: Path, content: str) -> None:
         """Write to tmp, then os.replace() for crash safety."""
@@ -781,25 +809,26 @@ class Vault:
             self._recover_from_disk(path, force_links=False)
             raise ValueError(f"Edit conflict for {path.name}. Reload and reconcile the draft.")
 
-    def _save_node(self, node: _Node, path: Path, *, edge: Edge | None = None) -> None:
+    def _page_for_write(self, directory: Path, destination: Path, slug: str) -> Path | None:
+        """Find the indexed name affected by replacing this directory entry."""
+        alias = directory / f"{slug or destination.stem}.md"
+        if alias.parent == directory and _writes_page(alias, destination):
+            return alias
+        if destination.name.endswith(".md") and _same_directory(destination.parent, directory):
+            return directory / destination.name
+        # An explicit path can be the backing file of a differently named
+        # page, even when the caller supplied no slug or the link is new.
+        for page in sorted(self._page_paths(directory)):
+            if _writes_page(page, destination):
+                return page
+        return None
+
+    def _save_node(self, node: _Node, destination: Path, *, edge: Edge | None = None) -> None:
         directory = self._paths.topics_dir if isinstance(node, TopicNode) else self._paths.skills_dir
-        # load() only sees immediate Markdown children. An explicit export
-        # must never acquire a graph identity from an unrelated file's stem.
-        member = path.name.endswith(".md") and (
-            path.parent == directory or path.parent.resolve() == directory.resolve()
-        )
-        if member:
-            path = directory / path.name
-        # A different spelling or a resolved symlink can still write the
-        # indexed page. Retain its graph identity and the requested destination.
-        destination = path
-        alias = directory / f"{node.slug or path.stem}.md"
-        if path != alias and alias.parent == directory and _writes_page(alias, path):
-            path = alias
-            member = True
-        if edge is None or not member:
-            self._detach_other_names(node, directory, path)
-        if member:
+        page = self._page_for_write(directory, destination, node.slug)
+        path = page or destination
+        self._detach_other_names(node, directory, path)
+        if page is not None:
             self._refresh_for_write(node, path, replace_unseen=edge is None and not self._loaded)
 
         # Preserve edits made to the caller's draft during replacement.
@@ -815,11 +844,7 @@ class Vault:
             if existing is None:
                 links.append(edge)
             draft = before.model_copy(update={"connects_to": links})
-        snapshot, content = _serialize_node(draft, path)
-        if not member:
-            self._atomic_write(path, content)
-            _sync_node(node, before, snapshot)
-            return
+        snapshot, content = _serialize_node(draft, page)
 
         # An unindexed spelling may already open a page on a case-insensitive
         # filesystem. Only the directory listing after replacement determines
@@ -827,7 +852,9 @@ class Vault:
         reconcile_names = destination != path or (path not in self._baseline and path.exists())
         try:
             self._atomic_write(destination, content)
-            self._record_save(node, before, snapshot)
+            self._record_save(node, before, snapshot, indexed=page is not None)
+            if page is None:
+                return
             if reconcile_names:
                 self._recover_from_disk(path, force_links=False)
             else:
@@ -842,14 +869,20 @@ class Vault:
                 except OSError:
                     persisted = None
                 if persisted == content.encode("utf-8"):
-                    self._record_save(node, before, snapshot)
-            self._recover_from_disk(path, force_links=edge is not None)
+                    self._record_save(node, before, snapshot, indexed=page is not None)
+            if page is not None:
+                self._recover_from_disk(path, force_links=edge is not None)
             raise
 
-    def _record_save(self, node: _Node, before: _Node, snapshot: _Node) -> None:
-        self._observe_node(snapshot, writer=node)
-        _sync_node(node, before, snapshot)
-        self._group.views.add(self)
+    def _record_save(
+        self, node: _Node, before: _Node, snapshot: _Node, *, indexed: bool,
+    ) -> None:
+        if indexed:
+            self._observe_node(snapshot, writer=node)
+            self._group.views.add(self)
+        # Keep the exported values on the caller's draft, but its merge base
+        # still describes the last version read from the original notebook.
+        _sync_node(node, before, snapshot, update_base=indexed)
 
     def _saved_links(self, path: Path) -> list[Edge]:
         """Read links without validating unrelated draft fields."""
@@ -907,18 +940,21 @@ class Vault:
             )
 
     def save_topic(self, node: TopicNode) -> None:
+        self._bind_directory()
         with self._write_lock, self._file_lock():
             if node.path is None:
                 node.path = self._paths.topics_dir / f"{node.slug}.md"
             self._save_node(node, node.path)
 
     def save_skill(self, node: SkillNode) -> None:
+        self._bind_directory()
         with self._write_lock, self._file_lock():
             if node.path is None:
                 node.path = self._paths.skills_dir / f"{node.slug}.md"
             self._save_node(node, node.path)
 
     def add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
+        self._bind_directory()
         with self._write_lock:
             node = self.get(source)
             if node is None:

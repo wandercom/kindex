@@ -5,6 +5,7 @@ import multiprocessing
 import os
 import random
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
 from typing import NamedTuple
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
+from kindex.config import Config
 from kindex.models import Edge, SkillNode, TopicNode
 from kindex.vault import Vault, parse_frontmatter
 
@@ -2342,3 +2344,240 @@ def test_interruption_keeps_unrelated_editor_conflict(tmp_vault, other_view, fie
         with pytest.raises(ValueError, match="conflict.*c.md"):
             local.save_topic(draft)
         assert draft.path.read_text(encoding="utf-8") == editor
+
+
+@contextmanager
+def replacement(outcome):
+    """Exercise the same save on each side of the atomic replacement."""
+    if outcome == "success":
+        yield
+        return
+    replace = os.replace
+
+    def interrupt(src, dst):
+        if outcome == "after":
+            replace(src, dst)
+        raise InterruptedError("save interrupted")
+
+    with (patch("kindex.vault.os.replace", interrupt),
+          pytest.raises(InterruptedError, match="save interrupted")):
+        yield
+
+
+@pytest.mark.parametrize("model", [TopicNode, SkillNode])
+@pytest.mark.parametrize("copy", [False, True])
+def test_export_and_reuse_preserves_slug(tmp_vault, model, copy):
+    write = tmp_vault.save_topic if model is TopicNode else tmp_vault.save_skill
+    write(model(slug="a", body="First"))
+    write(model(slug="backup", body="Unrelated"))
+    unrelated = tmp_vault.get("backup").path
+    original = unrelated.read_bytes()
+    draft = tmp_vault.get("a")
+    if copy:
+        draft = draft.model_copy(deep=True)
+    draft.path = tmp_vault.config.inbox_dir / "backup.md"
+    draft.body = "Export"
+    write(draft)
+    assert parse_frontmatter(draft.path)[1] == "Export"
+    draft.path = None
+    draft.body = "Revised"
+    write(draft)
+
+    assert unrelated.read_bytes() == original
+    assert draft.slug == "a"
+    for view in (tmp_vault, Vault(tmp_vault.config).load()):
+        assert view.all_slugs() == ["a", "backup"]
+        assert view.get("a").body == "Revised"
+        assert view.get("backup").body == "Unrelated"
+
+
+@pytest.mark.parametrize("model", [TopicNode, SkillNode])
+def test_export_without_slug_stays_unregistered(tmp_vault, model):
+    write = tmp_vault.save_topic if model is TopicNode else tmp_vault.save_skill
+    draft = model(path=tmp_vault.config.inbox_dir / "backup.md", body="Export")
+    write(draft)
+    assert draft.slug == ""
+    assert (draft.topic if model is TopicNode else draft.skill) == ""
+    assert tmp_vault.all_slugs() == []
+    assert parse_frontmatter(draft.path)[1] == "Export"
+
+
+@pytest.mark.parametrize("outcome", ["before", "after", "success"])
+def test_exported_edge_survives_reuse_of_the_draft(tmp_vault, outcome):
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    draft = tmp_vault.get("a")
+    draft.path = tmp_vault.config.inbox_dir / "backup.md"
+    with replacement(outcome):
+        tmp_vault.add_edge("a", "b", 0.6, "split")
+    expected = [] if outcome == "before" else [{"target": "b", "weight": 0.6, "reason": "split"}]
+    assert draft.slug == "a"
+    assert [edge.model_dump() for edge in draft.connects_to] == expected
+    draft.body = "Edited export"
+    tmp_vault.save_topic(draft)
+    assert parse_frontmatter(draft.path)[0]["connects_to"] == expected
+    check(tmp_vault, notes, {})
+
+
+def test_export_keeps_original_page_for_conflict_detection(tmp_vault):
+    save(tmp_vault, "a", Note("left", "First", "First"))
+    draft = tmp_vault.get("a").model_copy(deep=True)
+    draft.path = tmp_vault.config.inbox_dir / "backup.md"
+    tmp_vault.save_topic(draft)
+    changed = Note("left", "Changed in notebook", "First")
+    save(tmp_vault, "a", changed)
+    draft.path = None
+    draft.body = "Edited export"
+    with pytest.raises(ValueError, match="conflict.*a.md"):
+        tmp_vault.save_topic(draft)
+    check(tmp_vault, {"a": changed}, {})
+
+
+@pytest.mark.parametrize("model", [TopicNode, SkillNode])
+def test_config_before_first_save_selects_notebook(tmp_path, model):
+    first, second = (Vault(Config(data_dir=str(tmp_path / name))) for name in ("one", "two"))
+    for view in (first, second):
+        view.ensure_dirs()
+        write = view.save_topic if model is TopicNode else view.save_skill
+        write(model(slug="a", title="Notebook", body="Original"))
+    untouched = first.get("a").path.read_bytes()
+    writer = Vault(first.config.model_copy())
+    writer.config.data_dir = second.config.data_dir
+    draft = model(slug="a", title="Notebook", body="Revised")
+    write = writer.save_topic if model is TopicNode else writer.save_skill
+    write(draft)
+
+    assert first.get("a").path.read_bytes() == untouched
+    assert first.get("a").body == "Original"
+    assert draft.path == second.get("a").path
+    for view in (writer, second, Vault(second.config).load()):
+        assert view.get("a").body == "Revised"
+
+
+@pytest.mark.parametrize("model", [TopicNode, SkillNode])
+@pytest.mark.parametrize("outcome", ["before", "after", "success"])
+def test_edge_save_under_split_filename(tmp_vault, model, outcome):
+    write = tmp_vault.save_topic if model is TopicNode else tmp_vault.save_skill
+    write(model(slug="a", body="First"))
+    save(tmp_vault, "b", Note("right", "Second", "Second"))
+    reader = Vault(tmp_vault.config).load()
+    source = tmp_vault.get("a")
+    source.path = source.path.with_name("split.md")
+    source.body = "Split"
+    split = Edge(target="b", weight=0.6, reason="split")
+    original = Edge(target="b", weight=0.4, reason="original")
+    with replacement(outcome):
+        tmp_vault.add_edge("a", "b", split.weight, split.reason)
+
+    for edited in (False, True):
+        if edited:
+            tmp_vault.add_edge("a", "b", original.weight, original.reason)
+        for view in (tmp_vault, reader, Vault(tmp_vault.config).load()):
+            assert view.get("a").body == "First"
+            expected = [original] if edited else []
+            assert view.get("a").connects_to == view.edges_from("a") == expected
+            incoming = [("a", original)] if edited else []
+            if outcome == "before":
+                assert view.get("split") is None
+            else:
+                assert view.get("a") is not view.get("split")
+                assert view.get("split").body == "Split"
+                assert view.get("split").connects_to == view.edges_from("split") == [split]
+                incoming.append(("split", split))
+            assert view.edges_to("b") == incoming
+
+
+@pytest.mark.parametrize("model", [TopicNode, SkillNode])
+@pytest.mark.parametrize("outcome", ["before", "after", "success"])
+def test_save_backing_path_without_slug(tmp_vault, model, outcome):
+    write = tmp_vault.save_topic if model is TopicNode else tmp_vault.save_skill
+    write(model(slug="a", body="First"))
+    save(tmp_vault, "b", Note("right", "Second", "Second"))
+    alias = tmp_vault.get("a").path
+    backing = tmp_vault.config.inbox_dir / "backing.md"
+    alias.rename(backing)
+    alias.symlink_to(backing)
+    reader = Vault(tmp_vault.config).load()
+    edge = Edge(target="b", weight=0.6, reason="split")
+    draft = model(path=backing, body="Revised", connects_to=[edge])
+    with replacement(outcome):
+        write(draft)
+
+    assert alias.is_symlink()
+    expected = [] if outcome == "before" else [edge]
+    for view in (tmp_vault, reader, Vault(tmp_vault.config).load()):
+        assert view.all_slugs() == ["a", "b"]
+        assert view.get("a").body == ("First" if outcome == "before" else "Revised")
+        assert view.get("a").connects_to == view.edges_from("a") == expected
+        assert view.edges_to("b") == [("a", item) for item in expected]
+        assert view.edges_from("backing") == []
+
+
+@pytest.mark.parametrize("outcome", ["before", "after", "success"])
+def test_directory_case_follows_filesystem_identity(tmp_path, outcome):
+    root = tmp_path / "Notebook"
+    alternate = tmp_path / "notebook"
+    writer, reader = (Vault(Config(data_dir=str(path))) for path in (root, alternate))
+    old = Edge(target="b", weight=0.2, reason="original")
+    new = Edge(target="b", weight=0.8, reason="revised")
+    for view in (writer, reader):
+        view.ensure_dirs()
+        view.load()
+        if not view.get("a"):
+            for slug in "ab":
+                save(view, slug, Note(slug, f"Page {slug}", slug))
+            view.add_edge("a", "b", old.weight, old.reason)
+
+    # Case-sensitive volumes have two independent notebooks here.
+    same = root.samefile(alternate)
+    with replacement(outcome):
+        writer.add_edge("a", "b", new.weight, new.reason)
+    for live, changed in ((writer, True), (reader, same)):
+        expected = new if changed and outcome != "before" else old
+        for view in (live, Vault(live.config).load()):
+            assert view.get("a").connects_to == view.edges_from("a") == [expected]
+            assert view.edges_to("b") == [("a", expected)]
+
+
+@pytest.mark.parametrize("direction", ["from", "to"])
+def test_lookup_during_body_save_keeps_unchanged_link(tmp_vault, monkeypatch, direction):
+    for slug in "ab":
+        save(tmp_vault, slug, Note(slug, f"Page {slug}", slug))
+    edge = Edge(target="b", weight=0.6, reason="split")
+    tmp_vault.add_edge("a", "b", edge.weight, edge.reason)
+    reader = Vault(tmp_vault.config).load()
+    rebuilding, resume = Event(), Event()
+    index_links = reader._index_links
+    lock = reader._write_lock
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                resume.set()
+                lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    def pause_rebuild(*args, **kwargs):
+        rebuilding.set()
+        assert resume.wait(5), "lookup neither blocked nor finished"
+        index_links(*args, **kwargs)
+
+    def lookup():
+        result = reader.edges_from("a") if direction == "from" else reader.edges_to("b")
+        resume.set()
+        return result
+
+    monkeypatch.setattr(reader, "_write_lock", ObservedLock())
+    monkeypatch.setattr(reader, "_index_links", pause_rebuild)
+    tmp_vault.get("a").body = "Revised"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writing = pool.submit(tmp_vault.save_topic, tmp_vault.get("a"))
+        assert rebuilding.wait(5)
+        reading = pool.submit(lookup)
+        writing.result()
+        assert reading.result() == ([edge] if direction == "from" else [("a", edge)])
+    assert reader.get("a").body == "Revised"
+    assert Vault(reader.config).load().edges_to("b") == [("a", edge)]
