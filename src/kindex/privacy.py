@@ -69,8 +69,9 @@ _EMPTY_COOKIE = (
     # Check the first word after a label and any blockquote, list or task markers.
     rf"|{_QUOTED_LABEL}:?[ \t]*\r?\n[ \t]*(?:>[ \t]*)*"
     r"(?:[-*+•—][ \t]+(?:\[[ x]\][ \t]+)?)?"
-    # The observation can start with an emphasized word or an inline link.
-    r"(?![^\s=]+[ \t]*=)\*{0,3}(?:\w|\[[^\]\r\n]+\]\([^\r\n)]*\))"
+    # Allow a word, parenthesized observation or inline link after emphasis.
+    r"(?![^\s=]+[ \t]*=)\*{0,3}"
+    r"(?:\w|\(\w[^)\r\n]*\)|\[[^\]\r\n]+\]\([^\r\n)]*\))"
     # A second word can complete a cookie name ("session id=value").
     # Check both leading tokens for assignment, allowing measurements later.
     r"|(?![^\s=]+(?:[^\S\r\n]+|\r?\n[ \t]*)[^\s=]+[^\S\r\n]*=)"
