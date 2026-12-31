@@ -1502,3 +1502,161 @@ def test_split_using_second_filename_keeps_source_independent(tmp_vault, action)
     assert tmp_vault.topics["a"] is not tmp_vault.topics["b"]
     for view in (tmp_vault, other):
         check(view, notes, {("a", "b"): (0.6, "split")})
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_switching_notebooks_during_replace_cannot_redirect_a_reader(tmp_path, committed):
+    from kindex.config import Config
+
+    first, second = (Vault(Config(data_dir=str(tmp_path / name))) for name in ("one", "two"))
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    other = {s: Note(s, f"Other {s}", s) for s in "ab"}
+    for vault, pages in ((first, notes), (second, other)):
+        vault.ensure_dirs()
+        for slug, note in pages.items():
+            save(vault, slug, note)
+    second.add_edge("a", "b", 0.2, "other")
+    untouched = second.topics["a"].path.read_bytes()
+    selected = tmp_path / "selected"
+    selected.symlink_to(first.data_path, target_is_directory=True)
+    writer = Vault(Config(data_dir=str(selected))).load()
+    replace = os.replace
+
+    def switch(src, dst):
+        if committed:
+            replace(src, dst)
+        selected.unlink()
+        selected.symlink_to(second.data_path, target_is_directory=True)
+        raise InterruptedError("switched")
+
+    with patch("kindex.vault.os.replace", switch), pytest.raises(InterruptedError, match="switched"):
+        writer.add_edge("a", "b", 0.6, "split")
+
+    # A subsequent save by a reader with a fixed data_dir must stay there.
+    notes["a"] = notes["a"]._replace(body="Local revision")
+    first.topics["a"].body = notes["a"].body
+    first.save_topic(first.topics["a"])
+    assert second.topics["a"].path.read_bytes() == untouched
+    check(first, notes, {("a", "b"): (0.6, "split")} if committed else {})
+    assert writer.topics["a"].path == first.config.topics_dir / "a.md"
+    assert writer.edges_from("a") == first.edges_from("a")
+    assert writer.edges_to("b") == first.edges_to("b")
+    for view in (second, writer.load()):
+        check(view, other, {("a", "b"): (0.2, "other")})
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_recursive_yaml_alias_during_recovery(tmp_vault, committed):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    path = tmp_vault.topics["c"].path
+    text = path.read_text(encoding="utf-8").replace(
+        "---\n", "---\ndetails: &loop {self: *loop, flag: true}\nitems: &items [*items]\n", 1
+    )
+    path.write_text(text, encoding="utf-8")
+    tmp_vault.load()
+    reader = Vault(tmp_vault.config).load()
+    # Recovery must still notice a change after the recursive reference.
+    path.write_text(text.replace("flag: true", "flag: 1"), encoding="utf-8")
+    replace = os.replace
+    interruption = InterruptedError("interrupted")
+
+    def interrupt(src, dst):
+        if committed:
+            replace(src, dst)
+        raise interruption
+
+    with patch("kindex.vault.os.replace", interrupt), pytest.raises(InterruptedError) as raised:
+        tmp_vault.add_edge("a", "b", 0.6, "split")
+    assert raised.value is interruption
+    for view in (tmp_vault, reader):
+        check(view, notes, {("a", "b"): (0.6, "split")} if committed else {})
+        details = view.topics["c"].details
+        assert details["self"] is details
+        assert type(details["flag"]) is int and details["flag"] == 1
+        items = view.topics["c"].items
+        assert items[0] is items
+
+
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("copy", ["shallow", "list", "deep"])
+@pytest.mark.parametrize("update", [False, True])
+def test_split_copy_keeps_its_own_links(tmp_vault, copy, update, registered):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug in ("a", "c"):
+        save(tmp_vault, slug, notes[slug])
+    links = {}
+    if update:
+        links["a", "c"] = links["b", "c"] = (0.2, "original")
+        tmp_vault.add_edge("a", "c", *links["a", "c"])
+    source = tmp_vault.topics["a"]
+    split = source.model_copy(deep=True) if copy == "deep" else source.model_copy()
+    if copy == "list":
+        split.connects_to = list(source.connects_to)
+    split.path = source.path.with_name("b.md")
+    split.slug, split.topic = "b", "id-b"
+    split.description, split.body, split.excerpt = notes["b"]
+    if registered:
+        save(tmp_vault, "b", Note("blank", "", ""))
+        tmp_vault.topics["b"] = split
+    tmp_vault.save_topic(split)
+    check(tmp_vault, notes, links)
+
+    target = "c" if update else "b"
+    links["a", target] = (0.6, "split")
+    tmp_vault.add_edge("a", target, *links["a", target])
+    check(tmp_vault, notes, links)
+    notes["b"] = notes["b"]._replace(body="Edited split")
+    split.body = notes["b"].body
+    tmp_vault.save_topic(split)
+    check(tmp_vault, notes, links)
+
+
+def test_shallow_copy_into_another_notebook(tmp_vault):
+    from kindex.config import Config
+
+    other = Vault(Config(data_dir=str(tmp_vault.data_path / "other")))
+    other.ensure_dirs()
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+        other.save_topic(tmp_vault.topics[slug].model_copy(update={"path": None}))
+
+    tmp_vault.add_edge("a", "b", 0.6, "split")
+    draft = other.topics["a"]
+    revised = notes["a"]._replace(body="Local revision")
+    draft.body = revised.body
+    other.save_topic(draft)
+    check(other, {**notes, "a": revised}, {})
+    check(tmp_vault, notes, {("a", "b"): (0.6, "split")})
+
+
+@pytest.mark.parametrize("rename_first", [False, True])
+def test_case_variant_save_matches_directory_entries(tmp_vault, rename_first):
+    save(tmp_vault, "note", Note("old", "First", "First"))
+    save(tmp_vault, "b", Note("target", "Second", "Second"))
+    tmp_vault.add_edge("note", "b", 0.6, "old")
+    reader = Vault(tmp_vault.config).load()
+    original = tmp_vault.topics["note"].path
+    destination = original.with_name("Note.md")
+    if rename_first:
+        # Exercise the replacement on case-sensitive filesystems too.
+        original.rename(destination)
+    replaces_original = destination.exists()
+    revised = Note("new", "Replacement", "New")
+    save(tmp_vault, "Note", revised)
+
+    names = {path.stem for path in original.parent.glob("*.md")}
+    assert len(names) == (2 if replaces_original else 3)
+    old = Edge(target="b", weight=0.6, reason="old")
+    for view in (tmp_vault, reader, Vault(tmp_vault.config).load()):
+        assert set(view.topics) == names
+        assert view.edges_to("b") == ([] if replaces_original else [("note", old)])
+        assert view.edges_from("note") == ([] if replaces_original else [old])
+        assert view.edges_from("Note") == []
+        slug = "Note" if "Note" in names else "note"
+        replacement = view.topics[slug]
+        assert (replacement.slug, replacement.topic) == (slug, "id-Note")
+        assert (replacement.description, replacement.body, replacement.excerpt) == revised
+        assert replacement.connects_to == []

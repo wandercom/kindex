@@ -262,20 +262,32 @@ def _merge_links(
 
 
 def _same_yaml_value(left: object, right: object) -> bool:
-    """Python equality alone treats YAML true, 1 and 1.0 as interchangeable."""
-    if left is right:
-        return True
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        left, right = list(left.items()), list(right.items())
-    if isinstance(left, (list, tuple)):
-        return len(left) == len(right) and all(
-            _same_yaml_value(a, b) for a, b in zip(left, right)
-        )
-    if isinstance(left, set):
-        return {(type(v), v) for v in left} == {(type(v), v) for v in right}
-    return left == right
+    """Compare YAML values by type and content, including recursive aliases."""
+    pending = [(left, right)]
+    seen = set()
+    while pending:
+        left, right = pending.pop()
+        if left is right:
+            continue
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, (dict, list, tuple)):
+            # An alias can refer back to its enclosing list or mapping.
+            pair = id(left), id(right)
+            if pair in seen:
+                continue
+            seen.add(pair)
+            if len(left) != len(right):
+                return False
+            pending.extend(zip(left, right))
+            if isinstance(left, dict):
+                pending.extend(zip(left.values(), right.values()))
+        elif isinstance(left, set):
+            if {(type(v), v) for v in left} != {(type(v), v) for v in right}:
+                return False
+        elif left != right:
+            return False
+    return True
 
 
 def _sync_node(
@@ -323,9 +335,9 @@ def _sync_node(
 
 
 class Vault:
-    """A Conv knowledge graph backed by the filesystem.
+    """A knowledge graph backed by a Markdown directory.
 
-    Data lives at config.data_path (default ~/.conv/).
+    Changes to the configured directory or its symlink take effect on load().
     """
 
     def __init__(self, config: Config | None = None, config_path: str | None = None):
@@ -338,30 +350,35 @@ class Vault:
         # A source slug alone cannot distinguish topic and skill backlinks.
         # In each reverse list, all topic entries precede the skill entries.
         self._topic_backlink_count: dict[str, int] = defaultdict(int)
-        # Views of the same directory must serialize the entire read-modify-write.
-        self._group = _views_for(self.data_path)
+        self._bind_directory(self.config.data_path)
+
+    def _bind_directory(self, directory: Path) -> None:
+        # Keep the paths, lock and readers bound to one resolved directory.
+        # A symlink or config change selects another notebook only on load().
+        self._paths = self.config.model_copy(update={"data_dir": str(directory)})
+        self._group = _views_for(directory)
         self._write_lock = self._group.lock
 
     @property
     def data_path(self) -> Path:
-        return self.config.data_path
+        # The stored path is already absolute and resolved at binding time.
+        return Path(self._paths.data_dir)
 
     def ensure_dirs(self) -> None:
         """Create data directories if they don't exist."""
-        for d in [self.config.topics_dir, self.config.skills_dir,
-                  self.config.inbox_dir, self.config.tmp_dir]:
+        for d in [self._paths.topics_dir, self._paths.skills_dir,
+                  self._paths.inbox_dir, self._paths.tmp_dir]:
             d.mkdir(parents=True, exist_ok=True)
 
     def load(self) -> Vault:
         """Load all topics and skills from disk, build indexes."""
         # Config.data_path resolves the selected directory on each access.
         # A changed setting or a retargeted symlink can move this view.
-        group = _views_for(self.data_path)
-        if group is not self._group:
+        directory = self.config.data_path
+        if directory != self.data_path:
             with self._write_lock:
                 self._group.views.discard(self)
-                self._group = group
-                self._write_lock = group.lock
+                self._bind_directory(directory)
 
         # Never rebuild between file replacement and edge publication.
         with self._write_lock:
@@ -380,7 +397,7 @@ class Vault:
         return self
 
     def _load_topics(self) -> None:
-        td = self.config.topics_dir
+        td = self._paths.topics_dir
         if not td.exists():
             return
         for f in sorted(td.glob("*.md")):
@@ -389,7 +406,7 @@ class Vault:
             self._baseline[f] = node.model_copy(deep=True)
 
     def _load_skills(self) -> None:
-        sd = self.config.skills_dir
+        sd = self._paths.skills_dir
         if not sd.exists():
             return
         for f in sorted(sd.glob("*.md")):
@@ -429,7 +446,7 @@ class Vault:
                 # The alias itself moved or became unreadable since load.
                 self._recover_from_disk(node.path, force_links=False)
                 return
-            model = TopicNode if alias.parent == self.config.topics_dir else SkillNode
+            model = TopicNode if alias.parent == self._paths.topics_dir else SkillNode
             page = _node_from_fields(model, alias, *parse_frontmatter(alias))
             self._observe_node(page)
             self._publish_page(page)
@@ -438,7 +455,7 @@ class Vault:
     def _publish_page(self, node: _Node) -> None:
         # A topic and skill can share a slug. Read the sibling's durable
         # links, since its merge baseline can predate another writer's edit.
-        other = self.config.skills_dir if isinstance(node, TopicNode) else self.config.topics_dir
+        other = self._paths.skills_dir if isinstance(node, TopicNode) else self._paths.topics_dir
         path = other / f"{node.slug}.md"
         sibling = self._saved_links(path)
         if sibling and path not in self._baseline:
@@ -496,8 +513,8 @@ class Vault:
 
     def _atomic_write(self, path: Path, content: str) -> None:
         """Write to tmp, then os.replace() for crash safety."""
-        self.config.tmp_dir.mkdir(parents=True, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(dir=self.config.tmp_dir, suffix=".md")
+        self._paths.tmp_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=self._paths.tmp_dir, suffix=".md")
         try:
             try:
                 remaining = memoryview(content.encode("utf-8"))
@@ -518,20 +535,38 @@ class Vault:
         """Keep a Save As draft independent from its previous filename."""
         # Both the slug and path can be edited. Find the draft by identity,
         # including when it was loaded in another view of this notebook.
+        registered = False
+        shared = False
+        edge_ids = {id(edge) for edge in node.connects_to}
         for view in {self, *self._group.views}:
             pages = view.topics if isinstance(node, TopicNode) else view.skills
-            names = [slug for slug, draft in pages.items() if draft is node]
+            names = []
+            for slug, draft in pages.items():
+                if draft is node:
+                    names.append(slug)
+                elif draft.connects_to is node.connects_to or (
+                    edge_ids and not edge_ids.isdisjoint(map(id, draft.connects_to))
+                ):
+                    # A caller can register a copy over an existing page.
+                    shared = True
             for slug in names:
                 original = directory / f"{slug}.md"
                 if original == destination:
+                    if original in view._baseline:
+                        registered = True
                     continue
                 if original in view._baseline:
                     pages[slug] = view._baseline[original].model_copy(deep=True)
                 else:
                     del pages[slug]
+        if not registered or shared:
+            # A new draft can share the list or individual Edge objects with
+            # its source, even in a different notebook. Existing pages keep
+            # their caller-held references for in-place synchronization.
+            node.connects_to = deepcopy(node.connects_to)
 
     def _save_node(self, node: _Node, path: Path, *, links: list[Edge] | None = None) -> None:
-        directory = self.config.topics_dir if isinstance(node, TopicNode) else self.config.skills_dir
+        directory = self._paths.topics_dir if isinstance(node, TopicNode) else self._paths.skills_dir
         # load() only sees immediate Markdown children. An explicit export
         # must never acquire a graph identity from an unrelated file's stem.
         member = path.name.endswith(".md") and (
@@ -551,10 +586,17 @@ class Vault:
             _sync_node(node, before, snapshot)
             return
 
+        # An unindexed spelling may already open a page on a case-insensitive
+        # filesystem. Only the directory listing after replacement determines
+        # which name survives and which backlinks must be removed.
+        reconcile_names = path not in self._baseline and path.exists()
         try:
             self._atomic_write(path, content)
             self._record_save(node, before, snapshot)
-            self._publish_links(snapshot)
+            if reconcile_names:
+                self._recover_from_disk(path, force_links=False)
+            else:
+                self._publish_links(snapshot)
         except BaseException:
             # Cancellation can arrive after replacement or during publication.
             # Don't repeat an interrupted publication or adopt another writer's
@@ -590,10 +632,10 @@ class Vault:
         """Reconcile every open view with one scan of the durable pages."""
         views = {self, *self._group.views}
         missing = {path for view in views for path in view._baseline}
-        saved = Vault(self.config)
+        saved = Vault(self._paths)
         for directory, model in (
-            (self.config.topics_dir, TopicNode),
-            (self.config.skills_dir, SkillNode),
+            (self._paths.topics_dir, TopicNode),
+            (self._paths.skills_dir, SkillNode),
         ):
             # Trust the listed spellings. After a case-only rename the old
             # path can still be readable but no longer names a second page.
@@ -636,13 +678,13 @@ class Vault:
     def save_topic(self, node: TopicNode) -> None:
         with self._write_lock:
             if node.path is None:
-                node.path = self.config.topics_dir / f"{node.slug}.md"
+                node.path = self._paths.topics_dir / f"{node.slug}.md"
             self._save_node(node, node.path)
 
     def save_skill(self, node: SkillNode) -> None:
         with self._write_lock:
             if node.path is None:
-                node.path = self.config.skills_dir / f"{node.slug}.md"
+                node.path = self._paths.skills_dir / f"{node.slug}.md"
             self._save_node(node, node.path)
 
     def add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
@@ -656,7 +698,7 @@ class Vault:
         if node is None:
             raise KeyError(f"Node '{source}' not found")
 
-        directory = self.config.topics_dir if isinstance(node, TopicNode) else self.config.skills_dir
+        directory = self._paths.topics_dir if isinstance(node, TopicNode) else self._paths.skills_dir
         path = node.path or directory / f"{source}.md"
         if path.exists():
             current = _node_from_fields(type(node), path, *parse_frontmatter(path))
