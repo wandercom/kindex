@@ -88,23 +88,46 @@ def _serialize_node(node: TopicNode | SkillNode) -> str:
     return serialize_frontmatter(meta, node.body)
 
 
-def _number_links(edges: list[Edge]) -> dict[tuple[str, int], Edge]:
-    """Distinguish parallel links by their order within each target."""
-    counts = defaultdict(int)
-    numbered = {}
-    for edge in edges:
-        numbered[edge.target, counts[edge.target]] = edge
-        counts[edge.target] += 1
-    return numbered
+def _align_links(previous: list[Edge], edges: list[Edge]) -> dict[tuple[str, int], Edge]:
+    """Match each view to baseline slots while retaining the view's order."""
+    available = defaultdict(list)
+    for index, edge in enumerate(previous):
+        available[edge.target].append(index)
+
+    # Edges have no persistent IDs. Reserve unchanged links before matching
+    # single-field edits, so removing a sibling cannot shift a survivor.
+    # Break ambiguous ties in list order.
+    slots = {}
+    for required in (2, 1, 0):
+        for pos, edge in enumerate(edges):
+            if pos in slots:
+                continue
+            candidates = available[edge.target]
+            for index in candidates:
+                old = previous[index]
+                if (old.reason == edge.reason) + (old.weight == edge.weight) >= required:
+                    slots[pos] = index
+                    candidates.remove(index)
+                    break
+
+    # Number additions separately per target, outside the baseline range.
+    additions = defaultdict(int)
+    aligned = {}
+    for pos, edge in enumerate(edges):
+        if pos not in slots:
+            additions[edge.target] -= 1
+            slots[pos] = additions[edge.target]
+        aligned[edge.target, slots[pos]] = edge
+    return aligned
 
 
 def _merge_links(previous: list[Edge], pending: list[Edge], saved: list[Edge]) -> list[Edge]:
     if saved == previous:
         return pending
 
-    baseline = _number_links(previous)
-    local = _number_links(pending)
-    current = _number_links(saved)
+    baseline = {(edge.target, i): edge for i, edge in enumerate(previous)}
+    local = _align_links(previous, pending)
+    current = _align_links(previous, saved)
     for key, old in baseline.items():
         edit = local.get(key)
         if edit is None:

@@ -542,3 +542,31 @@ def test_recovery_with_unfinished_draft(tmp_vault, committed, field):
     for slug in notes:
         assert tmp_vault.edges_from(slug) == fresh.edges_from(slug)
         assert sorted(tmp_vault.edges_to(slug)) == sorted(fresh.edges_to(slug))
+
+
+@pytest.mark.parametrize("remove_locally", [False, True])
+@pytest.mark.parametrize("removed", [0, 1])
+def test_parallel_link_edit_survives_removal(tmp_vault, remove_locally, removed):
+    for slug in "abc":
+        save(tmp_vault, slug, Note(slug, "Page", slug))
+    node = tmp_vault.topics["a"]
+    node.connects_to = [
+        Edge(target="b", weight=0.2, reason="first"),
+        Edge(target="b", weight=0.4, reason="second"),
+    ]
+    tmp_vault.save_topic(node)
+    local = Vault(tmp_vault.config).load()
+    remote = Vault(tmp_vault.config).load()
+    deleting, editing = (local, remote) if remove_locally else (remote, local)
+    deleting.topics["a"].connects_to.pop(removed)
+    editing.topics["a"].connects_to[1 - removed].reason = "revised"
+    remote.save_topic(remote.topics["a"])
+    local.add_edge("a", "c", 0.7, "new")
+
+    survivor = Edge(target="b", weight=0.4 if removed == 0 else 0.2, reason="revised")
+    added = Edge(target="c", weight=0.7, reason="new")
+    for view in (local, Vault(local.config).load()):
+        assert view.topics["a"].connects_to == [survivor, added]
+        assert view.edges_from("a") == [survivor, added]
+        assert view.edges_to("b") == [("a", survivor)]
+        assert view.edges_to("c") == [("a", added)]
