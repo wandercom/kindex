@@ -164,15 +164,16 @@ def _snapshot_current(store: "Store", row: Row) -> bool:
 
 def _same_binding(store: "Store", row: Row) -> Row | None:
     """Refresh a retry's snapshot across unrelated commits, including renames."""
-    # Rebinds and imports log in their transaction, even if the original
-    # digest and both clocks are restored before the next read.
+    # import_node also logs metadata-only updates. For imports, compare the
+    # binding and clocks here and the file version in validate(). Explicit
+    # rebinds and replacements invalidate even an identical binding.
     return store.conn.execute(
         _OBSERVATION + """
         AND nodes.rowid = ? AND referent = ? AND created_at IS ?
         AND asserted_at IS ? AND true_of IS ?
         AND NOT EXISTS (
             SELECT 1 FROM activity_log WHERE id > ? AND target_id = nodes.id
-            AND action IN ('bind_referent', 'import_node', 'add_node', 'delete_node')
+            AND action IN ('bind_referent', 'add_node', 'delete_node')
         )""",
         (row["id"], row["binding_rowid"], row["referent"], row["created_at"],
          row["asserted_at"], row["true_of"], row["last_activity"]),
@@ -248,9 +249,6 @@ def _sweep_node(
         node = store._row_to_dict(row)
         before = _file_version(node, base) if attempt else None
         check = check_node_referent(node, base)
-        needs_marker = check.status in ("stale", "missing") or (
-            check.status == "fresh" and bool((node.get("extra") or {}).get("referent_stale"))
-        )
 
         def validate(observed: Row) -> Row | None:
             if _snapshot_current(store, observed):
@@ -265,15 +263,22 @@ def _sweep_node(
                 return None
             return current
 
-        row = validate(row)
-        if row is None:
+        current = validate(row)
+        # A partial import can add a stale marker without changing the binding.
+        extra = node.get("extra")
+        if current is not None and current["extra"] != row["extra"]:
+            extra = store._row_to_dict(current)["extra"]
+        needs_marker = check.status in ("stale", "missing") or (
+            check.status == "fresh" and bool((extra or {}).get("referent_stale"))
+        )
+        if current is None:
             if attempt and not needs_marker:
                 return None
             continue
         if not needs_marker:
-            return row, check, False
+            return current, check, False
         try:
-            row, cleared = _update_marker(store, row, check, validate)
+            row, cleared = _update_marker(store, current, check, validate)
             return row, check, cleared
         except _BindingChanged:
             continue

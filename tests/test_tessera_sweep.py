@@ -762,3 +762,101 @@ def test_fresh_check_between_unrelated_writes(tmp_path, monkeypatch):
             assert _library_state(store) == after_edit
         finally:
             writer.conn.rollback()
+
+
+@pytest.mark.parametrize("mode", ["staged", "batch"])
+@pytest.mark.parametrize("target", ["a", "z"], ids=["inaccessible", "changed"])
+def test_sweep_during_metadata_imports(tmp_path, monkeypatch, inspection_error, mode, target):
+    config = Config(data_dir=str(tmp_path / "library"))
+    paths = {"a": tmp_path / "blocked", "z": tmp_path / "changed"}
+    paths["z"].write_bytes(b"changed")
+    metadata = {"intent": "Review", "domains": ["drawing"], "aka": ["Draft"]}
+    records = [{"id": target, key: value} for key, value in metadata.items()]
+    stages = [[record] for record in records] if mode == "staged" else [records]
+    original = Path.is_file
+
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        for key, path in paths.items():
+            _add_sketch(store, key, path)
+        update = store.atomic_extra_update
+
+        def import_next():
+            batch = stages.pop(0)
+            assert import_records(writer, batch)["updated"] == len(batch)
+
+        def inspect(path):
+            # Commit one partial update per inspection, including any retries.
+            if path == paths[target] and stages:
+                import_next()
+            return original(path)
+
+        def mark(key, mutate):
+            # Finish the remaining imports before the marker write even if
+            # the sweep can reuse a check without another inspection.
+            if key == target:
+                while stages:
+                    import_next()
+            return update(key, mutate)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        monkeypatch.setattr(store, "atomic_extra_update", mark)
+        report = stale_sweep(store, base_dir=tmp_path)
+        assert inspection_error and not stages
+        assert report["checked"] == 2
+        assert [entry["id"] for entry in report["missing"]] == ["a"]
+        assert [entry["id"] for entry in report["stale"]] == ["z"]
+
+    with closing(Store(config)) as reopened:
+        for key, path in paths.items():
+            node = reopened.peek_node(key)
+            if key == target:
+                assert {field: node[field] for field in metadata} == metadata
+            assert node["content"] == f"Note {key}"
+            assert node["referent"] == {
+                "path": path.name, "digest_scope": "file", "content_digest": GOLD,
+            }
+            marker = node["extra"]["referent_stale"]
+            assert marker["expected_digest"] == GOLD
+            if key == "a":
+                assert marker["reason"] == "referent-missing"
+                assert marker["actual_digest"] is None
+            else:
+                assert marker["reason"] == "digest-mismatch"
+                assert marker["actual_digest"] == sha256(b"changed").hexdigest()
+
+
+@pytest.mark.parametrize("data", [b"gold", b"changed"], ids=["same-binding", "new-digest"])
+def test_fresh_retry_clears_concurrently_imported_marker(tmp_path, monkeypatch, data):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(data)
+    digest = sha256(data).hexdigest()
+    stages = [{"id": "a", "intent": "Review"}]
+    if digest != GOLD:
+        # A real digest replacement must invalidate the retry even though
+        # the file itself never changes during the sweep.
+        binding = {"path": sketch.name, "digest_scope": "file", "content_digest": digest}
+        stages.append({"id": "a", "referent": binding})
+    stages.append({"id": "a", "extra": {"referent_stale": {"reason": "upstream-stale"}}})
+    original = Path.is_file
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", sketch)
+
+        def inspect(path):
+            if path == sketch and stages:
+                record = stages.pop(0)
+                result = import_records(writer, [record], replace="referent" in record)
+                assert result["updated"] == 1
+            return original(path)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        report = stale_sweep(store, tmp_path)
+        assert not stages
+        assert report["checked"] == report["fresh"] == 1
+        assert [entry["id"] for entry in report["cleared"]] == ["a"]
+
+    with closing(Store(config)) as reopened:
+        node = reopened.peek_node("a")
+        assert node["intent"] == "Review"
+        assert node["referent"]["content_digest"] == digest
+        assert "referent_stale" not in node["extra"]
