@@ -47,8 +47,8 @@ def _csv_partial_result(adapter: Adapter, error: Exception) -> IngestResult:
     if trace is None or trace.tb_next is None:
         return IngestResult()
     trace = trace.tb_next
-    # A wrapper may initialize its own result before calling super().ingest().
-    # Prefer the innermost receipt on this adapter over that pending result.
+    # A wrapper can accumulate completed batches in result before calling
+    # super().ingest() for the batch that failed.
     partial = IngestResult()
     while trace:
         frame = trace.tb_frame
@@ -73,7 +73,11 @@ def _csv_partial_result(adapter: Adapter, error: Exception) -> IngestResult:
             and type(values.get("created")) is int
             and type(values.get("skipped")) is int
         ):
-            return IngestResult(created=values["created"], skipped=values["skipped"])
+            return replace(
+                partial,
+                created=partial.created + values["created"],
+                skipped=partial.skipped + values["skipped"],
+            )
     return partial
 
 

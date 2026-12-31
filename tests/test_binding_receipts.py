@@ -181,3 +181,29 @@ def test_csv_retry_does_not_mutate_previous_receipt(tmp_path):
         assert progress.errors == []
         progress.warnings.clear()
         assert first.warnings == second.warnings == ["missing header"]
+
+
+def test_csv_completed_batch_survives_later_partial_batch(tmp_path):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    csv_adapter = runpy.run_path(str(template / "kindex_adapter_csv.py"))["CSVAdapter"]
+
+    class BatchCSV(csv_adapter):
+        def ingest(self, store, *, paths, **kwargs):
+            result = IngestResult()
+            for path in paths:
+                batch = super().ingest(store, path=str(path), **kwargs)
+                result.created += batch.created
+                result.skipped += batch.skipped
+            return result
+
+    first = tmp_path / "first.csv"
+    second = tmp_path / "second.csv"
+    first.write_text("title,content\nPaste,leaf\nPaste,leaf\n", encoding="utf-8")
+    second.write_text("title,content\nPaste,leaf\nRoot,stem\nGrain," +
+                      "x" * (csv.field_size_limit() + 1), encoding="utf-8")
+    with closing(Store(Config(data_dir=str(tmp_path)))) as store:
+        result = run_adapter(BatchCSV(), store, paths=[first, second])
+        assert {node["title"] for node in store.all_nodes()} == {"Paste", "Root"}
+        assert (result.created, result.updated, result.skipped) == (2, 0, 2)
+        assert len(result.errors) == 1
+        assert "field larger than field limit" in result.errors[0]
