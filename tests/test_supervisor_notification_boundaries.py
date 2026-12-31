@@ -64,19 +64,21 @@ def test_desktop_retry_at_cooldown_expiry(inbox, monkeypatch):
     conn, alert = inbox
     desktop = Mock(return_value={"accepted": True, "error": None})
     monkeypatch.setattr(notifications, "submit_desktop", desktop)
-    expiry = START + CONFIG["cooldown_seconds"]
+    first_send = START + 60
+    cooldown = CONFIG["cooldown_seconds"]
 
     def check(now):
         notifications.reconcile(conn, [ISSUE], now, CONFIG, notify=True, mail_sender=None)
 
-    check(START)
+    check(first_send)
     desktop.assert_called_once()
-    desktop.reset_mock()
-    check(expiry - 1)
-    desktop.assert_not_called()
-    check(expiry)
-    desktop.assert_called_once()
-    assert desktop.call_args.args[0]["id"] == alert["id"]
+    for expiry in (first_send + cooldown, first_send + 2 * cooldown):
+        desktop.reset_mock()
+        check(expiry - 1)
+        desktop.assert_not_called()
+        check(expiry)
+        desktop.assert_called_once()
+        assert desktop.call_args.args[0]["id"] == alert["id"]
 
 
 def test_resolved_alert_and_transports_retained_through_day_30(inbox):
@@ -96,6 +98,11 @@ def test_resolved_alert_and_transports_retained_through_day_30(inbox):
 
     retained = ([resolved], {"desktop", "mail"})
     assert sweep(resolved) == retained
+    assert notifications.acknowledge(conn, alert["id"], resolved + DAY)["ok"]
+    row = conn.execute(
+        "SELECT resolved_at, updated_at FROM health_alerts WHERE id = ?", (alert["id"],)
+    ).fetchone()
+    assert tuple(row) == (resolved, resolved + DAY)
     assert sweep(resolved + 29.5 * DAY) == retained
     assert sweep(resolved + 30 * DAY) == retained
     assert sweep(resolved + 30 * DAY + 1) == ([], set())
