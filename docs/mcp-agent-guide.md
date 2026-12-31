@@ -120,15 +120,16 @@ relevant results before relying on them. To list a tag, use
 miss matches. Active is the stored status, so skip any marked ended or not yet started.
 `list_nodes` stops at `limit` (default 100, at most 200) without saying so.
 
-Check the `State` line on every `show`, including a replacement's. If a note has ended
-with no current replacement, search for one using words from the question, not just the
-old note's title.
+Given a node ID, go straight to `show`: `search` doesn't index IDs. Check the `State`
+line on every `show`, including a replacement's. If a note has ended with no current
+replacement, search for one using words from the question, not just the old note's title.
 
 Active doesn't mean verified. Before a consequential step, also search with
 `trusted_only=True`. It leaves out unverified notes and verified ones that contradict each
-other, so compare it with a plain search. If current notes conflict, recommend the
-verified one, unless another shows it is out of date, and say what disagrees. If neither
-or both are verified, check the source; if that doesn't settle it, say so.
+other, so compare it with a plain search. If it finds nothing relevant, check the source
+before acting. If current notes conflict, recommend the verified one, unless another shows
+it is out of date, and say what disagrees. If neither or both are verified, check the
+source; if that doesn't settle it, say so.
 
 ### Capture Knowledge
 
