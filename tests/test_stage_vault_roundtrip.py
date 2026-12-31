@@ -436,6 +436,32 @@ def test_parallel_links_keep_independent_edits(tmp_vault, edited, other_writer):
         ]
 
 
+@pytest.mark.parametrize("drafts, expected", [
+    ([(0.4, "local")], [(0.4, "saved"), (0.4, "local")]),
+    ([(0.2, "saved")], [(0.4, "saved"), (0.2, "saved")]),
+    ([(0.4, "saved")], [(0.4, "saved")]),
+    ([(0.2, "local"), (0.4, "saved"), (0.4, "saved")],
+     [(0.4, "saved"), (0.2, "local"), (0.4, "saved")]),
+], ids=["different-reason", "different-weight", "identical", "overlapping-repeats"])
+def test_parallel_link_additions_from_two_views(tmp_vault, drafts, expected):
+    for slug in "abc":
+        save(tmp_vault, slug, Note(slug, "Page", slug))
+    other = Vault(tmp_vault.config).load()
+    tmp_vault.topics["a"].connects_to.extend(
+        Edge(target="b", weight=w, reason=r) for w, r in drafts
+    )
+    other.add_edge("a", "b", 0.4, "saved")
+    tmp_vault.add_edge("a", "c", 0.7, "new")
+
+    parallel = [Edge(target="b", weight=w, reason=r) for w, r in expected]
+    added = Edge(target="c", weight=0.7, reason="new")
+    for view in (tmp_vault, Vault(tmp_vault.config).load()):
+        assert view.topics["a"].connects_to == [*parallel, added]
+        assert view.edges_from("a") == [*parallel, added]
+        assert view.edges_to("b") == [("a", edge) for edge in parallel]
+        assert view.edges_to("c") == [("a", added)]
+
+
 @pytest.mark.parametrize("edit", ["append", "remove", "revise", "other_writer"])
 def test_interruption_indexes_only_saved_links(tmp_vault, edit):
     notes = {s: Note(s, f"Page {s}", s) for s in "abc"}

@@ -88,7 +88,10 @@ def _serialize_node(node: TopicNode | SkillNode) -> str:
     return serialize_frontmatter(meta, node.body)
 
 
-def _align_links(previous: list[Edge], edges: list[Edge]) -> dict[tuple[str, int], Edge]:
+_LinkKey = int | tuple[str, float, str, int]
+
+
+def _align_links(previous: list[Edge], edges: list[Edge]) -> dict[_LinkKey, Edge]:
     """Match each view to baseline slots while retaining the view's order."""
     available = defaultdict(list)
     for index, edge in enumerate(previous):
@@ -110,14 +113,17 @@ def _align_links(previous: list[Edge], edges: list[Edge]) -> dict[tuple[str, int
                     candidates.remove(index)
                     break
 
-    # Number additions separately per target, outside the baseline range.
+    # Only baseline links share a slot across views. Match new links by
+    # their full value and occurrence so distinct parallel additions survive.
     additions = defaultdict(int)
-    aligned = {}
+    aligned: dict[_LinkKey, Edge] = {}
     for pos, edge in enumerate(edges):
-        if pos not in slots:
-            additions[edge.target] -= 1
-            slots[pos] = additions[edge.target]
-        aligned[edge.target, slots[pos]] = edge
+        if pos in slots:
+            aligned[slots[pos]] = edge
+        else:
+            fields = (edge.target, edge.weight, edge.reason)
+            additions[fields] += 1
+            aligned[(*fields, additions[fields])] = edge
     return aligned
 
 
@@ -125,11 +131,10 @@ def _merge_links(previous: list[Edge], pending: list[Edge], saved: list[Edge]) -
     if saved == previous:
         return pending
 
-    baseline = {(edge.target, i): edge for i, edge in enumerate(previous)}
     local = _align_links(previous, pending)
     current = _align_links(previous, saved)
-    for key, old in baseline.items():
-        edit = local.get(key)
+    for key, old in enumerate(previous):
+        edit = local.pop(key, None)
         if edit is None:
             current.pop(key, None)
         elif key in current:
@@ -137,9 +142,8 @@ def _merge_links(previous: list[Edge], pending: list[Edge], saved: list[Edge]) -
                 current[key].reason = edit.reason
             if edit.weight != old.weight:
                 current[key].weight = edit.weight
-    for key, edit in local.items():
-        if key not in baseline:
-            current.setdefault(key, edit)
+    # Only additions remain. Keep saved order and append unmatched drafts.
+    current.update(local)
     return list(current.values())
 
 
