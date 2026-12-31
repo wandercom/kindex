@@ -68,7 +68,9 @@ _EMPTY_COOKIE = (
     rf"""|{_QUOTED_LABEL}[^\w\s='"\\]+(?:\w|{_QUOTED_LABEL}(?![^\S\r\n]*=))"""
     # Check the first word after a label and any blockquote, list or task markers.
     rf"|{_QUOTED_LABEL}:?[ \t]*\r?\n[ \t]*(?:>[ \t]*)*"
-    r"(?:[-*+•—][ \t]+(?:\[[ x]\][ \t]+)?)?"
+    # Unicode symbols such as bullets, dashes and arrows can mark an item.
+    # Keep ASCII markers explicit so assignments and escapes cannot qualify.
+    r"(?:(?:[-*+]|[^\x00-\x7f\w\s])[ \t]+(?:\[[ x]\][ \t]+)?)?"
     # Allow a word, parenthesized observation or inline link after emphasis.
     r"(?![^\s=]+[ \t]*=)\*{0,3}"
     r"(?:\w|\(\w[^)\r\n]*\)|\[[^\]\r\n]+\]\([^\r\n)]*\))"

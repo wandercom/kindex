@@ -28,7 +28,7 @@ def check_books(books):
         for label, node_id in ids.items():
             assert store.get_node(node_id)["content"] == notes[label]
         for word in ("outward", "inward", "clockwise"):
-            expected = {ids[label] for label, note in notes.items() if word in note}
+            expected = {ids[label] for label, note in notes.items() if word in note.casefold()}
             assert {row["id"] for row in store.fts_search(word)} == expected
         visible = set(ids.values())
         records = [
@@ -40,6 +40,9 @@ def check_books(books):
 
 @pytest.mark.parametrize("label,note", [
     ("disk", "Cookie:\n\ndisk pleated outward"),
+    ("disk", 'Cookie:\n\n"Outward":\n→ disk pleated along the rim'),
+    ("disk", 'Cookie.\n\n"Outward":\n→ disk pleated along the rim'),
+    ("rosette", "Cookie:\r\n\r\n'Clockwise':\r\n  ↳ rosette folded at the center"),
     ("disk", 'Cookie:\n\n"Disk":\n> pleated outward'),
     ("disk", 'Cookie:\n\n"Disk":\n[pleated outward](#fold)'),
     ("rosette", "Cookie:\r\n\r\n'Rosette':\r\n> - [twisted clockwise](#fold)"),
@@ -185,6 +188,8 @@ def test_cookie_pair_after_blank_line(notebooks, prefix, suffix):
 @pytest.mark.parametrize("paragraph,expected", [
     ('"session id=paperfold"', REDACTED),
     ("'session id = paperfold'", REDACTED),
+    ('"sid=paperfold"\n→ disk pleated along the rim', f"{REDACTED}\n→ disk pleated along the rim"),
+    ('"Outward":\n→ disk pleated, password=paperfold', f'"Outward":\n→ disk pleated, password={REDACTED}'),
     ("'Twas folded outward at angle=30 degrees.", "'Twas folded outward at angle=30 degrees."),
 ])
 def test_cookie_paragraph_assignments(notebooks, paragraph, expected):
