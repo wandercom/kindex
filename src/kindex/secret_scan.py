@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
@@ -208,8 +209,12 @@ def _apply_archive(path: Path, mask: SecretMask, report: MaskScanReport) -> None
 
 
 def _display_table(name: str) -> str:
-    """Keep ordinary labels readable and delimit ambiguous list entries."""
+    """Quote ambiguous labels and escape names stdout cannot represent."""
     if not name or name != name.strip() or ',' in name or '"' in name or not name.isprintable():
+        return json.dumps(name)
+    try:
+        name.encode(getattr(sys.stdout, "encoding", None) or "utf-8")
+    except UnicodeEncodeError:
         return json.dumps(name)
     return name
 
