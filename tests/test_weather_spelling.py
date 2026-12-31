@@ -52,3 +52,14 @@ def test_weather_spelling(tmp_path, monkeypatch, seed):
 
     with closing(Store(config)) as reopened:
         check_reads(reopened, "fog")
+
+
+def test_pasted_bullet_folded_fallback(tmp_path, monkeypatch):
+    for key in ("KIN_PROFILE", "KIN_PROJECT", "KIN_PROJECT_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        store.add_node("Weiss", node_id="plain", audience="private")
+        build_cues(store)
+        assert cue_candidates(store, "Weiß") == [("plain", 1.0)]
+        assert cue_candidates(store, "\uf0b7Weiß") == [("plain", 1.0)]
