@@ -47,7 +47,7 @@ def release_files(version, count):
 
 class TestSyncVersion(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="release: test ")
+        tmp = tempfile.TemporaryDirectory(prefix="release: test $unset ")
         self.addCleanup(tmp.cleanup)
         self.repo = Path(tmp.name).resolve()
         self.env = {
@@ -137,7 +137,8 @@ class TestSyncVersion(unittest.TestCase):
 }
 """
         )
-        self.env.update(BASH_ENV=str(shim), FAIL_FILE=str(launcher))
+        # Bash expands BASH_ENV. Use the hook's cwd to keep TMPDIR out of that expansion.
+        self.env.update(BASH_ENV=f"./{shim.name}", FAIL_FILE=str(launcher))
 
         def fixture_paths():
             return {p for p in self.repo.rglob("*") if ".git" not in p.relative_to(self.repo).parts}
