@@ -10,6 +10,7 @@ import pytest
 
 from kindex import dream, dream_deep
 from kindex.config import Config
+from kindex.locks import lock_node, unlock_node
 from kindex.store import Store
 
 
@@ -453,3 +454,127 @@ def test_late_title_conflict_leaves_unrelated_prefix_alone(tmp_path, local_summa
         assert dream.dream_lightweight(config, store)["merged"] == 0
         assert not store.edges_from("props")
         assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+
+
+def _cli(path, *args):
+    proc = subprocess.run(
+        [sys.executable, "-m", "kindex.cli", *args, "--data-dir", str(path)],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+def _moon_summary(config, store):
+    _add_moon_cluster(store)
+    assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 1
+    summary, = [
+        node for node in store.all_nodes()
+        if node["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE
+    ]
+    return summary
+
+
+@pytest.mark.parametrize("mode", ["lightweight", "full"])
+@pytest.mark.parametrize("weight", [0.2, 0.8])
+def test_separate_edit_then_routine_dream(tmp_path, local_summary, mode, weight):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        summary = _moon_summary(config, store)
+        store.add_node("Curtain call", summary["content"], node_id="curtain", weight=weight)
+
+    # Neither this editor nor the scheduled Dream process has run deep Dream.
+    _cli(tmp_path, "edit", "curtain", "--title", summary["title"])
+    flags = ["--lightweight"] if mode == "lightweight" else []
+    result = json.loads(_cli(tmp_path, "dream", "--json", *flags))
+    assert result["mode"] == mode
+    assert result["merges_skipped_unprotected"] == 0
+
+    with closing(Store(config)) as store:
+        curtain = store.peek_node("curtain")
+        assert curtain["status"] == "active"
+        assert curtain["title"] == summary["title"]
+        assert curtain["content"] == summary["content"]
+        assert not store.edges_from("curtain")
+        assert result["merged"] == 0
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        assert store.resolve_node_for_write(curtain["title"])["id"] == "curtain"
+        assert store.peek_node(summary["id"])["status"] == "active"
+        assert sorted(
+            edge["to_id"] for edge in store.edges_from(summary["id"])
+            if edge["type"] == "context_of"
+        ) == ["cue", "light", "moon", "rope"]
+
+
+def test_reopened_title_collision_with_unrelated_content(tmp_path, local_summary):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        summary = _moon_summary(config, store)
+        store.add_node("Curtain call", "Fold the velvet drape.", node_id="curtain")
+
+    _cli(tmp_path, "edit", "curtain", "--title", summary["title"])
+    with closing(Store(config)) as store:
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        assert store.resolve_node_for_write(summary["title"])["id"] == "curtain"
+        updated = store.peek_node(summary["id"])
+        assert updated["title"] != summary["title"]
+        assert updated["content"] == summary["content"]
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        assert store.peek_node(summary["id"])["title"] == updated["title"]
+        store.check_fts_integrity()
+
+    _cli(tmp_path, "edit", summary["title"], "--content", "Pack the drape.")
+    with closing(Store(config)) as store:
+        assert store.peek_node("curtain")["content"] == "Pack the drape."
+        assert store.peek_node(summary["id"])["content"] == summary["content"]
+
+
+def test_summary_relocation_respects_lock_and_records_rename(tmp_path, local_summary):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        summary = _moon_summary(config, store)
+        nid = summary["id"]
+        lock = lock_node(store, nid, "editor")
+        store.add_node(summary["title"], summary["content"], node_id="curtain")
+        assert store.peek_node(nid)["title"] == summary["title"]
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        locked = store.peek_node(nid)
+        assert locked["title"] == summary["title"]
+        assert locked["extra"]["lock"] == lock
+        assert unlock_node(store, nid, "editor")
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        assert store.resolve_node_for_write(summary["title"])["id"] == "curtain"
+        renamed = store.peek_node(nid)
+        assert renamed["title"] != summary["title"]
+        edits = [
+            event for event in store.recent_activity()
+            if event["target_id"] == nid and event["action"] == "edit_node"
+        ]
+        assert [event["details"]["diffs"]["title"] for event in edits] == [
+            {"old": summary["title"], "new": renamed["title"]},
+        ]
+
+
+def test_immediate_rename_is_audited_once(tmp_path, local_summary):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        summary = _moon_summary(config, store)
+        store.add_node("Curtain call", "Fold the drape.", node_id="curtain")
+        store.edit_node("curtain", title=summary["title"])
+        assert store.resolve_node_for_write(summary["title"])["id"] == "curtain"
+        new_title = store.peek_node(summary["id"])["title"]
+        assert new_title != summary["title"]
+        store.check_fts_integrity()
+
+    with closing(Store(config)) as store:
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        changes = [
+            event for event in store.recent_activity()
+            if event["target_id"] == summary["id"]
+            and event["action"] in ("update_node", "edit_node")
+        ]
+        assert len(changes) == 1
+        assert changes[0]["actor"] == "dream-cycle"
+        assert changes[0]["details"]["diffs"]["title"] == {
+            "old": summary["title"], "new": new_title,
+        }

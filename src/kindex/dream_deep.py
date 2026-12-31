@@ -12,7 +12,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sqlite3
 import subprocess
+from copy import copy
 from typing import TYPE_CHECKING, AbstractSet
 
 if TYPE_CHECKING:
@@ -29,6 +31,8 @@ from .dream import (
 
 from .privacy import protect_logger, redact_text
 from .privacy import redacting_print as print
+from .schema import edit_class_for
+from .store import EditPolicyError, LockHeldError, active_lock
 
 logger = protect_logger(logging.getLogger(__name__))
 
@@ -78,6 +82,16 @@ def _summary_title(store: Store, signature: str, title: str) -> str:
     raise ValueError("No available cluster summary title prefix")
 
 
+class _SummaryTransaction:
+    """Run update_node inside the note writer's transaction."""
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.execute = connection.execute
+
+    def commit(self) -> None:
+        """The writer commits the note, summary and audit row together."""
+
+
 def _reserve_summary_titles(store: Store, labels: dict[str, tuple[str, str]]) -> None:
     """Disambiguate later copies made on the same connection.
 
@@ -92,41 +106,47 @@ def _reserve_summary_titles(store: Store, labels: dict[str, tuple[str, str]]) ->
         if f"{signature[:8]} · " in title
     }
 
-    def copied_summary(title: str, content: str) -> str | None:
+    def disambiguate(title: str, content: str) -> None:
         prefix = title.lower()[:4]
         nid = owners.get(prefix)
         if nid is None:
-            return None
+            return
         summary = store.peek_node(nid)
-        if not summary or summary["title"].lower()[:4] != prefix:
-            return None
-        if summary["title"].lower() == title.lower():
-            return nid
-        note = {"title": title, "content": content}
-        # Either node can sort first by weight in the fuzzy scan.
-        score = max(combined_similarity(summary, note), combined_similarity(note, summary))
-        if score >= DEFAULT_MERGE_THRESHOLD:
-            return nid
-        return None
+        if (
+            not summary or summary["status"] != "active" or summary["type"] != "concept"
+            or summary["prov_source"] != CLUSTER_SUMMARY_SOURCE
+            or summary["title"].lower()[:4] != prefix
+            or active_lock(summary) is not None
+            or edit_class_for("concept", store.config.edit_policy) != "editable"
+        ):
+            return
+        if summary["title"].lower() != title.lower():
+            note = {"title": title, "content": content}
+            # Either node can sort first by weight in the fuzzy scan.
+            score = max(combined_similarity(summary, note), combined_similarity(note, summary))
+            if score < DEFAULT_MERGE_THRESHOLD:
+                return
 
-    def relocate(nid: str, title: str) -> str:
-        candidate = _summary_title(store, labels[nid][0], title)
+        candidate = _summary_title(store, labels[nid][0], summary["title"])
+        # The incoming write already holds the SQLite write lock. As in
+        # coordination archival, let update_node share that transaction.
+        writer = copy(store)
+        writer._conn = _SummaryTransaction(store.conn)
+        writer.update_node(nid, title=candidate, _log_activity=False)
+        store._log_in_transaction(
+            store.conn, "update_node", nid, candidate, "dream-cycle",
+            {"fields": ["title"], "diffs": {"title": {"old": summary["title"], "new": candidate}}},
+        )
         owners[candidate.lower()[:4]] = nid
-        return candidate
 
-    store.conn.create_function("kindex_copied_summary", 2, copied_summary)
-    store.conn.create_function("kindex_summary_title", 2, relocate)
+    store.conn.create_function("kindex_disambiguate_summary", 2, disambiguate)
     for event, operation in (("insert", "INSERT"), ("edit", "UPDATE OF title, content, status")):
         store.conn.execute(f"""
             CREATE TEMP TRIGGER IF NOT EXISTS kindex_summary_{event}
             AFTER {operation} ON main.nodes
             WHEN NEW.status = 'active' AND NEW.prov_source != '{CLUSTER_SUMMARY_SOURCE}'
             BEGIN
-                UPDATE nodes
-                   SET title = kindex_summary_title(id, title), updated_at = NEW.updated_at
-                 WHERE id = kindex_copied_summary(NEW.title, NEW.content)
-                   AND prov_source = '{CLUSTER_SUMMARY_SOURCE}'
-                   AND type = 'concept' AND status = 'active';
+                SELECT kindex_disambiguate_summary(NEW.title, NEW.content);
             END
         """)
 
@@ -191,16 +211,30 @@ def dream_deep(
 
     # A note added since the last deep cycle can match a generated title.
     if summary_labels and not dry_run:
+        # Write resolution compares active titles regardless of the content
+        # or the bounded population and prefix buckets used by fuzzy dedup.
+        ambiguous = {
+            row["title"].lower() for row in store.conn.execute(
+                """SELECT title FROM nodes WHERE status = 'active'
+                     GROUP BY lower(title) HAVING count(*) > 1"""
+            )
+        }
         at_risk = {
             nid for left, right, _ in find_duplicates(store)["merge"]
             for nid in (left, right)
         }
         for nid, (signature, title) in summary_labels.items():
-            if nid not in at_risk:
+            if nid not in at_risk and title.lower() not in ambiguous:
                 continue
-            title = _summary_title(store, signature, title)
-            store.update_node(nid, title=title)
-            summary_labels[nid] = signature, title
+            try:
+                renamed = store.edit_node(
+                    nid, actor="dream-cycle", policy_overrides=config.edit_policy,
+                    title=_summary_title(store, signature, title),
+                )
+            except (LockHeldError, EditPolicyError) as exc:
+                logger.info("Deferred summary rename for %s: %s", nid, exc)
+                continue
+            summary_labels[nid] = signature, renamed["title"]
 
     attempts = 0
     for cluster in clusters:
