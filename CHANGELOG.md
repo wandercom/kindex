@@ -4,6 +4,8 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.57.0] - 2026-12-31
+
 ### Added
 - A note says whether it still holds wherever it is read: search, ask, context,
   show, lists, recent, status and session start, over MCP and the command line,
@@ -69,6 +71,9 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   list as it is staged, so one that was reviewed since is not staged again, also
   when two hooks read one transcript at once.
 - A captured title of more than one line no longer gets its note refused.
+- Many small faults in how search excerpts are cut, how dates with an offset are
+  read and ordered, how extracted text is matched to its source and how imported
+  evidence is checked.
 
 ## [0.56.0] - 2026-12-29
 
