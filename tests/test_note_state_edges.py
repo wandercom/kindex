@@ -4,10 +4,12 @@ Tasks, watches, reminders, modes and rooms; what a client, a tag or trusted
 recall withholds; a small token budget; and dates that no calendar holds.
 """
 
+import contextlib
 import datetime
 import io
 import json
 import re
+import threading
 import time
 from argparse import Namespace
 from types import SimpleNamespace
@@ -218,7 +220,7 @@ def test_a_hook_does_not_hand_over_a_lifted_rule(monkeypatch, ending, hook, with
 
     assert hook.judge("before") == 1 and SAID in hook.run("before")
     told = hook.state("before")
-    assert list(told["injected"]) == [hook.note] and not told["reserved"]
+    assert list(told["injected"]) == [hook.note] and not told["claims"]
 
     if withdrawn == "before judgement":
         ending[0](hook.store, hook.rule)
@@ -233,14 +235,15 @@ def test_a_hook_does_not_hand_over_a_lifted_rule(monkeypatch, ending, hook, with
             def withdrawn_meanwhile(*args, **kwargs):
                 # The note is in the hook's hands, and off limits to the review it queues.
                 state = hook.state()
-                assert list(state["reserved"]) == [hook.note] and not state["injected"]
+                assert [claim["notes"] for claim in state["claims"].values()] == [[hook.note]]
+                assert not state["injected"]
                 ending[0](hook.store, hook.rule)
                 return queue_next(*args, **kwargs)
 
             monkeypatch.setattr(attention, "prepare_async_attention_review", withdrawn_meanwhile)
     assert SAID not in hook.run()
     kept_quiet = hook.state()
-    assert not kept_quiet["injected"] and not kept_quiet.get("reserved")
+    assert not kept_quiet["injected"] and not kept_quiet.get("claims")
     assert not kept_quiet.get("pheromone_deposits"), "a note nobody was told of was recorded as delivered"
 
 
@@ -256,7 +259,7 @@ def test_a_note_in_hand_is_still_said_when_the_next_review_fails(monkeypatch, ho
     monkeypatch.setattr(attention, step, failed)
     assert SAID in hook.run(deadline_ms=30_000) and failed.called
     state = hook.state()
-    assert list(state["injected"]) == [hook.note] and not state["reserved"]
+    assert list(state["injected"]) == [hook.note] and not state["claims"]
 
 
 @pytest.mark.parametrize("step", ["kindex.attention.format_attention_injections",
@@ -267,7 +270,7 @@ def test_a_note_that_was_not_said_can_be_chosen_again(monkeypatch, hook, step):
         broken.setattr(step, Mock(side_effect=RuntimeError("synthetic failure")))
         assert SAID not in hook.run()
     state = hook.state()
-    assert not state["injected"] and not state["reserved"] and not state.get("pheromone_deposits")
+    assert not state["injected"] and not state["claims"] and not state.get("pheromone_deposits")
     assert hook.judge() and SAID in hook.run()
 
 
@@ -305,7 +308,69 @@ def test_a_note_in_a_hooks_hands_is_not_chosen_again(store):
     second.settle()
     assert eligible()
     killed = datetime.datetime.now() - datetime.timedelta(seconds=attention._RESERVATION_SECONDS + 1)
-    assert eligible({"reserved": {"node:rule": killed.isoformat()}})
+    assert eligible({"claims": {"killed": {"at": killed.isoformat(), "notes": ["node:rule"]}}})
+
+
+@pytest.mark.parametrize("write", ["give up", "deliver", "pick up", "count", "review", "turn off", "inherit", "grade"])
+def test_a_note_picked_up_during_another_write_stays_reserved(tmp_path, monkeypatch, write):
+    """Two processes, one conversation: a second hook picks the note up between
+    the first writer's read of the state and its save."""
+    import kindex.attention as attention
+    import kindex.reinforce as reinforce
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    cfg = Config(data_dir=str(tmp_path / "data"), llm=LLMConfig(enabled=True),
+                 attention=AttentionConfig(enabled=True, tick_interval=9))
+    store = Store(cfg)
+    item = attention.AttentionInjection(id=f"node:{store.add_node('Pump rule')}", title="Pump rule",
+                                        message="Open the valve first.")
+    claim = attention.AttentionClaim(store, cfg, "s")
+    claim.take([item])
+    claim.printed = [item] if write == "deliver" else []
+    other_id = []
+
+    def pick_up():
+        with contextlib.closing(Store(cfg)) as other_store:
+            other = attention.AttentionClaim(other_store, cfg, "s")
+            other_id.append(other.id)
+            other.take([item])
+
+    other = threading.Thread(target=pick_up)
+    save = attention._save_state
+
+    def save_late(*args):
+        if not other_id:
+            other.start()
+            other.join(0.5)
+        save(*args)
+
+    monkeypatch.setattr(attention, "_save_state", save_late)
+    grader = SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: SimpleNamespace(
+        content=[SimpleNamespace(text='{"outcomes": []}')],
+        usage=SimpleNamespace(input_tokens=1, output_tokens=1, cache_creation_input_tokens=0,
+                              cache_read_input_tokens=0))))
+    changed = {
+        "give up": (claim.settle, lambda state: claim.id not in state["claims"]),
+        "deliver": (claim.settle, lambda state: item.id in state["injected"] and claim.id not in state["claims"]),
+        "pick up": (lambda: claim.take([item]), lambda state: len(state["claims"][claim.id]["notes"]) == 2),
+        "count": (lambda: attention._prepare_attention_job(store, cfg, "deploy", "s"),
+                  lambda state: state["ticks"] == 1),
+        "review": (lambda: attention._prepare_attention_job(store, cfg, "deploy", "s", force=True),
+                   lambda state: state["ticks"] == 1),
+        "turn off": (lambda: attention.set_runtime_enabled(store, False, conversation_id="s"),
+                     lambda state: state["enabled"] is False),
+        "inherit": (lambda: attention.clear_runtime_enabled(store, conversation_id="s"),
+                    lambda state: "enabled" not in state),
+        "grade": (lambda: reinforce.reinforce_session(store, cfg, "s", "a finished session", client=grader),
+                  lambda state: state["reinforced_at"]),
+    }
+    act, took_effect = changed[write]
+    act()
+    other.join(10)
+    state = attention._load_state(store, "s")
+    assert took_effect(state)
+    assert state["claims"][other_id[0]]["notes"] == [item.id], "one write undid another's"
+    store.close()
 
 
 def test_a_rule_withdrawn_while_the_judge_thinks_is_not_returned(tmp_path, monkeypatch):
