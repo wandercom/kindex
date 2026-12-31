@@ -69,6 +69,7 @@ from .attention import (
 )
 from .budget import BudgetLedger
 from .config import Config
+from .trust import holds, state_of
 
 if TYPE_CHECKING:
     from .store import Store
@@ -350,7 +351,7 @@ def build_sim_grounding(store: "Store", window: str, config: Config) -> str:
         for task in list_tasks(store, status="all", project_path=str(config._project_path) if config._project_path else None, limit=None):
             extra = task.get("extra") or {}
             # A copy is another tool's work, not something outstanding here.
-            if not extra.get("copy_of") and extra.get("task_status", "open") in ("open", "in_progress"):
+            if not extra.get("copy_of") and holds(task) and extra.get("task_status", "open") in ("open", "in_progress"):
                 _add(f"- [outstanding task] {task.get('title', '')[:160]}", key=task.get("id", ""))
                 if len(parts) >= 3:
                     break
@@ -364,11 +365,11 @@ def build_sim_grounding(store: "Store", window: str, config: Config) -> str:
     for c in (ops.get("constraints") or [])[:3]:
         action = (c.get("extra") or {}).get("action", "warn")
         title = c.get("title", "")[:180]
-        if not _add(f"- [constraint:{action}] {title}", key=title):
+        if not _add(f"- [constraint:{action}] {title}{state_of(store, c).mark()}", key=title):
             break
     for w in (ops.get("watches") or [])[:3]:
         title = w.get("title", "")[:120]
-        if not _add(f"- [watch] {title}", key=title):
+        if not _add(f"- [watch] {title}{state_of(store, w).mark()}", key=title):
             break
 
     try:
@@ -382,7 +383,7 @@ def build_sim_grounding(store: "Store", window: str, config: Config) -> str:
                 continue  # surfaced with action/owner detail by operational_summary below
             title = r.get("title") or r.get("id") or ""
             content = (r.get("content") or "").strip().replace("\n", " ")[:140]
-            if not _add(f"- [{ntype}] {title}" + (f": {content}" if content else ""), key=title):
+            if not _add(f"- [{ntype}] {title}{state_of(store, r).mark()}" + (f": {content}" if content else ""), key=title):
                 break
     except Exception:
         pass

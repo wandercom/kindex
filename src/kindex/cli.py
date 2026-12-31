@@ -188,6 +188,8 @@ def cmd_search(args):
     # the fence note reflects the same filter set the results use.
     fenced_nodes = fence_stats.get("fenced_nodes", [])
 
+    post_filters = []
+
     # --tags: filter by tag membership
     if getattr(args, "tags", None):
         filter_tags = {t.strip().lower() for t in args.tags.split(",") if t.strip()}
@@ -195,8 +197,7 @@ def cmd_search(args):
         def _tag_match(r):
             return bool(filter_tags & {d.lower() for d in (r.get("domains") or [])})
 
-        results = [r for r in results if _tag_match(r)]
-        fenced_nodes = [r for r in fenced_nodes if _tag_match(r)]
+        post_filters.append(_tag_match)
 
     # --mine: filter to nodes owned by current user
     if getattr(args, "mine", False):
@@ -208,8 +209,10 @@ def cmd_search(args):
             owner = extra.get("owner") if isinstance(extra, dict) else None
             return me in (r.get("prov_who") or []) or owner == me
 
-        results = [r for r in results if _mine_match(r)]
-        fenced_nodes = [r for r in fenced_nodes if _mine_match(r)]
+        post_filters.append(_mine_match)
+
+    results, fenced_nodes = ([r for r in rows if all(match(r) for match in post_filters)]
+                             for rows in (results, fenced_nodes))
 
     # The fence note is derived in a single place both surfaces call (R3.1).
     from .retrieve import build_fence_note
@@ -221,8 +224,21 @@ def cmd_search(args):
         from .retrieve import build_trust_note
         trust_note = build_trust_note(fence_stats.get("trusted_omissions"))
 
+    # Matches that no longer hold are named, never quietly left out.
+    # Trusted-only recall admits none; its own note counts what it withheld.
+    from .retrieve import admission, ended_lines, ended_matches, ended_section
+    from .trust import state_of
+    admits = admission(store, tags=(args.tags or "").split(",") if hasattr(args, "tags") else (),
+                       trusted_at=evaluation_time if trusted_only else None)
+    ended = [] if trusted_only else ended_matches(
+        store, query, results, top_k=args.top_k,
+        node_filter=lambda r: all(match(r) for match in post_filters))
+    ended_text = ended_section(ended_lines(store, ended, admits=admits), len(ended))
+
     if not results:
-        print("No results.", file=sys.stderr)
+        print("No current notes match." if ended_text else "No results.", file=sys.stderr)
+        if ended_text:
+            print(ended_text, file=sys.stderr if args.json else sys.stdout)
         if fence_note:
             if args.json:
                 print(fence_note, file=sys.stderr)
@@ -236,6 +252,7 @@ def cmd_search(args):
         out = [{
             "id": r["id"], "type": r["type"], "title": r["title"],
             "weight": r["weight"], "rrf_score": r.get("rrf_score", 0),
+            "state": state_of(store, r, admits=admits).text(),
             "standing": r.get("standing", "unruled"),
             "kinbase": (r.get("extra") or {}).get("kinbase"),
             "kinbase_unknowns": r.get("kinbase_unknowns", []),
@@ -244,6 +261,8 @@ def cmd_search(args):
                       for e in r.get("edges_out", [])],
         } for r in results]
         print(_dumps(out, indent=2))
+        if ended_text:
+            print(ended_text, file=sys.stderr)
         if fence_note:
             print(fence_note, file=sys.stderr)
     else:
@@ -255,7 +274,7 @@ def cmd_search(args):
             content = (r.get("content") or "")[:200]
             edges = r.get("edges_out", [])
 
-            print(f"## [{ntype}] {title} (w={weight:.2f})")
+            print(f"## [{ntype}] {title} (w={weight:.2f}){state_of(store, r, admits=admits).mark()}")
             if content:
                 print(f"  {content}")
             from .kinbase import evidence_note
@@ -265,6 +284,8 @@ def cmd_search(args):
                 connected = ", ".join(e.get("to_title", e["to_id"]) for e in edges[:5])
                 print(f"  → {connected}")
             print()
+        if ended_text:
+            print(ended_text)
         if fence_note:
             print(fence_note)
         if trust_note:
@@ -312,16 +333,24 @@ def cmd_context(args):
         fence_stats=fence_stats,
     )
 
+    from .retrieve import ended_matches
+    ended = [] if trusted_only else ended_matches(store, topic, results, top_k=args.depth or 10)
+
     if args.format == "json":
+        from .trust import state_of
         tier = level or auto_select_tier(tokens)
-        print(_dumps({"query": topic, "level": tier, "results": [{
-            "id": r["id"], "title": r["title"], "type": r["type"],
-        } for r in results]}, indent=2))
+
+        def rows(nodes):
+            return [{"id": r["id"], "title": r["title"], "type": r["type"],
+                     "state": state_of(store, r).text()} for r in nodes]
+
+        print(_dumps({"query": topic, "level": tier, "results": rows(results),
+                      "ended": rows(ended)}, indent=2))
     else:
         block = format_context_block(store, results, query=topic,
                                      level=level, max_tokens_approx=tokens,
                                      trusted_only=trusted_only,
-                                     evaluation_time=evaluation_time)
+                                     evaluation_time=evaluation_time, ended=ended)
         if trusted_only:
             from .retrieve import build_trust_note
             block = block.rstrip() + "\n" + build_trust_note(
@@ -966,14 +995,18 @@ def cmd_show(args):
 
     edges_out = store.edges_from(node["id"])
     edges_in = store.edges_to(node["id"])
+    from .trust import state_of
+    state = state_of(store, node).text()
 
     if args.json:
+        node["state"] = state
         node["edges_out"] = edges_out
         node["edges_in"] = edges_in
         print(_dumps(node, indent=2))
     else:
         print(f"# {node['title']} [{node['type']}]")
         print(f"**ID:** {node['id']}")
+        print(f"**State:** {state}")
         print(f"**Weight:** {node['weight']:.2f}")
         print(f"**Status:** {node['status']}")
         print(f"**Tags:** {', '.join(node.get('tags') or node.get('domains') or [])}")
@@ -1032,13 +1065,18 @@ def cmd_list(args):
         nodes = [n for n in nodes if me in (n.get("prov_who") or [])
                  or (n.get("extra") or {}).get("owner") == me]
 
+    from .retrieve import admission
+    from .trust import state_of
+    admits = admission(store, tags=tag_list or (), every_tag=True)
     if args.json:
         print(_dumps([{"id": n["id"], "type": n["type"], "title": n["title"],
-                        "weight": n["weight"], "status": n["status"]}
+                        "weight": n["weight"], "status": n["status"],
+                        "state": state_of(store, n, admits=admits).text()}
                        for n in nodes], indent=2))
     else:
         for n in nodes:
-            print(f"  [{n['type'][:4]:4s}] {n['title'][:50]:50s} w={n['weight']:.2f}  {n['id']}")
+            print(f"  [{n['type'][:4]:4s}] {n['title'][:50]:50s} w={n['weight']:.2f}  {n['id']}"
+                  f"{state_of(store, n, admits=admits).mark()}")
 
     store.close()
 
@@ -1046,10 +1084,11 @@ def cmd_list(args):
 def cmd_recent(args):
     store = _store(args)
     nodes = store.recent_nodes(n=args.n)
+    from .trust import state_of
 
     for n in nodes:
         when = n.get("updated_at", "")[:16]
-        print(f"  {when}  [{n['type'][:4]}] {n['title'][:50]}  {n['id']}")
+        print(f"  {when}  [{n['type'][:4]}] {n['title'][:50]}  {n['id']}{state_of(store, n).mark()}")
 
     store.close()
 
@@ -1057,11 +1096,12 @@ def cmd_recent(args):
 def cmd_orphans(args):
     store = _store(args)
     orphans = store.orphans()
+    from .trust import state_of
 
     if orphans:
         print(f"{len(orphans)} semantic orphan(s):")
         for n in orphans:
-            print(f"  {n['id']}  [{n['type']}] {n['title']}")
+            print(f"  {n['id']}  [{n['type']}] {n['title']}{state_of(store, n).mark()}")
     else:
         print("No semantic orphans. Graph health: good.")
 
@@ -1085,6 +1125,7 @@ def cmd_status(args):
     operational_types = {"constraint", "directive", "checkpoint", "watch"}
     if trigger or filter_type in operational_types:
         ops = store.operational_summary(trigger=trigger, owner=owner)
+        from .trust import state_of
 
         if args.json:
             print(_dumps({
@@ -1117,7 +1158,7 @@ def cmd_status(args):
                     extra = n.get("extra") or {}
                     action = extra.get("action", "warn")
                     trig = extra.get("trigger", "")
-                    print(f"  [{action:5s}] {n['title'][:60]}")
+                    print(f"  [{action:5s}] {n['title'][:60]}{state_of(store, n).mark()}")
                     if trig:
                         print(f"         trigger: {trig}")
                 print()
@@ -1126,7 +1167,7 @@ def cmd_status(args):
                 print(f"## Checkpoints ({len(ops['checkpoints'])})")
                 for n in ops["checkpoints"]:
                     trig = (n.get("extra") or {}).get("trigger", "")
-                    print(f"  [ ] {n['title'][:60]}")
+                    print(f"  [ ] {n['title'][:60]}{state_of(store, n).mark()}")
                     if trig:
                         print(f"      trigger: {trig}")
                 print()
@@ -2644,14 +2685,15 @@ def _emit_compact_context(store, args, topic: str, *, force: bool = False) -> No
     """
     if not (force or getattr(args, "emit_context", False)) or not topic:
         return
-    from .retrieve import format_context_block, hybrid_search
+    from .retrieve import ended_matches, format_context_block, hybrid_search
     from .vectors import EmbeddingFingerprintMismatch
     try:
         results = hybrid_search(store, topic, top_k=5)
     except EmbeddingFingerprintMismatch as exc:
         print(f"Optional context unavailable: {exc}", file=sys.stderr)
         return
-    print(format_context_block(store, results, query=topic, level="executive"))
+    print(format_context_block(store, results, query=topic, level="executive",
+                               ended=ended_matches(store, topic, results, top_k=5)))
 
 
 # ── prime ─────────────────────────────────────────────────────────────
@@ -3950,8 +3992,13 @@ def cmd_ask(args):
     # Once the answer pipeline has run, its failure is not followed by another
     # model call: that would charge again and repeat any text already shown.
     attempted = cfg.llm.enabled
+    from .retrieve import (ended_lines, ended_matches, ended_section, format_context_block,
+                           hybrid_search)
     if result is not None:
         print("" if result.streamed else result.answer)
+        ended = ended_matches(store, question, [])
+        if ended:
+            print(f"\n{ended_section(ended_lines(store, ended), len(ended))}")
         if result.omitted or result.truncated:
             print(f"Note: {result.omitted} retrieved item(s) did not fit in the context"
                   f"{f' and {result.truncated} were shortened' if result.truncated else ''} "
@@ -3960,8 +4007,6 @@ def cmd_ask(args):
         return
 
     qtype = _classify_question(question)
-
-    from .retrieve import format_context_block, hybrid_search
 
     # Adjust top_k based on question type
     top_k_map = {
@@ -3973,9 +4018,15 @@ def cmd_ask(args):
     top_k = top_k_map.get(qtype, 10)
 
     results = hybrid_search(store, question, top_k=top_k)
+    ended = ended_matches(store, question, results, top_k=top_k)
+    ended_text = ended_section(ended_lines(store, ended), len(ended))
 
     if not results:
-        print("No relevant knowledge found.", file=sys.stderr)
+        if ended:
+            print("No current notes match.", file=sys.stderr)
+            print(ended_text)
+        else:
+            print("No relevant knowledge found.", file=sys.stderr)
         store.close()
         return
 
@@ -3985,6 +4036,8 @@ def cmd_ask(args):
 
     if answer:
         print(answer)
+        if ended:
+            print(f"\n{ended_text}")
     else:
         # Fallback: show classified context
         level_map = {
@@ -3994,7 +4047,7 @@ def cmd_ask(args):
             "exploratory": "abridged",
         }
         level = level_map.get(qtype, "abridged")
-        block = format_context_block(store, results, query=question, level=level)
+        block = format_context_block(store, results, query=question, level=level, ended=ended)
         reason = "No answer drafted" if attempted else "No LLM available"
         print(f"[{qtype} question] ({reason} — showing search results)\n")
         print(block)
@@ -4665,6 +4718,8 @@ def _cmd_task(args, store):
             max_priority=getattr(args, "priority", None),
             limit=getattr(args, "limit", 20),
         )
+        from .trust import with_state
+        tasks = with_state(store, tasks)
         if getattr(args, "json", False):
             print(_dumps(tasks))
         elif not tasks:
@@ -4679,6 +4734,8 @@ def _cmd_task(args, store):
             raise ValueError("Usage: kin task show --task-id <id>")
         node = store.get_node(task_id)
         if node and node.get("type") == "task":
+            from .trust import with_state
+            [node] = with_state(store, [node])
             if getattr(args, "json", False):
                 print(_dumps(node))
             else:
@@ -4813,6 +4870,8 @@ def _cmd_task(args, store):
         seed_ids = [r["id"] for r in results]
 
         tasks = nearby_tasks(store, seed_ids, max_hops=2)
+        from .trust import with_state
+        tasks = with_state(store, tasks)
         if getattr(args, "json", False):
             print(_dumps(tasks))
         elif not tasks:
@@ -5094,7 +5153,9 @@ def cmd_mode(args):
             print("Usage: kin mode show <name>", file=sys.stderr)
             store.close()
             return
+        from .trust import with_state
         mode = get_mode(store, name)
+        [mode] = with_state(store, [mode]) if mode else [None]
         default = DEFAULT_MODES.get(name) if not mode else None
         print(format_mode_detail(name, mode=mode, default=default))
 
@@ -5587,6 +5648,12 @@ def cmd_prompt_check(args):
     Outputs plain text to stdout that Claude Code adds as visible context.
     Designed to be fast (<2s). Outputs nothing if no reminders are due.
     """
+    from contextlib import ExitStack
+    with ExitStack() as on_exit:
+        _prompt_check(args, on_exit)
+
+
+def _prompt_check(args, on_exit):
     import time
 
     # Measured from process start: the host's two seconds include the shell
@@ -5605,11 +5672,14 @@ def cmd_prompt_check(args):
     strict_scope = bool(getattr(args, "conversation_id", None))
 
     # Conversation-attention checks are separate from time-due reminders.
-    attention_lines: list[str] = []
+    # A failed section is skipped and recorded once the hook has answered:
+    # one invocation that fails as a whole writes only the catch-all's event.
+    section_failures: list[tuple[str, Exception]] = []
+    claim = None
     try:
         from .attention import (
+            AttentionClaim,
             _load_state,
-            _record_attention_delivery,
             extract_conversation_text,
             format_attention_injections,
             pop_pending_attention_injections,
@@ -5646,28 +5716,15 @@ def cmd_prompt_check(args):
             fallback_to_cwd=False,
         )
         if conversation_text and conversation_id:
-            pending = pop_pending_attention_injections(
+            claim = AttentionClaim(store, cfg, conversation_id)
+            on_exit.callback(claim.settle)
+            claim.take(pop_pending_attention_injections(
                 store,
                 cfg,
                 conversation_id,
                 conversation_text,
                 tick=int(_load_state(store, conversation_id).get("ticks", 0)),
-            )
-            if pending:
-                _record_attention_delivery(store, cfg, conversation_id, pending)
-                attention_lines.extend(format_attention_injections(
-                    {"injections": [
-                        {
-                            "id": item.id,
-                            "title": item.title,
-                            "message": item.message,
-                            "reason": item.reason,
-                            "confidence": item.confidence,
-                        }
-                        for item in pending
-                    ]},
-                    display=cfg.attention.display,
-                ))
+            ))
             # The judgement runs in the background drain, which records its
             # own spend; this hook waits only as long as its budget allows. A
             # synchronous call with no deadline was killed by the host
@@ -5684,7 +5741,8 @@ def cmd_prompt_check(args):
             )
             job = prepared.get("job") or {}
             if job and time.monotonic() < deadline:
-                judged = wait_for_pending_attention(
+                # After the queued items popped above, not instead of them.
+                claim.take(wait_for_pending_attention(
                     store,
                     cfg,
                     conversation_id,
@@ -5692,25 +5750,10 @@ def cmd_prompt_check(args):
                     tick=int(prepared.get("ticks", 0) or 0),
                     job_id=str(job.get("job_id") or ""),
                     deadline=deadline,
-                )
-                if judged:
-                    _record_attention_delivery(store, cfg, conversation_id, judged)
-                    # After the queued lines popped above, not instead of them.
-                    attention_lines += format_attention_injections(
-                        {"injections": [
-                            {
-                                "id": item.id,
-                                "title": item.title,
-                                "message": item.message,
-                                "reason": item.reason,
-                                "confidence": item.confidence,
-                            }
-                            for item in judged
-                        ]},
-                        display=cfg.attention.display,
-                    )
-    except Exception:
-        attention_lines = []
+                ))
+    except Exception as exc:
+        # What is already in hand is still said.
+        section_failures.append(("prompt-check.attention", exc))
 
     # Operator guidance is session-scoped: a new session (SessionStart) clears it
     # and tells you once, so stale steering never silently outlives a restart.
@@ -5731,9 +5774,6 @@ def cmd_prompt_check(args):
 
     # Collab updates: new targeted/broadcast messages since the agent's read
     # cursor + standing inject messages, with a per-conversation cooldown.
-    # A failed section is skipped and recorded once the hook has answered:
-    # one invocation that fails as a whole writes only the catch-all's event.
-    section_failures: list[tuple[str, Exception]] = []
     collab_lines: list[str] = []
     collab_failures: list[Exception] = []
     try:
@@ -5763,7 +5803,8 @@ def cmd_prompt_check(args):
         from .retrieve import graph_text
         from .scoping import item_matches_conversation
         from .tasks import list_tasks
-        urgent_tasks = list_tasks(store, status="open", limit=5)
+        from .trust import holds
+        urgent_tasks = [t for t in list_tasks(store, status="open", limit=None) if holds(t)][:5]
         for t in urgent_tasks:
             if not item_matches_conversation(
                 t,
@@ -5787,8 +5828,21 @@ def cmd_prompt_check(args):
         for section, exc in section_failures:
             _record_section_degraded(section, exc, cfg)
 
+    # Everything above takes time, and a note can be withdrawn meanwhile: what
+    # is printed, and recorded as delivered, is decided here.
+    attention_lines: list[str] = []
+    attention_ready: list = []
+    if claim is not None:
+        try:
+            attention_ready = claim.ready()
+            attention_lines = format_attention_injections(
+                {"injections": [vars(item) for item in attention_ready]}, display=cfg.attention.display)
+        except Exception as exc:
+            section_failures.append(("prompt-check.attention", exc))
+
     if (not due and not attention_lines and not task_lines and not sim_lines
             and not collab_lines):
+        on_exit.close()
         store.close()
         record_section_failures()
         return
@@ -5859,6 +5913,9 @@ def cmd_prompt_check(args):
     )
     if rendered:
         print(rendered)
+        if claim is not None and attention_lines:
+            claim.printed = attention_ready
+    on_exit.close()
     store.close()
     record_section_failures()
 
@@ -5877,13 +5934,13 @@ def cmd_attention_hook(args):
     )
     from .agent_settings import apply_agent_overrides, resolve_agent_instance_key
     from .attention import (
+        AttentionClaim,
         extract_conversation_text,
         format_attention_injections,
         is_background_action,
         pop_pending_attention_injections,
         prepare_async_attention_review,
         read_hook_payload,
-        _record_attention_delivery,
         _load_state,
         resolve_conversation_id,
         wait_for_pending_attention,
@@ -5925,6 +5982,7 @@ def cmd_attention_hook(args):
     deadline_ms = max(0, int(getattr(args, "deadline_ms", 3500) or 3500))
     deadline = time.monotonic() + (deadline_ms / 1000.0)
     store = None
+    claim = None
     try:
         cfg = _config(args)
         store = _hook_store(args, cfg)
@@ -5949,63 +6007,49 @@ def cmd_attention_hook(args):
             allow_if_needed()
             return
 
-        delivered = pop_pending_attention_injections(
+        claim = AttentionClaim(store, cfg, conversation_id)
+        pending = pop_pending_attention_injections(
             store,
             cfg,
             conversation_id,
             text,
             tick=int(_load_state(store, conversation_id).get("ticks", 0)),
         )
-        if delivered:
-            _record_attention_delivery(store, cfg, conversation_id, delivered)
-
-        prepared = prepare_async_attention_review(
-            store,
-            cfg,
-            text,
-            conversation_id,
-            force=getattr(args, "force", False),
-            adapter=scope_adapter(adapter),
-            client=adapter,
-            agent_instance=agent_instance,
-        )
-        job = prepared.get("job") or {}
-        if job and time.monotonic() < deadline:
-            immediate = wait_for_pending_attention(
+        try:
+            claim.take(pending)
+            prepared = prepare_async_attention_review(
                 store,
                 cfg,
-                conversation_id,
                 text,
-                tick=int(prepared.get("ticks", 0) or 0),
-                job_id=str(job.get("job_id") or ""),
-                deadline=deadline,
+                conversation_id,
+                force=getattr(args, "force", False),
+                adapter=scope_adapter(adapter),
+                client=adapter,
+                agent_instance=agent_instance,
             )
-            if immediate:
-                _record_attention_delivery(store, cfg, conversation_id, immediate)
-                delivered.extend(immediate)
+            job = prepared.get("job") or {}
+            if job and time.monotonic() < deadline:
+                claim.take(wait_for_pending_attention(
+                    store,
+                    cfg,
+                    conversation_id,
+                    text,
+                    tick=int(prepared.get("ticks", 0) or 0),
+                    job_id=str(job.get("job_id") or ""),
+                    deadline=deadline,
+                ))
+        except Exception as exc:
+            # What is already in hand is still said.
+            _record_hook_failure(args, exc)
 
-        deduped: list = []
-        seen = set()
-        for injection in delivered:
-            key = (injection.id, injection.message)
-            if key in seen:
-                continue
-            seen.add(key)
-            deduped.append(injection)
-        if not deduped:
+        # The wait above takes time, and a note can be withdrawn meanwhile: what
+        # is printed, and recorded as delivered, is decided here.
+        ready = claim.ready()
+        if not ready:
             allow_if_needed()
             return
 
-        result = {"injections": [
-            {
-                "id": item.id,
-                "title": item.title,
-                "message": item.message,
-                "reason": item.reason,
-                "confidence": item.confidence,
-            }
-            for item in deduped
-        ]}
+        result = {"injections": [vars(item) for item in ready]}
         lines = format_attention_injections(result, display=cfg.attention.display)
         if supervisor_context:
             lines.append(supervisor_context)
@@ -6020,6 +6064,7 @@ def cmd_attention_hook(args):
         )
         if rendered:
             print(rendered)
+            claim.printed = ready
     except Exception as exc:
         # Fail open, but never silently: a refused scope or a broken store
         # used to vanish here (or, as SystemExit, block the host). The same
@@ -6032,6 +6077,8 @@ def cmd_attention_hook(args):
             pass
         allow_if_needed()
     finally:
+        if claim is not None:
+            claim.settle()
         if store is not None:
             try:
                 store.close()
@@ -7840,7 +7887,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("invalidate", help="Set a node's exclusive valid-time end")
     s.add_argument("node", help="Node ID or exact title")
     s.add_argument("--by", required=True, help="Asserted actor identifier")
-    s.add_argument("--code", required=True, help="Bounded machine disposition code")
+    s.add_argument("--code", required=True, help="Why it no longer holds, in a few words or a code; later reads show it")
     s.add_argument("--at", help="Invalidation time (timezone-aware RFC 3339)")
     _common(s)
     s.set_defaults(func=cmd_invalidate)

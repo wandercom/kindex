@@ -22,13 +22,14 @@ from contextvars import ContextVar
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Iterable
 
 from .agent_adapters import adapter_scoped_out
 
 from .graph_transfer import canonical_status
 from .privacy import protect_logger
 from .schema import SEARCH_FENCE
+from .trust import RETIRED_STATUSES, holds, in_force, replacement, state_of
 
 _log = protect_logger(logging.getLogger(__name__))
 
@@ -137,11 +138,11 @@ def _caveat_for_age(node: dict, days: int | None) -> str:
     """Staleness warning based on age, type, AND content analysis.
 
     A recorded stale-referent marker (R0: the referent sweep re-hashed the
-    thing this claim describes and it moved or vanished) outranks every
-    age/content heuristic — it is a measured fact, not a guess.
+    thing this claim describes and it moved or vanished) is a measured fact,
+    not a guess: the note's state says so, and no guess is added to it.
     """
     if (node.get("extra") or {}).get("referent_stale"):
-        return " [stale-referent]"
+        return ""
     if days is None or days <= 1:
         return ""
     ntype = node.get("type", "concept")
@@ -441,6 +442,20 @@ def hybrid_search(
     from .store import node_expired
     from .trust import _operation_time, node_trust_decision
 
+    def out_of_date(node) -> bool:
+        """Ordinary recall: the note's own dates no longer (or do not yet)
+        cover today. Asking for retired notes reveals withdrawn ones too;
+        an expired note stays out of the ranking either way."""
+        if include_expired:
+            return False
+        return node_expired(node) if include_archived else not in_force(node)
+
+    def stays_out(node) -> bool:
+        """Dropped from the results below, so it takes no place in a candidate
+        window either. A superseded note does: it leads to its replacement."""
+        return out_of_date(node) or (not include_archived and canonical_status(node)
+                                     in RETIRED_STATUSES - {"superseded"})
+
     admission_time = _operation_time(evaluation_time) if trusted_only else None
     admission_today = admission_time.date().isoformat() if admission_time else None
 
@@ -460,11 +475,13 @@ def hybrid_search(
         # A legacy unruled node takes its place in the window as it always
         # did. Under trusted_only nothing does: unverified rows filled the
         # 3*top_k window and verified matches ranked below it were never seen.
+        # A note withdrawn or not yet in force never does: search lists it apart.
+        if not trusted_only and stays_out(node):
+            return False
         if not trusted_only and not imported and node.get("standing", "unruled") == "unruled":
             return True
-        if (trusted_only or not include_expired) and node_expired(node, today=admission_today):
-            if trusted_only:
-                omit(node, "invalidated")
+        if trusted_only and node_expired(node, today=admission_today):
+            omit(node, "invalidated")
             return False
         if trusted_only:
             decision = node_trust_decision(store, node, at=admission_time)
@@ -530,7 +547,11 @@ def hybrid_search(
                 # Fetch unfiltered, then judge. Judging the full set is what makes
                 # shadow mode possible and what gives the verdict its near-misses:
                 # filtering first would destroy the evidence for the decision.
-                vec_results = vector_search(store, vec_query, top_k=top_k)
+                # Notes that no longer hold are the one exception: they can't be
+                # results, so they don't use up the window.
+                vec_results = vector_search(
+                    store, vec_query, top_k=top_k,
+                    keep=None if trusted_only else lambda node: not stays_out(node))
                 vec_hits = [(r["id"], similarity_from_distance(r.get("vec_distance")))
                             for r in vec_results]
                 try:
@@ -595,7 +616,7 @@ def hybrid_search(
             from .recall_cues import GENERATOR_VERSION, cue_candidates, source_fingerprint
 
             def cue_eligible(node):
-                return (canonical_status(node) not in ("archived", "superseded")
+                return (canonical_status(node) not in RETIRED_STATUSES
                         and (include_expired or not node_expired(node, today=admission_today))
                         and candidate_eligible(node))
 
@@ -760,13 +781,12 @@ def hybrid_search(
                 continue
             if node_filter is not None and not node_filter(node):
                 continue
-            if (trusted_only or not include_expired) and node_expired(
-                node, today=trusted_today if trusted_only else None
-            ):
-                if trusted_only:
-                    omit(node, "invalidated")
+            if trusted_only and node_expired(node, today=trusted_today):
+                omit(node, "invalidated")
                 continue
-            if not include_archived and node.get("status") == "archived":
+            if not trusted_only and out_of_date(node):
+                continue
+            if not include_archived and canonical_status(node) in RETIRED_STATUSES:
                 fenced_nodes[node["id"]] = node
                 continue
             if trusted_only:
@@ -830,7 +850,7 @@ def hybrid_search(
                     if not (include_expired or not node_expired(r)):
                         continue
                     status = canonical_status(r)
-                    if status in ("archived", "superseded"):
+                    if status in RETIRED_STATUSES:
                         fenced_nodes[r["id"]] = r
             except Exception:
                 pass
@@ -871,6 +891,103 @@ def build_trust_note(omissions: dict[str, int] | None) -> str:
     if not parts:
         return "(trusted-only admission: no candidates omitted)"
     return f"(trusted-only omissions: {'; '.join(parts)})"
+
+
+#: Ended notes named beside the results before the rest are only counted.
+ENDED_SHOWN = 5
+ENDED_HEADING = "No longer in force (these match, but don't act on them):"
+
+
+def ended_matches(store: Store, query: str, results: list[dict], *, top_k: int = 10,
+                  node_filter: Callable[[dict], bool] | None = None) -> list[dict]:
+    """The notes that match ``query`` but do not hold, best match first.
+
+    Search keeps them out of its ranking, so without this list a lifted rule
+    vanished without a word and a reader could not tell "never recorded" from
+    "no longer true". Only notes that match about as well as the results are
+    listed, and none whose replacement is already among the results.
+    """
+    shown = {node["id"] for node in results}
+    window = max(top_k, 10) if len(results) >= top_k else max(3 * top_k, 30)
+    # The same matches search ranks, live ones included: they set the bar.
+    candidates = store.fts_search(
+        query, limit=window, include_archived=True,
+        candidate_filter=lambda node: (
+            node.get("type") != "session"
+            and (node.get("extra") or {}).get("kind") != "entity-profile"
+            and (node_filter is None or node_filter(node))))
+    ended = []
+    for node in candidates:
+        if node["id"] in shown or holds(node):
+            continue
+        successor = replacement(store, node)
+        if successor is None or successor["id"] not in shown:
+            ended.append(node)
+    return ended
+
+
+def admission(store: Store, client: str | None = None, *, tags: Iterable[str] = (),
+              every_tag: bool = False, trusted_at: str | datetime | None = None,
+              ) -> Callable[[dict], bool] | None:
+    """The filter a read puts on its results, for the notes named beside them
+    too: the client's scope, the tags asked for, trusted-only recall at
+    ``trusted_at``. None when the read filters nothing."""
+    from .agent_adapters import adapter_scoped_out
+    from .trust import node_trust_decision
+
+    wanted = {tag.strip().lower() for tag in tags if tag.strip()}
+    if not client and not wanted and trusted_at is None:
+        return None
+
+    def admits(node: dict) -> bool:
+        if client and adapter_scoped_out(node.get("tags"), client):
+            return False
+        carried = {str(tag).lower() for tag in node.get("domains") or []}
+        if wanted and not (wanted <= carried if every_tag else wanted & carried):
+            return False
+        return trusted_at is None or node_trust_decision(store, node, at=trusted_at).eligible
+
+    return admits
+
+
+def ended_lines(store: Store, ended: list[dict], *, show_id: Callable[[str], str] = str,
+                admits: Callable[[dict], bool] | None = None) -> list[str]:
+    """One line for each of the first ended matches: what it said, when and why
+    it ended, and what replaced it."""
+    return [f"- [{graph_text(node.get('type') or 'concept', 40, single_line=True)}] "
+             f"{graph_text(node.get('title') or node['id'], 200, single_line=True)} "
+             f"(id={show_id(node['id'])}): "
+            f"{graph_text(state_of(store, node, admits=admits).text(show_id), single_line=True)}"
+            for node in ended[:ENDED_SHOWN]]
+
+
+def ended_section(lines: list[str], total: int,
+                  fits: Callable[[str], bool] = lambda text: True) -> str:
+    """The ended matches as text: the most that ``fits``, from every line down
+    to a count. The count is never dropped, so a match is never lost without a
+    word; that is the few tokens a read can go over its budget by."""
+    if not total:
+        return ""
+    for count in range(len(lines), 0, -1):
+        rest = total - count
+        text = "\n".join([ENDED_HEADING, *lines[:count],
+                          *([f"- and {rest} more"] if rest else [])])
+        if fits(text):
+            return text
+    text = (f"{total} matching note{'s' if total != 1 else ''} no longer in force; "
+            "search names them.")
+    return text if fits(text) else f"[{total} ended]"
+
+
+def with_ended(text: str, lines: list[str], total: int, budget: int) -> str:
+    """``text``, then the ended matches in what it leaves of ``budget``. What
+    holds comes first: nothing in ``text`` makes room for what does not."""
+    if not total:
+        return text
+    body = text.rstrip()
+    section = ended_section(lines, total,
+                            lambda added: _estimate_tokens(f"{body}\n\n{added}\n") <= budget)
+    return f"{body}\n\n{section}\n"
 
 
 def build_fence_note(
@@ -983,8 +1100,11 @@ def _graph_field(value):
     return value
 
 
-def _graph_node(node: dict, reference_formatter: Callable[[str], str] | None = None) -> dict:
-    """A copy of a node whose displayed text is safe to render."""
+def _graph_node(node: dict, reference_formatter: Callable[[str], str] | None = None,
+                mark: str = "") -> dict:
+    """A copy of a node whose displayed text is safe to render. ``mark`` says
+    what a reader must know about whether the note holds; it follows the title,
+    so every tier that names the note says it."""
     if not isinstance(node, dict):
         return node
     safe = dict(node)
@@ -994,6 +1114,8 @@ def _graph_node(node: dict, reference_formatter: Callable[[str], str] | None = N
     if reference_formatter and safe.get("id"):
         ref = graph_text(reference_formatter(safe["id"]), single_line=True)
         safe["title"] = f"{safe.get('title') or safe['id']} [{ref}]"
+    if mark:
+        safe["title"] = f"{safe.get('title') or safe['id']} {graph_text(mark, single_line=True)}"
     if safe.get("content"):
         safe["content"] = graph_text(safe["content"])
     for key in ("aka", "domains", "tags", "prov_source", "prov_when",
@@ -1019,26 +1141,36 @@ def _graph_node(node: dict, reference_formatter: Callable[[str], str] | None = N
 
 class _GraphTextStore:
     """The store as the formatters see it: every node they pull for display
-    carries safe text; everything else passes through."""
+    carries safe text and its state; everything else passes through."""
 
-    def __init__(self, store: Store, reference_formatter: Callable[[str], str] | None = None) -> None:
+    def __init__(self, store: Store, reference_formatter: Callable[[str], str] | None = None,
+                 now: str | datetime | None = None, *, brief: bool = False,
+                 admits: Callable[[dict], bool] | None = None) -> None:
         self._store = store
+        self._admits = admits
+        self._brief = brief
         self._reference_formatter = reference_formatter
+        self._now = now
 
     def __getattr__(self, name: str):
         return getattr(self._store, name)
 
+    def display(self, node: dict, *, end_date: bool = True) -> dict:
+        state = state_of(self._store, node, self._now, admits=self._admits)
+        return _graph_node(node, self._reference_formatter, state.mark(
+            self._reference_formatter or str, brief=self._brief, end_date=end_date))
+
     def all_nodes(self, *args, **kwargs):
-        return [_graph_node(node, self._reference_formatter)
-                for node in self._store.all_nodes(*args, **kwargs)]
+        return [self.display(node) for node in self._store.all_nodes(*args, **kwargs)]
 
     def get_node(self, *args, **kwargs):
         node = self._store.get_node(*args, **kwargs)
-        return _graph_node(node, self._reference_formatter) if node is not None else None
+        return self.display(node) if node is not None else None
 
     def operational_summary(self, *args, **kwargs):
+        # A watch line prints its own end date.
         return {
-            key: [_graph_node(node, self._reference_formatter) for node in values]
+            key: [self.display(node, end_date=key != "watches") for node in values]
             for key, values in self._store.operational_summary(*args, **kwargs).items()
         }
 
@@ -1055,6 +1187,7 @@ def format_context_block(
     grounding: dict | None = None,
     reference_formatter: Callable[[str], str] | None = None,
     trust_omissions: dict[str, int] | None = None,
+    ended: list[dict] | None = None,
 ) -> str:
     """Format search results as a context block for CLAUDE.md injection.
 
@@ -1073,7 +1206,21 @@ def format_context_block(
     text entering context, not intent — and a verdict every caller must
     remember to honour is a comment, not a gate. Callers that omit it get the
     legacy behaviour, so the note is additive, never a silent drop.
+
+    ``ended`` is what ``ended_matches`` found: named after the block, in the
+    room the block leaves (see ``with_ended``).
     """
+    if ended:
+        if level is None:
+            level = auto_select_tier(max_tokens_approx)
+        block = format_context_block(
+            store, results, query=query, level=level, max_tokens_approx=max_tokens_approx,
+            adapter=adapter, trusted_only=trusted_only, evaluation_time=evaluation_time,
+            grounding=grounding, reference_formatter=reference_formatter,
+            trust_omissions=trust_omissions) if results else "## Kindex: No current notes match.\n"
+        lines = ended_lines(store, ended, show_id=reference_formatter or str,
+                            admits=admission(store, adapter))
+        return with_ended(block, lines, len(ended), max_tokens_approx or TIER_BUDGETS.get(level, 1500))
     if not results:
         return "## Kindex: No relevant context found.\n"
 
@@ -1119,7 +1266,12 @@ def format_context_block(
 
     from .kinbase import evidence_note
 
-    display_store = _GraphTextStore(store, reference_formatter)
+    display_store = _GraphTextStore(store, reference_formatter,
+                                    evaluation_time if trusted_only else None,
+                                    # The two smallest tiers have room for the word, not the story.
+                                    brief=level in ("executive", "index"),
+                                    admits=admission(store, adapter, trusted_at=(
+                                        evaluation_time if trusted_only else None)))
     display_results = []
     # Full renders only try prefixes of the ranked rows. The estimator floors
     # len / 4, so even a perfect fit can have three extra characters.
@@ -1136,7 +1288,7 @@ def format_context_block(
                     break
                 node = {**node, "content": content[:remaining + 1]}
             remaining -= len(content)
-        display_results.append(_graph_node(node, reference_formatter))
+        display_results.append(display_store.display(node))
         if formatter_fn is _format_full and remaining <= 0:
             break
 
@@ -1313,6 +1465,28 @@ def _trusted_context_nodes(
     return trusted
 
 
+def current_nodes(store: Store, node_type: str, limit: int) -> list[dict]:
+    """The first ``limit`` active notes of a type that still hold. Reads on past
+    ended ones, so a run of them cannot empty the section."""
+    fetch = limit
+    while True:
+        rows = store.all_nodes(node_type=node_type, status="active", limit=fetch)
+        current = [node for node in rows if holds(node)]
+        if len(current) >= limit or len(rows) < fetch:
+            return current[:limit]
+        fetch *= 4
+
+
+def _auxiliary_nodes(store: Store, node_type: str, limit: int, *, trusted_only: bool,
+                     evaluation_time: str | datetime | None) -> list[dict]:
+    """Notes a formatter pulls beside the results. The trusted path keeps its
+    recorded selection: cap first, then the existing trust filter."""
+    nodes = (store.all_nodes(node_type=node_type, status="active", limit=limit) if trusted_only
+             else current_nodes(store, node_type, limit))
+    return _trusted_context_nodes(
+        store, nodes, trusted_only=trusted_only, evaluation_time=evaluation_time)
+
+
 def recent_decision_nodes(
     store: Store,
     *,
@@ -1320,11 +1494,15 @@ def recent_decision_nodes(
     trusted_only: bool = False,
     evaluation_time: str | datetime | None = None,
 ) -> list[dict]:
-    """Exact legacy auxiliary selection: cap first, then existing trust filter."""
-    decisions = store.all_nodes(node_type="decision", status="active", limit=limit)
-    return _trusted_context_nodes(
-        store, decisions, trusted_only=trusted_only, evaluation_time=evaluation_time,
-    )
+    """The latest decisions that a context block shows beside its results."""
+    return _auxiliary_nodes(store, "decision", limit, trusted_only=trusted_only,
+                            evaluation_time=evaluation_time)
+
+
+def _left_out(nodes: list[dict], shown: int, kind: str) -> list[str]:
+    """One line counting what a capped list leaves out, or nothing."""
+    more = len(nodes) - shown
+    return [f"- and {more} more ({kind}s: `kin list --type {kind}`)"] if more > 0 else []
 
 
 def _append_operational(
@@ -1362,7 +1540,8 @@ def _append_operational(
 
     if ops["constraints"]:
         lines.append("\n### Active constraints")
-        for constraint in ops["constraints"][:5 if verbose else 3]:
+        shown = 5 if verbose else 3
+        for constraint in ops["constraints"][:shown]:
             try:
                 extra = _extra_of(constraint)
                 lines.append(f"- [{extra.get('action', 'warn')}] {constraint['title']}")
@@ -1370,10 +1549,12 @@ def _append_operational(
                     lines.append(f"  trigger: {extra['trigger']}")
             except Exception:
                 continue
+        lines.extend(_left_out(ops["constraints"], shown, "constraint"))
 
     if ops["watches"]:
         lines.append("\n### Watches")
-        for watch in ops["watches"][:5 if verbose else 3]:
+        shown = 5 if verbose else 3
+        for watch in ops["watches"][:shown]:
             try:
                 extra = _extra_of(watch)
                 values = [f"! {watch['title']}"]
@@ -1384,6 +1565,7 @@ def _append_operational(
                 lines.append(f"- {' '.join(values)}")
             except Exception:
                 continue
+        lines.extend(_left_out(ops["watches"], shown, "watch"))
 
     if verbose and ops["checkpoints"]:
         lines.append("\n### Checkpoints")
@@ -1396,6 +1578,7 @@ def _append_operational(
                 )
             except Exception:
                 continue
+        lines.extend(_left_out(ops["checkpoints"], 5, "checkpoint"))
 
     if verbose and ops["directives"]:
         lines.append("\n### Directives")
@@ -1408,6 +1591,7 @@ def _append_operational(
                 )
             except Exception:
                 continue
+        lines.extend(_left_out(ops["directives"], 5, "directive"))
 
 
 # ── Full tier ─────────────────────────────────────────────────────────
@@ -1463,13 +1647,8 @@ def _format_full(
             lines.append(f"*Connects: {', '.join(connected)}*")
 
     # Open questions
-    questions = store.all_nodes(node_type="question", status="active", limit=5)
-    questions = _trusted_context_nodes(
-        store,
-        questions,
-        trusted_only=trusted_only,
-        evaluation_time=evaluation_time,
-    )
+    questions = _auxiliary_nodes(store, "question", 5, trusted_only=trusted_only,
+                                 evaluation_time=evaluation_time)
     if questions:
         lines.append("\n### Open questions")
         for q in questions:
@@ -1545,13 +1724,8 @@ def _format_abridged(
         used += len(block)
 
     # Open questions (brief)
-    questions = store.all_nodes(node_type="question", status="active", limit=3)
-    questions = _trusted_context_nodes(
-        store,
-        questions,
-        trusted_only=trusted_only,
-        evaluation_time=evaluation_time,
-    )
+    questions = _auxiliary_nodes(store, "question", 3, trusted_only=trusted_only,
+                                 evaluation_time=evaluation_time)
     if questions:
         lines.append("\n### Open questions")
         for q in questions:
@@ -1619,13 +1793,8 @@ def _format_summarized(
         lines.append("")
 
     # Open questions as a single line
-    questions = store.all_nodes(node_type="question", status="active", limit=2)
-    questions = _trusted_context_nodes(
-        store,
-        questions,
-        trusted_only=trusted_only,
-        evaluation_time=evaluation_time,
-    )
+    questions = _auxiliary_nodes(store, "question", 2, trusted_only=trusted_only,
+                                 evaluation_time=evaluation_time)
     if questions:
         q_titles = [q["title"] for q in questions]
         lines.append(f"**Open questions:** {'; '.join(q_titles)}")
@@ -1659,13 +1828,8 @@ def _format_executive(
 
     block = f"Kindex [{domain_str}]: {'. '.join(summaries)}."
 
-    questions = store.all_nodes(node_type="question", status="active", limit=1)
-    questions = _trusted_context_nodes(
-        store,
-        questions,
-        trusted_only=trusted_only,
-        evaluation_time=evaluation_time,
-    )
+    questions = _auxiliary_nodes(store, "question", 1, trusted_only=trusted_only,
+                                 evaluation_time=evaluation_time)
     if questions:
         block += f" Open: {questions[0]['title']}"
 
@@ -1717,7 +1881,7 @@ def generate_codebook(store: Store, min_weight: float = 0.5) -> tuple[str, str]:
 
     nodes = store.all_nodes(limit=5000)
     eligible = [n for n in nodes
-                if n.get("type") != "session" and not node_retired(n)
+                if n.get("type") != "session" and not node_retired(n) and in_force(n)
                 and (n.get("weight") or 0) >= min_weight]
     eligible.sort(key=lambda n: n["id"])
 
@@ -1774,7 +1938,8 @@ def predict_tier2(
             tid = edge["to_id"]
             if tid not in hit_ids and tid not in predicted:
                 node = store.get_node(tid)
-                if node and node.get("type") != "session" and not node_retired(node):
+                if (node and node.get("type") != "session" and not node_retired(node)
+                        and in_force(node)):
                     predicted[tid] = node
 
     merged = list(search_results[:top_k])
@@ -1954,9 +2119,10 @@ def visible_neighbours(
         target = store._row_to_dict(row)
         if node_filter is not None and not node_filter(target):
             continue
-        if not include_archived and canonical_status(target) in ("archived", "superseded"):
+        if not include_archived and canonical_status(target) in RETIRED_STATUSES:
             continue
-        if not include_expired and node_expired(target, today=trusted_today):
+        if not include_expired and (node_expired(target, today=trusted_today) if trusted_at
+                                    else not in_force(target)):
             continue
         if adapter and adapter_scoped_out(target.get("tags"), adapter):
             continue
