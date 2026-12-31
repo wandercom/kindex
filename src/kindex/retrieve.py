@@ -1120,7 +1120,25 @@ def format_context_block(
     from .kinbase import evidence_note
 
     display_store = _GraphTextStore(store, reference_formatter)
-    display_results = [_graph_node(node, reference_formatter) for node in results]
+    display_results = []
+    # Full renders only try prefixes of the ranked rows. The estimator floors
+    # len / 4, so even a perfect fit can have three extra characters.
+    char_limit = budget * 4 + 3
+    remaining = char_limit
+    for node in results:
+        if formatter_fn is _format_full:
+            content = node.get("content") or ""
+            # Leading whitespace is discarded by _strip_frontmatter. Graph
+            # escaping preserves length, so bound the work before escaping.
+            content = content.lstrip()
+            if len(content) > remaining:
+                if display_results:
+                    break
+                node = {**node, "content": content[:remaining + 1]}
+            remaining -= len(content)
+        display_results.append(_graph_node(node, reference_formatter))
+        if formatter_fn is _format_full and remaining <= 0:
+            break
 
     def annotated(count):
         selected = display_results[:count]
@@ -1142,7 +1160,7 @@ def format_context_block(
         return annotations + "\n\n" + body if annotations else body
 
     # Try with all results, then progressively trim until within budget
-    for n in range(len(results), 0, -1):
+    for n in range(len(display_results), 0, -1):
         output = annotated(n)
         if _estimate_tokens(prefix + output) <= budget:
             return prefix + output
@@ -1151,14 +1169,116 @@ def format_context_block(
     # intact; if it consumes the allotment, omit the graph payload entirely.
     if _estimate_tokens(prefix) >= budget:
         return prefix
-    output = annotated(1)
     marker = "\n\n*[truncated to fit token budget]*"
-    max_chars = max(0, budget * 4 - len(prefix) - len(marker))
-    if max_chars == 0:
-        return prefix
-    if len(output) > max_chars:
-        output = output[:max_chars] + marker
-    return prefix + output
+    max_chars = max(0, char_limit - len(prefix) - len(marker))
+    suffix = ""
+    if formatter_fn is _format_full:
+        # The last attempt contains one concept. Its heading follows the
+        # free-form query, which can itself contain heading lines. Graph
+        # text after the heading is escaped, so the last match is ours.
+        content = _strip_frontmatter(display_results[0].get("content") or "")
+        heading = output.rfind("\n#### [")
+        start = output.find("\n", heading + 1) + 1
+        if heading >= 0 and output.startswith(content, start):
+            end = start + len(content) if content else start - 1
+            tail = output[end:]
+            # Reserve provenance and constraints independently of optional
+            # sections. Only rendered headings can occur here (graph text
+            # is escaped). Keep the full tail if it leaves a useful excerpt.
+            def fits(metadata: str, minimum: int) -> bool:
+                excerpt_end = start + min(len(content), minimum)
+                return (
+                    excerpt_end + len(metadata) <= max_chars
+                    and _estimate_tokens(prefix + output[:excerpt_end] + metadata + marker) <= budget
+                )
+
+            required_notice = "\nRequired context omitted\n"
+            heading_text = ""
+            if not fits(tail, 600):
+                source = tail.split("\n", 2)[1] if tail.startswith("\n*Provenance: ") else ""
+                _, heading_text, constraints = tail.partition("\n\n### Active constraints\n")
+                tail = f"\n{source}" if source else ""
+                if heading_text:
+                    rules = constraints.partition("\n\n### ")[0].rstrip("\n")
+                    # Keep actions and titles if verbose triggers consume the budget.
+                    if not fits(tail + heading_text + rules + "\n", 1):
+                        rules = "\n".join(line for line in rules.splitlines() if line.startswith("- ["))
+                    if fits(tail + heading_text + rules + "\n", 0):
+                        tail += heading_text + rules
+                    else:
+                        # A single oversized field must not evict the others.
+                        # Reserve blocking rules first, then provenance, then
+                        # any remaining whole rules before filling the excerpt.
+                        entries = rules.splitlines()
+                        blocking = [line for line in entries if line.startswith("- [block]")]
+                        optional = [line for line in entries if not line.startswith("- [block]")]
+                        def metadata(provenance: str, selected: list[str]) -> str:
+                            section = heading_text + "\n".join(selected) if selected else ""
+                            return provenance + section
+
+                        selected = []
+                        for line in blocking:
+                            if fits(metadata("", selected + [line]) + "\n", 0):
+                                selected.append(line)
+                        provenance = tail if fits(metadata(tail, selected) + "\n", 0) else ""
+                        omitted = []
+                        if source and not provenance:
+                            omitted.append("source")
+                        if len(selected) < len(entries):
+                            omitted.append("constraints")
+                        notice = f"\n*[{' and '.join(omitted)} omitted]*" if omitted else ""
+                        tail = metadata(provenance, selected) + notice
+                        if not fits(tail + "\n", 0):
+                            # Drop section formatting before sacrificing the
+                            # notice or a blocking rule that fits alongside it.
+                            tail = ""
+                            for line in blocking:
+                                candidate = tail + "\n" + line
+                                if fits(candidate + required_notice, 0):
+                                    tail = candidate
+                            if source and fits("\n" + source + tail + required_notice, 0):
+                                tail = "\n" + source + tail
+                            tail += required_notice.rstrip("\n")
+                        else:
+                            for line in optional:
+                                candidate = metadata(provenance, selected + [line])
+                                if fits(candidate + notice + "\n", 0):
+                                    selected.append(line)
+                            if notice and len(selected) == len(entries):
+                                notice = "\n*[source omitted]*" if source and not provenance else ""
+                            tail = metadata(provenance, selected) + notice
+                tail = tail + "\n" if tail else ""
+                if not heading_text:
+                    # Allow partial optional sections after a complete source.
+                    if fits(tail, len(content)):
+                        tail = ""
+                    elif source and not fits(tail, 1):
+                        tail = "\n*[source omitted]*\n"
+            if tail:
+                output = output[:end]
+                # At very small budgets clip the heading before the notice.
+                if not fits(tail, 0):
+                    output = output[:start]
+                    tail = required_notice
+                if (
+                    len(tail) <= max_chars
+                    and _estimate_tokens(prefix + tail + marker) <= budget
+                ):
+                    suffix = tail
+                    max_chars -= len(suffix)
+                elif _estimate_tokens(prefix + required_notice) <= budget:
+                    return prefix + required_notice
+
+    # Dense text can exceed the word estimate even inside the character cap.
+    # Find the longest prefix that fits with the truncation marker included.
+    low, high = 0, min(len(output), max_chars)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if _estimate_tokens(prefix + output[:mid] + suffix + marker) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return prefix + output[:low] + suffix + marker if low or suffix else prefix
 
 
 def _gather_domains(results: list[dict]) -> set[str]:
@@ -1314,7 +1434,7 @@ def _format_full(
     for r in results:
         title = r.get("title", r["id"])
         node_type = r.get("type", "concept")
-        content = _strip_frontmatter(r.get("content") or "")[:600]
+        content = _strip_frontmatter(r.get("content") or "")
         weight = r.get("weight", 0)
         edges_out = r.get("edges_out", [])
 

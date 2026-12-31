@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import difflib
 import logging
+import unicodedata
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import TYPE_CHECKING
@@ -115,24 +116,63 @@ def _similar(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, a.lower().strip(), b.lower().strip()).ratio()
 
 
+def _word_char(char: str) -> bool:
+    # Combining marks continue a word even when they have no composed form.
+    return char.isalnum() or char == "_" or unicodedata.category(char).startswith("M")
+
+
+def _ends_in_word(text: str, end: int) -> bool:
+    # Marks inherit their base character's role. A variation selector after
+    # an emoji still leaves a separator, while an accent continues a letter.
+    while end and unicodedata.category(text[end - 1]).startswith("M"):
+        end -= 1
+    return end > 0 and _word_char(text[end - 1])
+
+
+def _contains_whole_words(text: str, haystack: str) -> bool:
+    """Accept a literal occurrence unless either edge splits a word."""
+    check_left = _word_char(text[0])
+    check_right = _ends_in_word(text, len(text))
+    start = haystack.find(text)
+    while start != -1:
+        end = start + len(text)
+        splits_left = check_left and _ends_in_word(haystack, start)
+        splits_right = check_right and end < len(haystack) and _word_char(haystack[end])
+        if not splits_left and not splits_right:
+            return True
+        start = haystack.find(text, start + 1)
+    return False
+
+
 def _is_grounded(item: str, haystack: str) -> bool:
     """Does this proposed item actually occur in the source text?
 
     Exact containment first (the common case), then a token-overlap fallback so
     a lightly-reworded phrase still counts — an extractor that says "FTS5 sync
-    triggers" for text containing "the FTS5 sync trigger" found a real thing.
+    triggers" for text containing "the triggers for FTS5 sync" found a real thing.
     Requiring verbatim-only would understate every engine equally, which is a
     different way of being wrong.
+
+    >>> source = "amber ➡️none. " + "details follow. " * 20
+    >>> _is_grounded("none", source)
+    True
+    >>> _is_grounded("Amber\\nnone", source)
+    True
+    >>> _is_grounded("[none]", "status[none]recorded")
+    True
+    >>> _is_grounded("[none]", "status[nonetheless]recorded")
+    False
     """
-    needle = item.lower().strip()
+    needle = unicodedata.normalize("NFC", item.lower().strip())
+    haystack = unicodedata.normalize("NFC", haystack)
     if not needle:
         return False
-    if needle in haystack:
+    if _contains_whole_words(needle, haystack):
         return True
     tokens = [t for t in needle.split() if len(t) > 3]
     if not tokens:
         return False
-    hits = sum(1 for t in tokens if t in haystack)
+    hits = sum(1 for t in tokens if _contains_whole_words(t, haystack))
     return hits / len(tokens) >= 0.8
 
 
@@ -208,6 +248,25 @@ def run_eval(store: "Store", config: "Config", *, engines: tuple[str, ...],
     beats the keyword baseline on recall — the comparison is the whole point,
     because an absolute number from someone else's corpus predicts nothing
     about this one.
+
+    Four complete tokens out of five ground a truncated keyword decision.
+    The same partial word alone cannot ground the trial proposal.
+
+    >>> from unittest.mock import Mock, patch
+    >>> from kindex.extractors import ExtractionResult, KeywordExtractor
+    >>> decision = "plan work with care " + "use " * 9 + "nonetheless."
+    >>> text = "We decided to " + decision + " details. " * 20
+    >>> sample = [{"id": "a", "title": "none", "content": text}]
+    >>> trial = Mock()
+    >>> trial.extract.return_value = ExtractionResult(concepts=[{"title": "none"}])
+    >>> with patch(__name__ + ".build_sample", return_value=sample), patch(
+    ...     "kindex.extractors.get_extractor", side_effect=[KeywordExtractor(), trial]
+    ... ):
+    ...     report = run_eval(None, None, engines=("keyword", "trial"))
+    >>> report["baseline_grounding"], report["gate"]["trial"]["beats_title_recall"]
+    (1.0, True)
+    >>> report["passes_gate"]
+    False
     """
     sample = build_sample(store, limit=limit)
     if not sample:
@@ -238,8 +297,8 @@ def run_eval(store: "Store", config: "Config", *, engines: tuple[str, ...],
             #
             # Grounding precision alone rewards a degenerate strategy: an
             # engine that only ever copies verbatim spans scores 100% by
-            # construction. That is exactly what `keyword` does, and it is why
-            # it "wins" grounding while finding almost nothing useful.
+            # construction. Even a high score can come from finding
+            # very few useful items.
             #
             # Title recall alone rewards the opposite failure — an engine that
             # invents plausible titles unconstrained by the source.
