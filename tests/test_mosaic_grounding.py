@@ -94,4 +94,19 @@ def test_keyword_recall_uses_original_decision_title():
     score = extract_eval.score_engine("keyword", sample)
     assert score.per_doc_best == [1.0]
     assert score.recall == 1.0
-    assert score.items_grounded == score.items_proposed
+    assert score.items_proposed == 1
+    assert score.items_grounded == 0
+
+
+@pytest.mark.parametrize("ending, expected", [("nonetheless", 0), ("none", 1)])
+def test_keyword_cut_requires_whole_word(ending, expected):
+    decision = "use " * 14 + ending
+    source = "We decided to " + decision + ". " + "More details. " * 20
+    title = extractors.KeywordExtractor().extract(source, []).decisions[0]["title"]
+    assert title == "use " * 14 + "none"
+
+    sample = [{"id": "a", "title": title, "content": source}]
+    score = extract_eval.score_engine("keyword", sample)
+    assert score.errors == 0
+    assert score.items_proposed == 1
+    assert score.items_grounded == expected

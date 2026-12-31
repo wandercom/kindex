@@ -201,43 +201,11 @@ def build_sample(store: "Store", *, limit: int = 200,
     return [dict(r) for r in rows]
 
 
-def _keyword_title(title: str, source: str) -> str:
-    """Undo a mid-word display cut in keyword_extract's 60-character titles.
-
-    >>> phrase = "use " * 14 + "nonetheless"
-    >>> _keyword_title(phrase[:60], phrase) == ("use " * 14).strip()
-    True
-    >>> _keyword_title(phrase[:60], phrase[:60] + ".") == phrase[:60]
-    True
-    >>> _keyword_title("a" * 60, "a" * 65) == "a" * 65
-    True
-    """
-    if len(title) != 60 or not _ends_in_word(title, len(title)):
-        return title
-    if _contains_whole_words(title, source):
-        return title
-    start = source.find(title)
-    while start >= 0 and _word_char(title[0]) and _ends_in_word(source, start):
-        start = source.find(title, start + 1)
-    if start < 0:
-        return title
-    cut = len(title)
-    while cut and _word_char(title[cut - 1]):
-        cut -= 1
-    if title[:cut].strip():
-        return title[:cut].rstrip()
-    # A single long word has no shorter nonempty prefix at a boundary.
-    end = start + len(title)
-    while end < len(source) and _word_char(source[end]):
-        end += 1
-    return source[start:end]
-
-
 def score_engine(engine_name: str, sample: list[dict], *,
                  config: "Config" | None = None,
                  ledger=None) -> EngineScore:
     """Run one engine over the sample and score it."""
-    from .extractors import KeywordExtractor, get_extractor
+    from .extractors import get_extractor
 
     extractor = get_extractor(engine_name, config=config, ledger=ledger)
     score = EngineScore(engine=engine_name)
@@ -261,9 +229,6 @@ def score_engine(engine_name: str, sample: list[dict], *,
 
         haystack = row["content"].lower()
         for item in proposed:
-            # Only grounding compensates for display cuts. Recall scores the emitted title.
-            if isinstance(extractor, KeywordExtractor):
-                item = _keyword_title(item, row["content"])
             if _is_grounded(item, haystack):
                 score.items_grounded += 1
 
@@ -284,12 +249,13 @@ def run_eval(store: "Store", config: "Config", *, engines: tuple[str, ...],
     because an absolute number from someone else's corpus predicts nothing
     about this one.
 
-    A real keyword baseline must still reject an invented title when the
-    decision's display limit falls inside its final word.
+    Four complete tokens out of five ground a truncated keyword decision.
+    The same partial word alone cannot ground the trial proposal.
 
     >>> from unittest.mock import Mock, patch
     >>> from kindex.extractors import ExtractionResult, KeywordExtractor
-    >>> text = "We decided to " + "use " * 14 + "nonetheless. " + "details. " * 20
+    >>> decision = "plan work with care " + "use " * 9 + "nonetheless."
+    >>> text = "We decided to " + decision + " details. " * 20
     >>> sample = [{"id": "a", "title": "none", "content": text}]
     >>> trial = Mock()
     >>> trial.extract.return_value = ExtractionResult(concepts=[{"title": "none"}])
@@ -331,8 +297,8 @@ def run_eval(store: "Store", config: "Config", *, engines: tuple[str, ...],
             #
             # Grounding precision alone rewards a degenerate strategy: an
             # engine that only ever copies verbatim spans scores 100% by
-            # construction. That is exactly what `keyword` does, and it is why
-            # it "wins" grounding while finding almost nothing useful.
+            # construction. Even a high score can come from finding
+            # very few useful items.
             #
             # Title recall alone rewards the opposite failure — an engine that
             # invents plausible titles unconstrained by the source.
