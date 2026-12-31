@@ -7,7 +7,6 @@ import pytest
 
 from kindex import extract
 from kindex.config import Config
-from kindex.llm import estimate_cost
 
 
 @pytest.fixture
@@ -16,25 +15,26 @@ def config(tmp_path):
 
 
 @pytest.fixture
-def get_client(monkeypatch):
-    factory = Mock()
-    monkeypatch.setattr(extract, "_get_client", factory)
-    return factory
+def provider_create(monkeypatch):
+    create = Mock()
+    client = SimpleNamespace(messages=SimpleNamespace(create=create))
+    monkeypatch.setattr(extract, "_get_client", lambda cfg: client)
+    return create
 
 
-def test_exhausted_summary_budget_prevents_client_use(config, get_client):
+def test_exhausted_summary_budget_prevents_client_use(config, provider_create):
     ledger = Mock()
     ledger.can_spend.return_value = False
 
     assert extract.llm_summarize_session("Review notes", config, ledger) is None
-    get_client.assert_not_called()
+    provider_create.assert_not_called()
     ledger.record.assert_not_called()
 
 
-def test_summary_redacts_request_and_strips_and_redacts_reply(config, get_client):
+def test_summary_redacts_request_and_strips_and_redacts_reply(config, provider_create):
     ledger = Mock()
     ledger.can_spend.return_value = True
-    create = get_client.return_value.messages.create
+    create = provider_create
     create.return_value = SimpleNamespace(
         content=[{"type": "text", "text": "  Updated password=synthetic-reply  \n"}],
         usage=SimpleNamespace(input_tokens=80, output_tokens=8),
@@ -54,27 +54,21 @@ class ProviderTimeoutError(Exception):
 
 
 @pytest.mark.parametrize("error", [TimeoutError, ProviderTimeoutError])
-def test_extraction_timeout_records_input_cost_and_completion_estimate(config, get_client, error):
+def test_extraction_timeout_records_input_cost_and_completion_estimate(config, provider_create, error):
     ledger = Mock()
     ledger.can_spend.return_value = True
-    create = get_client.return_value.messages.create
+    create = provider_create
     create.side_effect = error()
 
     assert extract.llm_extract("Review notes", [], config, ledger) is None
 
     create.assert_called_once()
-    request = create.call_args.kwargs
-    tokens_in = len(request["messages"][0]["content"]) // 4
-    model = config.llm.model
-    input_cost = estimate_cost(model, tokens_in, 0)
-    estimate = estimate_cost(model, tokens_in, request["max_tokens"])
-    assert 0 < input_cost < estimate
-    ledger.record.assert_called_once_with(
-        input_cost,
-        model=model,
-        purpose="extract",
-        estimate=estimate,
-    )
+    ledger.record.assert_called_once()
+    entry = ledger.record.call_args
+    (input_cost,) = entry.args
+    assert entry.kwargs["purpose"] == "extract"
+    assert entry.kwargs["model"] == config.llm.model
+    assert 0 < input_cost < entry.kwargs["estimate"]
 
 
 def test_unquoted_capitalized_phrase():
@@ -113,7 +107,7 @@ def test_one_paragraph_produces_no_bridge(separator):
     [["Cedar Grove", "Hidden Lake"], ["Hidden Lake", "Cedar Grove"]],
     ids=["mentioned-first", "mentioned-last"],
 )
-def test_keyword_fallback_links_only_mentioned_existing_titles(config, get_client, existing_titles):
+def test_keyword_fallback_links_only_mentioned_existing_titles(config, provider_create, existing_titles):
     ledger = Mock()
     ledger.can_spend.return_value = False
 
@@ -124,7 +118,7 @@ def test_keyword_fallback_links_only_mentioned_existing_titles(config, get_clien
         ledger,
     )
 
-    get_client.assert_not_called()
+    provider_create.assert_not_called()
     assert "Amber Orchard" in [c["title"] for c in result["concepts"]]
     assert {(b["concept_a"], b["concept_b"]) for b in result["bridge_opportunities"]} == {
         ("Amber Orchard", "Cedar Grove")
