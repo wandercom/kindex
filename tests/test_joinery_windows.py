@@ -1,0 +1,80 @@
+"""Literal paragraph selection at the serialized UTF-8 budget boundary."""
+
+import json
+from hashlib import sha256
+
+import pytest
+
+from kindex import evidence
+from kindex.config import Config, bound_root
+from kindex.query_context import TrustedClientScope, prepare_query_context
+from kindex.store import Store
+
+
+@pytest.mark.parametrize("staged", [False, True], ids=["continuous", "reopened"])
+@pytest.mark.parametrize(
+    "width,tail",
+    [(3, "x"), (3, "雪"), (3, "🪵"), (3, "é"), (3, "é"),
+     (765, "雪"), (766, "雪"), (767, "é"), (767, "🪵"), (768, "🪵")],
+)
+def test_blank_line_windows(tmp_path, staged, width, tail):
+    project = str(tmp_path.resolve())
+    prefix = "oak".ljust(width, ".")
+    first = prefix if width == 3 else prefix + tail
+    expected = first if len(first.encode()) <= 768 else prefix
+    with bound_root(tmp_path):
+        for variant, space in enumerate((" ", "\u00a0")):
+            body = first + "\n" + space + "\n" + tail
+            cfg = Config(data_dir=str(tmp_path / str(variant)), embedding={"provider": "none"},
+                         llm={"enabled": False})
+            cfg._project_path = tmp_path
+            rw = Store(cfg, manage_project_storage=False)
+            try:
+                nid = rw.add_node(
+                    "Timber", node_type="document", content=body, node_id="timber",
+                    extra={"project_path": project}, queue_embedding=False,
+                    prov_who=["fixture"], prov_activity="transcription",
+                    prov_source="fixture://timber", prov_when="2025-01-01T00:00:00Z",
+                )
+                if staged:
+                    rw.close()
+                    rw = Store(cfg, manage_project_storage=False)
+                rw.verify_node(nid, verified_by="reviewer", prov_method="comparison",
+                               verified_at="2025-01-02T00:00:00Z", valid_at="2025-01-01T00:00:00Z")
+                snap = evidence.source_snapshot(rw, nid, project_path=project)
+                identity = dict(node_id=nid, graph_id=rw.graph_id,
+                                source_sha256=sha256(body.encode()).hexdigest(),
+                                metadata_sha256=snap["metadata_sha256"])
+            finally:
+                rw.close()
+
+            ro = Store(cfg, read_only=True, migrate=False, manage_project_storage=False)
+            try:
+                def check(limit, literal):
+                    result = prepare_query_context(
+                        ro, query="oak", project_path=project, retrieval_max_bytes=limit,
+                        client_scope=TrustedClientScope(mode="unscoped_only"),
+                        evaluation_time="2030-01-02T12:00:00Z",
+                    )["retrieval"]
+                    size = len(result["text"].encode())
+                    assert size == result["utf8_bytes"] <= limit
+                    entry, = json.loads(result["text"])["entries"]
+                    assert entry["source"] == identity
+                    assert entry["text"] == literal
+                    assert entry["span"] == dict(start_byte=0, end_byte=len(literal.encode()),
+                                                 sha256=sha256(literal.encode()).hexdigest())
+                    return size
+
+                full = check(16384, body)
+                if variant == 0:
+                    control = full
+                # JSON escapes NBSP as six ASCII bytes. The raw end offset
+                # also gains a digit when the extra UTF-8 byte crosses 9.
+                end = len(body.encode())
+                assert full == control + 5 * variant + len(str(end)) - len(str(end - variant))
+                check(full, body)
+                check(full - 1, expected)
+                check(control - 1, expected)
+                check(control, expected if variant else body)
+            finally:
+                ro.close()

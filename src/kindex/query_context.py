@@ -32,7 +32,8 @@ _WINDOW_BYTES = 768
 _TOKENS = re.compile(r"[^\W_]+", re.UNICODE)
 # A CRLF must stay one ending even if the regex backtracks.
 _LINE_END = r"(?:\r\n|\r(?!\n)|[\n\u2028])"
-_PARAGRAPH_BREAK = re.compile(rf"{_LINE_END}(?:[ \t]*{_LINE_END})+")
+# Match Unicode whitespace without consuming either surrounding line ending.
+_PARAGRAPH_BREAK = re.compile(rf"{_LINE_END}(?:[^\S\r\n\u2028]*{_LINE_END})+")
 _OLD_LINE_END = r"(?:\r\n|\r(?!\n)|\n)"
 _OLD_BREAK = re.compile(rf"{_OLD_LINE_END}(?:[ \t]*{_OLD_LINE_END})+")
 
@@ -383,7 +384,7 @@ def _paragraphs(text, breaks):
         body = paragraph.encode("utf-8")
         yield byte_cursor, paragraph, body, protect_split_matches
         if boundary:
-            protect_split_matches = bool(re.search(r"\r(?!\n)|\u2028", boundary.group()))
+            protect_split_matches = _OLD_BREAK.fullmatch(boundary.group()) is None
             byte_cursor += len(body) + len(boundary.group().encode("utf-8"))
             cursor = boundary.end()
 
@@ -526,7 +527,7 @@ def _baseline(store, request, graph, evaluation, scope):
             yield from sorted((-score, start, end, literal)
                               for start, end, literal, score in _windows(node["content"], tokens)
                               if score)
-            if not selected and "\u2028" in node["content"]:
+            if not selected and re.search(r"[^\S \t\r\n]", node["content"]):
                 yield from sorted((-score, start, end, literal)
                                   for start, end, literal, score in _fallback_windows(node["content"], tokens)
                                   if (start, end) not in attempted)
