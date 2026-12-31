@@ -222,3 +222,17 @@ def test_in_place_refresh_during_read(tmp_path, monkeypatch):
         assert not result.errors
         assert (result.created, result.updated) == (0, 0)
         assert_snapshot(store, path, 3)
+
+
+@pytest.mark.parametrize("since", [None, "2024-02-02"])
+def test_verbose_import_redacts_token_in_graph_path(tmp_path, capsys, since):
+    path = write_graph(tmp_path, 3, ["rail", "leg"])
+    path = path.rename(path.with_name("knowledge-graph.json?token=demo-only"))
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        result = adapter.ingest(store, directory=str(path), since=since, verbose=True)
+        assert not result.errors
+        assert result.created == 3
+
+    output = capsys.readouterr()
+    assert "demo-only" not in output.out + output.err
+    assert "knowledge-graph.json?token=[REDACTED]" in output.out

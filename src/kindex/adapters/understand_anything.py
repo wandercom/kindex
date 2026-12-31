@@ -180,7 +180,11 @@ def _import_snapshot(
         edges_created += 1
 
     if verbose:
-        print(f"  Imported {created} created, {updated} updated, {edges_created} edges from {graph_path}")
+        from ..privacy import redacting_print
+
+        redacting_print(
+            f"  Imported {created} created, {updated} updated, {edges_created} edges from {graph_path}"
+        )
 
     return IngestResult(created=created, updated=updated, skipped=skipped)
 
