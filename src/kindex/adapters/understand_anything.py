@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -84,7 +85,14 @@ def _snapshot_date(graph: dict[str, Any], mtime_ns: int) -> date:
     analyzed = (graph.get("project") or {}).get("analyzedAt")
     if isinstance(analyzed, str):
         try:
-            # Python 3.10 requires an explicit offset for UTC.
+            # Python 3.10 accepts only three or six fractional digits and
+            # requires an explicit offset for UTC. Never round into tomorrow.
+            analyzed = re.sub(
+                r"(?<=\d\d:\d\d:\d\d)[.,]([0-9]+)",
+                lambda match: "." + match[1][:6].ljust(6, "0"),
+                analyzed,
+                count=1,
+            )
             if analyzed.endswith("Z"):
                 analyzed = analyzed[:-1] + "+00:00"
             stamp = datetime.fromisoformat(analyzed)

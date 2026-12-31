@@ -164,6 +164,9 @@ def test_cutoff_preserves_missing_graph_error_when_parent_is_file(tmp_path):
 @pytest.mark.parametrize(
     "analyzed, day, eligible",
     [
+        ("2024-02-01T00:00:00.123456789Z", 3, False),
+        ("2024-02-02T23:59:59.999999999Z", 3, False),
+        ("2024-02-02T23:30:00.1-01:00", 1, True),
         ("2024-02-03T25:00:00Z", 1, False),
         ("2024-02-01Tinvalid", 3, True),
         ("2024-02-03T00:30:00+01:00", 3, False),
