@@ -772,10 +772,20 @@ def test_refresh_keeps_lock_committed_during_metadata_read(tmp_path, monkeypatch
         assert not store.conn.in_transaction
 
 
+@pytest.mark.parametrize(
+    "marked_temp", [False, True], ids=["default_temp", "marked_temp_with_writable_store"]
+)
 @pytest.mark.parametrize("direct", [False, True])
-def test_existing_writable_store_needs_no_new_directory_entries(tmp_path, monkeypatch, direct):
+def test_existing_writable_store_needs_no_new_directory_entries(
+    tmp_path, monkeypatch, direct, marked_temp,
+):
     first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
     incoming = write_graph(tmp_path / "next", 3, ["leg", "rail"])
+    if marked_temp:
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        (scratch / ".kindex-no-index").touch()
+        monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     config = Config(data_dir=str(tmp_path / "data"))
     with closing(Store(config)) as store:
         assert ingest_understand_anything(store, first).created == 3
@@ -797,7 +807,7 @@ def test_existing_writable_store_needs_no_new_directory_entries(tmp_path, monkey
                 store, directory=incoming if direct else incoming.parent.parent, since="2024-02-02"
             )
         assert not result.errors
-        assert (result.created, result.updated) == (0, 3)
+        assert (result.created, result.updated, result.skipped) == (0, 3, 0)
         assert set(config.data_path.iterdir()) == entries
         assert_snapshot(store, incoming, 3)
 
@@ -869,12 +879,16 @@ def test_document_refresh_merges_reserved_metadata_via_store(tmp_path, monkeypat
         assert ingest_understand_anything(store, first).created == 3
         base = store.get_node_by_title("base")["id"]
         atomic_update = store.atomic_extra_update
+        connection = store.conn
         refreshed = []
 
-        def acquire_before_merge(node_id, mutator):
+        def acquire_before_merge(node_id, mutator, *, _node_fields):
+            assert store.conn is connection
+            assert _node_fields["prov_source"] == str(incoming.resolve())
             if node_id == base:
                 lock_node(other, base, "editor")
-            merged = atomic_update(node_id, mutator)
+            merged = atomic_update(node_id, mutator, _node_fields=_node_fields)
+            assert store.conn is connection
             assert merged["relative_path"].startswith("v3/")
             refreshed.append(node_id)
             return merged
@@ -1023,15 +1037,26 @@ def test_refresh_replaces_document_metadata_but_keeps_the_live_lock(tmp_path, si
             store.edit_node(base, expires="2024-02-02")
             store.atomic_extra_update(base, lambda extra: extra.update({"old_annotation": "v1"}))
 
+        direct_lock = lock_node(direct, base, "editor")
         lock = lock_node(adapted, base, "editor")
         expected = ingest_understand_anything(direct, incoming)
         result = adapter.ingest(adapted, directory=incoming, since=since)
         assert not result.errors
         assert result == expected
         assert (result.created, result.updated, result.skipped) == (0, 3, 0)
-        document = direct.peek_node(base)["extra"]
-        assert "expires" not in document and "old_annotation" not in document
-        assert adapted.peek_node(base)["extra"] == {**document, "lock": lock}
+        for store, held_lock in ((direct, direct_lock), (adapted, lock)):
+            document = store.peek_node(base)["extra"]
+            assert "expires" not in document and "old_annotation" not in document
+            assert document == {
+                "source": "understand-anything",
+                "source_id": "file:base.py",
+                "source_type": "file",
+                "relative_path": "v3/base.py",
+                "complexity": 1,
+                "project": "",
+                "language_notes": {},
+                "lock": held_lock,
+            }
         hits = hybrid_search(adapted, "base", expand_graph=False, use_vectors=False)
         assert [(n["id"], n["content"]) for n in hits] == [(base, "base version 3")]
         assert_snapshot(adapted, incoming, 3)
@@ -1051,6 +1076,7 @@ def test_only_admitted_snapshots_reach_the_shared_importer(tmp_path, monkeypatch
     calls = []
 
     def record_import(writer, source, **kwargs):
+        assert writer is store
         calls.append(source)
         return ingest_understand_anything(writer, source, **kwargs)
 
@@ -1059,9 +1085,9 @@ def test_only_admitted_snapshots_reach_the_shared_importer(tmp_path, monkeypatch
         peek = store.peek_node
 
         def check_before_lookup(node_id):
-            # A process interrupted after this point must leave no staged graph.
+            # Both imports must use the actual source path for provenance.
             assert calls
-            assert calls[-1] in (old, current) or not calls[-1].exists()
+            assert calls[-1] in (old, current.resolve())
             return peek(node_id)
 
         monkeypatch.setattr(store, "peek_node", check_before_lookup)
@@ -1072,6 +1098,41 @@ def test_only_admitted_snapshots_reach_the_shared_importer(tmp_path, monkeypatch
         result = adapter.ingest(store, directory=current.parent.parent, since="2024-02-02")
         assert not result.errors
         assert (result.created, result.updated, result.skipped) == (0, 3, 0)
-        assert len(calls) == 2
+        assert calls == [old, current.resolve()]
         assert old.exists() and current.exists()
         assert_snapshot(store, current, 3)
+
+
+@pytest.mark.parametrize("marked_temp", [False, True])
+def test_exit_before_first_node_lookup_leaves_no_graph_copy(tmp_path, marked_temp):
+    path = write_graph(tmp_path / "repo", 3, ["rail", "leg"])
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    if marked_temp:
+        (scratch / ".kindex-no-index").touch()
+    config = Config(data_dir=str(tmp_path / "data"))
+    with closing(Store(config)) as store:
+        assert store.all_nodes() == []
+        entries = set(scratch.rglob("*")) | set(config.data_path.rglob("*"))
+        child = subprocess.run(
+            [sys.executable, "-c", """
+import os
+import sys
+from kindex import code_map
+from kindex.adapters.understand_anything import adapter
+from kindex.config import Config
+from kindex.store import Store
+
+# Stop during projection, before the first lookup can run any cleanup.
+code_map._ua_kindex_id = lambda source_id: os._exit(73)
+store = Store(Config(data_dir=sys.argv[1]))
+adapter.ingest(store, directory=sys.argv[2], since="2024-02-02")
+""", config.data_dir, str(path)],
+            cwd=tmp_path, env={**os.environ, "TMPDIR": str(scratch)},
+            capture_output=True, text=True, timeout=15,
+        )
+        assert child.returncode == 73, child.stderr
+        assert set(scratch.rglob("*")) | set(config.data_path.rglob("*")) == entries
+        assert store.all_nodes() == []
+        assert adapter.ingest(store, directory=path, since="2024-02-02").created == 3
+        assert_snapshot(store, path, 3)

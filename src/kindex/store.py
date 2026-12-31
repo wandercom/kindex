@@ -2295,14 +2295,65 @@ class Store:
                 f"({', '.join(m['id'] for m in pool[:10])}); use a node id")
         return pool[0] if pool else None
 
+    def import_document(
+        self, *, node_id: str, node_type: str, title: str, content: str,
+        domains: list[str], extra: dict, prov_source: str, prov_activity: str,
+    ) -> bool:
+        """Create or refresh a source document. Return True only for creation.
+
+        Recheck a missing ID under the writer reservation because add_node's
+        conflict handler would overwrite a concurrent creator's metadata.
+        Type and originating activity belong to the initial creation.
+        """
+        fields = dict(title=title, content=content, domains=domains,
+                      extra=extra, prov_source=prov_source)
+        if self.peek_node(node_id) is None:
+            conn = self.conn
+            owned = not conn.in_transaction
+            if owned:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not owned or self.peek_node(node_id) is None:
+                    self.add_node(node_id=node_id, node_type=node_type,
+                                  prov_activity=prov_activity, **fields)
+                    return True
+            finally:
+                # add_node commits on success. Release our reservation on
+                # interruption or if a competing insert won the race.
+                if owned and conn.in_transaction:
+                    conn.rollback()
+
+        self.update_node(node_id, preserve_reserved_extra=True, **fields)
+        return False
+
     def update_node(self, node_id: str, _log_activity: bool = True,
-                    **fields) -> None:
+                    *, preserve_reserved_extra: bool = False, **fields) -> None:
         """Update specific fields on a node.
+
+        With preserve_reserved_extra, replace the document's metadata while
+        retaining current store-owned keys under the same write lock.
 
         ``_log_activity`` is private: internal callers that write their own
         richer activity entry (edit_node) pass False to avoid double-logging
         the same change. External semantics are unchanged.
         """
+        if preserve_reserved_extra:
+            imported = {k: v for k, v in fields["extra"].items() if k not in RESERVED_EXTRA_KEYS}
+
+            def merge(current: dict) -> dict:
+                return imported | {k: v for k, v in current.items() if k in RESERVED_EXTRA_KEYS}
+
+            self.atomic_extra_update(node_id, merge, _node_fields=fields)
+        else:
+            if not self._write_node_fields(node_id, fields):
+                return
+            self.conn.commit()
+        if _log_activity:
+            self._log("update_node", node_id, "",
+                      details={"fields": list(fields.keys())})
+
+    def _write_node_fields(self, node_id: str, fields: dict, *, touch: bool = False) -> bool:
+        """Validate, redact and write one row in the caller's transaction."""
         allowed = {"title", "content", "aka", "intent", "weight", "domains",
                    "tags", "status", "audience", "prov_who", "prov_activity",
                    "prov_why", "prov_source", "extra", "standing"}
@@ -2324,16 +2375,15 @@ class Store:
             updates[k] = v
 
         if not updates:
-            return
+            return False
 
         updates["updated_at"] = _now()
+        if touch:
+            updates["last_accessed"] = updates["updated_at"]
         sets = ", ".join(f"{k} = ?" for k in updates)
         vals = list(updates.values()) + [node_id]
         self.conn.execute(f"UPDATE nodes SET {sets} WHERE id = ?", vals)
-        self.conn.commit()
-        if _log_activity:
-            self._log("update_node", node_id, "",
-                      details={"fields": list(fields.keys())})
+        return True
 
     def delete_node(self, node_id: str) -> None:
         # Capture title before deletion for logging
@@ -2784,20 +2834,26 @@ class Store:
         return self.get_node(new_id)
 
     def atomic_extra_update(
-        self, node_id: str, mutator: Callable[[dict], dict | None]
+        self, node_id: str, mutator: Callable[[dict], dict | None],
+        *, _node_fields: dict | None = None,
     ) -> dict:
         """Atomically read-modify-write a node's extra JSON.
 
         BEGIN IMMEDIATE serializes concurrent writers (no lost updates across
         Store handles). The mutator may return a replacement dict or mutate
         its argument in place and return None. Returns the final extra dict.
-        Raises KeyError on a missing node.
+        Raises KeyError on a missing node. A document refresh supplies its
+        other fields here so triggers and readers see one consistent version.
         """
         conn = self.conn
-        conn.execute("BEGIN IMMEDIATE")
+        nested = _node_fields is not None and conn.in_transaction
+        if nested:
+            conn.execute("SAVEPOINT document_refresh")
+        else:
+            conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
-                "SELECT extra FROM nodes WHERE id = ?", (node_id,)
+                "SELECT extra, last_accessed FROM nodes WHERE id = ?", (node_id,)
             ).fetchone()
             if row is None:
                 raise KeyError(f"No node with id '{node_id}'")
@@ -2809,13 +2865,22 @@ class Store:
                 extra = {}
             replacement = mutator(extra)
             final = redact(extra if replacement is None else replacement)
-            conn.execute(
-                "UPDATE nodes SET extra = ?, updated_at = ? WHERE id = ?",
-                (_jdumps(final), _now(), node_id),
-            )
+            if _node_fields is None:
+                conn.execute(
+                    "UPDATE nodes SET extra = ?, updated_at = ? WHERE id = ?",
+                    (_jdumps(final), _now(), node_id),
+                )
+            else:
+                # Match get_node's throttled access write without a separate commit.
+                touch = (row["last_accessed"] or "") < _minutes_ago(_ACCESS_WRITE_MINUTES)
+                self._write_node_fields(node_id, {**_node_fields, "extra": final}, touch=touch)
             conn.commit()
         except BaseException:
-            conn.rollback()
+            if nested and conn.in_transaction:
+                conn.execute("ROLLBACK TO document_refresh")
+                conn.execute("RELEASE document_refresh")
+            else:
+                conn.rollback()
             raise
         return final
 
