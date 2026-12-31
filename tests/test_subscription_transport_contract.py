@@ -431,33 +431,24 @@ def check_missing_conversation(tmp_path, monkeypatch, slow_admission=None):
         "enabled": True, "backend": "claude", "agent_timeout": 60,
         "max_conversation_reviews": 5, "max_daily_reviews": 10,
     })
-    try:
-        first = native.run_review(cfg, "claude-init-before-flush", "Initial review interrupted before native persistence")
-        assert first.get("status") != "ok", first
-        assert first.get("status") == "subscription_timeout", first
-        assert (receipts / "provider.pid").exists(), "Fixture must emit init and enter the timeout path"
-        assert len(rows(receipts / "calls.jsonl")) == 1
-        assert (receipts / "checkpoint").exists(), "Timeout must follow durable init"
-        assert (receipts / "reaped").exists(), "Worker must reap the interrupted provider"
-        for admission in (2, 3):
-            result = native.run_review(Config(**cfg.model_dump()), "claude-init-before-flush",
-                                       f"Fresh admission {admission} with explicit known identity")
-            assert result.get("status") != "ok", result
-            assert result.get("status") == "subscription_provider_failed", result
-            calls = rows(receipts / "calls.jsonl")
-            assert len(calls) == admission, "Each admission permits one attempt, with no retry or new-session fallback"
-            resumed = calls[-1]["argv"]
-            assert "--resume" in resumed and resumed[resumed.index("--resume") + 1] == expected_id
-            assert not {"--continue", "--last"}.intersection(resumed)
-        allowance = native.allowance_status(cfg, "claude-init-before-flush")
-        assert allowance["conversation"]["used"] == allowance["day"]["used"] == 3
-    finally:
-        pid_file = receipts / "provider.pid"
-        if pid_file.exists():
-            pid = int(pid_file.read_text())
-            command = subprocess.run(["ps", "-p", str(pid), "-o", "command="], text=True, capture_output=True).stdout
-            if str(executable) in command:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+    # Only the worker owns the child. Its finally block checks and repairs
+    # reaping before publishing the result, without a parent-side PID lookup.
+    first = native.run_review(cfg, "claude-init-before-flush", "Initial review interrupted before native persistence")
+    assert first.get("status") != "ok", first
+    assert first.get("status") == "subscription_timeout", first
+    assert (receipts / "provider.pid").exists(), "Fixture must emit init and enter the timeout path"
+    assert len(rows(receipts / "calls.jsonl")) == 1
+    assert (receipts / "checkpoint").exists(), "Timeout must follow durable init"
+    assert (receipts / "reaped").exists(), "Worker must reap the interrupted provider"
+    for admission in (2, 3):
+        result = native.run_review(Config(**cfg.model_dump()), "claude-init-before-flush",
+                                   f"Fresh admission {admission} with explicit known identity")
+        assert result.get("status") != "ok", result
+        assert result.get("status") == "subscription_provider_failed", result
+        calls = rows(receipts / "calls.jsonl")
+        assert len(calls) == admission, "Each admission permits one attempt, with no retry or new-session fallback"
+        resumed = calls[-1]["argv"]
+        assert "--resume" in resumed and resumed[resumed.index("--resume") + 1] == expected_id
+        assert not {"--continue", "--last"}.intersection(resumed)
+    allowance = native.allowance_status(cfg, "claude-init-before-flush")
+    assert allowance["conversation"]["used"] == allowance["day"]["used"] == 3

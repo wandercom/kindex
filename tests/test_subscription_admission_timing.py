@@ -53,6 +53,14 @@ def prepare_launcher(monkeypatch):
 def test_missing_conversation_without_tmux(tmp_path, monkeypatch, utc_calendar):
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     monkeypatch.setenv("KIN_HEALTH_DIR", str(tmp_path / "health"))
+    run = subprocess.run
+
+    def deny_ps(argv, **kwargs):
+        if Path(argv[0]).name == "ps":
+            raise PermissionError("Process inspection unavailable")
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", deny_ps)
     # Some runners install tmux in /usr/bin.
     which = shutil.which
 
@@ -82,16 +90,6 @@ def test_slow_start_preserves_each_admission(tmp_path, monkeypatch, utc_calendar
     receipts = tmp_path / "fake-claude-receipts"
     attempts = []
     dispatch = native._run_provider
-
-    def check_cleanup(argv, **kwargs):
-        if argv[:2] == ["ps", "-p"]:
-            pid = int((receipts / "provider.pid").read_text())
-            assert argv == ["ps", "-p", str(pid), "-o", "command="]
-        return subprocess.run(argv, **kwargs)
-
-    local_subprocess = Mock(wraps=subprocess)
-    local_subprocess.run.side_effect = check_cleanup
-    monkeypatch.setattr(transport, "subprocess", local_subprocess)
 
     def provider(config, session_id, prompt, workspace):
         executable = shutil.which("claude")
