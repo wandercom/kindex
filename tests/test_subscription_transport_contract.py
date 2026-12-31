@@ -7,6 +7,7 @@ Validator owns execution; no implementation source was read to author tests.
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
@@ -23,7 +24,8 @@ from kindex.config import Config
 from kindex import subscription_review as native
 
 
-pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="Local transport qualification requires tmux")
+requires_tmux = pytest.mark.skipif(shutil.which("tmux") is None, reason="Local transport qualification requires tmux")
+pytestmark = requires_tmux
 
 
 @pytest.fixture(autouse=True)
@@ -63,6 +65,31 @@ else:
 '''
 
 
+def render_script(source, **values):
+    """Substitute once so tokens inside literal paths never get expanded."""
+    return re.sub(r"__([A-Z_]+)__", lambda match: repr(values[match.group(1)]), source)
+
+
+def expose_executable(executable, monkeypatch):
+    """Make a stand-in discoverable even under a timestamped --basetemp."""
+    executable.chmod(0o755)
+    if os.pathsep not in str(executable.parent):
+        monkeypatch.setenv("PATH", str(executable.parent), prepend=os.pathsep)
+    else:
+        # PATH cannot quote its separator. Let which check the absolute filename
+        # for just this command and keep normal lookup for everything else.
+        which = shutil.which
+
+        def lookup(command, *args, **kwargs):
+            if command == executable.name:
+                command = str(executable)
+            return which(command, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "which", lookup)
+
+    assert shutil.which(executable.name) == str(executable)
+
+
 def install_fake(tmp_path, monkeypatch, *, block=False, first_timeout=False):
     binary_dir = tmp_path / "fake-bin"
     binary_dir.mkdir()
@@ -70,14 +97,11 @@ def install_fake(tmp_path, monkeypatch, *, block=False, first_timeout=False):
     receipts.mkdir()
     session_id = str(uuid4())
     marker = "kindex-transport-child-" + str(uuid4())
-    source = FAKE_CODEX.replace("__ROOT__", repr(str(receipts)))
-    source = source.replace("__BLOCK__", repr(block)).replace("__SESSION__", repr(session_id))
-    source = source.replace("__FIRST_TIMEOUT__", repr(first_timeout))
-    source = source.replace("__MARKER__", repr(marker))
+    source = render_script(FAKE_CODEX, ROOT=str(receipts), SESSION=session_id,
+                           BLOCK=block, FIRST_TIMEOUT=first_timeout, MARKER=marker)
     executable = binary_dir / "codex"
     executable.write_text("#!" + sys.executable + "\n" + source)
-    executable.chmod(0o755)
-    monkeypatch.setenv("PATH", str(binary_dir) + os.pathsep + os.environ.get("PATH", ""))
+    expose_executable(executable, monkeypatch)
     cfg = Config(data_dir=str(tmp_path / "data"), sim={
         "enabled": True, "backend": "codex", "agent_timeout": 1 if block or first_timeout else 10,
         "max_conversation_reviews": 5, "max_daily_reviews": 10,
@@ -242,14 +266,11 @@ if "new-session" in sys.argv[1:]:
     pathlib.Path(__RECEIPT__).write_text(json.dumps(changed))
 sys.exit(subprocess.run([__TMUX__, *sys.argv[1:]]).returncode)
 '''
-    substitutions = {"__ROOT__": str(cfg.data_path / "subscription-review"),
-                     "__FIELD__": field, "__BAD__": bad,
-                     "__RECEIPT__": str(mutation_receipt), "__TMUX__": actual_tmux}
-    for key, value in substitutions.items():
-        shim = shim.replace(key, repr(value))
+    shim = render_script(shim, ROOT=str(cfg.data_path / "subscription-review"),
+                         FIELD=field, BAD=bad, RECEIPT=str(mutation_receipt), TMUX=actual_tmux)
     executable = tmp_path / "fake-bin" / "tmux"
     executable.write_text("#!" + sys.executable + "\n" + shim)
-    executable.chmod(0o755)
+    expose_executable(executable, monkeypatch)
     result = native.run_review(cfg, "malformed-worker-job", "Synthetic worker job validation")
     assert mutation_receipt.exists() and json.loads(mutation_receipt.read_text()), \
         "Fixture must mutate the actual saved worker job before tmux starts it"
@@ -285,11 +306,10 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
     "session_id": sid, "result": json.dumps({"rating": 0.91, "note": "CLAUDE_STREAM_CONTRACT_NOTE"}),
     "usage": {"input_tokens": 13, "output_tokens": 7}}), flush=True)
 '''
-    source = source.replace("__ROOT__", repr(str(receipts))).replace("__SESSION__", repr(expected_id))
+    source = render_script(source, ROOT=str(receipts), SESSION=expected_id)
     executable = binary_dir / "claude"
     executable.write_text("#!" + sys.executable + "\n" + source)
-    executable.chmod(0o755)
-    monkeypatch.setenv("PATH", str(binary_dir) + os.pathsep + os.environ.get("PATH", ""))
+    expose_executable(executable, monkeypatch)
     # The first turn must time out after init (the fixture then sleeps two
     # minutes); a loaded runner can take a second just to start Python, so
     # neither turn is held to one second.
@@ -409,9 +429,7 @@ if admission == 1:
 print("No conversation found with session ID: " + __SESSION__, file=sys.stderr, flush=True)
 sys.exit(1)
 '''
-    source = source.replace("__SLOW_ADMISSION__", repr(slow_admission)).replace("__SESSION__", repr(expected_id))
-    # Insert the path last so placeholder text in directory names stays literal.
-    return source.replace("__ROOT__", repr(str(receipts)))
+    return render_script(source, ROOT=str(receipts), SESSION=expected_id, SLOW_ADMISSION=slow_admission)
 
 
 def check_missing_conversation(tmp_path, monkeypatch, slow_admission=None):
@@ -422,13 +440,12 @@ def check_missing_conversation(tmp_path, monkeypatch, slow_admission=None):
     expected_id = str(uuid4())
     source = missing_conversation_source(receipts, expected_id, slow_admission)
     worker = tmp_path / "checkpoint-worker.py"
-    script = CHECKPOINT_WORKER.replace("__SOURCE__", repr(str(Path(native.__file__).resolve().parents[1])))
-    worker.write_text(script.replace("__RECEIPTS__", repr(str(receipts))))
+    worker.write_text(render_script(CHECKPOINT_WORKER, SOURCE=str(Path(native.__file__).resolve().parents[1]),
+                                    RECEIPTS=str(receipts)))
     monkeypatch.setattr(native, "__file__", str(worker))
     executable = binary_dir / "claude"
     executable.write_text("#!" + sys.executable + "\n" + source)
-    executable.chmod(0o755)
-    monkeypatch.setenv("PATH", str(binary_dir) + os.pathsep + os.environ.get("PATH", ""))
+    expose_executable(executable, monkeypatch)
     cfg = Config(data_dir=str(tmp_path / "data"), sim={
         "enabled": True, "backend": "claude", "agent_timeout": 60,
         "max_conversation_reviews": 5, "max_daily_reviews": 10,
