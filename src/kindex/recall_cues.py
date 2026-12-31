@@ -15,7 +15,7 @@ import unicodedata
 from datetime import datetime, timezone
 from functools import lru_cache
 from itertools import groupby
-from typing import Callable, Literal
+from typing import Callable, Iterable, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -242,7 +242,7 @@ def _term_key(word: str) -> str:
 
 
 def _intact_word(match: re.Match[str], adjoining: Callable[[str], bool]) -> str:
-    """Extend across indexed symbols up to the next unicode61 separator."""
+    """Extend across adjoining characters within the cue length limit."""
     text = match.string
     start, end = match.span()
     while end - start <= _MAX_QUERY_SPAN:
@@ -266,7 +266,7 @@ def _mixed_words(query: str):
 
 
 def _sharp_s_terms(query: str, has_ligature: bool):
-    """Yield each OR term's source offset, original spelling and folded key."""
+    """Yield each OR term's source offset, original spelling and budget key."""
     if has_ligature:
         # Mixed queries split the original text. Folding first would charge
         # two slots for a single context word such as İstanbul.
@@ -274,7 +274,8 @@ def _sharp_s_terms(query: str, has_ligature: bool):
             word = match[0]
             if _SHARP_S.search(word) and _LIGATURE.search(word):
                 word = _LIGATURE_CORE.search(word)[0]
-            yield match.start(), word, _folded_key(word)
+            # Keep ﬁlm and film distinct, but count Weiß and Weiss only once.
+            yield match.start(), word, _term_key(word).replace("ß", "ss")
         return
 
     for match in _FOLDABLE_WORD.finditer(query):
@@ -337,74 +338,82 @@ def _word_parts(query: str, joins_word: Callable[[str], bool]):
 
         # Keep a symbol between letters, symbols at the word boundary and
         # the original span (including any private-use bullet) independently.
-        run = _intact_word(match, joins_word)
+        # An identifier can continue past an indexed symbol (Weiß🤍Blau_Grau).
+        run = _intact_word(match, lambda char: char == "_" or joins_word(char))
         attached = _intact_word(match, attached_symbol)
-        # Python can also include separators such as '_' inside a word.
-        # Only split the supplemental spellings, preserving the OR budget.
+        # Search the identifier first, then its individual unicode61 words
+        # as supplemental spellings without changing the OR term budget.
         tokens = ()
         if len(run) <= _MAX_QUERY_SPAN:
             tokens = tuple("".join(chars) for keep, chars in groupby(run, joins_word) if keep)
+            if len(tokens) > 1:
+                tokens = (run, *tokens)
         cores = _LIGATURE_CORE if _LIGATURE.search(span) else _MARKED_WORD
         for core in cores.finditer(span):
             if _SHARP_S.search(core[0]):
                 yield tokens, attached, span, core[0]
 
 
-def _folded_key(word: str) -> str:
-    # Case folding İ adds a combining dot that unicode61 ignores. It must
-    # not make the same word consume a second slot in the folded search.
-    return word.casefold().replace("i\u0307", "i")
+def _folded_words(words: Iterable[str], has_ligature: bool) -> list[str]:
+    """Keep independent fallback terms in order, including marked spellings."""
+    normalized = []
+    for word in words:
+        folded = word.casefold()
+        if has_ligature and _LIGATURE_WORD.fullmatch(word):
+            # Folding ᾷ inserts a separator between α and ι. Split again
+            # just as for a ligature query without sharp s.
+            normalized.extend(_LIGATURE_WORD.findall(folded))
+        else:
+            # Preserve intact symbols that the regex would drop. The dot
+            # produced by folding İ is ignored by unicode61.
+            normalized.append(folded.replace("i\u0307", "i"))
+    return list(dict.fromkeys(normalized))
 
 
 def _sharp_s_groups(query: str, has_ligature: bool) -> list[list[str]]:
     """Reserve priority for sharp-s hits, counting Weiß and Weiss as one word."""
-    admitted: set[str] = set()
-    folded: dict[str, str] = {}
+    admitted: dict[str, str] = {}
     runs: dict[str, str] = {}
     unmarked: dict[str, str] = {}
     attached: dict[str, str] = {}
     intact: dict[str, str] = {}
     marked: dict[str, str] = {}
     exact: dict[str, str] = {}
-    expanded_context: dict[str, str] = {}
+    parts: dict[str, str] = {}
+    unmarked_parts: dict[str, str] = {}
+    context: dict[str, str] = {}
 
     def remember(group: dict[str, str], spelling: str) -> None:
         if len(group) < _MAX_QUERY_TERMS:
             group.setdefault(_term_key(spelling), spelling)
 
     for start, word, key in _sharp_s_terms(query, has_ligature):
-        # Mixed searches count distinct source words (ﬁlm and film), even
-        # when their fallbacks coincide. Only the sharp-s pair shares a slot.
-        term = _term_key(word).replace("ß", "ss") if has_ligature else key
-        if len(admitted) == _MAX_QUERY_TERMS and term not in admitted:
+        if len(admitted) == _MAX_QUERY_TERMS and key not in admitted:
             # A single marked span can include both the last accepted term
             # and the first rejected one. Never expand the rejected suffix.
             query = query[:start]
             break
-        admitted.add(term)
-        folded.setdefault(key, word)
+        admitted.setdefault(key, word)
         # Keep the exact counterpart of every folded sharp-s term, even
         # when a combining mark also joins it to a neighboring term.
         if _SHARP_S.search(word):
             remember(exact, word)
-        elif (len(key) != len(word) and len(expanded_context) < _MAX_QUERY_TERMS
-              and word not in expanded_context.values()):
-            # Several folded terms can share one original context word.
-            spelling = _term_key(word)
-            if spelling != key:
-                expanded_context.setdefault(spelling, word)
+        elif has_ligature or (len(key) != len(word) and _term_key(word) != key):
+            # A ligature anywhere in the query preserves all literal context.
+            # Python and unicode61 can disagree even on single-letter folds.
+            remember(context, word)
 
     for tokens, adjacent, span, original in _sharp_s_spellings(query):
-        for token in tokens:
+        for index, token in enumerate(tokens):
             if not _SHARP_S.search(token):
                 continue
             # A pasted marker can prefix a complete indexed compound.
             # Keep internal symbols and prefer the source with its marker.
             bare = _OUTER_MARKERS.sub("", token)
             if token != adjacent or bare != token:
-                remember(runs, token)
+                remember(runs if index == 0 else parts, token)
             if bare != token and bare != original:
-                remember(unmarked, bare)
+                remember(unmarked if index == 0 else unmarked_parts, bare)
         if adjacent != span:
             remember(attached, adjacent)
         if span != original and len(span) <= _MAX_QUERY_SPAN:
@@ -412,22 +421,25 @@ def _sharp_s_groups(query: str, has_ligature: bool) -> list[list[str]]:
         if _term_key(original) not in exact:
             remember(marked, original)
 
-    # Keep the original ligature search with its surrounding words for BM25.
-    # A context-only hit must not compete with an exact sharp-s hit.
-    context = list(expanded_context.values())
-    if any(_LIGATURE.search(word) for word in context):
-        expanded = {_folded_key(word) for word in (*exact.values(), *context)}
-        for key, word in folded.items():
-            if key not in expanded and word not in context:
-                context.append(word)
-    originals = [list(group.values()) for group in (runs, unmarked, attached, intact, marked, exact)]
+    originals = [list(group.values()) for group in
+                 (runs, unmarked, attached, intact, marked, exact, parts, unmarked_parts)]
+    if has_ligature:
+        # Reserve slots for new words before case variants of context already
+        # searched. Even those variants may be distinct in unicode61.
+        normalized = _folded_words(admitted.values(), has_ligature)
+        folded = sorted(normalized, key=lambda term: term in context)[:_MAX_QUERY_TERMS]
+        # Don't reintroduce terms beyond the cap through another spelling.
+        seen = set(normalized)
+    else:
+        # Plain terms were already split after case folding.
+        folded = list(admitted)
+        seen = set(folded)
     fallbacks = []
-    seen = set(folded)
     for group in originals:
-        keys = dict.fromkeys(_folded_key(term) for term in group)
-        fallbacks.append([key for key in keys if key not in seen])
+        keys = _folded_words(group, has_ligature)
+        fallbacks.append([key for key in keys if key not in seen][:_MAX_QUERY_TERMS])
         seen.update(keys)
-    return [*originals, context[:_MAX_QUERY_TERMS], list(folded), *fallbacks]
+    return [*originals, list(context.values()), folded, *fallbacks]
 
 
 def _cue_searches(query: str) -> list[str]:
@@ -450,8 +462,8 @@ def _cue_searches(query: str) -> list[str]:
         tokens = list(distinct.values())
         groups = [tokens]
         if has_ligature:
-            normalized = _LIGATURE_WORD.findall(" ".join(tokens).casefold())
-            groups.append([term for term in dict.fromkeys(normalized)
+            normalized = _folded_words(tokens, has_ligature)
+            groups.append([term for term in normalized
                            if _term_key(term) not in distinct][:_MAX_QUERY_TERMS])
 
     # Prefer the complete phrase over a BM25 hit on a shared word. The

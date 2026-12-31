@@ -748,3 +748,61 @@ def test_unsplit_context_waits_for_its_last_folded_term(weather_config, context,
         assert set(ids(store, query)) == {"whole", "part"}
         assert ids(store, f"extra {query}") == ["part"]
         assert ids(store, f"ﬁlm {query}") == ["whole"]
+
+
+@pytest.mark.parametrize(("part", "suffix"), [
+    ("Weiß", "Blau"),
+    ("Blau🤍Weiß", "Grau"),
+    ("Weiß🤍Blau", "Grau"),
+    ("Weiß", "Blau🤍Grau"),
+])
+def test_mixed_query_prefers_complete_sharp_s_identifier(weather_config, part, suffix):
+    title = f"{part}_{suffix}"
+    with closing(Store(weather_config)) as store:
+        store.add_node(part, node_id="part")
+        store.add_node(title, node_id="whole")
+        store.add_node(title.casefold(), node_id="folded")
+        build_cues(store)
+        for query in (f"ﬁlm {title}", f"{title} heute", f"\uf0b7{title} heute"):
+            assert ids(store, query, limit=1) == ["whole"]
+            assert ids(store, query) == ["whole", "part", "folded"]
+
+
+@pytest.mark.parametrize(("title", "left", "right"), [
+    ("WeißᾷBlau", "weissα", "ιblau"),
+    ("\uf0b7WeißﬁschᾷBlau", "\uf0b7weissfischα", "ιblau"),
+    ("ﬁlmᾷWeiß\uf0b7", "filmα", "ιweiss\uf0b7"),
+])
+def test_mixed_query_keeps_independent_folded_terms(weather_config, title, left, right):
+    with closing(Store(weather_config)) as store:
+        store.add_node(left, node_id="left")
+        store.add_node(right, node_id="right")
+        build_cues(store)
+        # Folding ᾷ inserts a combining mark that separates unicode61 words.
+        query = f"ﬁlm {title}"
+        assert set(ids(store, query)) == {"left", "right"}
+        prefix = " ".join(f"Term{i}" for i in range(30))
+        assert set(ids(store, f"{prefix} {query}")) == {"left", "right"}
+        assert ids(store, f"extra {prefix} {query}") == []
+        store.add_node(title, node_id="whole")
+        build_cues(store)
+        assert ids(store, query, limit=1) == ["whole"]
+        assert set(ids(store, query)) == {"whole", "left", "right"}
+
+
+def test_ligature_inside_sharp_s_word_keeps_literal_context(weather_config):
+    with closing(Store(weather_config)) as store:
+        store.add_node("ꮳꮃꭹ", node_id="literal")
+        store.add_node("Weissfisch", node_id="folded")
+        build_cues(store)
+        assert ids(store, "ﬁlm ꮳꮃꭹ") == ["literal"]
+        query = "Weißﬁsch ꮳꮃꭹ"
+        assert set(ids(store, query)) == {"literal", "folded"}
+        store.add_node("Weißﬁsch", node_id="exact")
+        build_cues(store)
+        assert ids(store, query, limit=1) == ["exact"]
+        assert set(ids(store, query)) == {"exact", "literal", "folded"}
+        # SQLite distinguishes the two case forms. Keep the folded alternative too.
+        store.update_node("literal", title="ᏣᎳᎩ")
+        build_cues(store, node_ids=["literal"])
+        assert set(ids(store, query)) == {"exact", "literal", "folded"}
