@@ -415,6 +415,11 @@ def _ordinary_groups(distinct: dict[str, str], has_ligature: bool) -> list[_Sear
     return [_SearchGroup(terms=tokens), _SearchGroup(terms=fallback[:_MAX_QUERY_TERMS])]
 
 
+def _term_batches(words: list[str]) -> Iterable[list[str]]:
+    for start in range(0, len(words), _MAX_QUERY_TERMS):
+        yield words[start:start + _MAX_QUERY_TERMS]
+
+
 class _Spellings(BaseModel):
     """Search one spelling per term, then its variants before the next group."""
 
@@ -424,9 +429,7 @@ class _Spellings(BaseModel):
     def batches(self) -> Iterable[list[str]]:
         if self.first:
             yield list(self.first.values())
-        words = list(self.variants.values())
-        for start in range(0, len(words), _MAX_QUERY_TERMS):
-            yield words[start:start + _MAX_QUERY_TERMS]
+        yield from _term_batches(list(self.variants.values()))
 
 
 def _group_spellings(query: str, has_ligature: bool,
@@ -545,32 +548,40 @@ def _group_spellings(query: str, has_ligature: bool,
     groups = []
     fallbacks = []
 
-    def add_fallback(terms: Iterable[str]) -> None:
+    def new_folds(terms: Iterable[str]) -> list[str]:
         batch = [term for term in terms if term not in seen][:_MAX_QUERY_TERMS]
-        if batch:
-            fallbacks.append(batch)
-            seen.update(batch)
+        seen.update(batch)
+        return batch
 
     for group in (runs, unmarked, attached, intact, marked, exact, parts, unmarked_parts):
         # Mirror literal priority when folding. In particular, keep the
         # complete marked spelling ahead of the stripped OR term.
         if group is exact and not has_ligature:
             # These keys preserve word boundaries introduced by case folding.
-            add_fallback(exact.first)
+            fallbacks.append(new_folds(exact.first))
         for batch in group.batches():
             groups.append(_SearchGroup(terms=batch, context=neighbors))
-            add_fallback(_folded_words(batch, has_ligature))
+            fallbacks.append(new_folds(_folded_words(batch, has_ligature)))
+
+    other_folds = new_folds(folded)
+    context_batches = list(context.batches())
+    if has_ligature:
+        # A marked Weissﬁsch can share a slot with Weißﬁsch but fold to
+        # a different indexed word. Score these alternatives with the other
+        # folded context, reserving room for every admitted word first.
+        first_words = set(admitted.values())
+        for batch in context_batches:
+            variants = (word for word in batch if word not in first_words)
+            other_folds.extend(new_folds(_folded_words(variants, has_ligature)))
 
     # Literal context (e.g. İstanbul) used to get a search before folding.
     # Prefer its matches within the folded results, never ahead of them.
-    other_folds = [term for term in folded if term not in seen]
     preferred = neighbors if context.first else ()
     groups.extend(_SearchGroup(terms=group, context=tuple(other_folds), preferred_context=preferred)
-                  for group in fallbacks)
+                  for group in fallbacks if group)
     # Context-only hits can fill spare slots after both spellings.
-    for group in (*context.batches(), other_folds):
-        if group:
-            groups.append(_SearchGroup(terms=group))
+    for group in (*context_batches, *_term_batches(other_folds)):
+        groups.append(_SearchGroup(terms=group))
     return groups
 
 

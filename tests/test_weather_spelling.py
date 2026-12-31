@@ -1106,3 +1106,42 @@ def test_rejected_sharp_s_keeps_folded_context_ranking(weather_config, context):
         for suffix in ("", " Weiss", " Weiß", " WEIẞ"):
             assert ids(store, query + suffix, limit=1) == ["detailed"]
             assert ids(store, query + suffix) == ["detailed"]
+
+
+@pytest.mark.parametrize(("marked", "title"), [
+    ("\uf0b7Weissﬁsch", "\uf0b7Weissfisch"),
+    ("Weissﬁsch\uf0b7", "Weissfisch\uf0b7"),
+], ids=["leading", "trailing"])
+def test_shared_sharp_s_slot_keeps_marked_ligature_fallback(weather_config, marked, title):
+    with closing(Store(weather_config)) as store:
+        store.add_node(title, node_id="marked", audience="private")
+        assert build_cues(store)["built"] == 1
+        assert ids(store, marked) == ["marked"]
+        assert ids(store, "Weißﬁsch") == []
+        for query in (f"{marked} Weißﬁsch", f"Weißﬁsch {marked}"):
+            assert cue_candidates(store, query) == [("marked", 1.0)]
+
+        # Both hits need folding. A separate, later search for the marked
+        # spelling would make the longer context-only hit win at limit 1.
+        store.add_node("Film über das Wetter", node_id="context", audience="private")
+        assert build_cues(store)["built"] == 1
+        for query in (f"{marked} Weißﬁsch ﬁlm", f"Weißﬁsch {marked} ﬁlm"):
+            assert ids(store, query, limit=1) == ["marked"]
+
+
+def test_marked_ligature_folds_share_the_last_term_slot(weather_config):
+    # All 31 preceding terms also need their own ligature expansions.
+    prefix = " ".join(f"ﬁlm{i}" for i in range(31))
+    with closing(Store(weather_config)) as store:
+        store.add_node("film30", node_id="prior")
+        store.add_node("Weißﬁsch", node_id="exact")
+        store.add_node("Weissfisch", node_id="plain")
+        store.add_node("\uf0b7Weissfisch", node_id="bullet")
+        store.add_node("\uf0a7Weissfisch", node_id="square")
+        store.add_node("Nebel", node_id="beyond")
+        assert build_cues(store)["built"] == 6
+        for pair in ("Weißﬁsch \uf0b7Weissﬁsch", "\uf0b7Weissﬁsch Weißﬁsch"):
+            query = f"{prefix} {pair} \uf0a7Weissﬁsch Nebel"
+            assert ids(store, query, limit=1) == ["exact"]
+            assert set(ids(store, query)) == {"prior", "exact", "plain", "bullet", "square"}
+            assert ids(store, f"extra {query}") == ["prior"]
