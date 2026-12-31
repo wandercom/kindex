@@ -11,6 +11,7 @@ from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
 from threading import Lock, RLock
+from typing import TypeGuard
 from weakref import WeakSet, WeakValueDictionary
 
 import yaml
@@ -78,7 +79,25 @@ def parse_frontmatter(filepath: Path) -> tuple[dict, str]:
     return meta, body.removesuffix("\n")
 
 
-class _FrontmatterDumper(yaml.Dumper):
+def _is_yaml_pairs(value: object) -> TypeGuard[list[tuple[object, object]]]:
+    """SafeLoader represents ordered mappings as lists of key-value tuples."""
+    return isinstance(value, list) and bool(value) and all(
+        isinstance(pair, tuple) and len(pair) == 2 for pair in value
+    )
+
+
+class _FrontmatterDumper(yaml.SafeDumper):
+    def represent_sequence(self, tag, sequence, flow_style=None):
+        node = super().represent_sequence(tag, sequence, flow_style)
+        if _is_yaml_pairs(sequence):
+            # Wrap the YAML nodes directly. Even a sequence can be a key.
+            node.tag = "tag:yaml.org,2002:omap"
+            node.value = [
+                yaml.MappingNode("tag:yaml.org,2002:map", [tuple(pair.value)])
+                for pair in node.value
+            ]
+        return node
+
     def choose_scalar_style(self):
         # YAML folds a literal NEXT LINE into a space. Double quotes let
         # PyYAML emit the escape sequence instead, preserving the character.
@@ -117,6 +136,16 @@ def _mask_prefixed_assignments(value: object) -> None:
                 assignment = f"{key}={json.dumps(str(item))}"
                 if privacy.redact_text(assignment) == f'{key}="{privacy.REDACTED}"':
                     value[key] = privacy.REDACTED
+    elif _is_yaml_pairs(value):
+        # The structured redactor sees tuples as sequences. Give string
+        # keys the same field-level treatment they get in a normal mapping.
+        for index, (key, item) in enumerate(value):
+            if isinstance(key, str):
+                field = privacy.redact({key: item})
+                _mask_prefixed_assignments(field)
+                value[index] = field.popitem()
+            else:
+                _mask_prefixed_assignments((key, item))
     elif isinstance(value, (list, tuple)):
         for item in value:
             _mask_prefixed_assignments(item)
@@ -324,31 +353,29 @@ class Vault:
 
     def _publish_links(self, node: _Node) -> None:
         """Replace only this source's links after a successful save."""
-        slug = node.slug
         # A topic and skill can share a slug. Read the sibling's durable
         # links, since its merge baseline can predate another writer's edit.
-        if isinstance(node, TopicNode):
-            topic_links = node.connects_to
-            skill_links = self._saved_links(self.config.skills_dir / f"{slug}.md")
-        else:
-            topic_links = self._saved_links(self.config.topics_dir / f"{slug}.md")
-            skill_links = node.connects_to
+        other = self.config.skills_dir if isinstance(node, TopicNode) else self.config.topics_dir
+        sibling = self._saved_links(other / f"{node.slug}.md")
+        self._replace_links(node, sibling)
+        self._sync_views(node, sibling)
 
-        self._replace_links(slug, topic_links, skill_links)
-        # A clean, already loaded copy can follow the commit immediately.
-        # Leave other views' local edits for their own merge with disk.
+    def _sync_views(self, node: _Node, sibling: list[Edge]) -> None:
+        # Merge the commit into each loaded draft, including those with
+        # unsaved edits. Only the committed links belong in the indexes.
         for view in self._group.views:
             if view is self or node.path not in view._baseline:
                 continue
             collection = view.topics if isinstance(node, TopicNode) else view.skills
-            registered = collection.get(slug)
+            registered = collection.get(node.slug)
             previous = view._baseline[node.path]
-            if registered == previous:
+            if registered is not None and registered.path == node.path:
                 _sync_node(registered, previous, node)
                 view._baseline[node.path] = node
-                view._replace_links(slug, topic_links, skill_links)
+                view._replace_links(node, sibling)
 
-    def _replace_links(self, slug: str, topic_links: list[Edge], skill_links: list[Edge]) -> None:
+    def _replace_links(self, node: _Node, sibling: list[Edge]) -> None:
+        slug = node.slug
         for target in {edge.target for edge in self.forward.pop(slug, [])}:
             incoming = self.reverse[target]
             split = self._topic_backlink_count.pop(target)
@@ -358,8 +385,9 @@ class Vault:
                 self._topic_backlink_count[target] = len(topics)
             else:
                 del self.reverse[target]
-        self._index_links(slug, topic_links, skill=False)
-        self._index_links(slug, skill_links, skill=True)
+        topic = isinstance(node, TopicNode)
+        self._index_links(slug, node.connects_to if topic else sibling, skill=False)
+        self._index_links(slug, sibling if topic else node.connects_to, skill=True)
 
     def get(self, slug: str) -> TopicNode | SkillNode | None:
         return self.topics.get(slug) or self.skills.get(slug)
@@ -368,10 +396,12 @@ class Vault:
         return sorted(set(list(self.topics.keys()) + list(self.skills.keys())))
 
     def edges_from(self, slug: str) -> list[Edge]:
-        return self.forward.get(slug, [])
+        """Return a snapshot. Edit the node's connects_to list to change links."""
+        return deepcopy(self.forward.get(slug, []))
 
     def edges_to(self, slug: str) -> list[tuple[str, Edge]]:
-        return self.reverse.get(slug, [])
+        """Return a snapshot so callers cannot retarget an indexed backlink."""
+        return deepcopy(self.reverse.get(slug, []))
 
     def _atomic_write(self, path: Path, content: str) -> None:
         """Write to tmp, then os.replace() for crash safety."""
@@ -414,6 +444,7 @@ class Vault:
         try:
             self._atomic_write(path, content)
             self._record_save(node, before, snapshot)
+            self._publish_links(snapshot)
         except BaseException:
             # Cancellation can arrive after replacement or during publication.
             # Don't repeat an interrupted publication or adopt another writer's
@@ -438,7 +469,6 @@ class Vault:
                 and registered.path == snapshot.path):
             _sync_node(registered, previous, snapshot)
         self._group.views.add(self)
-        self._publish_links(snapshot)
 
     def _saved_links(self, path: Path) -> list[Edge]:
         """Read links without validating unrelated draft fields."""
@@ -455,6 +485,8 @@ class Vault:
     def _recover_from_disk(self, attempted: Path, *, force_links: bool) -> None:
         """Reconcile source files and both indexes from the same disk reads."""
         saved = Vault(self.config)
+        recovered = None
+        sibling = []
         for directory, model, collection in (
             (self.config.topics_dir, TopicNode, self.topics),
             (self.config.skills_dir, SkillNode, self.skills),
@@ -488,9 +520,16 @@ class Vault:
                         _sync_node(node, previous, current, force_links=restore_links)
                     self._baseline[path] = current
                     links = current.connects_to
+                    if path == attempted:
+                        recovered = current
+                if path.name == attempted.name and path != attempted:
+                    sibling = links
                 saved._index_links(path.stem, links, skill=model is SkillNode)
         self.forward, self.reverse = saved.forward, saved.reverse
         self._topic_backlink_count = saved._topic_backlink_count
+        # Replacement may have completed before any view saw the commit.
+        if recovered is not None:
+            self._sync_views(recovered, sibling)
 
     def save_topic(self, node: TopicNode) -> None:
         with self._write_lock:

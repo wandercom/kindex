@@ -1107,3 +1107,121 @@ def test_interruption_reading_sibling_after_replace(tmp_vault):
     with patch("kindex.vault.parse_frontmatter", interrupt), pytest.raises(KeyboardInterrupt):
         tmp_vault.add_edge("a", "b", 0.6, "split")
     check(tmp_vault, notes, {("a", "b"): (0.6, "split")})
+
+
+@pytest.mark.parametrize("write", ["save", "edge"])
+def test_ordered_yaml_metadata_survives_write(tmp_vault, write):
+    notes = {
+        "a": Note("up\nhold---down", "First\n---\nSecond", "First"),
+        "b": Note("right", "Second", "Second"),
+    }
+    save(tmp_vault, "b", notes["b"])
+    path = tmp_vault.config.topics_dir / "a.md"
+    path.write_text(
+        "---\ntopic: id-a\ntitle: Notebook\ndescription: |-\n  up\n  hold---down\n"
+        "excerpt: First\nsections: !!omap\n  - last: 2\n  - first: [up---down, down]\n"
+        "connects_to: [{target: b, weight: 0.6, reason: split}]\n---\nFirst\n---\nSecond\n",
+        encoding="utf-8",
+    )
+    sections = [("last", 2), ("first", ["up---down", "down"])]
+    links = {("a", "b"): (0.6, "split")}
+    check(tmp_vault.load(), notes, links)
+    assert tmp_vault.topics["a"].sections == sections
+
+    if write == "save":
+        tmp_vault.save_topic(tmp_vault.topics["a"])
+    else:
+        links["a", "b"] = (0.8, "revised")
+        tmp_vault.add_edge("a", "b", *links["a", "b"])
+    check(tmp_vault, notes, links)
+    assert tmp_vault.topics["a"].sections == sections
+    assert parse_frontmatter(path)[0]["sections"] == sections
+
+
+def test_ordered_yaml_with_collection_key(tmp_vault):
+    path = tmp_vault.config.topics_dir / "a.md"
+    path.write_text(
+        "---\ntopic: id-a\ntitle: Notebook\ndescription: up---down\nexcerpt: First\n"
+        "index: !!omap [{[north, south]: First}]\n---\nFirst\n",
+        encoding="utf-8",
+    )
+    node = tmp_vault.load().topics["a"]
+    assert node.index == [(["north", "south"], "First")]
+    tmp_vault.save_topic(node)
+    check(tmp_vault, {"a": Note("up---down", "First", "First")}, {})
+    assert parse_frontmatter(path)[0]["index"] == [(["north", "south"], "First")]
+
+
+def test_ordered_yaml_uses_the_same_field_masking_as_plain_mappings(tmp_vault):
+    path = tmp_vault.config.topics_dir / "a.md"
+    path.write_text(
+        "---\ntopic: id-a\ntitle: Notebook\ndescription: up---down\nexcerpt: First\n"
+        "recipe: !!omap [{cookie: apple---pie}, {sample_secret: pear---tart}, {fruit: plum}]\n"
+        "---\nFirst\n",
+        encoding="utf-8",
+    )
+    node = tmp_vault.load().topics["a"]
+    tmp_vault.save_topic(node)
+    expected = [("cookie", "[REDACTED]"), ("sample_secret", "[REDACTED]"), ("fruit", "plum")]
+    assert node.recipe == parse_frontmatter(path)[0]["recipe"] == expected
+    check(tmp_vault, {"a": Note("up---down", "First", "First")}, {})
+
+
+@pytest.mark.parametrize("outcome", ["before", "after", "publication", "success"])
+def test_pending_body_in_another_view_keeps_committed_edge(tmp_vault, outcome):
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    reader = Vault(tmp_vault.config).load()
+    draft = reader.topics["a"]
+    draft.body = "Unpublished page"
+    replace = os.replace
+
+    def interrupt(src, dst):
+        if outcome == "after":
+            replace(src, dst)
+        raise InterruptedError("interrupted")
+
+    if outcome == "success":
+        tmp_vault.add_edge("a", "b", 0.6, "split")
+    elif outcome == "publication":
+        # The file was replaced, but index publication still needs the
+        # sibling skill's links before it can notify the second view.
+        with (patch.object(tmp_vault, "_saved_links", side_effect=InterruptedError),
+              pytest.raises(InterruptedError)):
+            tmp_vault.add_edge("a", "b", 0.6, "split")
+    else:
+        with patch("kindex.vault.os.replace", interrupt), pytest.raises(InterruptedError):
+            tmp_vault.add_edge("a", "b", 0.6, "split")
+
+    links = {} if outcome == "before" else {("a", "b"): (0.6, "split")}
+    check(tmp_vault, notes, links)
+    assert reader.topics["a"] is draft
+    assert draft.body == "Unpublished page"
+    assert draft.connects_to == reader.edges_from("a") == tmp_vault.edges_from("a")
+    assert reader.edges_to("b") == tmp_vault.edges_to("b")
+    reader.save_topic(draft)
+    notes["a"] = notes["a"]._replace(body="Unpublished page")
+    check(reader, notes, links)
+    check(tmp_vault, notes, links)
+
+
+@pytest.mark.parametrize("direction", ["from", "to"])
+def test_retargeted_lookup_cannot_break_interrupted_save(tmp_vault, direction):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    tmp_vault.add_edge("a", "b", 0.6, "split")
+    edge = tmp_vault.edges_from("a")[0] if direction == "from" else tmp_vault.edges_to("b")[0][1]
+    edge.target = "c"
+    replace = os.replace
+    interruption = InterruptedError("interrupted after replacement")
+
+    def interrupt(src, dst):
+        replace(src, dst)
+        raise interruption
+
+    with patch("kindex.vault.os.replace", interrupt), pytest.raises(InterruptedError) as raised:
+        tmp_vault.add_edge("a", "c", 0.7, "next")
+    assert raised.value is interruption
+    check(tmp_vault, notes, {("a", "b"): (0.6, "split"), ("a", "c"): (0.7, "next")})
