@@ -6,6 +6,7 @@ import json
 import os
 from datetime import date, datetime, time, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from .base import AdapterMeta, AdapterOption, IngestResult
@@ -39,20 +40,23 @@ class UnderstandAnythingAdapter:
         if not directory:
             return IngestResult(errors=["--directory is required"])
 
-        from ..code_map import _resolve_ua_graph
+        from ..code_map import _resolve_ua_graph, ingest_understand_anything
         from ..project_store import content_indexing_refusal
+
+        if since is None:
+            return ingest_understand_anything(
+                _ImportStore(store), Path(directory), limit=limit, verbose=verbose,
+            )
 
         path = _resolve_ua_graph(directory)
         reason = content_indexing_refusal(store.config, source_paths=(Path(directory), path))
         if reason:
             return IngestResult(errors=[reason])
 
-        cutoff = None
-        if since is not None:
-            try:
-                cutoff = datetime.combine(date.fromisoformat(since), time.max, timezone.utc)
-            except ValueError:
-                return IngestResult(errors=[f"Invalid ISO date for --since: {since}"])
+        try:
+            cutoff = datetime.combine(date.fromisoformat(since), time.max, timezone.utc)
+        except ValueError:
+            return IngestResult(errors=[f"Invalid ISO date for --since: {since}"])
 
         try:
             # Retry an in-place rewrite. A rename leaves the open descriptor
@@ -74,9 +78,26 @@ class UnderstandAnythingAdapter:
         except json.JSONDecodeError as exc:
             return IngestResult(errors=[f"Invalid JSON in {path}: {exc}"])
 
-        if cutoff is not None and _snapshot_time(graph, after.st_mtime_ns) <= cutoff:
+        if _snapshot_time(graph, after.st_mtime_ns) <= cutoff:
             return IngestResult(skipped=len((graph.get("nodes") or [])[:limit]))
-        return _import_snapshot(store, graph, path, limit, verbose)
+
+        # The shared importer accepts only paths. Give it the exact text we
+        # checked in a private directory, never a second read of the source.
+        del graph
+        writer = _ImportStore(store, path)
+        with TemporaryDirectory() as directory:
+            snapshot = Path(directory) / "knowledge-graph.json"
+            snapshot.write_text(data, encoding="utf-8", newline="")
+            result = ingest_understand_anything(writer, snapshot, limit=limit)
+
+        if verbose and not result.errors:
+            from ..privacy import redacting_print
+
+            redacting_print(
+                f"  Imported {result.created} created, {result.updated} updated, "
+                f"{writer.edges_created} edges from {path}"
+            )
+        return result
 
 
 def _snapshot_time(graph: dict[str, Any], mtime_ns: int) -> datetime:
@@ -89,106 +110,42 @@ def _snapshot_time(graph: dict[str, Any], mtime_ns: int) -> datetime:
     if len(analyzed) >= 8:
         try:
             stamp = isoparse(analyzed)
-        except (ValueError, OverflowError):
-            pass
-        else:
             # Compare aware instants directly. Converting to a UTC calendar
             # date first can overflow for valid offsets at the year limits.
-            return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
+            if stamp.tzinfo is not None:
+                return stamp
+            # The exporter falls back to Store's local wall clock when no
+            # git commit time is available. A date alone stays a UTC day.
+            if "T" in analyzed.upper() or " " in analyzed:
+                return stamp.astimezone()
+            return stamp.replace(tzinfo=timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            pass
     # Float timestamps can round the last nanosecond up to the next day.
     return datetime.fromtimestamp(mtime_ns // 1_000_000_000, timezone.utc)
 
 
-def _import_snapshot(
-    store: "Store", graph: dict[str, Any], graph_path: Path, limit: int, verbose: bool
-) -> IngestResult:
-    """Apply the checked graph without reopening a potentially replaced file.
+class _ImportStore:
+    """Keep the original provenance and store-owned metadata during an import."""
 
-    Keep the mapping aligned with code_map.ingest_understand_anything, which
-    accepts only filesystem inputs.
-    """
-    from ..code_map import _ua_kindex_id
+    def __init__(self, store: Store, source: Path | None = None):
+        self._store = store
+        self._source = str(source) if source else None
+        self.config = store.config
+        self.get_node = store.get_node
+        self.edges_created = 0
 
-    nodes = graph.get("nodes") or []
-    edges = graph.get("edges") or []
-    project = graph.get("project") or {}
+    def add_node(self, *, prov_source: str, **fields: Any) -> str:
+        return self._store.add_node(prov_source=self._source or prov_source, **fields)
 
-    created = updated = skipped = edges_created = 0
-    id_map: dict[str, str] = {}
+    def update_node(self, node_id: str, *, prov_source: str, extra: dict, **fields: Any) -> None:
+        self._store.update_node(node_id, prov_source=self._source or prov_source, **fields)
+        # A lock or claim may have changed since the importer looked up the node.
+        self._store.atomic_extra_update(node_id, lambda current: current.update(extra))
 
-    for item in nodes[:limit]:
-        source_id = str(item.get("id") or "")
-        if not source_id:
-            skipped += 1
-            continue
-        node_id = _ua_kindex_id(source_id)
-        id_map[source_id] = node_id
-
-        title = item.get("name") or item.get("filePath") or source_id
-        content = item.get("summary") or ""
-        tags = ["code", "understand-anything"] + list(item.get("tags") or [])
-        extra = {
-            "source": "understand-anything",
-            "source_id": source_id,
-            "source_type": item.get("type", ""),
-            "relative_path": item.get("filePath", ""),
-            "complexity": item.get("complexity", 1),
-            "project": project.get("name", ""),
-            "language_notes": item.get("languageNotes", {}),
-        }
-        node_type = "artifact" if item.get("type") in ("file", "module") else "concept"
-
-        fields = dict(
-            title=title,
-            content=content,
-            domains=sorted(set(tags)),
-            extra=extra,
-            prov_source=str(graph_path),
-        )
-        if store.get_node(node_id):
-            store.update_node(node_id, **fields)
-            updated += 1
-        else:
-            store.add_node(
-                node_id=node_id,
-                node_type=node_type,
-                prov_activity="understand-anything-import",
-                **fields,
-            )
-            created += 1
-
-    for edge in edges:
-        source = str(edge.get("source") or "")
-        target = str(edge.get("target") or "")
-        from_id = id_map.get(source)
-        to_id = id_map.get(target)
-        if not from_id or not to_id:
-            continue
-        edge_type = edge.get("type") or "related"
-        if edge_type in ("imports", "depends_on", "calls"):
-            kindex_type = "depends_on" if edge_type != "calls" else "relates_to"
-        elif edge_type == "contains":
-            kindex_type = "context_of"
-        else:
-            kindex_type = "relates_to"
-        store.add_edge(
-            from_id,
-            to_id,
-            edge_type=kindex_type,
-            weight=float(edge.get("weight", 0.5) or 0.5),
-            provenance=f"understand-anything import: {edge_type}",
-            bidirectional=False,
-        )
-        edges_created += 1
-
-    if verbose:
-        from ..privacy import redacting_print
-
-        redacting_print(
-            f"  Imported {created} created, {updated} updated, {edges_created} edges from {graph_path}"
-        )
-
-    return IngestResult(created=created, updated=updated, skipped=skipped)
+    def add_edge(self, *args: Any, **kwargs: Any) -> None:
+        self._store.add_edge(*args, **kwargs)
+        self.edges_created += 1
 
 
 adapter = UnderstandAnythingAdapter()

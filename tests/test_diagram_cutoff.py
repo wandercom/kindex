@@ -3,13 +3,17 @@
 import json
 import os
 import random
+import subprocess
+import sys
 from contextlib import closing
 from datetime import datetime, timezone
 
 import pytest
 
 from kindex.adapters.understand_anything import adapter
+from kindex.code_map import ingest_understand_anything
 from kindex.config import Config
+from kindex.locks import lock_node
 from kindex.store import Store
 
 
@@ -64,11 +68,15 @@ def test_diagram_cutoff(tmp_path, seed, direct):
     with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
         def ingest(day, created=0):
             path = paths[day]
+            before = store.conn.total_changes
             result = adapter.ingest(
                 store, directory=path if direct else path.parent.parent, since="2024-02-02"
             )
             assert not result.errors
             assert (result.created, result.updated) == (created, 0)
+            if not created:
+                assert result.skipped == 3
+                assert store.conn.total_changes == before
 
         for day in (1, 2):
             ingest(day)
@@ -246,3 +254,118 @@ def test_verbose_import_redacts_token_in_graph_path(tmp_path, capsys, since):
     output = capsys.readouterr()
     assert "demo-only" not in output.out + output.err
     assert "knowledge-graph.json?token=[REDACTED]" in output.out
+
+
+def graph_facts(store):
+    """Compare imported fields and directed edges independently of store clocks."""
+    fields = ("title", "type", "content", "domains", "extra", "prov_source", "prov_activity")
+    nodes = {}
+    edges = {}
+    for node in store.all_nodes():
+        nodes[node["id"]] = {field: node[field] for field in fields}
+        for edge in store.edges_from(node["id"]):
+            key = (edge["from_id"], edge["to_id"], edge["type"])
+            edges[key] = (edge["weight"], edge["provenance"])
+    return nodes, edges
+
+
+@pytest.mark.parametrize("since", [None, "2024-02-02"])
+def test_adapter_matches_direct_import_on_existing_nodes_and_edges(tmp_path, since):
+    first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
+    path = write_graph(tmp_path / "next", 3, ["leg", "rail"])
+    graph = json.loads(path.read_text(encoding="utf-8"))
+    graph["project"]["name"] = "sample"
+    graph["nodes"][1].update(type="class", tags=["example"], languageNotes={"kind": "class"})
+    graph["nodes"].append({"name": "missing id"})
+    graph["edges"][1].update(type="imports", weight=0.8)
+    graph["edges"].extend([
+        {"source": "file:base.py", "target": "file:leg.py", "type": "contains"},
+        {"source": "file:rail.py", "target": "file:leg.py", "type": "calls"},
+    ])
+    path.write_text(json.dumps(graph), encoding="utf-8")
+
+    with (
+        closing(Store(Config(data_dir=str(tmp_path / "direct")))) as direct,
+        closing(Store(Config(data_dir=str(tmp_path / "adapted")))) as adapted,
+    ):
+        for store in (direct, adapted):
+            assert ingest_understand_anything(store, first, limit=2).created == 2
+        expected = ingest_understand_anything(direct, path)
+        actual = adapter.ingest(adapted, directory=path.parent.parent, since=since)
+        assert actual == expected
+        assert (actual.created, actual.updated, actual.skipped) == (1, 2, 1)
+        assert graph_facts(adapted) == graph_facts(direct)
+
+
+@pytest.mark.parametrize("since", [None, "2024-02-02"])
+def test_reimport_preserves_lock_acquired_after_lookup(tmp_path, monkeypatch, since):
+    first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
+    path = write_graph(tmp_path / "next", 3, ["leg", "rail"])
+    config = Config(data_dir=str(tmp_path / "data"))
+    with closing(Store(config)) as store, closing(Store(config)) as other:
+        assert adapter.ingest(store, directory=first).created == 3
+        base = store.get_node_by_title("base")["id"]
+        update = store.update_node
+        lock = None
+
+        def lock_then_update(node_id, **fields):
+            nonlocal lock
+            if node_id == base:
+                lock = lock_node(other, base, "editor")
+            update(node_id, **fields)
+
+        monkeypatch.setattr(store, "update_node", lock_then_update)
+        result = adapter.ingest(store, directory=path, since=since)
+        assert not result.errors
+        assert (result.created, result.updated) == (0, 3)
+        assert lock and store.peek_node(base)["extra"]["lock"] == lock
+        assert_snapshot(store, path, 3)
+
+
+@pytest.mark.parametrize(
+    "zone, analyzed, eligible",
+    [
+        ("Asia/Tokyo", "2024-02-03T00:30:00", False),
+        ("America/Los_Angeles", "2024-02-02T16:30:00", True),
+        ("Asia/Tokyo", "2024-02-03", True),
+    ],
+)
+def test_cli_cutoff_for_local_export_times(tmp_path, zone, analyzed, eligible):
+    # Without a git timestamp the exporter uses Store's local, offset-free updated_at.
+    current = write_graph(tmp_path / "current", 3, ["rail", "leg"])
+    incoming = write_graph(tmp_path / "incoming", 2, ["leg", "rail"])
+    graph = json.loads(incoming.read_text(encoding="utf-8"))
+    graph["project"]["analyzedAt"] = analyzed
+    for edge in graph["edges"]:
+        edge["weight"] = 0.2
+    incoming.write_text(json.dumps(graph), encoding="utf-8")
+    copied = datetime(2024, 2, 2 if eligible else 3, tzinfo=timezone.utc).timestamp()
+    os.utime(incoming, (copied, copied))
+    config = Config(data_dir=str(tmp_path / "data"))
+    with closing(Store(config)) as store:
+        assert adapter.ingest(store, directory=current).created == 3
+        base = store.get_node_by_title("base")["id"]
+        lock = lock_node(store, base, "editor")
+        before = graph_facts(store)
+
+    def cli(*args):
+        result = subprocess.run(
+            [sys.executable, "-m", "kindex.cli", *args, "--data-dir", config.data_dir],
+            cwd=tmp_path, env={**os.environ, "TZ": zone},
+            capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    output = cli("ingest", "understand-anything", "--directory", str(incoming),
+                 "--since", "2024-02-02")
+    assert ("3 updated" if eligible else "3 skipped") in output
+    path, day = (incoming, 2) if eligible else (current, 3)
+    with closing(Store(config)) as store:
+        assert store.peek_node(base)["extra"]["lock"] == lock
+        if not eligible:
+            assert graph_facts(store) == before
+        assert_snapshot(store, path, day)
+    shown = cli("show", base)
+    assert f"**Source:** {path.resolve()}" in shown
+    assert f"base version {day}" in shown
