@@ -2,6 +2,7 @@
 
 import random
 from contextlib import ExitStack, closing
+from http.cookies import SimpleCookie
 
 import pytest
 
@@ -133,6 +134,8 @@ def test_one_edit(notebooks, label, note):
     '"Outward":\n→disk pleated along the rim',
     "[disk](figure.svg?view=top) pleated outward",
     '"Outward":\n- “disk pleated along the rim”',
+    '"Disk" (angle=30°) pleated outward',
+    "_[disk](figure.svg?view=top)_ pleated outward",
 ])
 def test_disk_title_lookup_after_edit(notebooks, heading, stored_heading, paragraph):
     store, ids, notes = notebooks[0]
@@ -228,6 +231,8 @@ def check_cookie_edit(notebooks, text, expected):
     ("headers:\n  Cookie:\n\n    ", "- session: paperfold"),
     ("Cookie:\n\n", "[sid=paperfold](figure.svg?view=top)"),
     ("Cookie:\n\n", "[sid](figure.svg?view=top) =paperfold"),
+    ("Cookie:\n\n", "_[sid=paperfold](figure.svg?view=top)_"),
+    ("Cookie:\n\n", "_[sid](figure.svg?view=top)_ =paperfold"),
 ])
 def test_cookie_values_stay_private(notebooks, prefix, value):
     check_cookie_edit(notebooks, prefix + value, prefix + REDACTED)
@@ -265,6 +270,10 @@ def test_cookie_pair_after_blank_line(notebooks, prefix, suffix):
      f'"Outward":\n- [disk] pleated along the rim, password={REDACTED}'),
     ("[disk](figure.svg?token=paperfold&view=top) pleated outward",
      f"[disk](figure.svg?token={REDACTED}&view=top) pleated outward"),
+    ("_[disk](figure.svg?token=paperfold&view=top)_ pleated outward",
+     f"_[disk](figure.svg?token={REDACTED}&view=top)_ pleated outward"),
+    ('"Disk" (angle=30°) pleated outward, password=paperfold',
+     f'"Disk" (angle=30°) pleated outward, password={REDACTED}'),
     ('"Outward":\n- “disk pleated along the rim” password=paperfold',
      f'"Outward":\n- “disk pleated along the rim” password={REDACTED}'),
     ('"Outward":\n→ disk pleated, password=paperfold', f'"Outward":\n→ disk pleated, password={REDACTED}'),
@@ -273,3 +282,11 @@ def test_cookie_pair_after_blank_line(notebooks, prefix, suffix):
 def test_cookie_paragraph_assignments(notebooks, paragraph, expected):
     prefix = "Cookie:\n\n"
     check_cookie_edit(notebooks, prefix + paragraph, prefix + expected)
+
+
+@pytest.mark.parametrize("name", ["disk's", "'fold'-id"])
+def test_apostrophes_in_cookie_name(notebooks, name):
+    cookie = SimpleCookie()
+    cookie[name] = "paperfold"
+    prefix = "Cookie:\n\n"
+    check_cookie_edit(notebooks, prefix + cookie[name].OutputString(), prefix + REDACTED)

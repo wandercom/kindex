@@ -67,7 +67,7 @@ _QUOTED_LABEL = (
 )
 # An '=' in a Markdown destination belongs to the URL, whose sensitive
 # parameters are checked separately. Keep checking assignments in the label.
-_INLINE_LINK = r"\*{0,3}!?\[[^\]=\r\n]*\]\([^\r\n)]*\)(?!\*{0,3}[^\S\r\n]*=)"
+_INLINE_LINK = r"[*_]{0,3}!?\[[^\]=\r\n]*\]\([^\r\n)]*\)(?![*_]{0,3}[^\S\r\n]*=)"
 _COOKIE_PAIR = r"[^\s=]+[^\S\r\n]*="
 # A flat sequence ends at the first ']'. An apostrophe following a word
 # character is literal, so it cannot extend a label across the next one.
@@ -87,6 +87,9 @@ _QUOTED_PROSE = (
     # Punctuation can join a quoted label to a word or another quoted label.
     # Require it outside the quotes and exclude assignment and escape syntax.
     rf"""(?:{_QUOTED_LABEL}[^\w\s='"\\]+(?:\w|{_QUOTED_LABEL}(?![^\S\r\n]*=))"""
+    # A parenthesized annotation between a closed label and prose can
+    # contain a measurement such as "(angle=30°)".
+    rf"|{_QUOTED_LABEL}:?[^\S\r\n]+\(\w[^()\r\n]*\)[^\S\r\n]+\w"
     # Check the first word after a label and any blockquote or list markers.
     rf"|{_QUOTED_LABEL}:?[^\S\r\n]*{_LINE_BREAK}[^\S\r\n]*(?:>[^\S\r\n]*)*"
     # A symbol such as an arrow can touch the text on the continuation line.
@@ -122,8 +125,10 @@ _EMPTY_COOKIE = (
     rf"(?![^\S\r\n]+(?:{_LIST_MARKER})?\S+(?:[^\S\r\n]+#|[^\S\r\n]*(?:[\r\n]|\Z)))"
     # Always consume a marker so backtracking cannot mistake it for prose.
     rf"[^\S\r\n]*(?:{_LIST_MARKER}|(?!{_LIST_MARKER}))"
-    rf"(?!{_YAML_VALUE})"
-    rf"""(?:(?!{_COOKIE_PAIR})[^\s"']|{_QUOTED_PROSE})))"""
+    # A cookie name can contain apostrophes. Check the entire leading
+    # name for an assignment before interpreting quotes as a label.
+    rf"(?!{_YAML_VALUE}|{_COOKIE_PAIR})"
+    rf"""(?:[^\s"']|{_QUOTED_PROSE})))"""
 )
 _HEADER = re.compile(
     _EMPTY_COOKIE + r"|"
