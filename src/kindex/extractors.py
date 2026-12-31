@@ -235,7 +235,15 @@ _LEGACY_ORIGIN_PREFIX = "extractor_origin:"
 _ORIGIN_LABEL = "Extractor: "
 _ORIGIN_SCHEMA = "extractor_origin_schema_version"
 _COLUMN_ORIGIN_VERSION = "2"
-_ORIGIN_VERSION = "4"
+# v4 used one stamp for several different SELECT * shapes. Each v5 writer
+# must agree with both the Store version and the actual candidate layout.
+_INLINE_ORIGIN = "5-inline"
+_STORED_ORIGIN = "5-stored"
+_VIRTUAL_ORIGIN = "5-virtual"
+_ORIGIN_TRIGGERS = {
+    "promote_candidate_extractor_origin", "erase_candidate_extractor_origin",
+}
+_LEGACY_TRIGGERS = {"promote_extractor_origin", "erase_extractor_origin"}
 _ORIGIN_MIGRATION_REQUIRED = "Extractor origin storage needs migration"
 
 
@@ -336,15 +344,8 @@ def _migrate_column_origins(conn: sqlite3.Connection) -> None:
     )
 
 
-def _install_origin_registry(conn: sqlite3.Connection, previous: str | None) -> None:
-    """Upgrade the optional origin registry under the Store migration lock."""
-    if previous == _COLUMN_ORIGIN_VERSION:
-        _migrate_column_origins(conn)
-
-    # Review and erasure can run in a process that never imports this module.
-    for name in ("promote_extractor_origin", "erase_extractor_origin",
-                 "promote_candidate_extractor_origin", "erase_candidate_extractor_origin"):
-        conn.execute(f"DROP TRIGGER IF EXISTS main.{name}")
+def _create_origin_triggers(conn: sqlite3.Connection) -> None:
+    """Review and erasure can run in a process that never imports this module."""
     # Review replaces the pending disposition. Move the original record
     # into the receipt registry in that same transaction, including when
     # the first review is a conflict and acceptance happens later.
@@ -384,9 +385,27 @@ def _install_origin_registry(conn: sqlite3.Connection, previous: str | None) -> 
                );
         END
     """)
-    # Replay hashes SELECT * from the capture table, including nulls. Only
-    # initialize the display aliases on an empty queue. No stored columns
-    # are added and no existing proposal changes shape on another connection.
+
+
+def _registered_origin_triggers(conn: sqlite3.Connection) -> set[str]:
+    """Include source-keyed triggers from before the registry was versioned."""
+    names = {row[0] for row in conn.execute(
+        """SELECT name FROM sqlite_master
+            WHERE type = 'trigger' AND tbl_name = 'capture_candidates'"""
+    )}
+    return names & (_ORIGIN_TRIGGERS | _LEGACY_TRIGGERS)
+
+
+def _upgrade_origin_registry(conn: sqlite3.Connection, previous: str | None) -> None:
+    """Apply changes to existing definitions and data only after a snapshot."""
+    if previous == _COLUMN_ORIGIN_VERSION:
+        _migrate_column_origins(conn)
+    for name in _registered_origin_triggers(conn):
+        conn.execute(f"DROP TRIGGER main.{name}")
+    _create_origin_triggers(conn)
+
+    # Replay hashes SELECT * including nulls. Even virtual fields would
+    # invalidate outstanding receipts on a populated queue.
     if previous in (None, "1") and conn.execute(
         "SELECT 1 FROM capture_candidates LIMIT 1"
     ).fetchone() is None:
@@ -398,71 +417,68 @@ def _install_origin_registry(conn: sqlite3.Connection, previous: str | None) -> 
                          THEN json_extract(disposition_code, '$.{field}') END
                 ) VIRTUAL
             """)
-    conn.execute(
-        """INSERT INTO meta(key, value) VALUES (?, ?)
-           ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
-        (_ORIGIN_SCHEMA, _ORIGIN_VERSION),
-    )
 
 
-class _OriginRow(sqlite3.Row):
-    """Offer the same convenience fields when staging into an older queue."""
+def _origin_layout(conn: sqlite3.Connection) -> str:
+    """Identify both display fields before choosing how to write a proposal."""
+    from .store import SchemaMigrationError
 
-    origin: ExtractorOrigin
-
-    def keys(self) -> list[str]:
-        return [*super().keys(), *ExtractorOrigin.model_fields]
-
-    def __getitem__(self, key):
-        if isinstance(key, str) and key in ExtractorOrigin.model_fields:
-            return getattr(self.origin, key)
-        return super().__getitem__(key)
-
-
-def _candidate_row(cursor: sqlite3.Cursor, values: tuple) -> sqlite3.Row:
-    """Leave manual receipts, list results and all other Store rows native."""
-    row = sqlite3.Row(cursor, values)
-    fields = row.keys()
-    if ("disposition_code" in fields and "content" in fields
-            and "payload_digest" in fields and "engine" not in fields):
-        origin = ExtractorOrigin.from_candidate(dict(row))
-        if origin is not None:
-            row = _OriginRow(cursor, values)
-            row.origin = origin
-    return row
+    columns = [row[0] for row in conn.execute(
+        """SELECT hidden FROM pragma_table_xinfo('capture_candidates')
+            WHERE name IN ('engine', 'engine_version')"""
+    )]
+    if not columns:
+        return _INLINE_ORIGIN
+    if columns == [0, 0]:  # Writable columns retained from v2.
+        return _STORED_ORIGIN
+    if columns == [2, 2]:  # Both computed on read.
+        return _VIRTUAL_ORIGIN
+    raise SchemaMigrationError("Inconsistent extractor origin columns")
 
 
-def _migrate_origin_schema(store: "Store") -> None:
-    """Upgrade optional capture attribution only on the first new proposal."""
+def _ensure_origin_registry(store: "Store") -> None:
+    """Initialize a new registry or upgrade an older one on the first insert."""
     from .schema import SCHEMA_VERSION
-    from .store import SchemaMigrationPending, UnsupportedSchemaVersionError
+    from .store import SchemaMigrationError, SchemaMigrationPending, UnsupportedSchemaVersionError
 
-    if store.read_only or not store._migrate:
+    if store.read_only:
         raise SchemaMigrationPending(_ORIGIN_MIGRATION_REQUIRED)
     with store._schema_migration_lock():
         if store.get_meta("schema_version") != str(SCHEMA_VERSION):
             raise SchemaMigrationPending("Store schema changed during extractor initialization")
         version = store.get_meta(_ORIGIN_SCHEMA)
-        if version == _ORIGIN_VERSION:
-            return  # A concurrent first writer already migrated.
-        if version not in (None, "1", _COLUMN_ORIGIN_VERSION, "3"):
+        if version == _origin_layout(store.conn):
+            return  # A concurrent first writer already initialized the registry.
+        if version not in (None, "1", _COLUMN_ORIGIN_VERSION, "3", "4"):
             raise UnsupportedSchemaVersionError("Unsupported extractor origin schema")
 
-        snapshot, reason = store._snapshot_schema_migration(SCHEMA_VERSION)
-        reason += f" (extractor origin v{version or '0'} to v{_ORIGIN_VERSION})"
-        store._record_schema_recovery_metadata(snapshot, reason)
+        snapshot = None
+        if version != "4" and store._migrate:
+            snapshot, reason = store._snapshot_schema_migration(SCHEMA_VERSION)
+            reason += f" (extractor origin v{version or '0'} to v5)"
+            store._record_schema_recovery_metadata(snapshot, reason)
+
         with store.conn as conn:
             conn.execute("BEGIN IMMEDIATE")
-            _install_origin_registry(conn, version)
-        store._record_schema_migration_snapshot(snapshot, reason)
-
-
-def _origin_column(conn: sqlite3.Connection) -> int | None:
-    """SQLite distinguishes writable columns (0) from virtual projections (2)."""
-    row = conn.execute(
-        "SELECT hidden FROM pragma_table_xinfo('capture_candidates') WHERE name = 'engine'"
-    ).fetchone()
-    return row[0] if row else None
+            if version == "4":
+                # Record the layout of a complete v4 registry in place.
+                if _registered_origin_triggers(conn) != _ORIGIN_TRIGGERS:
+                    raise SchemaMigrationError("Incomplete extractor origin registry")
+            elif snapshot is not None:
+                _upgrade_origin_registry(conn, version)
+            else:
+                # A migration-disabled writer can initialize inline storage
+                # on a current Store, but must never upgrade existing handlers.
+                if version is not None or _registered_origin_triggers(conn):
+                    raise SchemaMigrationPending(_ORIGIN_MIGRATION_REQUIRED)
+                _create_origin_triggers(conn)
+            conn.execute(
+                """INSERT INTO meta(key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (_ORIGIN_SCHEMA, _origin_layout(conn)),
+            )
+        if snapshot is not None:
+            store._record_schema_migration_snapshot(snapshot, reason)
 
 
 @contextmanager
@@ -475,10 +491,10 @@ def _on_candidate_insert(conn: sqlite3.Connection, digest: str, origin: Extracto
     source, value = conn.execute(
         "SELECT quote(?), quote(?)", (digest, redact_serialized(origin.model_dump_json()))
     ).fetchone()
-    column = _origin_column(conn)
+    layout = _origin_layout(conn)
     # Only v2 queues already have writable projections. Do not add any.
     legacy_projection = ""
-    if column == 0:
+    if layout == _STORED_ORIGIN:
         legacy_projection = """
             UPDATE capture_candidates
                SET engine = json_extract(disposition_code, '$.engine'),
@@ -493,7 +509,7 @@ def _on_candidate_insert(conn: sqlite3.Connection, digest: str, origin: Extracto
         BEGIN
             SELECT RAISE(ABORT, '{_ORIGIN_MIGRATION_REQUIRED}')
              WHERE NOT EXISTS (
-                 SELECT 1 FROM meta WHERE key = '{_ORIGIN_SCHEMA}' AND value = '{_ORIGIN_VERSION}'
+                 SELECT 1 FROM meta WHERE key = '{_ORIGIN_SCHEMA}' AND value = '{layout}'
              ) OR NOT EXISTS (
                  SELECT 1 FROM meta WHERE key = 'schema_version' AND value = '{SCHEMA_VERSION}'
              );
@@ -502,7 +518,7 @@ def _on_candidate_insert(conn: sqlite3.Connection, digest: str, origin: Extracto
         END
     """)
     try:
-        yield column
+        yield
     finally:
         conn.execute("DROP TRIGGER temp.stage_extractor_origin")
 
@@ -515,22 +531,25 @@ def _stage_candidate(store: "Store", origin: ExtractorOrigin, **payload) -> str:
         # Lightweight candidate sinks only implement add_capture_candidate.
         return store.add_capture_candidate(**payload)
 
-    conn = store.conn
-    with _on_candidate_insert(conn, payload["source_digest"], origin) as column:
-        changes = conn.total_changes
-        try:
-            candidate_id = store.add_capture_candidate(**payload)
-        except sqlite3.IntegrityError as exc:
-            if str(exc) != _ORIGIN_MIGRATION_REQUIRED:
-                raise
-            # Store has rolled back a genuine insert. Invalid submissions
-            # and live duplicates never require a migration or a snapshot.
-            _migrate_origin_schema(store)
-            column = _origin_column(conn)
+    def insert() -> tuple[str, bool]:
+        conn = store.conn
+        with _on_candidate_insert(conn, payload["source_digest"], origin):
             changes = conn.total_changes
             candidate_id = store.add_capture_candidate(**payload)
+            return candidate_id, conn.total_changes != changes
 
-    if conn.total_changes == changes:
+    try:
+        candidate_id, inserted = insert()
+    except sqlite3.IntegrityError as exc:
+        if str(exc) != _ORIGIN_MIGRATION_REQUIRED:
+            raise
+        # Store rolled back a genuine insert. Invalid submissions and live
+        # duplicates never need a snapshot. Retry using the committed layout,
+        # which another writer may have initialized while we waited.
+        _ensure_origin_registry(store)
+        candidate_id, inserted = insert()
+
+    if not inserted:
         # Pre-attribution writers submit the same shape as manual captures.
         # There is no evidence that this caller was the first proposer.
         existing = store.get_capture_candidate(candidate_id)
@@ -538,9 +557,6 @@ def _stage_candidate(store: "Store", origin: ExtractorOrigin, **payload) -> str:
                 and not store.get_meta(_ORIGIN_PREFIX + candidate_id)):
             log.warning("Reused live capture %s without a recorded extractor origin",
                         candidate_id)
-            return candidate_id
-    if column is None and conn.row_factory is sqlite3.Row and not store.read_only:
-        conn.row_factory = _candidate_row
     return candidate_id
 
 
@@ -559,11 +575,13 @@ def stage_candidates(store: "Store", result: ExtractionResult, *,
     the proposer before or after review. While pending, the origin is JSON
     in disposition_code. ExtractorOrigin.from_candidate reads this from
     any connection, including CLI JSON and MCP show.
-    New queues also expose engine and engine_version as computed fields.
-    Populated queues keep their row shape for outstanding replay receipts.
+    Empty queues initialized with migrations enabled also expose engine
+    and engine_version as computed fields. Populated queues keep their
+    row shape for outstanding replay receipts.
 
-    The first new proposal takes a recovery snapshot before initializing
-    the registry. If that migration cannot run, it remains unstaged.
+    The first migration takes a recovery snapshot or leaves the proposal
+    unstaged. On a current Store with migrate=False, a new registry uses
+    the existing candidate fields and only installs review/erase triggers.
     """
     from .store import SchemaMigrationError, UnsupportedSchemaVersionError
 
