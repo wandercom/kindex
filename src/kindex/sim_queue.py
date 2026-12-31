@@ -71,9 +71,30 @@ class ReviewReceipt(BaseModel):
     result: SavedSim | None = None
     discarded: list[DiscardedReview] = Field(default_factory=list)
     health_pending: bool = True
+    # Keep the instant in Unix seconds since masking can rewrite the ISO date.
+    health_at: float | None = None
     health_failed_at: float | None = None
     # None means all events are outstanding, including on legacy receipts.
     pending_health_ids: list[str] | None = None
+
+    def ensure_health_timestamp(self) -> str:
+        """Pin the event time across retries, including for older receipts."""
+        if self.health_at is None:
+            try:
+                completed = datetime.fromisoformat(self.completed_at)
+            except ValueError:  # Masking may have replaced part of the date.
+                completed = None
+            # Legacy local whole seconds can predate a subsecond admission.
+            # Fall back to a known attempt or this first observation, then
+            # keep it so later retries cannot reorder outcomes.
+            if completed is not None and completed.tzinfo is not None:
+                self.health_at = completed.timestamp()
+            elif self.health_failed_at is not None:
+                self.health_at = self.health_failed_at
+            else:
+                self.health_at = time.time()
+        instant = datetime.fromtimestamp(self.health_at, timezone.utc)
+        return instant.isoformat(timespec="microseconds")
 
 
 def _put(store, key: str, value) -> None:
@@ -171,11 +192,12 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
     settings = config.sim.adaptive
     job = claim.job
     conv = str(job.get("conversation_id") or "")
+    completed = datetime.now(timezone.utc)
     receipt = ReviewReceipt(attempt_id=claim.attempt_id, conversation_id=conv,
                             review_id=job.get("review_id"), scope=job.get("scope"),
                             state=state, reason=reason, health_state=health_state,
-                            health_reason=health_reason, completed_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"),
-                            result=claim.result)
+                            health_reason=health_reason, completed_at=completed.isoformat(timespec="microseconds"),
+                            health_at=completed.timestamp(), result=claim.result)
     with store_lock(store, "queue"):
         current = ReviewClaim.model_validate_json(store.get_meta(CLAIM_META) or "{}")
         if (current.attempt_id != claim.attempt_id or current.job.get("conversation_id") != conv
@@ -245,8 +267,7 @@ def flush_receipts(store) -> None:
     retry_deadline = time.monotonic() + 1
     for row in rows:
         receipt = ReviewReceipt.model_validate_json(row["value"])
-        # Older receipts used local wall time without an offset.
-        timestamp = datetime.fromisoformat(receipt.completed_at).astimezone(timezone.utc).isoformat()
+        timestamp = receipt.ensure_health_timestamp()
         events = {
             item.review_id + ":discarded:superseded": (item.scope, item.review_id, "discarded", "superseded")
             for item in receipt.discarded
