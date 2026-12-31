@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import sqlite3
+import unicodedata
 from datetime import datetime, timezone
 from typing import Callable, Literal
 
@@ -44,9 +45,6 @@ _MARKED_WORD = re.compile(rf"\w[\w{_DIACRITICS}]*")
 # Within a span containing both a ligature and sharp s, retain private-use
 # characters between the first and last letters, but allow outer bullets to drop.
 _LIGATURE_CORE = re.compile(rf"\w.*\w[{_DIACRITICS}]*")
-_ADJOINING_SYMBOL = re.compile(rf"[^\x00-\x7f\s{_WORD_CHAR}]")
-# unicode61 can index a symbol and the letters on both sides as one token.
-_WORD_OR_SYMBOL = re.compile(r"\w|[^\x00-\x7f\s]")
 _PLAIN_WORD = re.compile(r"\w+")
 _MAX_QUERY_TERMS = 32
 _MAX_QUERY_SPAN = 240  # Maximum length of a cue.
@@ -234,14 +232,21 @@ def _term_key(word: str) -> str:
                    for char in word)
 
 
-def _intact_word(match: re.Match[str], adjoining: re.Pattern[str]) -> str:
-    """Let unicode61 decide whether adjoining symbols belong to the word."""
+def _intact_word(match: re.Match[str], *, include_words: bool) -> str:
+    """Extend across possible indexed symbols without crossing punctuation."""
+    def adjoining(char: str) -> bool:
+        category = unicodedata.category(char)
+        if char.isalnum() or category == "Co":
+            return include_words
+        # unicode61 can index Weiß🤍Blau as one word, but a dash ends it.
+        return not (char.isascii() or char.isspace() or category.startswith("P"))
+
     text = match.string
     start, end = match.span()
     while end - start <= _MAX_QUERY_SPAN:
-        if start and adjoining.fullmatch(text[start - 1]):
+        if start and adjoining(text[start - 1]):
             start -= 1
-        elif end < len(text) and adjoining.fullmatch(text[end]):
+        elif end < len(text) and adjoining(text[end]):
             end += 1
         else:
             return text[start:end]
@@ -262,8 +267,8 @@ def _mixed_words(query: str):
 
         # Keep a symbol between letters, symbols at the word boundary and
         # the original span (including any private-use bullet) independently.
-        run = _intact_word(match, _WORD_OR_SYMBOL)
-        attached = _intact_word(match, _ADJOINING_SYMBOL)
+        run = _intact_word(match, include_words=True)
+        attached = _intact_word(match, include_words=False)
         if _LIGATURE.search(span):
             for core in _LIGATURE_CORE.finditer(span):
                 yield core[0], (run, attached, span, core[0])

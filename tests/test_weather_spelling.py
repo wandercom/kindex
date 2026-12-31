@@ -441,3 +441,46 @@ def test_decomposed_pair_shares_folded_term_budget(weather_config, pair):
         build_cues(store)
         assert ids(store, query) == ["exact", "plain"]
         assert ids(store, f"extra {query}") == []
+
+
+@pytest.mark.parametrize("separator", [" ", "-", "–", "—", "…"],
+                         ids=["space", "hyphen", "en-dash", "em-dash", "ellipsis"])
+@pytest.mark.parametrize(("title", "context_first"), [
+    ("Weiß🤍Blau", False),
+    ("Blau🤍Weiß", True),
+], ids=["suffix", "prefix"])
+def test_sharp_s_compound_next_to_context(weather_config, title, context_first, separator):
+    query = f"heute{separator}{title}" if context_first else f"{title}{separator}heute"
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiss", node_id="plain", audience="private")
+        store.add_node(title.replace("ß", "ss"), node_id="folded", audience="private")
+        store.add_node(title, node_id="original", audience="private")
+        build_cues(store)
+        assert ids(store, query, limit=1) == ["original"]
+        hits = ids(store, query)
+        assert hits[0] == "original"
+        assert sorted(hits[1:]) == ["folded", "plain"]
+        assert ids(store, query, node_filter=lambda node: node["id"] != "plain") == [
+            "original", "folded",
+        ]
+
+
+@pytest.mark.parametrize("wording", [
+    {"aka": ["Weiß🤍Blau"]},
+    {"content": "Weiß🤍Blau"},
+], ids=["alias", "content"])
+def test_sharp_s_in_supported_wording(weather_config, wording):
+    query = "gestern–Weiß🤍Blau–heute"
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiss🤍Blau", node_id="folded")
+        store.add_node("Bruma", node_id="fog")
+        build_cues(store)
+        assert ids(store, query) == ["folded"]
+        store.update_node("fog", **wording)
+        assert ids(store, query) == ["folded"]
+        assert build_cues(store, node_ids=["fog"])["built"] == 1
+        assert ids(store, query) == ["fog", "folded"]
+
+    with closing(Store(weather_config, read_only=True)) as reopened:
+        for _ in range(3):
+            assert ids(reopened, query) == ["fog", "folded"]
