@@ -50,6 +50,11 @@ class TestIncomingBounds(s.Fixture):
         self.store.add_edge(later, seed, edge_type="context_of", bidirectional=False)
         self.check_reads(seed, [later], at="9999-12-31T23:59:59Z")
 
+        overflow = self.note("overflow", HIGH)
+        self.store.add_edge(overflow, seed, edge_type="context_of", bidirectional=False)
+        # A timestamp clamped to datetime.max would also qualify at this instant.
+        self.check_reads(seed, [later], at="9999-12-31T23:59:59.999999Z")
+
     def test_incoming_bounds(self):
         for number in range(10):
             with self.subTest(seed=number):
