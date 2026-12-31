@@ -161,30 +161,16 @@ class TimestampedStream:
     def write(self, text: str) -> int:
         if not text:
             return 0
-        deferred = getattr(self._callbacks, "deferred", None)
-        if deferred is not None:
-            deferred.append(text)
-            return len(text)
-        deferred = []
-        try:
-            self._write(text, deferred)
-        except Exception:
-            try:
-                self.writelines(deferred)
-            except Exception:
-                # A failed diagnostic must not replace the original error.
-                pass
-            raise
-        self.writelines(deferred)
-        return len(text)
-
-    def _write(self, text: str, deferred: list[str]) -> None:
         with self._state_lock:
             at_line_start = self._at_line_start
             position = self._position(observe_overlap=bool(self._pending))
             # A cursor advance shows that a pending write reached the
             # sink before this callback or concurrent writer.
-            for start, line_end in reversed(self._pending.values()):
+            parent = getattr(self._callbacks, "token", None)
+            for key, (start, line_end) in reversed(self._pending.items()):
+                if start is None and key == parent:
+                    at_line_start = line_end
+                    break
                 if start is not None and position is not None and position > start:
                     at_line_start = line_end
                     break
@@ -200,16 +186,14 @@ class TimestampedStream:
             self._pending[token] = (position, at_line_start)
         succeeded = False
         try:
-            # Only opaque sinks need to wait for the outer outcome to
-            # distinguish callbacks before rejection from those after
-            # acceptance. Otherwise nested writes get their errors directly.
-            if position is None:
-                self._callbacks.deferred = deferred
+            # Without a cursor, a same-thread callback is assumed to
+            # follow acceptance. Keep this tentative state private to the
+            # callback so other writers cannot observe a rejected write.
+            self._callbacks.token = token
             self._stream.write(rendered)
             succeeded = True
         finally:
-            if position is None:
-                del self._callbacks.deferred
+            self._callbacks.token = parent
             with self._state_lock:
                 if succeeded:
                     self._accepted_chars += len(rendered)
@@ -234,6 +218,8 @@ class TimestampedStream:
                             self._pending[earlier] = (cursor, line_end)
                         else:
                             del self._pending[earlier]
+
+        return len(text)
 
     def writelines(self, lines) -> None:
         for line in lines:

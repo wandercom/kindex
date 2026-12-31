@@ -62,6 +62,33 @@ def test_write_only_callback_continues_accepted_line():
     assert "".join(chunks) == single_batch("pq\nr")
 
 
+def test_write_only_callback_retries_rejected_diagnostic():
+    accepted = StringIO()
+    error = OSError("diagnostic rejected")
+
+    class WriteOnly:
+        reject = True
+
+        def write(self, text):
+            if text.endswith("diagnostic\n") and self.reject:
+                self.reject = False
+                raise error
+            written = accepted.write(text)
+            if text.endswith("p"):
+                with pytest.raises(OSError) as caught:
+                    stream.write("diagnostic\n")
+                assert caught.value is error
+                assert accepted.getvalue() == single_batch("p")
+                assert stream.write("diagnostic\n") == 11
+                assert accepted.getvalue() == single_batch("pdiagnostic\n")
+            return written
+
+    stream = TimestampedStream(WriteOnly(), fixed_clock)
+    assert stream.write("p") == 1
+    assert stream.write("q") == 1
+    assert accepted.getvalue() == single_batch("pdiagnostic\nq")
+
+
 def test_write_only_callback_before_rejection():
     chunks = []
 
