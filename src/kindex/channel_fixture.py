@@ -67,7 +67,7 @@ def response(
 ) -> dict[str, Any]:
     return {
         "fixtureOnly": True, "line": line, "op": op, "status": status,
-        "records": rows or [],
+        "records": [row.copy() for row in rows] if rows else [],
         "effects": {"external": 0, "authorityGranted": False, "secretReads": 0},
     }
 
