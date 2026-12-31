@@ -570,3 +570,32 @@ def test_parallel_link_edit_survives_removal(tmp_vault, remove_locally, removed)
         assert view.edges_from("a") == [survivor, added]
         assert view.edges_to("b") == [("a", survivor)]
         assert view.edges_to("c") == [("a", added)]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_revert_after_replacement(tmp_vault, interrupted):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    source = tmp_vault.topics["a"]
+    original = notes["a"]
+    notes["a"] = Note("updated", "Updated page", "updated excerpt")
+    source.connects_to.append(Edge(target="b", weight=0.6, reason="split"))
+    replace = os.replace
+
+    def interrupt(src, dst):
+        replace(src, dst)
+        raise KeyboardInterrupt
+
+    if interrupted:
+        with patch("kindex.vault.os.replace", interrupt), pytest.raises(KeyboardInterrupt):
+            save(tmp_vault, "a", notes["a"])
+    else:
+        save(tmp_vault, "a", notes["a"])
+    check(tmp_vault, notes, {("a", "b"): (0.6, "split")})
+
+    notes["a"] = original
+    source.description, source.body, source.excerpt = original
+    source.connects_to.clear()
+    tmp_vault.add_edge("a", "c", 0.4, "replacement")
+    check(tmp_vault, notes, {("a", "c"): (0.4, "replacement")})

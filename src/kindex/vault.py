@@ -251,8 +251,6 @@ class Vault:
 
     def _atomic_write(self, path: Path, content: str) -> None:
         """Write to tmp, then os.replace() for crash safety."""
-        from .privacy import redact_text
-        content = redact_text(content)
         self.config.tmp_dir.mkdir(parents=True, exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(dir=self.config.tmp_dir, suffix=".md")
         try:
@@ -272,15 +270,24 @@ class Vault:
             raise
 
     def _save_node(self, node: TopicNode | SkillNode) -> None:
+        from .privacy import redact_text
+
         # Snapshot before writing so edits during replacement remain pending.
         snapshot = node.model_copy(deep=True)
-        content = _serialize_node(snapshot)
+        content = redact_text(_serialize_node(snapshot))
         try:
             self._atomic_write(snapshot.path, content)
             self._baseline[snapshot.path] = snapshot
             self._publish_links(snapshot)
         except BaseException:
-            # Replacement may have completed even if the write raised.
+            # If replacement completed, a later revert is an edit relative
+            # to this snapshot. Never adopt an unrelated writer's version.
+            try:
+                persisted = snapshot.path.read_bytes()
+            except OSError:
+                persisted = None
+            if persisted == content.encode("utf-8"):
+                self._baseline[snapshot.path] = snapshot
             # Other nodes may contain drafts or be stale. Read durable links
             # without replacing those nodes or their merge baselines.
             self._recover_links()
