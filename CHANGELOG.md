@@ -4,6 +4,8 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.57.0] - 2026-12-31
+
 ### Added
 - A note says whether it still holds wherever it is read: search, ask, context,
   show, lists, recent, status and session start, over MCP and the command line,
@@ -21,12 +23,21 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   one the tag filter leaves out, an unverified one under `trusted_only`). It says
   `another note, not shown here`.
   `trusted_only` still returns verified notes alone.
+- `add` takes `expires`, the last day a note holds, over MCP as `edit` and
+  `supersede` already did. On the command line `kin add --expires` works for
+  every type of note. A dated note is saved as written: with the type and tags
+  it was given, and without extraction, guessed domains, merging by title or
+  automatic links, which could move the text away from its date.
 
 ### Changed
 - `[stale-referent]` in search and context reads
   `[check: the file it describes has changed since]`.
 - Session start shows up to ten constraints and ten directives, not three, and
   says how many it leaves out. Context blocks say how many they leave out too.
+- The tools that change notes (`add`, `edit`, `supersede`, `invalidate`,
+  `verify`, `link`, `learn`) refuse a field they don't have, name it and list
+  the ones they take. They used to ignore it and report success.
+- `kin add --expires` refuses a date that isn't YYYY-MM-DD, an empty one too.
 
 ### Fixed
 - A withdrawn note (`invalidate`) no longer reads as live. Search, ask, context,
@@ -51,6 +62,18 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 - A stored date that no calendar can place (year 1 or 9999 with an offset) no
   longer stops a read. The note counts as ended, or as not begun.
 - Expired notes no longer fill the search window and push live matches out.
+- The compact hook stages decisions and open questions for review along with
+  concepts. It found all three and kept only the concepts.
+- What the compact hook found is kept until it is stored. The hook marked a
+  transcript as read before it staged the notes, so one failed write lost them.
+  Now the next run stages the ones that are waiting, without extracting again.
+  The hook says how many are waiting or were refused. A note leaves the waiting
+  list as it is staged, so one that was reviewed since is not staged again, also
+  when two hooks read one transcript at once.
+- A captured title of more than one line no longer gets its note refused.
+- Many small faults in how search excerpts are cut, how dates with an offset are
+  read and ordered, how extracted text is matched to its source and how imported
+  evidence is checked.
 
 ## [0.56.0] - 2026-12-29
 

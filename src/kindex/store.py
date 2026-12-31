@@ -3158,8 +3158,15 @@ class Store:
         source_digest: str,
         now: str | None = None,
         ttl_days: int | None = None,
+        waiting_in: tuple[str, str] | None = None,
     ) -> str:
-        """Atomically stage one automatic extraction for human/agent review."""
+        """Atomically stage one automatic extraction for human/agent review.
+
+        ``waiting_in`` is a meta key and a note's id, for a caller that keeps the
+        notes it has yet to stage under ``unstaged`` there. The note leaves that
+        list in the transaction that stages it. If it has left already, another
+        caller dealt with it: nothing is staged and the answer is ``""``.
+        """
         from .trust import normalize_rfc3339, parse_rfc3339
 
         clean_title = _clean_capture_text(
@@ -3221,8 +3228,20 @@ class Store:
                     WHERE payload_digest = ? AND status IN ('pending', 'conflicted')""",
                 (payload_digest,),
             ).fetchone()
+            if waiting_in is not None:
+                key, waiting_id = waiting_in
+                state = json.loads(self.get_meta(key) or "{}")
+                waiting = state.get("unstaged", [])
+                state["unstaged"] = [note for note in waiting if note["id"] != waiting_id]
+                if len(state["unstaged"]) == len(waiting):
+                    conn.rollback()
+                    return ""
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    (key, redact_serialized(json.dumps(state))),
+                )
             if existing is not None:
-                conn.rollback()
+                conn.commit()
                 return existing["id"]
             conn.execute(
                 """INSERT INTO capture_candidates

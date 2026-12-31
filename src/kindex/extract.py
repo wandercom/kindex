@@ -253,6 +253,7 @@ def keyword_extract(text: str, existing_titles: list[str] | None = None) -> dict
         decisions.append({
             "title": title_part[:60] if title_part else dec.strip()[:60],
             "rationale": rationale,
+            "statement": dec.strip(),  # the title is cut to 60 characters
             "type": "decision",
         })
 

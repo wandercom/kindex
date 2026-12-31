@@ -164,6 +164,8 @@ def create_server(*, public_host: str, port: int):
     for name in REMOTE_TOOLS:
         # Keep the full server's guard (errors, redaction, health) on each tool.
         server.add_tool(_off_loop(_guard(name, getattr(mcp_server, name))), name=name)
+        if name in mcp_server.NOTE_WRITE_TOOLS:
+            mcp_server.refuse_unknown_fields(server, name)
     return server
 
 

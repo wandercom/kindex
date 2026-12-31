@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import json
 import os
@@ -742,8 +743,16 @@ def cmd_add(args):
     creates the node directly with metadata from flags.
     For knowledge types, runs the extraction pipeline — unless a referent
     binding is supplied, which implies direct creation (extraction would
-    rewrite the claim and decouple it from what it was bound to).
+    rewrite the claim and decouple it from what it was bound to) or an end
+    date is, for the same reason.
     """
+    if args.expires is not None:  # An empty one (an unset shell variable) is refused too.
+        from .store import _validate_expires
+        try:
+            _validate_expires(args.expires)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(2)
     store = _store(args)
     ledger, cfg = _ledger(args)
     content = " ".join(args.note)
@@ -797,9 +806,9 @@ def cmd_add(args):
         store.close()
         return
 
-    # A referent-bound claim is created directly: extraction would rewrite
-    # the text and decouple the claim from the state it was bound to.
-    if binding:
+    # A bound or dated claim is created directly: extraction would rewrite the
+    # text, decoupling the claim from the state or the end date it was given.
+    if binding or args.expires:
         nid = store.add_node(
             title=content[:60].strip() or content,
             content=content,
@@ -809,11 +818,14 @@ def cmd_add(args):
             prov_activity="manual-add",
             prov_source="cli",
             prov_who=[current_user],
+            extra={"expires": args.expires} if args.expires else {},
             **binding,
         )
         ref = binding.get("referent") or {}
-        bound = ref.get("path") or ref.get("url") or "clocks only"
-        print(f"  Added (bound to {bound}): {content[:60]} ({nid})")
+        notes = [f"bound to {ref.get('path') or ref.get('url') or 'clocks only'}"] if binding else []
+        if args.expires:
+            notes.append(f"holds until {args.expires}")
+        print(f"  Added ({', '.join(notes)}): {content[:60]} ({nid})")
         store.close()
         return
 
@@ -2515,12 +2527,11 @@ def cmd_compact_hook(args):
         from .ingest import _extract_session_text_since
         read_state_key = "compact_hook.read." + hashlib.sha256(
             str(tpath).encode("utf-8")).hexdigest()[:32]
-        try:
-            read_state = json.loads(store.get_meta(read_state_key) or "{}")
-        except (TypeError, ValueError):
-            read_state = {}
-        if not isinstance(read_state, dict):
-            read_state = {}
+        read_state = _read_capture_state(store, read_state_key)
+        # Notes an earlier run extracted and could not store: its cursor is
+        # past the text they came from, so this is what brings them back.
+        _stage_captured(store, cfg, read_state_key, read_state.pop("unstaged", []))
+        seen = dict(read_state)
         start = int(read_state.get("offset", 0) or 0)
         try:
             if Path(tpath).stat().st_size < start:
@@ -2540,17 +2551,18 @@ def cmd_compact_hook(args):
             # Too little to extract. Keep it for the next turn unless the
             # read stopped short of the end (a long stretch with no assistant
             # text), which is skipped rather than re-read every turn.
-            if not at_end:
-                _save_capture_state(store, read_state_key, topic, offset=next_offset)
-            elif topic != read_state.get("topic", ""):
-                _save_capture_state(store, read_state_key, topic, **{
-                    k: v for k, v in read_state.items() if k != "topic"})
+            if not at_end or topic != read_state.get("topic", ""):
+                if not at_end:
+                    read_state["offset"] = next_offset
+                    read_state.pop("digest", None)
+                read_state["topic"] = topic
+                _save_capture_cursor(store, cfg, read_state_key, seen, read_state)
             _emit_compact_context(store, args, topic)
             store.close()
             return
         if text_digest == read_state.get("digest"):
-            _save_capture_state(store, read_state_key, topic,
-                                offset=next_offset, digest=text_digest)
+            read_state.update(offset=next_offset, topic=topic)
+            _save_capture_cursor(store, cfg, read_state_key, seen, read_state)
             _emit_compact_context(store, args, topic)
             store.close()
             return
@@ -2581,72 +2593,178 @@ def cmd_compact_hook(args):
         return
 
     import hashlib
+    import uuid
 
     source_digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    captured = [dict(note, id=uuid.uuid4().hex, source_digest=source_digest)
+                for note in _captured_notes(extraction)]
     if read_state_key:
-        _save_capture_state(store, read_state_key, topic,
-                            offset=next_offset, digest=source_digest)
-    staged_ids: list[str] = []
-    proposals = extraction.get("connections", [])
-    if not isinstance(proposals, list):
-        proposals = []
-    concepts = extraction.get("concepts", [])
-    if not isinstance(concepts, list):
-        concepts = []
-    capture_instant = operation_now()
-    for concept in concepts:
-        if not isinstance(concept, dict):
-            continue
-        # Keyword fallback emits title-only concepts (useful for linking,
-        # not worth staging) — never create content-empty candidates.
-        content = concept.get("content") or ""
-        title = concept.get("title") or ""
-        if not isinstance(content, str) or not content.strip() or not isinstance(title, str):
-            continue
-        title_key = title.strip().casefold()
-        related_proposals = [
-            proposal for proposal in proposals
-            if isinstance(proposal, dict)
-            and (
-                str(proposal.get("from_title", "")).strip().casefold() == title_key
-                or str(proposal.get("to_title", "")).strip().casefold() == title_key
-            )
-        ]
-        try:
-            staged_ids.append(
-                store.add_capture_candidate(
-                    title=title,
-                    content=content,
-                    node_type=concept.get("type", "concept"),
-                    domains=concept.get("domains", []),
-                    connections=related_proposals,
-                    source_digest=source_digest,
-                    now=capture_instant,
-                )
-            )
-        except Exception as exc:
-            # Host compaction must continue, and failure must never fall back to
-            # durable node/edge creation.
-            try:
-                from .config import record_degraded
-                record_degraded("compact-hook-candidate", exc, config=cfg)
-            except Exception:
-                pass
-
-    count = len(staged_ids)
+        # The cursor moves past this text now, so what was found in it moves
+        # with it until each note is stored. Extracting again instead would be
+        # paid for twice and could word the same notes differently.
+        read_state.update(offset=next_offset, digest=source_digest, topic=topic)
+        if not _save_capture_cursor(store, cfg, read_state_key, seen, read_state, waiting=captured):
+            captured = []  # still in the transcript, or another run has them
+    count = _stage_captured(store, cfg, read_state_key, captured)
 
     # Output context at executive level for re-injection after compaction
-    if count > 0:
-        print(f"# Kindex: staged {count} capture candidate(s) for review.")
     _emit_compact_context(store, args, topic, force=count > 0)
 
     store.close()
 
 
-def _save_capture_state(store, key: str, topic: str, **fields) -> None:
-    if topic:
-        fields["topic"] = topic
-    store.set_meta(key, json.dumps(fields))
+def _capture_title(text) -> str:
+    """Text as a capture title: one line, as long as the store allows."""
+    from .store import _CAPTURE_TITLE_LIMIT
+    return " ".join(text.split())[:_CAPTURE_TITLE_LIMIT].strip() if isinstance(text, str) else ""
+
+
+def _captured_notes(extraction: dict) -> list[dict]:
+    """Everything the extraction found, as arguments for a capture candidate.
+
+    A decision or question often is its own whole text, so that stands in for
+    a missing rationale or context.
+    """
+    def found(kind: str) -> list[dict]:
+        items = extraction.get(kind, [])
+        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+    links = [dict(link, from_title=_capture_title(link.get("from_title")),
+                  to_title=_capture_title(link.get("to_title")))
+             for link in found("connections")]
+    notes = []
+
+    def keep(title, content, node_type, item: dict) -> None:
+        # Keyword fallback emits title-only concepts (useful for linking,
+        # not worth staging) — never create content-empty candidates.
+        title = _capture_title(title)
+        if not title or not isinstance(content, str) or not content.strip():
+            return
+        key = title.casefold()
+        notes.append({
+            "title": title, "content": content, "node_type": node_type,
+            "domains": item.get("domains", []),
+            "connections": [link for link in links
+                            if key in (link["from_title"].casefold(), link["to_title"].casefold())]})
+
+    for item in found("concepts"):
+        keep(item.get("title"), item.get("content"), item.get("type", "concept"), item)
+    for item in found("decisions"):
+        title = item.get("title")
+        keep(title, item.get("statement") or item.get("rationale") or title, "decision", item)
+    for item in found("questions"):
+        # The title is one line of limited length; the content has it all.
+        keep(item.get("question"), "\n\n".join(
+            part for part in (item.get("question"), item.get("context"))
+            if isinstance(part, str) and part.strip()), "question", item)
+    return notes
+
+
+def _stage_captured(store, cfg, state_key: str, notes: list[dict]) -> int:
+    """Stage ``notes`` for review, say what became of them, and return how many
+    were staged. Those the store could not take stay on the list saved under
+    ``state_key``, for the next run.
+
+    A note is staged only while it is on that list, and leaves it in the same
+    transaction. So two runs at once stage it once, and never after a reviewer
+    turned it down.
+
+    Host compaction must continue, and failure must never fall back to durable
+    node/edge creation.
+    """
+    staged, waiting, refused = 0, 0, 0
+    instant = operation_now()
+    for note in notes:
+        fields = {name: value for name, value in note.items() if name != "id"}
+        try:
+            staged += bool(store.add_capture_candidate(
+                **fields, now=instant, waiting_in=(state_key, note["id"]) if state_key else None))
+        except (OSError, sqlite3.Error) as exc:
+            waiting += 1
+            _record_capture_failure(exc, cfg)
+        except Exception as exc:
+            refused += not state_key or _drop_waiting_note(store, cfg, state_key, note["id"])
+            _record_capture_failure(exc, cfg)
+    if not state_key:
+        waiting, refused = 0, refused + waiting
+
+    if staged:
+        print(f"# Kindex: staged {staged} capture candidate(s) for review.")
+    if waiting:
+        _say_captures_wait(waiting)
+    if refused:
+        print(f"# Kindex: {refused} captured note(s) were not saved; `kin doctor` says why.")
+    return staged
+
+
+def _say_captures_wait(count: int) -> None:
+    print(f"# Kindex: {count} captured note(s) could not be stored yet; the next run tries again.")
+
+
+def _record_capture_failure(exc: Exception, cfg) -> None:
+    try:
+        from .config import record_degraded
+        record_degraded("compact-hook-candidate", exc, config=cfg)
+    except Exception:
+        pass
+
+
+def _read_capture_state(store, key: str) -> dict:
+    """How far the compact hook read a transcript (``offset``, ``digest``,
+    ``topic``), and the notes it has yet to stage (``unstaged``)."""
+    try:
+        state = json.loads(store.get_meta(key) or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+@contextlib.contextmanager
+def _changing_capture_state(store, key: str):
+    """That state, read and written back in one transaction: a Stop and a
+    PreCompact hook can work on one transcript at once."""
+    store.conn.execute("BEGIN IMMEDIATE")
+    try:
+        state = _read_capture_state(store, key)
+        yield state
+        store.set_meta(key, json.dumps({name: value for name, value in state.items() if value}))
+    except BaseException:
+        store.conn.rollback()
+        raise
+
+
+def _save_capture_cursor(store, cfg, key: str, seen: dict, cursor: dict,
+                         waiting: list[dict] | None = None) -> bool:
+    """Move the cursor from ``seen`` to ``cursor``, with the notes found on the
+    way put on the waiting list. False if that was not saved: the store failed,
+    or another run has moved the cursor since, and its notes are the ones kept."""
+    try:
+        with _changing_capture_state(store, key) as state:
+            unstaged = state.pop("unstaged", [])
+            unmoved = state == seen
+            if unmoved:
+                state.clear()
+                state.update(cursor)
+                unstaged = unstaged + (waiting or [])
+            state["unstaged"] = unstaged
+        return unmoved
+    except (OSError, sqlite3.Error) as exc:
+        _record_capture_failure(exc, cfg)
+        if waiting:
+            _say_captures_wait(len(waiting))
+        return False
+
+
+def _drop_waiting_note(store, cfg, key: str, note_id: str) -> bool:
+    """Take a refused note off the list; False if another run already had."""
+    try:
+        with _changing_capture_state(store, key) as state:
+            unstaged = state.get("unstaged", [])
+            state["unstaged"] = [note for note in unstaged if note["id"] != note_id]
+        return len(state["unstaged"]) < len(unstaged)
+    except (OSError, sqlite3.Error) as exc:
+        _record_capture_failure(exc, cfg)
+        return True
 
 
 def _topic_line(text: str) -> str:
@@ -7901,7 +8019,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--action", choices=["verify", "warn", "block"], help="Constraint action")
     s.add_argument("--scope", help="Directive scope (e.g. customer-communications)")
     s.add_argument("--owner", help="Person responsible (for watches/directives)")
-    s.add_argument("--expires", help="Expiry date YYYY-MM-DD (for watches)")
+    s.add_argument("--expires", help="Last day the note holds, YYYY-MM-DD. The text is saved as written: "
+                        "nothing is extracted, merged by title or linked automatically")
     s.add_argument("--resets", help="Reset schedule (e.g. monday, monthly)")
     s.add_argument("--attention-trigger",
                    help="Comma-separated conversation trigger terms for attention injection")
