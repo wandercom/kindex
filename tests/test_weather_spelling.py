@@ -484,3 +484,84 @@ def test_sharp_s_in_supported_wording(weather_config, wording):
     with closing(Store(weather_config, read_only=True)) as reopened:
         for _ in range(3):
             assert ids(reopened, query) == ["fog", "folded"]
+
+
+@pytest.mark.parametrize("separator", [" ", "→", "\u200b"],
+                         ids=["space", "arrow", "zero-width-space"])
+def test_sharp_s_word_before_separate_context(weather_config, separator):
+    title = "Weiß🤍Blau"
+    query = f"{title}{separator}heute"
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiss🤍Blau", node_id="folded", audience="private")
+        store.add_node("Bruma", node_id="fog", audience="private")
+        build_cues(store)
+        assert ids(store, query) == ["folded"]
+        store.update_node("fog", title=title)
+        assert ids(store, query) == ["folded"]
+        assert build_cues(store, node_ids=["fog"])["built"] == 1
+        assert ids(store, query) == ["fog", "folded"]
+
+    with closing(Store(weather_config, read_only=True)) as reopened:
+        for _ in range(3):
+            assert ids(reopened, query, limit=1) == ["fog"]
+            assert ids(reopened, query) == ["fog", "folded"]
+            assert ids(reopened, query, node_filter=lambda n: n["id"] != "fog") == ["folded"]
+
+
+@pytest.mark.parametrize("query", ["Cafe Weiß", "Cafe\u0301Weiß"],
+                         ids=["space", "combining-acute"])
+def test_sharp_s_part_precedes_its_own_folded_match(weather_config, query):
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiss", node_id="plain", audience="private")
+        store.add_node("Weiß", node_id="original", audience="private")
+        build_cues(store)
+        assert [row["id"] for row in store.fts_search(query)] == ["original"]
+        assert ids(store, query, limit=1) == ["original"]
+        assert ids(store, query) == ["original", "plain"]
+        assert ids(store, query, node_filter=lambda n: n["id"] != "original") == ["plain"]
+        prefix = " ".join(f"w{i}" for i in range(30))
+        assert ids(store, f"{prefix} {query}") == ["original", "plain"]
+        assert ids(store, f"extra {prefix} {query}") == []
+
+
+@pytest.mark.parametrize("separator", ["→", "\u200b", "\u0338", "\ufe0f", "☀", "💙", "_"],
+                         ids=["arrow", "zero-width-space", "overlay", "variation", "sun", "heart",
+                              "underscore"])
+def test_sharp_s_compound_between_separators(weather_config, separator):
+    title = "Blau🤍Weiß"
+    query = f"gestern{separator}{title}{separator}heute"
+    with closing(Store(weather_config)) as store:
+        store.add_node(title.casefold(), node_id="folded")
+        store.add_node(title, node_id="original")
+        build_cues(store)
+        assert ids(store, query) == ["original", "folded"]
+
+
+def test_full_query_precedes_sharp_s_part_at_underscore(weather_config):
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiß", node_id="part")
+        store.add_node("Weiß_Blau", node_id="whole")
+        store.add_node("Weiss_Blau", node_id="folded")
+        build_cues(store)
+        assert ids(store, "Weiß_Blau", limit=1) == ["whole"]
+        assert ids(store, "Weiß_Blau") == ["whole", "part", "folded"]
+        assert ids(store, "Weiss_Blau") == ["folded"]
+
+
+@pytest.mark.parametrize("word", [
+    "Cafe\u0301Weiß", "Weiß\u0301Blau", "Gru\u0308WEIẞ\u0301Blau", "Groß\u0301Weiß",
+])
+def test_marked_word_keeps_whole_spelling_and_sharp_s_parts(weather_config, word):
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiss", node_id="plain")
+        store.add_node("Weiß", node_id="part")
+        store.add_node(word, node_id="whole")
+        build_cues(store)
+        query = f"{word} heute"
+        assert ids(store, query) == ["whole", "part", "plain"]
+        assert ids(store, query, limit=1) == ["whole"]
+        assert ids(store, query, node_filter=lambda n: n["id"] != "whole") == ["part", "plain"]
+
+        store.add_node(f"\uf0b7{word}", node_id="with-bullet")
+        build_cues(store)
+        assert ids(store, f"\uf0b7{query}") == ["with-bullet", "whole", "part", "plain"]

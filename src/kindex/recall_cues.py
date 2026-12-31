@@ -13,6 +13,8 @@ import re
 import sqlite3
 import unicodedata
 from datetime import datetime, timezone
+from functools import lru_cache
+from itertools import groupby
 from typing import Callable, Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -232,15 +234,8 @@ def _term_key(word: str) -> str:
                    for char in word)
 
 
-def _intact_word(match: re.Match[str], *, include_words: bool) -> str:
-    """Extend across possible indexed symbols without crossing punctuation."""
-    def adjoining(char: str) -> bool:
-        category = unicodedata.category(char)
-        if char.isalnum() or category == "Co":
-            return include_words
-        # unicode61 can index Weiß🤍Blau as one word, but a dash ends it.
-        return not (char.isascii() or char.isspace() or category.startswith("P"))
-
+def _intact_word(match: re.Match[str], adjoining: Callable[[str], bool]) -> str:
+    """Extend across indexed symbols up to the next unicode61 separator."""
     text = match.string
     start, end = match.span()
     while end - start <= _MAX_QUERY_SPAN:
@@ -255,6 +250,37 @@ def _intact_word(match: re.Match[str], *, include_words: bool) -> str:
 
 def _mixed_words(query: str):
     """Pair budgeted OR terms with the sharp-s spellings they support."""
+    # Python gives 🤍 and 💙 the same category, but unicode61 joins only
+    # the former. In an isolated index, "a<symbol>b" matches "a b" exactly
+    # when the symbol is a separator. ASCII plus sharp s needs no probe.
+    probe = None
+
+    @lru_cache(maxsize=_MAX_QUERY_SPAN)
+    def joins_word(char: str) -> bool:
+        nonlocal probe
+        if char.isascii() or _SHARP_S.fullmatch(char):
+            return char.isalnum()
+        if char.isspace():
+            return False
+        if probe is None:
+            probe = sqlite3.connect(":memory:")
+            probe.execute("CREATE VIRTUAL TABLE words USING fts5(text)")
+            probe.execute("INSERT INTO words VALUES ('a b')")
+        separated = probe.execute("SELECT 1 FROM words WHERE words MATCH ?",
+                                  (f'"a{char}b"',)).fetchone()
+        return separated is None
+
+    try:
+        yield from _word_parts(query, joins_word)
+    finally:
+        if probe is not None:
+            probe.close()
+
+
+def _word_parts(query: str, joins_word: Callable[[str], bool]):
+    def attached_symbol(char: str) -> bool:
+        return not char.isalnum() and unicodedata.category(char) != "Co" and joins_word(char)
+
     for match in _LIGATURE_WORD.finditer(query):
         span = match[0]
         if not _SHARP_S.search(span):
@@ -267,18 +293,23 @@ def _mixed_words(query: str):
 
         # Keep a symbol between letters, symbols at the word boundary and
         # the original span (including any private-use bullet) independently.
-        run = _intact_word(match, include_words=True)
-        attached = _intact_word(match, include_words=False)
+        run = _intact_word(match, joins_word)
+        attached = _intact_word(match, attached_symbol)
+        # Python can also include separators such as '_' inside a word.
+        # Only split the supplemental spellings, preserving the OR budget.
+        tokens = ()
+        if len(run) <= _MAX_QUERY_SPAN:
+            tokens = tuple("".join(chars) for keep, chars in groupby(run, joins_word) if keep)
         if _LIGATURE.search(span):
             for core in _LIGATURE_CORE.finditer(span):
-                yield core[0], (run, attached, span, core[0])
+                yield core[0], (tokens, attached, span, core[0])
             continue
 
-        # Combining marks split the same plain OR terms in either spelling.
-        # Associate the joined spelling with the first term only.
+        # A combining mark can join several plain OR terms in unicode61.
+        # Emit the intact spelling once, alongside the individual terms.
         for core in _MARKED_WORD.finditer(span):
             word = core[0]
-            spellings = (run, attached, span, word) if _SHARP_S.search(word) else ()
+            spellings = (tokens, attached, span, word) if _SHARP_S.search(word) else ()
             for part in _PLAIN_WORD.finditer(word):
                 yield part[0], spellings
                 spellings = ()
@@ -296,6 +327,7 @@ def _sharp_s_groups(query: str) -> list[list[str]]:
     runs: dict[str, str] = {}
     attached: dict[str, str] = {}
     intact: dict[str, str] = {}
+    marked: dict[str, str] = {}
     exact: dict[str, str] = {}
     expanded_context: dict[str, str] = {}
 
@@ -309,17 +341,22 @@ def _sharp_s_groups(query: str) -> list[list[str]]:
             break
         folded.setdefault(key, word)
         if spellings:
-            run, adjacent, span, original = spellings
-            if run != adjacent:
-                remember(runs, run)
+            tokens, adjacent, span, original = spellings
+            for token in tokens:
+                if token != adjacent and _SHARP_S.search(token):
+                    remember(runs, token)
             if adjacent != span:
                 remember(attached, adjacent)
             if span != original and len(span) <= _MAX_QUERY_SPAN:
                 remember(intact, span)
-            remember(exact, original)
-        elif len(key) != len(word) and not _SHARP_S.search(word):
-            # Preserve ligatures and Greek ΐ. A sharp-s fragment after a
-            # combining mark already has its original spelling above.
+            if original != word:
+                remember(marked, original)
+        # Keep the exact counterpart of every folded sharp-s term, even
+        # when a combining mark also joins it to a neighboring term.
+        if _SHARP_S.search(word):
+            remember(exact, word)
+        elif len(key) != len(word):
+            # Preserve ligatures and Greek ΐ.
             spelling = _term_key(word)
             if spelling != key and len(expanded_context) < _MAX_QUERY_TERMS:
                 expanded_context.setdefault(spelling, word)
@@ -330,7 +367,7 @@ def _sharp_s_groups(query: str) -> list[list[str]]:
     if any(_LIGATURE.search(word) for word in context):
         expanded = {_folded_key(word) for word in (*exact.values(), *context)}
         context.extend(word for key, word in folded.items() if key not in expanded)
-    originals = [list(group.values()) for group in (runs, attached, intact, exact)]
+    originals = [list(group.values()) for group in (runs, attached, intact, marked, exact)]
     fallbacks = []
     seen = set(folded)
     for group in originals:
@@ -368,8 +405,9 @@ def _cue_searches(query: str) -> list[str]:
     if (has_sharp_s or has_ligature) and len(query) <= _MAX_QUERY_SPAN:
         # NUL separates indexed words but terminates the FTS5 MATCH expression.
         phrase = [query.replace("\x00", " ")]
-        if phrase not in groups:
-            groups.insert(0, phrase)
+        if phrase in groups:
+            groups.remove(phrase)
+        groups.insert(0, phrase)
 
     searches = []
     previous = []
@@ -388,7 +426,6 @@ def cue_candidates(store, query: str, *, limit: int = 20,
                    node_filter: Callable[[dict], bool] | None = None) -> list[tuple[str, float]]:
     """Rank unique current sources, with bounded refill after source admission."""
     _limit(limit, 100)
-    searches = _cue_searches(query)
 
     def matching_rows(expression: str, budget: int):
         return store.conn.execute(
@@ -401,7 +438,7 @@ def cue_candidates(store, query: str, *, limit: int = 20,
         found: list[tuple[str, float]] = []
         seen: set[str] = set()
         budget = 4096
-        for expression in searches:
+        for expression in _cue_searches(query):
             if not budget:
                 break
             for row in matching_rows(expression, budget):
