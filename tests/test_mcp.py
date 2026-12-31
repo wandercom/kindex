@@ -80,7 +80,7 @@ class TestMCPSearch:
         from kindex.mcp_server import mcp
         assert len(mcp.instructions) <= 4096
 
-    def test_listing_a_tag_returns_every_live_node_and_no_retired_one(self, patch_store):
+    def test_listing_a_tag_by_active_status_leaves_out_archived_and_superseded_nodes(self, patch_store):
         from kindex.mcp_server import list_nodes, supersede
         store, _ = patch_store
         untagged = store.add_node("Untagged note", content="other text")
