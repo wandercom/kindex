@@ -12,29 +12,51 @@ const complete = answer => emit("turn.complete", {answer}, async event => {
   return event;
 });
 
-// Let the host record each request, holding only the first supervisor reply.
-const run = host.process.run;
-const started = Promise.withResolvers();
-const pending = Promise.withResolvers();
-host.process.run = async (argv, options) => {
-  const response = await run(argv, options);
-  if (JSON.parse(options.stdin).action !== "supervisor") return response;
-  host.process.run = run;
-  started.resolve();
-  return pending.promise;
-};
+// Let the host record the request before delaying its reply.
+function holdNext(action, override) {
+  const run = host.process.run;
+  const started = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  host.process.run = async (argv, options) => {
+    const response = await run(argv, options);
+    if (JSON.parse(options.stdin).action !== action) return response;
+    host.process.run = run;
+    started.resolve();
+    await pending.promise;
+    return override ?? response;
+  };
+  return {started: started.promise, release: pending.resolve};
+}
 
 await start();
 const scope = {project_path: process.cwd(), session_id: await host.session.id(), agent: "claude"};
+const supervisor = holdNext("supervisor", {exitCode: 1, stdout: ""});
 const first = complete(green);
-await started.promise;
+await supervisor.started;
+
+const captures = () => requests.filter(r => r.action === "capture").map(r => [r.text, r.scope]);
 
 async function finishTurns() {
-  pending.resolve({exitCode: 1, stdout: ""});
+  supervisor.release();
   assert.deepEqual(await first, {answer: green});
   assert.deepEqual(await complete(yellow), {answer: yellow});
   assert.deepEqual(forwarded, [green, yellow]);
-  return requests.filter(r => r.action === "capture").map(r => [r.text, r.scope]);
+  return captures();
+}
+
+// A background agent and the main loop can finish in the same session.
+async function overlapCapture(override) {
+  const capture = holdNext("capture", override);
+  supervisor.release();
+  await capture.started;
+  const second = complete(yellow);
+  return {second, release: capture.release};
+}
+
+async function checkOverlap(second) {
+  assert.deepEqual(await Promise.all([first, second]), [{answer: green}, {answer: yellow}]);
+  assert.deepEqual(forwarded.toSorted(), [green, yellow].toSorted());
+  assert.deepEqual(captures(), [[green, scope], [yellow, scope]]);
 }
 """
 
@@ -47,6 +69,34 @@ assert.deepEqual(requests.map(r => r.action),
 """)
 
 
+def test_main_turn_arriving_during_background_capture_keeps_both_answers(tmp_path):
+    run_hook(tmp_path, PENDING_SUPERVISOR + r"""
+const {second, release} = await overlapCapture();
+release();
+await checkOverlap(second);
+assert.deepEqual(requests.map(r => r.action),
+                 ["describe", "supervisor", "capture", "supervisor", "capture"]);
+""")
+
+
+def test_failed_capture_still_releases_the_waiting_turn(tmp_path):
+    run_hook(tmp_path, PENDING_SUPERVISOR + r"""
+const {second, release} = await overlapCapture({exitCode: 1, stdout: ""});
+release();
+await checkOverlap(second);
+""")
+
+
+def test_overlapping_turns_keep_capture_order_when_first_supervisor_is_slow(tmp_path):
+    run_hook(tmp_path, PENDING_SUPERVISOR + r"""
+const second = complete(yellow);
+supervisor.release();
+await checkOverlap(second);
+assert.deepEqual(requests.filter(r => r.action === "supervisor").map(r => r.text),
+                 ["\nASSISTANT: " + green, "\nASSISTANT: " + green + "\nASSISTANT: " + yellow]);
+""")
+
+
 def test_session_replaced_during_failed_supervisor_discards_old_answer(tmp_path):
     run_hook(tmp_path, PENDING_SUPERVISOR + r"""
 host.session.id = async () => "replacement-session";
@@ -54,4 +104,18 @@ await start();
 assert.deepEqual(await finishTurns(), [[yellow, {...scope, session_id: "replacement-session"}]]);
 assert.deepEqual(requests.map(r => r.action),
                  ["describe", "supervisor", "describe", "supervisor", "capture"]);
+""")
+
+
+def test_replacement_session_does_not_wait_for_or_inherit_pending_captures(tmp_path):
+    run_hook(tmp_path, PENDING_SUPERVISOR + r"""
+const {second, release} = await overlapCapture();
+host.session.id = async () => "replacement-session";
+await start();
+const blue = "Counted the blue seed inventory.";
+assert.deepEqual(await complete(blue), {answer: blue});
+release();
+assert.deepEqual(await Promise.all([first, second]), [{answer: green}, {answer: yellow}]);
+assert.deepEqual(forwarded.toSorted(), [blue, green, yellow].toSorted());
+assert.deepEqual(captures(), [[green, scope], [blue, {...scope, session_id: "replacement-session"}]]);
 """)

@@ -41,14 +41,14 @@ type SessionState = {
   memoryTool: string;
   expectedOwner?: string;
   qualified: boolean;
-  busy: boolean;
+  pendingCapture?: Promise<void>;
   recentWork: string;
   originalGoal: string;
 };
 
 function newSession(): SessionState {
   return {current: true, taskTool: "", memoryTool: "", qualified: false,
-    busy: false, recentWork: "", originalGoal: ""};
+    recentWork: "", originalGoal: ""};
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -87,6 +87,20 @@ async function superviseRecentWork($: EngineInterface, state: SessionState) {
   } catch {
     if (state.current) $.ui.status("Kindex supervisor unavailable; no fresh lookback completed");
   }
+}
+
+async function captureTurn($: EngineInterface, state: SessionState, answer: string) {
+  // Background and main turns can overlap. Start supervision with this turn's
+  // history and keep captures in the order the turns arrived.
+  const previous = state.pendingCapture;
+  state.recentWork = (state.recentWork + "\nASSISTANT: " + answer).slice(-12000);
+  await superviseRecentWork($, state);
+  if (previous) await previous;
+  if (!state.current) return;
+  try {
+    const r = await rpc($, state, {action: "capture", text: answer});
+    if (!r.ok && state.current) degraded($);
+  } catch { if (state.current) degraded($); }
 }
 
 // Context rides down with the prompt: the host drops context put on the
@@ -226,17 +240,14 @@ export const register: Register = (on) => {
 
   on("turn.complete", async ($, e, next) => {
     const state = activeState;
-    if (!state.busy && e.answer?.trim()) {
-      state.recentWork = (state.recentWork + "\nASSISTANT: " + e.answer).slice(-12000);
-      state.busy = true;
+    if (e.answer?.trim()) {
+      const capture = captureTurn($, state, e.answer);
+      state.pendingCapture = capture;
       try {
-        await superviseRecentWork($, state);
-        if (state.current) {
-          const r = await rpc($, state, {action: "capture", text: e.answer});
-          if (!r.ok && state.current) degraded($);
-        }
-      } catch { if (state.current) degraded($); }
-      finally { state.busy = false; }
+        await capture;
+      } finally {
+        if (state.pendingCapture === capture) delete state.pendingCapture;
+      }
     }
     return next(e);
   });
