@@ -2,14 +2,15 @@
 
 import hashlib
 import json
+import os
 import random
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
 import pytest
 
-from kindex import cli
 from kindex import correction_references as references
 from kindex.config import Config
 from kindex.store import Store
@@ -18,6 +19,8 @@ from kindex.store import Store
 AT = "2030-04-01T08:00:00.000001Z"
 VERIFIED = "2030-03-01T08:00:00Z"
 TITLE = "Greenhouse watering schedule"
+MATCHING = ("codex", " CoDeX ")
+INVALID = ("unknown-garden-client", "claude", " ", "", "\t\n", "\u2003", "codex\u200b")
 
 
 def _contexts(graph, project, session, actor):
@@ -57,46 +60,41 @@ def _requests(context, first):
 
 
 @pytest.fixture
-def garden(seed, tmp_path, monkeypatch, capsys):
+def garden(seed, tmp_path):
     project = str(tmp_path.resolve())
     session = f"garden-session-{seed}"
-    monkeypatch.setenv("KIN_SESSION_ID", session)
-    monkeypatch.setenv("CODEX_THREAD_ID", "00000000-0000-4000-8000-000000000001")
-    monkeypatch.delenv("CLAUDE_SESSION_ID", raising=False)
+    environment = os.environ.copy()
+    for name in ("KIN_CLIENT", "CLAUDE_SESSION_ID", "KIN_LOG_TIMESTAMPS"):
+        environment.pop(name, None)
+    environment["KIN_SESSION_ID"] = session
+    environment["CODEX_THREAD_ID"] = "00000000-0000-4000-8000-000000000001"
+    # Tied native retrieval scores follow set iteration order. Vary only the client.
+    environment["PYTHONHASHSEED"] = str(seed)
     config = Config(data_dir=str(tmp_path / "store"), user="gardener", project_dirs=[],
                     llm={"enabled": False}, sim={"enabled": False}, attention={"enabled": False})
     config._stamp_on_open = False
     config_path = tmp_path / "config.json"
     config_path.write_text(config.model_dump_json(exclude_unset=True), encoding="utf-8")
     request_path = tmp_path / "request.json"
-    parser = cli.build_parser()
 
-    def invoke(action, payload, client):
-        if client is None:
-            monkeypatch.delenv("KIN_CLIENT", raising=False)
-        else:
-            monkeypatch.setenv("KIN_CLIENT", client)
+    def invoke(action, payload, clients):
         request_path.write_text(json.dumps(payload), encoding="utf-8")
-        argv = ["practical-memory", action, "--request-json", str(request_path),
-                "--config", str(config_path), "--project-path", project, "--json"]
-        # Exercise the reported single-space case through the full CLI every time.
-        if client == " ":
-            result = subprocess.run([sys.executable, "-m", "kindex.cli", *argv],
-                                    capture_output=True, text=True, timeout=10)
-            return result.returncode, result.stdout, result.stderr
-        # Reuse the real parser for the wider matrix without starting a process per read.
-        args = parser.parse_args(argv)
-        try:
-            args.func(args)
-        except SystemExit as exc:
-            code = exc.code
-        else:
-            code = 0
-        output = capsys.readouterr()
-        return code, output.out, output.err
+        argv = [sys.executable, "-m", "kindex.cli", "practical-memory", action,
+                "--request-json", str(request_path), "--config", str(config_path),
+                "--data-dir", config.data_dir, "--project-path", project, "--json"]
+
+        def read(client):
+            env = environment.copy()
+            if client is not None:
+                env["KIN_CLIENT"] = client
+            return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
+
+        # These are read-only. Finish every child before reusing the request file or writing.
+        with ThreadPoolExecutor(max_workers=len(clients)) as pool:
+            return dict(zip(clients, pool.map(read, clients)))
 
     with closing(Store(config, manage_project_storage=False)) as store:
-        store.add_node(session, node_type="session", node_id=session, domains=[],
+        store.add_node(session, node_type="session", node_id=session, domains=[], audience="private",
                        extra={"project_path": project}, queue_embedding=False)
         reader, writer = _contexts(store.graph_id, project, session, config.user)
         yield store, reader, writer, invoke
@@ -112,12 +110,16 @@ def _add_note(store, context, node_id, body):
             ro, node_id, context=context, evaluation_time=AT)["reference"]
 
 
-def _check_controls(invoke, action, payload, refs, bodies):
-    code, stdout, stderr = invoke(action, payload, None)
-    assert code == 0, (action, stdout, stderr)
-    out = json.loads(stdout)
-    assert refs["other"]["node_id"] not in stdout
-    assert bodies["other"] not in stdout
+def _success(result):
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert not result.stderr
+    return json.loads(result.stdout)
+
+
+def _check_controls(action, results, refs, bodies):
+    out = _success(results[None])
+    assert refs["other"]["node_id"] not in results[None].stdout
+    assert bodies["other"] not in results[None].stdout
     if action == "reference":
         assert out["priority_refs"][0] == refs["C"]
         assert len(out["assertions"]) == 2
@@ -128,28 +130,31 @@ def _check_controls(invoke, action, payload, refs, bodies):
             refs[key]["node_id"]: bodies[key] for key in "ABC"}
     else:
         assert set(out["admitted_ids"]) == {refs[key]["node_id"] for key in "ABC"}
-        assert bodies["A"] in out["organizer"]["model_text"]
-    for client in ("codex", " CoDeX "):
-        code, stdout, stderr = invoke(action, payload, client)
-        assert code == 0, (action, client, stdout, stderr)
-        assert json.loads(stdout) == out
+        for key in "ABC":
+            assert bodies[key] in out["organizer"]["model_text"]
+    for client in MATCHING:
+        assert _success(results[client]) == out, (action, client)
 
 
 def _check_refusals(refusals, refs, bodies):
-    unexpected = [(action, client, result[0]) for action, client, result in refusals
-                  if result[0] != 2]
+    unexpected = [(action, client, result.returncode) for action, client, result in refusals
+                  if result.returncode != 2]
     assert unexpected == []
-    for action, client, (_, stdout, stderr) in refusals:
+    for action, client, result in refusals:
+        stdout = result.stdout
         error = json.loads(stdout)
         assert set(error) == {"error"}, (action, client)
         assert set(error["error"]) == {"code", "message"}
         expected = "scope_mismatch" if action == "organize" else "invalid_context"
         assert error["error"]["code"] == expected, (action, client)
-        assert not stderr
-        assert TITLE not in stdout
+        assert not result.stderr
+        message = error["error"]["message"]
+        assert isinstance(message, str)
+        assert TITLE not in stdout and TITLE not in message
         for key, ref in refs.items():
-            for value in (bodies[key], ref["node_id"], ref["body_sha256"], ref["metadata_sha256"]):
-                assert value not in stdout
+            for value in (bodies[key], ref["graph_id"], ref["node_id"],
+                          ref["body_sha256"], ref["metadata_sha256"]):
+                assert value not in stdout and value not in message
 
 
 @pytest.mark.parametrize("seed", range(10), ids=lambda seed: f"seed-{seed}")
@@ -162,11 +167,9 @@ def test_plant_history_client(seed, garden):
     refs = {"A": _add_note(store, reader, f"plant-{seed}-A", bodies["A"])}
     requests = _requests(reader, refs["A"])
     before = tuple(store.conn.iterdump())
-    code, stdout, stderr = invoke("expand", requests["expand"], None)
-    assert code == 0, (stdout, stderr)
-    assert json.loads(stdout)["included_refs"] == [refs["A"]]
     # Reproduce the one-note report before any correction registry exists.
-    initial = invoke("expand", requests["expand"], " ")
+    initial = invoke("expand", requests["expand"], (None, " "))
+    assert _success(initial[None])["included_refs"] == [refs["A"]]
     assert tuple(store.conn.iterdump()) == before
 
     remaining = ["B", "C", "other"]
@@ -186,18 +189,17 @@ def test_plant_history_client(seed, garden):
         assert receipt["transaction_state"] == ("pending_caller" if batch else "committed")
         if not batch and index == 0:
             before = tuple(store.conn.iterdump())
-            code, stdout, stderr = invoke("reference", requests["reference"], "codex")
-            assert code == 0, (stdout, stderr)
-            assert json.loads(stdout)["priority_refs"][0] == refs["B" if old == "A" else "A"]
+            staged = invoke("reference", requests["reference"], ("codex",))
+            assert _success(staged["codex"])["priority_refs"][0] == refs["B" if old == "A" else "A"]
             assert tuple(store.conn.iterdump()) == before
     if batch:
         store.conn.commit()
 
     before = tuple(store.conn.iterdump())
-    refusals = [("initial expand", " ", initial)]
+    refusals = [("initial expand", " ", initial[" "])]
     for action, payload in requests.items():
-        _check_controls(invoke, action, payload, refs, bodies)
-        for client in ("unknown-garden-client", "claude", " ", "", "\t\n", "\u2003"):
-            refusals.append((action, client, invoke(action, payload, client)))
+        results = invoke(action, payload, (None, *MATCHING, *INVALID))
+        _check_controls(action, results, refs, bodies)
+        refusals.extend((action, client, results[client]) for client in INVALID)
         assert tuple(store.conn.iterdump()) == before
     _check_refusals(refusals, refs, bodies)
