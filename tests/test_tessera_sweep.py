@@ -2,6 +2,7 @@
 
 import errno
 import os
+import sqlite3
 import subprocess
 import sys
 from contextlib import closing
@@ -517,6 +518,209 @@ def _add_sketch(store, key, path):
         f"Sketch {key}", f"Note {key}", node_id=key, queue_embedding=False,
         referent={"path": path.name, "digest_scope": "file", "content_digest": GOLD},
     )
+
+
+@pytest.mark.parametrize("replacement", ["upsert", "delete-recreate", "import"])
+@pytest.mark.parametrize("during", ["inspection", "marker"])
+@pytest.mark.parametrize("same_connection", [False, True], ids=["other", "same"])
+@pytest.mark.parametrize("replace_at", [2, 3])
+def test_retry_discards_inspection_error_after_identical_replacement(
+    tmp_path, monkeypatch, replacement, during, same_connection, replace_at
+):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"gold")
+    changed = tmp_path / "changed"
+    changed.write_bytes(b"lead")
+    monkeypatch.setattr("kindex.store._now", lambda: "2026-01-01T00:00:00")
+    monkeypatch.setattr("kindex.store._utc_now", lambda: "2026-01-01T00:00:00Z")
+    with closing(Store(config)) as store, closing(Store(config)) as other:
+        writer = store if same_connection else other
+        _add_sketch(store, "z", changed)
+        # Insert last so the rowid can be reused. Queue this note as an import
+        # would, so the entire metadata table can be compared after reopening.
+        binding = {"path": sketch.name, "digest_scope": "file", "content_digest": GOLD}
+        store.add_node("Sketch a", "Note a", node_id="a", referent=binding)
+        before = _library_state(store)
+        original = Path.is_file
+        update = store.atomic_extra_update
+        inspections = 0
+
+        def interrupt():
+            if inspections < replace_at:
+                # An unrelated commit can keep interrupting the retry.
+                writer.atomic_extra_update("z", lambda extra: extra.update(progress=1))
+                return
+            if replacement == "import":
+                records = [
+                    {"id": "a", "referent": dict(binding, path="temporary")},
+                    {"id": "a", "referent": binding},
+                ]
+                assert import_records(writer, records, replace=True)["updated"] == 2
+            else:
+                # The replacement commits before its best-effort log entry.
+                with monkeypatch.context() as delayed:
+                    delayed.setattr(writer, "_log", lambda *args, **kwargs: None)
+                    if replacement == "delete-recreate":
+                        writer.delete_node("a")
+                    _add_sketch(writer, "a", sketch)
+
+        def inspect(path):
+            nonlocal inspections
+            if path == sketch:
+                inspections += 1
+                if inspections == 1:
+                    writer.bind_referent("a", binding)
+                elif inspections <= replace_at:
+                    # A transient I/O failure need not change the file's stat.
+                    if during == "inspection":
+                        interrupt()
+                    raise OSError(errno.EIO, "temporary inspection failure")
+            return original(path)
+
+        def mark(key, mutate):
+            if key == "a" and during == "marker" and inspections <= replace_at:
+                interrupt()
+            return update(key, mutate)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        monkeypatch.setattr(store, "atomic_extra_update", mark)
+        report = stale_sweep(store, tmp_path)
+        assert report["missing"] == []
+        assert report["checked"] == 2 and report["fresh"] == 1
+        assert [row["id"] for row in report["stale"]] == ["z"]
+        assert inspections > replace_at
+
+    with closing(Store(config)) as reopened:
+        assert _library_state(reopened) == before
+        assert not reopened.conn.execute(
+            "SELECT 1 FROM activity_log WHERE action = 'referent_stale' AND target_id = 'a'"
+        ).fetchone()
+        assert reopened.peek_node("z")["extra"]["referent_stale"]["reason"] == "digest-mismatch"
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_contested_inspection_preserves_rolled_back_binding(tmp_path, monkeypatch, interrupt):
+    config = Config(data_dir=str(tmp_path / "library"))
+    # A migrated v7 library can retain its non-null metadata column.
+    config.data_path.mkdir()
+    with closing(sqlite3.connect(config.data_path / "kindex.db")) as conn:
+        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"gold")
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", sketch)
+        store.add_node("Progress", node_id="other", queue_embedding=False)
+        before = _library_state(store)
+        preview = {"id": "a", "referent": dict(before[0]["referent"], path="preview")}
+        original = Path.is_file
+        inspections = 0
+
+        def inspect(path):
+            nonlocal inspections
+            if path != sketch:
+                return original(path)
+            inspections += 1
+            assert not store.conn.in_transaction
+            assert import_records(writer, [preview], replace=True, dry_run=True)["updated"] == 1
+            writer.atomic_extra_update("other", lambda extra: extra.update(count=inspections))
+            if interrupt and inspections == 3:
+                raise RuntimeError("interrupted inspection")
+            raise OSError(errno.EIO, "inspection failed")
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        if interrupt:
+            with pytest.raises(RuntimeError, match="interrupted inspection"):
+                stale_sweep(store, tmp_path)
+        else:
+            report = stale_sweep(store, tmp_path)
+            assert [row["id"] for row in report["missing"]] == ["a"]
+        assert not store.conn.in_transaction
+
+    with closing(Store(config)) as reopened:
+        node, metadata, triggers = _library_state(reopened)
+        assert (metadata, triggers) == before[1:]
+        assert node["referent"] == before[0]["referent"]
+        if interrupt:
+            assert node == before[0]
+        else:
+            assert node["extra"]["referent_stale"]["reason"] == "referent-missing"
+
+
+@pytest.mark.parametrize("lock_at", [2, 3], ids=["before-retry", "during-retry"])
+def test_recovered_inspection_can_finish_while_writer_is_busy(tmp_path, monkeypatch, lock_at):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"gold")
+    with closing(Store(config, sqlite_timeout=0)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", sketch)
+        writer.add_node("Progress", node_id="other", queue_embedding=False)
+        before = _library_state(store)
+        original = Path.is_file
+        inspections = 0
+
+        def inspect(path):
+            nonlocal inspections
+            if path == sketch:
+                inspections += 1
+                if inspections <= 2:
+                    writer.atomic_extra_update("other", lambda extra: extra.update(count=inspections))
+                if inspections == lock_at:
+                    writer.conn.execute("BEGIN IMMEDIATE")
+                if inspections <= 2:
+                    raise OSError(errno.EIO, "temporary inspection failure")
+            return original(path)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        try:
+            report = stale_sweep(store, tmp_path)
+            assert report["fresh"] == report["checked"] == 1
+            assert writer.conn.in_transaction and not store.conn.in_transaction
+        finally:
+            writer.conn.rollback()
+
+    with closing(Store(config)) as reopened:
+        assert stale_sweep(reopened, tmp_path)["fresh"] == 1
+        assert _library_state(reopened) == before
+
+
+def test_next_sweep_recovers_after_exit_during_contested_inspection(tmp_path):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"gold")
+    with closing(Store(config)) as store:
+        _add_sketch(store, "a", sketch)
+        store.add_node("Progress", node_id="other", queue_embedding=False)
+        before = _library_state(store)
+
+    script = """
+import os, sys
+from pathlib import Path
+from kindex.config import Config
+from kindex.referent import stale_sweep
+from kindex.store import Store
+store = Store(Config(data_dir=sys.argv[1]))
+original = Path.is_file
+def inspect(path):
+    if path != Path(sys.argv[2]):
+        return original(path)
+    count = store.peek_node("other")["extra"].get("count", 0)
+    if count == 2:
+        os._exit(73)
+    store.atomic_extra_update("other", lambda extra: extra.update(count=count + 1))
+    raise OSError("temporary inspection failure")
+Path.is_file = inspect
+stale_sweep(store, Path(sys.argv[2]).parent)
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", script, config.data_dir, str(sketch)],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert child.returncode == 73, child.stderr
+    with closing(Store(config)) as reopened:
+        assert stale_sweep(reopened, tmp_path)["fresh"] == 1
+        assert reopened.peek_node("other")["extra"]["count"] == 2
+        assert _library_state(reopened) == before
 
 
 def test_inspection_recovers_without_rebinding(tmp_path, monkeypatch):

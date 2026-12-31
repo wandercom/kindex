@@ -22,11 +22,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 from dataclasses import dataclass
 from itertools import count
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -165,6 +167,71 @@ def _snapshot_current(store: "Store", row: Row) -> bool:
     ).fetchone() is not None
 
 
+# An upsert can reuse every column, including the rowid, and commit before
+# its activity is logged. Only repeated contention on a marker write needs
+# a per-binding generation. A TEMP trigger would miss other connections.
+_WATCH_PREFIX = "_kindex.referent_watch."
+_WATCH_PATTERN = _WATCH_PREFIX + "[0-9a-f]" * 32
+_WATCH_EVENTS = (
+    ("insert", "INSERT", "NEW.id"),
+    ("update", "UPDATE OF id, referent", "OLD.id"),
+    ("delete", "DELETE", "OLD.id"),
+)
+
+
+def _begin_watch_change(store: "Store") -> bool:
+    """A busy writer must not prevent a read-only result or deferred cleanup."""
+    if store.read_only:
+        return False
+    try:
+        store.conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as exc:
+        # Python 3.10 does not expose sqlite_errorname.
+        if (getattr(exc, "sqlite_errorname", None) == "SQLITE_BUSY"
+                or str(exc) == "database is locked"):
+            return False
+        raise
+    return True
+
+
+def _release_watches(store: "Store", keys: list[str]) -> None:
+    if not keys or not _begin_watch_change(store):
+        return
+    conn = store.conn
+    with conn:
+        conn.executemany("DELETE FROM meta WHERE key = ?", [(key,) for key in keys])
+        if not conn.execute(
+            "SELECT 1 FROM meta WHERE key GLOB ? LIMIT 1", (_WATCH_PATTERN,)
+        ).fetchone():
+            for name, _, _ in _WATCH_EVENTS:
+                conn.execute(f"DROP TRIGGER IF EXISTS main.kindex_referent_watch_{name}")
+
+
+def _watch_binding(store: "Store", node_id: str) -> str | None:
+    """Issue a one-use generation revoked in the binding writer's transaction."""
+    # Empty text is the revoked state even on legacy NOT NULL meta tables.
+    if not node_id or not _begin_watch_change(store):
+        return None
+    with store.conn as conn:
+        key = _WATCH_PREFIX + uuid4().hex
+        conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (key, node_id))
+        for name, event, target in _WATCH_EVENTS:
+            conn.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS main.kindex_referent_watch_{name}
+                AFTER {event} ON nodes BEGIN
+                    UPDATE meta SET value = ''
+                    WHERE key GLOB '{_WATCH_PATTERN}' AND value = {target};
+                END
+            """)
+    return key
+
+
+def _watch_current(store: "Store", key: str | None, node_id: str) -> bool:
+    return key is not None and store.conn.execute(
+        "SELECT 1 FROM meta WHERE key = ? AND value = ?", (key, node_id)
+    ).fetchone() is not None
+
+
 def _same_binding(store: "Store", row: Row) -> Row | None:
     """Refresh a snapshot across edits that leave the active binding intact."""
     # A replacement import can correct populated dates without changing the
@@ -288,15 +355,22 @@ def _update_marker(
 
 
 def _sweep_node(
-    store: "Store", node_id: str, base: Path | None
+    store: "Store", node_id: str, base: Path | None, watches: list[str]
 ) -> tuple[Row, ReferentCheck, bool] | None:
     """Retry interrupted reads and marker writes without blocking later nodes."""
     # Only retry a new binding twice. A burst of touches on the same file
     # must not exhaust the retries for a pending marker clear.
     binding_attempts = 3
+    watch_next = False
+    generation: str | None = None
     pending: Row | None = None
     settle_by: float | None = None
     for attempt in count():
+        if watch_next:
+            generation = _watch_binding(store, node_id)
+            if generation is not None:
+                watches.append(generation)
+            watch_next = False
         if attempt < binding_attempts:
             row = store.conn.execute(_OBSERVATION, (node_id,)).fetchone()
         elif pending is not None:
@@ -311,6 +385,7 @@ def _sweep_node(
         before = _file_version(node, base) if attempt or marker else None
         check = check_node_referent(node, base)
         clearing = check.status == "fresh" and bool(marker)
+        needs_marker = check.status in ("stale", "missing") or clearing
 
         # A touch and a same-size rewrite look alike to stat(). If a clear
         # keeps racing the file, allow a short window for a stable re-read
@@ -323,16 +398,21 @@ def _sweep_node(
             final_attempt = now >= settle_by
 
         def validate(observed: Row) -> Row | None:
-            nonlocal pending
+            nonlocal pending, watch_next
             current = observed
             if not _snapshot_current(store, observed):
-                # Repeat the first interrupted read even for an identical upsert
-                # or rowid reuse. On retries, distinguish a new binding from an
-                # unrelated edit, including one made by a concurrent import.
                 if not attempt:
                     return None
                 current = _same_binding(store, observed)
                 if current is None:
+                    return None
+                # Neither matching fields nor an unchanged file prove that
+                # an inspection error belongs to the current record. Retry
+                # without holding a write lock across the file read.
+                if needs_marker and not _watch_current(store, generation, node_id):
+                    if not final_attempt:
+                        watch_next = True
+                        pending = current
                     return None
             elif not clearing:
                 return observed
@@ -352,7 +432,6 @@ def _sweep_node(
             return None
 
         current = validate(row)
-        needs_marker = check.status in ("stale", "missing") or clearing
         if current is None:
             if attempt and not needs_marker and pending is None:
                 return None
@@ -379,11 +458,22 @@ def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
         "checked": 0, "fresh": 0, "unhashable": 0,
         "stale": [], "missing": [], "cleared": [],
     }
+    # Reclaim watches left by an interrupted process. Readers that overlap
+    # this sweep must recheck if their generation disappears.
+    previous = [] if store.read_only else [
+        key for (key,) in store.conn.execute(
+            "SELECT key FROM meta WHERE key GLOB ?", (_WATCH_PATTERN,)
+        )
+    ]
     ids = store.conn.execute(
         f"SELECT id FROM nodes WHERE {_ACTIVE} ORDER BY id"
     ).fetchall()
     for (node_id,) in ids:
-        result = _sweep_node(store, node_id, base)
+        watches: list[str] = []
+        try:
+            result = _sweep_node(store, node_id, base, watches)
+        finally:
+            _release_watches(store, watches)
         if result is None:
             continue
         node, check, cleared = result
@@ -402,6 +492,7 @@ def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
             report["unhashable"] += 1
         else:
             report[check.status].append(entry)
+    _release_watches(store, previous)
     return report
 
 
