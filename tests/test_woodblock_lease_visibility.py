@@ -51,12 +51,14 @@ def _add(conn, drawer, label, at, *, submitted=False, lease=None, error=None):
 
 
 def _check(conn, unread, state, at, *, accepted_at=None, error=None):
+    in_transaction = conn.in_transaction
+    changes = conn.total_changes
     before = notifications.inbox_snapshot(conn)
     assert before["unread_count"] == unread
-    changes = conn.total_changes
     desktop = notifications.transport_snapshot(conn, CONFIG)["desktop"]
-    assert conn.total_changes == changes
     assert notifications.inbox_snapshot(conn) == before
+    assert conn.total_changes == changes
+    assert conn.in_transaction == in_transaction
     assert desktop["state"] == state
     assert desktop["attempted_at"] == at.isoformat()
     assert desktop["accepted_at"] == (accepted_at.isoformat() if accepted_at is not None else None)
@@ -109,12 +111,51 @@ def _check_ack_during_status(tmp_path, at):
         assert after["transports"][name]["accepted_at"] == MIDNIGHT.isoformat()
 
 
+def _check_ack_before_receipts(tmp_path, at):
+    failed_at = MIDNIGHT + TICK
+    with (
+        patch.object(health, "health_dir", return_value=tmp_path / "before-receipts"),
+        patch.object(health, "settings", return_value=CONFIG),
+        patch.object(health, "_time", return_value=(failed_at + TICK).timestamp()),
+    ):
+        with health._db() as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            _add(writer, "cedar", "wave", at)
+            mulberry = _add(writer, "mulberry", "wave", failed_at, error="timeout")
+
+        read_receipts = notifications.transport_snapshot
+
+        def ack_then_read(conn, cfg):
+            # status() has read the count, but neither receipt has been selected.
+            ack = health.ack(mulberry)
+            assert ack["ok"]
+            assert ack["alert"]["state"] == "acknowledged"
+            return read_receipts(conn, cfg)
+
+        with patch.object(notifications, "transport_snapshot", ack_then_read):
+            during = health.status()
+        after = health.status()
+
+    desktop = during["transports"]["desktop"]
+    assert (during["unread_count"], desktop["state"]) == (2, "failed")
+    assert desktop["attempted_at"] == failed_at.isoformat()
+    assert desktop["error"] == "timeout"
+    assert desktop["accepted_at"] is None
+    desktop = after["transports"]["desktop"]
+    assert (after["unread_count"], desktop["state"]) == (1, "expired")
+    assert desktop["attempted_at"] == MIDNIGHT.isoformat()
+    assert desktop["error"] is None
+    assert desktop["accepted_at"] is None
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_unread_attempt_without_lease(inbox, seed, tmp_path):
     rng = Random(seed)
     offset = timezone(timedelta(minutes=rng.choice((-480, -210, 60, 330, 525))))
     same_instant = MIDNIGHT.astimezone(offset)
     cedar = _add(inbox, "cedar", "wave", same_instant)
+    # Check standalone reads both outside and inside a caller's transaction.
+    inbox.commit()
     _check(inbox, 1, "expired", MIDNIGHT)
 
     # The adjacent earlier submission is the control for the exact tie and later success.
@@ -171,3 +212,4 @@ def test_unread_attempt_without_lease(inbox, seed, tmp_path):
     _check(inbox, 3, "submitted", latest, accepted_at=latest)
 
     _check_ack_during_status(tmp_path, same_instant)
+    _check_ack_before_receipts(tmp_path, same_instant)
