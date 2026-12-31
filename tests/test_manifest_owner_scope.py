@@ -41,15 +41,30 @@ def test_manifest_owner_scope(env, monkeypatch, seed):
         expected = sorted(ids) if status == "complete" else []
         assert [entry["evidence_id"] for entry in result["entries"]] == expected
         assert len(json.dumps(result, separators=(",", ":")).encode()) <= budget
+        return result["entries"]
+
+    def check_blob_owner(evidence_id, status):
+        # Store.update_node can persist the same session JSON as a SQLite BLOB.
+        select_extra = "SELECT extra FROM nodes WHERE id = ?"
+        original = env.rw.conn.execute(select_extra, (env.session,)).fetchone()[0]
+        expected = check([evidence_id], status)
+        blob = original.encode("utf-8")
+        env.rw.update_node(env.session, extra=blob)
+        for cwd in (project.parent, project):
+            monkeypatch.chdir(cwd)
+            assert check([evidence_id], status) == expected
+        assert env.rw.conn.execute(select_extra, (env.session,)).fetchone()[0] == blob
+        env.rw.update_node(env.session, extra=original)
 
     stem = retain("Stem diagram")
-    check([stem], "complete")
+    check_blob_owner(stem, "complete")
     set_owner(".")
     reader.conn.execute("BEGIN")
     for cwd in (project, project.parent, project):
         monkeypatch.chdir(cwd)
         check([stem], "incomplete")
     reader.conn.rollback()
+    check_blob_owner(stem, "incomplete")
 
     set_owner(env.project)
     valid = [stem, retain("Root drawing"), retain("Leaf study"), retain("Flower sketch")]
@@ -80,3 +95,8 @@ def test_manifest_owner_scope(env, monkeypatch, seed):
     check(selected, "complete")
     reader.conn.rollback()
     check(selected, "incomplete")
+
+    # Invalid JSON and invalid UTF-8 must yield the same empty result.
+    for damaged in (b"{", b"\xff"):
+        env.rw.update_node(env.session, extra=damaged)
+        check(selected, "incomplete")

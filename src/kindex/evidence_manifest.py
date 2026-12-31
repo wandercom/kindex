@@ -137,8 +137,11 @@ def _entries(store: Store, request: EvidenceManifestRequest, evaluation: str) ->
     if not session or session["status"] != "active":
         return []
     query_context._client_binding(session, request.client_scope)
-    # Register validation would resolve a relative owner against the reader's cwd.
     extra = session.get("extra")
+    # Match evidence._owner for JSON stored as a BLOB, which peek_node leaves as bytes.
+    if isinstance(extra, bytes):
+        extra = json.loads(extra)
+    # Register validation would resolve a relative owner against the reader's cwd.
     if (not isinstance(extra, dict) or not isinstance(extra.get("project_path"), str)
             or not Path(extra["project_path"]).is_absolute()):
         return []
