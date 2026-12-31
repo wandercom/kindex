@@ -2,10 +2,13 @@
 
 import json
 import random
+from io import BytesIO
 from unittest.mock import patch
 
 import pytest
 
+from kindex.budget import BudgetLedger
+from kindex.config import Config
 from kindex.extract_eval import score_engine
 from kindex.extractors import ExtractionResult
 from kindex.llm import _extract_openai_text
@@ -64,12 +67,33 @@ def test_completed_controls(reply, expected):
     _check(reply, expected)
 
 
+def test_score_split_reply(tmp_path, monkeypatch):
+    config = Config(data_dir=str(tmp_path))
+    config.llm.enabled = True
+    config.llm.provider = "openai"
+    config.llm.model = "fixture-model"
+    config.llm.api_key_env = "FIXTURE_REPLY_KEY"
+    monkeypatch.setenv(config.llm.api_key_env, "fixture-only")
+    ledger = BudgetLedger(config.ledger_path, config.budget)
+    sample = [{"id": "a", "title": "Seed storage", "content": "Seed storage needs dry air."}]
+    # A newline between parts would invalidate the JSON string.
+    reply = {"output": [_reasoning(), _message('{"concepts":[{"title":"Seed', ' storage"}]}')]}
+    with patch("urllib.request.urlopen", return_value=BytesIO(json.dumps(reply).encode())) as http:
+        score = score_engine("llm", sample, config=config, ledger=ledger)
+
+    http.assert_called_once()
+    assert score.errors == 0
+    assert (score.items_proposed, score.items_grounded, score.documents_recalled) == (1, 1, 1)
+    assert score.per_doc_best == [1.0]
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_fold_reply(seed, tmp_path):
     rng = random.Random(seed)
     path = tmp_path / "reply.json"
     reply = {"output": []}
     expected = ""
+    path.write_text(json.dumps(reply), encoding="utf-8")
     for step in range(50):
         action = rng.choice(("reason", "append", "split", "clear", "reopen", "read"))
         if action == "reason":
@@ -86,6 +110,11 @@ def test_fold_reply(seed, tmp_path):
             expected = ""
         elif action == "reopen" and step:
             reply = json.loads(path.read_text(encoding="utf-8"))
+        elif action == "read":
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            assert saved == reply
+            assert _check(saved, expected) == _check(reply, expected)
+            continue
 
         path.write_text(json.dumps(reply), encoding="utf-8")
         first = _check(reply, expected)
