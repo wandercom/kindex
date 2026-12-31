@@ -15,7 +15,7 @@ from pathlib import Path
 from traceback import walk_tb
 from typing import TYPE_CHECKING, Any
 
-from .base import IngestResult
+from .base import IngestResult, _IngestReceipts, _active_receipts
 
 if TYPE_CHECKING:
     from .base import Adapter
@@ -37,8 +37,11 @@ class IngestConfig:
     domain_overrides: list[str] | None = None
 
 
-def _csv_receipts(store: Store, error: Exception) -> Iterator[IngestResult]:
-    """Yield completed CSV work, preferring an explicit receipt for the whole call."""
+def _error_receipts(
+    error: Exception,
+    receipts: _IngestReceipts | None,
+) -> Iterator[IngestResult]:
+    """Prefer an explicit receipt from any plugin, then handle legacy CSV imports."""
     partial = getattr(error, "result", None)
     if isinstance(partial, IngestResult):
         yield partial
@@ -46,33 +49,25 @@ def _csv_receipts(store: Store, error: Exception) -> Iterator[IngestResult]:
 
     # A reused exception can still carry a previous run_adapter traceback.
     trace = error.__traceback__
-    if trace is None:
+    if receipts is None or trace is None:
         return
-    seen: set[int] = set()
     for frame, _ in walk_tb(trace.tb_next):
         if frame.f_code is trace.tb_frame.f_code:
             break
-        code = frame.f_code
-        if code.co_name != "ingest":
+        if not receipts.matches(frame):
             continue
-        # A wrapper can delegate to another instance or validate in a scratch
-        # store. Match the store passed to ingest, regardless of argument name.
+        # A wrapper targeting this store may still hold a preview's receipt.
         values = frame.f_locals
-        arguments = code.co_varnames[:code.co_argcount]
-        if not any(values.get(arg) is store for arg in arguments):
-            continue
-
-        # Nested ingest calls can own separate batches or share one accumulator.
         result = values.get("result")
         if isinstance(result, IngestResult):
-            if id(result) not in seen:
-                seen.add(id(result))
+            if receipts.take(result):
                 yield result
             continue
 
         # The template builds its receipt only on normal return. It can run
         # via super() or a separate reader on the same store. Only its own
         # implementation uses these integer locals as completed row counts.
+        code = frame.f_code
         if Path(code.co_filename).name != "kindex_adapter_csv.py":
             continue
         csv_ingest = getattr(frame.f_globals.get("CSVAdapter"), "ingest", None)
@@ -132,6 +127,8 @@ def run_adapter(
     if config.verbose:
         print(f"Ingesting from {name}...")
 
+    receipts = _IngestReceipts(store) if name == "csv" else None
+    token = _active_receipts.set(receipts)
     try:
         ingest_kwargs: dict[str, Any] = dict(
             since=config.since,
@@ -148,19 +145,24 @@ def run_adapter(
             print(f"  Error: {msg}", file=sys.stderr)
         # Copy completed work so a plugin can reuse its progress on retry.
         result = IngestResult()
-        if name == "csv":
-            for receipt in _csv_receipts(store, e):
-                result.created += receipt.created
-                result.updated += receipt.updated
-                result.skipped += receipt.skipped
-                result.errors.extend(receipt.errors)
-                result.warnings.extend(receipt.warnings)
+        for receipt in _error_receipts(e, receipts):
+            result.created += receipt.created
+            result.updated += receipt.updated
+            result.skipped += receipt.skipped
+            result.errors.extend(receipt.errors)
+            result.warnings.extend(receipt.warnings)
         result.errors.append(msg)
-        return result
+    else:
+        if config.verbose:
+            print(f"  {name}: {result}")
+    finally:
+        _active_receipts.reset(token)
 
-    if config.verbose:
-        print(f"  {name}: {result}")
-
+    # A wrapper may run a whole pipeline for a batch. Only its final receipt
+    # belongs to the parent, and only if both calls used the same store.
+    parent = _active_receipts.get()
+    if parent is not None and parent.store is store:
+        parent.record(result)
     return result
 
 

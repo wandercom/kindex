@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from kindex.adapters.base import AdapterMeta, IngestResult
-from kindex.adapters.pipeline import run_adapter
+from kindex.adapters.pipeline import IngestConfig, run_adapter
 from kindex.config import Config
 from kindex.store import Store
 
@@ -304,3 +304,86 @@ def test_reused_csv_exception_does_not_replay_previous_import(tmp_path):
             assert [node["title"] for node in store.all_nodes()] == ["Paste"]
             assert (result.created, result.updated, result.skipped) == (created, 0, 0)
             assert result.errors == ["csv: Error: missing title"]
+
+
+@pytest.mark.parametrize("preview_only", [True, False], ids=["preview", "target"])
+@pytest.mark.parametrize("nested_pipeline", [False, True], ids=["direct", "nested"])
+def test_csv_completed_first_row_counts_only_for_its_store(tmp_path, preview_only, nested_pipeline):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    csv_adapter = runpy.run_path(str(template / "kindex_adapter_csv.py"))["CSVAdapter"]
+
+    class TwoPassCSV(csv_adapter):
+        def ingest(self, store, *, path, **kwargs):
+            first_store = preview if preview_only else store
+            if nested_pipeline:
+                result = run_adapter(csv_adapter(), first_store, IngestConfig(limit=1), path=path)
+            else:
+                result = super().ingest(first_store, limit=1, path=path, **kwargs)
+            if result.errors:
+                return result
+            batch = super().ingest(store, path=path, **kwargs)
+            if preview_only:
+                return batch
+            result.created += batch.created
+            result.skipped += batch.skipped
+            return result
+
+    path = tmp_path / "rows.csv"
+    oversized = "x" * (csv.field_size_limit() + 1)
+    path.write_text(f"title,content\nPaste,leaf\nGrain,{oversized}\n", encoding="utf-8")
+    target = Config(data_dir=str(tmp_path / "target"))
+    with (
+        closing(Store(Config(data_dir=str(tmp_path / "preview")))) as preview,
+        closing(Store(target)) as store,
+    ):
+        expected_preview = ["Paste"] if preview_only else []
+        completed = 1 if preview_only else 2
+        for created in (1, 0):
+            result = run_adapter(TwoPassCSV(), store, path=str(path))
+            assert [node["title"] for node in preview.all_nodes()] == expected_preview
+            assert (result.created, result.updated, result.skipped) == (
+                created, 0, completed - created
+            )
+            assert len(result.errors) == 1
+            assert "field larger than field limit" in result.errors[0]
+    with closing(Store(target)) as reopened:
+        assert [node["title"] for node in reopened.all_nodes()] == ["Paste"]
+
+
+@pytest.mark.parametrize("plugin_name", ["catalog-csv", "catalog"])
+def test_csv_plugin_with_its_own_name_reports_explicit_progress(tmp_path, plugin_name):
+    class CatalogCSV:
+        meta = AdapterMeta(name=plugin_name, description="Import a catalog")
+
+        def is_available(self):
+            return True
+
+        def ingest(self, store, *, path, **kwargs):
+            progress = IngestResult()
+            with path.open(newline="", encoding="utf-8") as stream:
+                try:
+                    for row in csv.DictReader(stream):
+                        title = row["title"]
+                        if store.get_node(title):
+                            progress.skipped += 1
+                        else:
+                            store.add_node(title, row["content"], node_id=title)
+                            progress.created += 1
+                except csv.Error as error:
+                    error.result = progress
+                    raise
+            return progress
+
+    path = tmp_path / "catalog.csv"
+    oversized = "x" * (csv.field_size_limit() + 1)
+    path.write_text(
+        f"title,content\nPaste,leaf\nPaste,leaf\nGrain,{oversized}\n", encoding="utf-8"
+    )
+    target = Config(data_dir=str(tmp_path / "target"))
+    with closing(Store(target)) as store:
+        result = run_adapter(CatalogCSV(), store, path=path)
+    with closing(Store(target)) as reopened:
+        assert [node["title"] for node in reopened.all_nodes()] == ["Paste"]
+    assert (result.created, result.updated, result.skipped) == (1, 0, 1)
+    assert len(result.errors) == 1
+    assert result.errors[0].startswith(f"{plugin_name}: Error: field larger than field limit")
