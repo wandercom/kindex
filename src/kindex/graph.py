@@ -9,6 +9,7 @@ import networkx as nx
 from .schema import (
     SEMANTIC_GRAPH_EXCLUDED_NODE_TYPES,
     SEMANTIC_METRICS_SCHEMA_VERSION,
+    suggestion_endpoint_status,
 )
 from .vault import Vault
 
@@ -188,7 +189,9 @@ def communities(vault: Vault) -> list[set[str]]:
 _NX_BUILD_LIMIT = 50000
 
 
-def build_nx_from_store(store, limit: int = _NX_BUILD_LIMIT) -> nx.DiGraph:
+def build_nx_from_store(
+    store, limit: int = _NX_BUILD_LIMIT, *, active_only: bool = False,
+) -> nx.DiGraph:
     """Build a NetworkX directed graph from the Store.
 
     ``limit`` caps how many nodes are loaded into memory for graph analysis.
@@ -197,9 +200,12 @@ def build_nx_from_store(store, limit: int = _NX_BUILD_LIMIT) -> nx.DiGraph:
     G = nx.DiGraph()
 
     for node in store.all_nodes(
+        status="active" if active_only else None,
         exclude_types=SEMANTIC_GRAPH_EXCLUDED_NODE_TYPES,
         limit=limit,
     ):
+        if active_only and suggestion_endpoint_status(node) != "active":
+            continue
         G.add_node(node["id"], title=node["title"], type=node["type"],
                    weight=node.get("weight", 0.5),
                    domains=node.get("domains", []))
@@ -379,7 +385,9 @@ def suggest_cross_component_links(
     and uses FTS title/domain overlap to find plausible connections.
     Returns suggestions sorted by similarity score.
     """
-    G = build_nx_from_store(store)
+    # Historical nodes must not displace live representatives or consume
+    # a suggestion slot before cron has a chance to check the pair.
+    G = build_nx_from_store(store, active_only=True)
     if not G or G.number_of_nodes() < 2:
         return []
 

@@ -2948,23 +2948,20 @@ def cmd_suggest(args):
     limit = getattr(args, "limit", 20) or 20
 
     if accept_id is not None:
-        # Accept: create the edge between the two concepts
-        suggestions = store.pending_suggestions(limit=1000)
-        suggestion = None
-        for s in suggestions:
-            if s["id"] == accept_id:
-                suggestion = s
-                break
+        from .schema import CROSS_COMPONENT_SUGGESTION_SOURCE
 
+        suggestion = store.pending_suggestion(accept_id)
         if not suggestion:
-            # Also check non-pending in case of confusion
             print(f"Suggestion {accept_id} not found or already processed.", file=sys.stderr)
             store.close()
-            return
+            raise SystemExit(1)
 
         # Endpoint identity is persisted independently of its producer. Title
         # lookups refuse ambiguity instead of creating an edge to a guess.
         identity_kind = suggestion.get("identity_kind", "title")
+        requires_existing = (
+            identity_kind == "node_id" or suggestion["source"] == CROSS_COMPONENT_SUGGESTION_SOURCE
+        )
         try:
             node_a = store.resolve_suggestion_node(
                 suggestion["concept_a"], identity_kind
@@ -2975,6 +2972,8 @@ def cmd_suggest(args):
         except ValueError as exc:
             print(f"Cannot accept: {exc}", file=sys.stderr)
             store.close()
+            if requires_existing:
+                raise SystemExit(1) from exc
             return
 
         if node_a and node_b:
@@ -2993,6 +2992,9 @@ def cmd_suggest(args):
             if not node_b:
                 missing.append(suggestion["concept_b"])
             print(f"Cannot accept: node(s) not found: {', '.join(missing)}", file=sys.stderr)
+            if requires_existing:
+                store.close()
+                raise SystemExit(1)
             print("Create the nodes first, then accept the suggestion.", file=sys.stderr)
 
         store.close()

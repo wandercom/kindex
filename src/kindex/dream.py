@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from .config import Config
     from .store import Store
 
-from .schema import EDIT_POLICY
+from .schema import EDIT_POLICY, suggestion_endpoint_status
 
 from .privacy import protect_logger
 from .privacy import redacting_print as print
@@ -408,7 +408,7 @@ def auto_apply_suggestions(store: Store) -> int:
                 f"{identity_kind} identity: {', '.join(missing)}"
             )
             continue
-        if node_a.get("status") != "active" or node_b.get("status") != "active":
+        if any(suggestion_endpoint_status(node) != "active" for node in (node_a, node_b)):
             continue
 
         # Check title similarity for auto-apply confidence
@@ -418,27 +418,8 @@ def auto_apply_suggestions(store: Store) -> int:
         if sim < 0.7:
             continue
 
-        # Check edge doesn't already exist
-        existing_out = {
-            e["to_id"]
-            for e in store.edges_from(node_a["id"], semantic_only=True)
-        }
-        existing_in = {
-            e["from_id"]
-            for e in store.edges_to(node_a["id"], semantic_only=True)
-        }
-        if node_b["id"] in existing_out or node_b["id"] in existing_in:
-            store.update_suggestion(s["id"], "accepted")
-            applied += 1
-            continue
-
-        store.add_edge(
-            node_a["id"], node_b["id"],
-            edge_type="relates_to",
-            weight=0.4,
-            provenance="dream-cycle auto-apply",
-        )
-        store.update_suggestion(s["id"], "accepted")
+        # Recheck the exact IDs we scored, including for an existing link.
+        store.accept_suggestion(s["id"], node_a["id"], node_b["id"], auto_apply=True)
         applied += 1
 
     # These stay pending and fail again on every cycle, so report them once a run.

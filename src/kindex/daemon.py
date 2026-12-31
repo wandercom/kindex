@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict
 
 from .privacy import safe_error
 from .privacy import redacting_print as print
-from .schema import CROSS_COMPONENT_SUGGESTION_SOURCE
+from .schema import CROSS_COMPONENT_SUGGESTION_SOURCE, suggestion_endpoint_status
 
 from .routing import (  # noqa: F401  (re-exported for backward compatibility)
     _encode_claude_project_dir,
@@ -757,11 +757,10 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
             # pending title row whose titles are ambiguous: it can never be
             # accepted, so it is retired and the pair raised by id instead.
             if by_id:
-                # A superseded node is history: a link to it would attach new
-                # knowledge to what replaced it. A title row resolves the name
-                # to the successor; an id row would keep the predecessor.
+                # The graph may have changed since ranking. Check again
+                # before retiring any pending title row for this pair.
                 nodes = store.peek_nodes([id_a, id_b])
-                if any(nodes.get(i, {}).get("status") == "superseded"
+                if any(suggestion_endpoint_status(nodes.get(i, {})) != "active"
                        for i in (id_a, id_b)):
                     continue
                 if store.suggestion_exists(id_a, id_b, status=None, identity_kind="node_id"):

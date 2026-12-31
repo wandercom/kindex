@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 STANDINGS = ("unruled", "present", "prevalent", "exemplary", "enforced", "ratified", "authoritative")
 
@@ -72,6 +72,15 @@ SUGGESTION_IDENTITY_KINDS = ("title", "node_id")
 # source stays out of NODE_ID_SUGGESTION_SOURCES, whose migration would
 # relabel the older title rows as ids.
 CROSS_COMPONENT_SUGGESTION_SOURCE = "cron-auto-suggest"
+
+
+def suggestion_endpoint_status(node: dict) -> str:
+    """A restored predecessor is marked active but still names its successor."""
+    extra = node.get("extra")
+    if isinstance(extra, dict) and extra.get("superseded_by"):
+        return "superseded"
+    return node.get("status", "")
+
 
 # Edge types — bidirectional by convention
 EDGE_TYPES = (
@@ -426,8 +435,8 @@ END;
 CREATE_TABLES += SUGGESTION_PAIR_TABLES
 
 
-# Freeze all candidate pairs together on the first rename. A later owner of
-# either title must never become a candidate when the other endpoint moves.
+# Historical v18 trigger, retained for upgrades through that version. From
+# v20 onward a rename must never supply missing evidence for an old row.
 FREEZE_SUGGESTION_PAIRS = f"""
 CREATE TRIGGER IF NOT EXISTS preserve_suggestion_pairs BEFORE UPDATE OF title ON nodes
 WHEN lower(OLD.title) != lower(NEW.title)
@@ -443,7 +452,6 @@ BEGIN
       AND NOT EXISTS (SELECT 1 FROM suggestion_pairs p WHERE p.suggestion_id = s.id);
 END;
 """
-CREATE_TABLES += FREEZE_SUGGESTION_PAIRS
 
 # Bind legacy cron proposals before either title can change hands. The same
 # query seeds older rows at upgrade without expanding v17/v18 evidence.

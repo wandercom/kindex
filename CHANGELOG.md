@@ -5,42 +5,27 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 ## [Unreleased]
 
 ### Fixed
-- Cross-component link suggestions from the cron cycle name their nodes by
-  id, so a pair of nodes that share a title can be accepted (before, the title
-  named both and the suggestion could never apply). A pending title-keyed row
-  that can never resolve is retired in its favour. A pair already answered
-  under its titles is not raised again. Cron excludes superseded nodes.
-  Title comparisons follow the resolver's case-insensitive matching.
-  Schema v17 records possible node pairs for legacy cron suggestions when
-  a title changes, so a later cron pass honors an earlier decision or retires
-  the pending row with its replacement. Schema v18 freezes those candidates
-  on the first rename. Later edits cannot add a new owner of a reused title.
-  If v17 already recorded multiple pairs, acceptance refuses the ambiguity
-  and rejection still covers every recorded pair. Older stores missing the
-  suggestions table now create it before applying v17 indexes.
-  Schema v19 records active candidate IDs when cron proposes a title pair.
-  Store also records the pair when a unique alias identifies an endpoint,
-  so a successor taking that alias as its title cannot inherit the proposal.
-  Deleting a node and reusing its title, or superseding it with a same-title
-  successor, no longer redirects an outstanding proposal. New proposals can
-  still name the successor. Upgrade preserves recorded pairs and captures
-  all matching candidates for unbound legacy rows. If a title changed hands
-  before upgrade and no evidence remains, its original owner cannot be
-  reconstructed from the title alone. Suggestion acceptance refuses self-links.
-  Cron rechecks both nodes and prior decisions under the insertion lock.
-  Cron retires the title suggestion and inserts its replacement in one
-  transaction. Rejecting the pending title suggestion first blocks replacement.
-  The CLI refuses rejection of a retired cron title suggestion and asks the
-  user to list suggestions again, even after a rename. CLI acceptance and Dream auto-apply
-  refuse inactive endpoints and verify that the proposed pair still matches
-  the pending row, even if a legacy title now names another active node. A concurrent
-  supersession during auto-apply stops that Dream pass with an error.
-  Dream commits both edge directions together with acceptance for id and
-  legacy title suggestions, so a failed acceptance leaves no new link.
-  `kin suggest` and MCP `suggest` show such rows as `Title (id)`. As for any
-  pair whose titles are at least 0.7 similar, the dream cycle may now apply a
-  same-titled pair on its own. Raising, resolving and listing suggestions no
-  longer refresh a node's `last_accessed`. (#127)
+- Cron identifies cross-component link proposals by node ID so distinct nodes
+  with the same title can be linked. It ranks only current nodes and rechecks
+  both endpoints and prior decisions before inserting a proposal. `kin suggest`
+  and MCP `suggest` show titles beside IDs. Proposing, resolving and listing
+  links leave `last_accessed` unchanged. (#127)
+- `kin suggest --accept` and Dream recheck the pending pair under the same
+  write lock that commits both edge directions and the decision. They refuse
+  self-links, missing or inactive nodes and superseded predecessors, including
+  ones restored from the archive. A successor needs its own proposal. The CLI
+  exits nonzero for a stale cron proposal, even after retirement. Dream may
+  link same-titled pairs that meet its 0.7 similarity threshold. A concurrent
+  supersession can still stop that Dream pass with an error.
+- Cron replaces ambiguous legacy title suggestions atomically. A rejection
+  made first blocks replacement, including after renames or case changes.
+  Rejecting a retired title suggestion prompts the user to list suggestions
+  again. Schema versions 17–19 preserve candidate IDs for legacy proposals.
+  Version 20 also records uniquely resolvable aliases at upgrade and removes
+  the old rename trigger so a later title change cannot supply missing
+  identity evidence. Acceptance requires one matching pair. Rejection still
+  covers all recorded pairs. A title that changed hands before migration
+  without leaving evidence cannot identify its original owner.
 
 ## [0.56.0] - 2026-12-29
 

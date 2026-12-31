@@ -10,7 +10,6 @@ import logging
 import os
 import re
 import sqlite3
-import sys
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -60,6 +59,7 @@ from .schema import (
     SESSION_PAUSE_REASON_DUPLICATE_MIGRATION,
     SUGGESTION_IDENTITY_KINDS,
     edit_class_for,
+    suggestion_endpoint_status,
     validate_storage_node_type,
 )
 
@@ -383,8 +383,6 @@ class Store:
         old_db = config.data_path / "conv.db"
         self.db_path = old_db if old_db.exists() and not new_db.exists() else new_db
         self._conn: sqlite3.Connection | None = None
-        self._resolved_endpoints: list[tuple[str, str, str]] = []
-        self._dream_edge: tuple[str, str, str, float, str, bool] | None = None
         self._sqlite_timeout = max(0.0, float(sqlite_timeout))
         self._migration_step_hook = migration_step_hook
         self._migrate = migrate
@@ -1039,6 +1037,9 @@ class Store:
         if current_version < 19:
             self._migrate_v19()
 
+        if current_version < 20:
+            self._migrate_v20()
+
     def _migrate_v8(self) -> None:
         """Atomically upgrade a version-7 store to the state-resilience schema.
 
@@ -1608,6 +1609,25 @@ class Store:
             conn.execute(BIND_SUGGESTION_PAIRS)
             conn.execute("UPDATE meta SET value = '19' WHERE key = 'schema_version'")
 
+    def _migrate_v20(self) -> None:
+        """Bind unique legacy aliases once. Never infer ownership on a later rename."""
+        with self._conn as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DROP TRIGGER IF EXISTS preserve_suggestion_pairs")
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(suggestion_pairs)")}
+            if not self.REQUIRED_COLUMNS["suggestion_pairs"] <= columns:
+                raise RuntimeError("v20 migration verification failed: suggestion pair columns")
+            unbound = conn.execute(
+                "SELECT id, concept_a, concept_b FROM suggestions s "
+                "WHERE kind = 'bridge' AND identity_kind = 'title' AND source = ? "
+                "AND status != 'stale' AND NOT EXISTS "
+                "(SELECT 1 FROM suggestion_pairs p WHERE p.suggestion_id = s.id)",
+                (CROSS_COMPONENT_SUGGESTION_SOURCE,),
+            ).fetchall()
+            for row in unbound:
+                self._bind_suggestion_aliases(row["id"], row["concept_a"], row["concept_b"])
+            conn.execute("UPDATE meta SET value = '20' WHERE key = 'schema_version'")
+
     # Columns each table must carry for the code that queries it to work.
     # Checked by `kin doctor`, which is the only place that catches the failure
     # class v10 repairs: a table that exists with the right name and the wrong
@@ -1714,8 +1734,6 @@ class Store:
         return drift
 
     def close(self) -> None:
-        self._dream_edge = None
-        self._resolved_endpoints.clear()
         if self._conn:
             self._conn.close()
             self._conn = None
@@ -1963,7 +1981,7 @@ class Store:
         return cur.lastrowid
 
     def _bind_suggestion_aliases(self, suggestion_id: int, a: str, b: str) -> None:
-        """Fill gaps left by the title-only trigger in the insertion transaction."""
+        """Fill gaps left by exact title matching at insertion or upgrade."""
         # Exact titles take precedence over aliases, even for inactive nodes.
         # Leave those pairs entirely to the schema trigger.
         if self.conn.execute(
@@ -1973,14 +1991,14 @@ class Store:
         ).fetchone():
             return
         try:
-            first = self._resolve_suggestion_node(a, "title")
-            second = self._resolve_suggestion_node(b, "title")
+            first = self.resolve_suggestion_node(a, "title")
+            second = self.resolve_suggestion_node(b, "title")
         except ValueError:
             # An ambiguous name has no unique endpoint to bind.
             return
         if not first or not second or first["id"] == second["id"]:
             return
-        if first["status"] == second["status"] == "active":
+        if suggestion_endpoint_status(first) == suggestion_endpoint_status(second) == "active":
             self.conn.execute(
                 "INSERT INTO suggestion_pairs (suggestion_id, node_a, node_b) VALUES (?, ?, ?)",
                 (suggestion_id, *sorted((first["id"], second["id"]))),
@@ -2022,6 +2040,14 @@ class Store:
             if not _absent_schema(error):
                 raise
             return []
+
+    def pending_suggestion(self, suggestion_id: int) -> dict | None:
+        """Look up a proposed link by ID, independently of listing order or limit."""
+        row = self.conn.execute(
+            "SELECT * FROM suggestions WHERE id = ? AND status = 'pending' AND kind = 'bridge'",
+            (suggestion_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
 
     def retire_departed_suggestions(self, *, dry_run: bool = False) -> int:
         """Mark pending suggestions whose endpoint has left the graph `stale`.
@@ -2082,18 +2108,6 @@ class Store:
         identity_kind: str,
     ) -> dict | None:
         """Resolve one endpoint from the identity contract stored on its row."""
-        node = self._resolve_suggestion_node(value, identity_kind)
-        # Dream passes only IDs to add_edge and only the row ID to
-        # update_suggestion. Keep the two lookups to bind those calls.
-        if node is None:
-            self._resolved_endpoints.clear()
-        else:
-            self._resolved_endpoints = self._resolved_endpoints[-1:] + [
-                (identity_kind, value, node["id"])
-            ]
-        return node
-
-    def _resolve_suggestion_node(self, value: str, identity_kind: str) -> dict | None:
         if identity_kind == "node_id":
             # Resolving an endpoint is not use of the node: the dream cycle
             # re-resolves pending rows every pass, and get_node would refresh
@@ -2224,78 +2238,104 @@ class Store:
 
     def _require_active_endpoints(self, from_id: str, to_id: str) -> tuple[str, str]:
         """Check both nodes and return their titles under the caller's write lock."""
-        titles = []
+        nodes = self.peek_nodes([from_id, to_id])
         for node_id in (from_id, to_id):
-            row = self.conn.execute(
-                "SELECT status, title FROM nodes WHERE id = ?", (node_id,)
-            ).fetchone()
-            if row is None:
+            if node_id not in nodes:
                 raise ValueError(f"node {node_id} not found.")
-            if row["status"] != "active":
-                raise ValueError(f"node {node_id} is {row['status']}.")
-            titles.append(row["title"])
-        return titles[0], titles[1]
+            status = suggestion_endpoint_status(nodes[node_id])
+            if status != "active":
+                raise ValueError(f"node {node_id} is {status}.")
+        return nodes[from_id]["title"], nodes[to_id]["title"]
 
-    def _require_suggestion_endpoints(
-        self, suggestion: sqlite3.Row, from_id: str, to_id: str,
-    ) -> None:
-        """Bind the proposed edge to the pending row under the write lock."""
-        self._require_active_endpoints(from_id, to_id)
-        if from_id == to_id:
-            raise ValueError(f"suggestion {suggestion['id']} resolves to a self-link.")
+    def _check_suggestion_acceptance(
+        self, suggestion_id: int, endpoints: tuple[str, str] | None = None,
+    ) -> dict:
+        """Validate the pending row and both endpoints under the caller's write lock."""
+        suggestion = self.pending_suggestion(suggestion_id)
+        if suggestion is None:
+            raise ValueError(f"suggestion {suggestion_id} is no longer pending.")
         kind = suggestion["identity_kind"]
-        if kind == "title":
-            # A different node may have claimed a former title before cron ran.
-            pairs = self.conn.execute(
-                "SELECT node_a, node_b FROM suggestion_pairs WHERE suggestion_id = ?",
-                (suggestion["id"],),
-            ).fetchall()
-            expected_pair = sorted((from_id, to_id))
-            # v17 may already have accumulated unrelated pairs. Preserve
-            # them for rejection checks, but never guess which to accept.
-            if pairs and (len(pairs) != 1 or list(pairs[0]) != expected_pair):
-                raise ValueError(f"suggestion {suggestion['id']} endpoints changed.")
-        for key, expected in (("concept_a", from_id), ("concept_b", to_id)):
-            value = suggestion[key]
-            if kind == "node_id":
-                current = value
-            else:
-                node = self._resolve_suggestion_node(value, kind)
-                current = node["id"] if node else None
-            if current != expected:
-                raise ValueError(f"suggestion {suggestion['id']} endpoints changed.")
+        cron = suggestion["source"] == CROSS_COMPONENT_SUGGESTION_SOURCE
+        if endpoints is not None:
+            self._require_active_endpoints(*endpoints)
+        elif kind == "title" and not cron:
+            # Other producers may propose concepts that do not yet exist.
+            # Preserve their status-only updates when no edge is requested.
+            return suggestion
 
-    def accept_suggestion(self, suggestion_id: int, from_id: str, to_id: str) -> None:
-        """Recheck resolved endpoints under the same write lock as the edge."""
-        conn = self.conn
-        with conn:
-            conn.execute("BEGIN IMMEDIATE")
-            suggestion = conn.execute(
-                "SELECT id, reason, concept_a, concept_b, identity_kind FROM suggestions "
-                "WHERE id = ? AND status = 'pending'",
+        a, b = suggestion["concept_a"], suggestion["concept_b"]
+        if kind == "node_id":
+            current = (a, b)
+        else:
+            first = self.resolve_suggestion_node(a, kind)
+            second = self.resolve_suggestion_node(b, kind)
+            if not first or not second:
+                raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
+            current = (first["id"], second["id"])
+
+        if endpoints is None:
+            self._require_active_endpoints(*current)
+        elif current != endpoints:
+            raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
+        if current[0] == current[1]:
+            raise ValueError(f"suggestion {suggestion_id} resolves to a self-link.")
+        if kind == "title" and cron:
+            # A reused title, an unbound historical name, or multiple v17
+            # candidates cannot authorize a new edge. Rejection still covers
+            # every recorded pair.
+            pairs = self.conn.execute(
+                "SELECT node_a, node_b FROM suggestion_pairs WHERE suggestion_id = ? LIMIT 2",
                 (suggestion_id,),
-            ).fetchone()
-            if suggestion is None:
-                raise ValueError(f"suggestion {suggestion_id} is no longer pending.")
-            self._require_suggestion_endpoints(suggestion, from_id, to_id)
-            self._insert_edge(
-                from_id, to_id, "relates_to", 0.5, f"suggestion: {suggestion['reason']}", True
-            )
-            conn.execute(
-                "UPDATE suggestions SET status = 'accepted' WHERE id = ?", (suggestion_id,)
-            )
-            self._log_in_transaction(conn, "add_edge", f"{from_id}->{to_id}",
-                                     details={"type": "relates_to", "weight": 0.5})
-            self._log_in_transaction(conn, "update_suggestion", str(suggestion_id),
-                                     details={"status": "accepted"})
+            ).fetchall()
+            if len(pairs) != 1 or list(pairs[0]) != sorted(current):
+                raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
+        return suggestion
+
+    def _set_suggestion_status(self, suggestion_id: int, status: str) -> None:
+        self.conn.execute(
+            "UPDATE suggestions SET status = ? WHERE id = ?",
+            (status, suggestion_id),
+        )
+        self._log_in_transaction(self.conn, "update_suggestion", str(suggestion_id),
+                                 details={"status": status})
+
+    def _has_semantic_link(self, first: str, second: str) -> bool:
+        """Check either direction without loading a hub's entire edge list."""
+        return self.conn.execute(
+            f"""SELECT 1 FROM edges e
+                  JOIN nodes source ON source.id = e.from_id
+                  JOIN nodes target ON target.id = e.to_id
+                 WHERE ((e.from_id = ? AND e.to_id = ?) OR (e.from_id = ? AND e.to_id = ?))
+                   AND {_SEMANTIC_EDGE_SQL}
+                 LIMIT 1""",
+            (first, second, second, first, *_SEMANTIC_EDGE_PARAMS),
+        ).fetchone() is not None
+
+    def accept_suggestion(
+        self, suggestion_id: int, from_id: str, to_id: str, *, auto_apply: bool = False,
+    ) -> None:
+        """Recheck the proposed pair and commit the link and decision together."""
+        with self.conn as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            suggestion = self._check_suggestion_acceptance(suggestion_id, (from_id, to_id))
+            # Dream leaves an existing semantic link intact, even a one-way link.
+            if not auto_apply or not self._has_semantic_link(from_id, to_id):
+                if auto_apply:
+                    weight, provenance = 0.4, "dream-cycle auto-apply"
+                else:
+                    weight, provenance = 0.5, f"suggestion: {suggestion['reason']}"
+                self._insert_edge(from_id, to_id, "relates_to", weight, provenance, True)
+                self._log_in_transaction(conn, "add_edge", f"{from_id}->{to_id}",
+                                         details={"type": "relates_to", "weight": weight})
+            self._set_suggestion_status(suggestion_id, "accepted")
 
     def update_suggestion(self, suggestion_id: int, status: str) -> None:
-        """Update suggestion status (accepted/rejected)."""
-        resolved, self._resolved_endpoints = self._resolved_endpoints, []
-        edge, self._dream_edge = self._dream_edge, None
-        conn = self.conn
-        with conn:
-            if status == "rejected":
+        """Record a decision without creating a link."""
+        with self.conn as conn:
+            if status == "accepted":
+                conn.execute("BEGIN IMMEDIATE")
+                self._check_suggestion_acceptance(suggestion_id)
+            elif status == "rejected":
                 # A retired title cannot reliably identify its replacement:
                 # either endpoint may have been renamed since insertion.
                 conn.execute("BEGIN IMMEDIATE")
@@ -2308,38 +2348,7 @@ class Store:
                     raise ValueError(
                         f"suggestion {suggestion_id} is retired. List suggestions again."
                     )
-            if status == "accepted":
-                conn.execute("BEGIN IMMEDIATE")
-                pair = conn.execute(
-                    "SELECT id, concept_a, concept_b, identity_kind FROM suggestions "
-                    "WHERE id = ? AND status = 'pending'",
-                    (suggestion_id,),
-                ).fetchone()
-                if pair is None:
-                    raise ValueError(f"suggestion {suggestion_id} is no longer pending.")
-                kind = pair["identity_kind"]
-                refs = [(kind, pair["concept_a"]), (kind, pair["concept_b"])]
-                if [(k, value) for k, value, _ in resolved] == refs:
-                    # Also covers Dream accepting an existing relationship.
-                    endpoints = (resolved[0][2], resolved[1][2])
-                    if edge is not None and edge[:2] != endpoints:
-                        raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
-                    self._require_suggestion_endpoints(pair, *endpoints)
-                elif edge is not None:
-                    raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
-                elif kind == "node_id":
-                    self._require_active_endpoints(pair["concept_a"], pair["concept_b"])
-                if edge is not None:
-                    from_id, to_id, edge_type, weight, _, _ = edge
-                    self._insert_edge(*edge)
-                    self._log_in_transaction(conn, "add_edge", f"{from_id}->{to_id}",
-                                             details={"type": edge_type, "weight": weight})
-            conn.execute(
-                "UPDATE suggestions SET status = ? WHERE id = ?",
-                (status, suggestion_id),
-            )
-            self._log_in_transaction(conn, "update_suggestion", str(suggestion_id),
-                                     details={"status": status})
+            self._set_suggestion_status(suggestion_id, status)
 
     # ── Node operations ────────────────────────────────────────────────
 
@@ -4075,14 +4084,6 @@ class Store:
                  weight: float = 0.5, provenance: str = "",
                  bidirectional: bool = True) -> None:
         """Add an edge. Bidirectional by default (enforces graph invariant)."""
-        if provenance == "dream-cycle auto-apply":
-            # Only Dream's direct call is paired with update_suggestion.
-            # Manual callers can use identical provenance and lookup sequences.
-            from .dream import auto_apply_suggestions
-
-            if sys._getframe(1).f_code is auto_apply_suggestions.__code__:
-                self._dream_edge = (from_id, to_id, edge_type, weight, provenance, bidirectional)
-                return
         with self.conn:
             self._insert_edge(from_id, to_id, edge_type, weight, provenance, bidirectional)
         self._log("add_edge", f"{from_id}->{to_id}", "",
