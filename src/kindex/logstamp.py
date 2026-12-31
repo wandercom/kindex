@@ -113,6 +113,16 @@ class TimestampedStream:
         chunks = getattr(stream, "chunks", None)
         if isinstance(chunks, list):
             return len(chunks)
+        # An append-only adapter can report its position without supporting
+        # seek. Keep callback writes synchronous when that cursor is available.
+        # Never probe a file-backed TextIOWrapper here: tell() can flush it.
+        if not isinstance(stream, TextIOWrapper):
+            tell = getattr(stream, "tell", None)
+            if callable(tell):
+                try:
+                    return tell()
+                except (OSError, ValueError):
+                    return None
         return None
 
     def _correct_tail(self, start: int, rendered: str, prefix: str) -> None:

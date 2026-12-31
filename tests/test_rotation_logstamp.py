@@ -168,6 +168,37 @@ def test_callback_catches_its_own_rejection(backend):
         assert buffer.read() == single_batch("pq")
 
 
+def test_nonseekable_callback_retries_diagnostic_at_current_position():
+    accepted = StringIO()
+    error = OSError("diagnostic rejected")
+
+    class CountingSink:
+        reject = True
+
+        def seekable(self):
+            return False
+
+        def tell(self):
+            return accepted.tell()
+
+        def write(self, text):
+            if text.endswith("diagnostic\n") and self.reject:
+                self.reject = False
+                raise error
+            written = accepted.write(text)
+            if text.endswith("p"):
+                with pytest.raises(OSError) as caught:
+                    stream.write("diagnostic\n")
+                assert caught.value is error
+                assert stream.write("diagnostic\n") == 11
+            return written
+
+    stream = TimestampedStream(CountingSink(), fixed_clock)
+    assert stream.write("p") == 1
+    assert stream.write("q") == 1
+    assert accepted.getvalue() == single_batch("pdiagnostic\nq")
+
+
 def test_failed_diagnostic_preserves_original_rejection():
     original = OSError("write rejected")
     attempts = []
