@@ -163,8 +163,8 @@ def _is_grounded(item: str, haystack: str) -> bool:
     >>> _is_grounded("[none]", "status[nonetheless]recorded")
     False
     """
-    needle = unicodedata.normalize("NFC", item.lower().strip())
-    haystack = unicodedata.normalize("NFC", haystack)
+    needle = unicodedata.normalize("NFC", item.casefold().strip())
+    haystack = unicodedata.normalize("NFC", haystack.casefold())
     if not needle:
         return False
     if _contains_whole_words(needle, haystack):
@@ -227,9 +227,8 @@ def score_engine(engine_name: str, sample: list[dict], *,
         proposed = [p for p in proposed if p.strip()]
         score.items_proposed += len(proposed)
 
-        haystack = row["content"].lower()
         for item in proposed:
-            if _is_grounded(item, haystack):
+            if _is_grounded(item, row["content"]):
                 score.items_grounded += 1
 
         best = max((_similar(row["title"], p) for p in proposed), default=0.0)
