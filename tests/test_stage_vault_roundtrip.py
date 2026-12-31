@@ -405,3 +405,32 @@ def test_source_moved_during_replace(tmp_vault):
     del notes["a"]
     check(tmp_vault, notes, {("c", "b"): (0.4, "unaffected")})
     assert tmp_vault.edges_from("a") == []
+
+
+@pytest.mark.parametrize("edited", [0, 1])
+@pytest.mark.parametrize("other_writer", [False, True])
+def test_parallel_links_keep_independent_edits(tmp_vault, edited, other_writer):
+    for slug in "abcd":
+        save(tmp_vault, slug, Note(slug, "Page", slug))
+    node = tmp_vault.topics["a"]
+    node.connects_to = [
+        Edge(target="b", weight=0.2, reason="first"),
+        Edge(target="b", weight=0.4, reason="second"),
+    ]
+    tmp_vault.save_topic(node)
+    vault = Vault(tmp_vault.config).load()
+    vault.topics["a"].connects_to[edited].reason = "revised"
+    if other_writer:
+        Vault(tmp_vault.config).load().add_edge("a", "d", 0.8, "remote")
+    vault.add_edge("a", "c", 0.7, "new")
+
+    expected = [(0.2, "revised" if edited == 0 else "first"),
+                (0.4, "revised" if edited == 1 else "second")]
+    for view in (vault, Vault(vault.config).load()):
+        for edges in (view.topics["a"].connects_to, view.edges_from("a")):
+            assert [(e.weight, e.reason) for e in edges if e.target == "b"] == expected
+            assert [e.target for e in edges] == (["b", "b", "d", "c"] if other_writer
+                                                 else ["b", "b", "c"])
+        assert [(s, e.weight, e.reason) for s, e in view.edges_to("b")] == [
+            ("a", weight, reason) for weight, reason in expected
+        ]

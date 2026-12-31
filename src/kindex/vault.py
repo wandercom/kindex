@@ -77,6 +77,38 @@ def _serialize_node(node: TopicNode | SkillNode) -> str:
     return serialize_frontmatter(meta, node.body)
 
 
+def _number_links(edges: list[Edge]) -> dict[tuple[str, int], Edge]:
+    """Distinguish parallel links by their order within each target."""
+    counts = defaultdict(int)
+    numbered = {}
+    for edge in edges:
+        numbered[edge.target, counts[edge.target]] = edge
+        counts[edge.target] += 1
+    return numbered
+
+
+def _merge_links(previous: list[Edge], pending: list[Edge], saved: list[Edge]) -> list[Edge]:
+    if saved == previous:
+        return pending
+
+    baseline = _number_links(previous)
+    local = _number_links(pending)
+    current = _number_links(saved)
+    for key, old in baseline.items():
+        edit = local.get(key)
+        if edit is None:
+            current.pop(key, None)
+        elif key in current:
+            if edit.reason != old.reason:
+                current[key].reason = edit.reason
+            if edit.weight != old.weight:
+                current[key].weight = edit.weight
+    for key, edit in local.items():
+        if key not in baseline:
+            current.setdefault(key, edit)
+    return list(current.values())
+
+
 class Vault:
     """A Conv knowledge graph backed by the filesystem.
 
@@ -257,24 +289,9 @@ class Vault:
             # Merge pending edits onto the latest links. During failure
             # recovery both indexes must instead reflect exactly what persisted.
             if previous is not None and node.connects_to != previous.connects_to:
-                baseline = {e.target: e for e in previous.connects_to}
-                local = {e.target: e for e in node.connects_to}
-                # Only remove targets the caller actually saw and deleted.
-                removed = baseline.keys() - local.keys()
-                current.connects_to = [e for e in current.connects_to if e.target not in removed]
-                saved = {e.target for e in current.connects_to}
-                current.connects_to.extend(
-                    e for e in node.connects_to if e.target not in baseline and e.target not in saved
+                current.connects_to = _merge_links(
+                    previous.connects_to, node.connects_to, current.connects_to
                 )
-                for edge in current.connects_to:
-                    old = baseline.get(edge.target)
-                    edit = local.get(edge.target)
-                    if old is None or edit is None:
-                        continue
-                    if edit.reason != old.reason:
-                        edge.reason = edit.reason
-                    if edit.weight != old.weight:
-                        edge.weight = edit.weight
             # A direct list edit can leave both indexes stale even when the
             # merged links already equal the caller's list.
             elif node.connects_to == current.connects_to:
