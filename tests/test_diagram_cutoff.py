@@ -299,6 +299,27 @@ def test_adapter_matches_direct_import_on_existing_nodes_and_edges(tmp_path, sin
 
 
 @pytest.mark.parametrize("since", [None, "2024-02-02"])
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("existing", [2, 3])
+def test_reimport_with_reserved_writer(tmp_path, since, direct, existing):
+    first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
+    incoming = write_graph(tmp_path / "next", 3, ["leg", "rail"])
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        assert ingest_understand_anything(store, first, limit=existing).created == existing
+        base = store.get_node_by_title("base")["id"]
+        lock = lock_node(store, base, "editor")
+
+        store.conn.execute("BEGIN IMMEDIATE")
+        result = adapter.ingest(
+            store, directory=incoming if direct else incoming.parent.parent, since=since
+        )
+        assert not result.errors
+        assert (result.created, result.updated, result.skipped) == (3 - existing, existing, 0)
+        assert store.peek_node(base)["extra"]["lock"] == lock
+        assert_snapshot(store, incoming, 3)
+
+
+@pytest.mark.parametrize("since", [None, "2024-02-02"])
 def test_reimport_preserves_lock_acquired_after_lookup(tmp_path, monkeypatch, since):
     first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
     path = write_graph(tmp_path / "next", 3, ["leg", "rail"])

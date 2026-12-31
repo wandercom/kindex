@@ -145,6 +145,18 @@ class _ImportStore:
     def update_node(self, node_id: str, **fields: Any) -> None:
         if self._source is not None:
             fields["prov_source"] = self._source
+        if self._store.conn.in_transaction:
+            # The caller's transaction already protects this read and write.
+            # atomic_extra_update would try to start a second BEGIN IMMEDIATE.
+            # Keep update_node's single statement and normal commit here.
+            node = self._store.peek_node(node_id)
+            if node is None:
+                raise KeyError(f"No node with id '{node_id}'")
+            if isinstance(node["extra"], dict):
+                fields["extra"] = node["extra"] | fields["extra"]
+            self._store.update_node(node_id, **fields)
+            return
+
         # Preserve the importer's field list for the changelog even though
         # extra is merged separately within the same transaction.
         field_names = list(fields)
