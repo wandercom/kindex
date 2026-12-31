@@ -79,19 +79,31 @@ _LIST_PREFIX = rf"(?:(?!{_COOKIE_PAIR}){_LIST_MARKER})*(?!{_LIST_MARKER})"
 # short list or key/value pair stays protected. Commas can add one word.
 _CAPTION_WORD = r'[^\s\[\]{},:"=]+'
 _CAPTION_WORDS = rf"(?=\w){_CAPTION_WORD}(?:[^\S\r\n]+{_CAPTION_WORD})*"
-_CAPTION_PHRASE = rf"{_CAPTION_WORDS}[^\S\r\n]+{_CAPTION_WORD}"
+_PHRASE = rf"{_CAPTION_WORDS}[^\S\r\n]+{_CAPTION_WORD}"
+_CAPTION_PHRASE = (
+    rf"""(?:{_PHRASE}|"{_PHRASE}"|“{_PHRASE}”|'{_PHRASE}'|‘{_PHRASE}’)"""
+)
 _BRACKETED_CAPTION = (
     rf"\[(?:(?=\w){_CAPTION_WORD}:[^\S\r\n]+)?{_CAPTION_PHRASE}"
     rf"(?::[^\S\r\n]+{_CAPTION_PHRASE}|,[^\S\r\n]+{_CAPTION_WORDS})*\]"
 )
+# A Markdown blockquote can contain a label and a phrase on the same
+# line. A YAML folded scalar would start its contents on the next line.
+_BLOCKQUOTE = (
+    rf"(?:>[^\S\r\n]*)+{_CAPTION_WORDS}:[^\S\r\n]+{_CAPTION_PHRASE}"
+    r"(?=[,\s]|\Z)(?![^\S\r\n]*=)"
+)
+# Alphabetic units need a separator so an alphanumeric token or a bare
+# numeric credential cannot be mistaken for a measurement.
+_MEASUREMENT = r"[+-]?\d+(?:\.\d+)?(?:[^\S\r\n]*[°%]|[^\S\r\n]+[^\W\d_]+)"
 # A closed label or task box followed by prose is not a YAML collection.
 # Match quoted words in full so a ']' inside a quoted item cannot end it.
 _LABEL_WORD = rf"(?:(?=\w){_CAPTION_WORD}|{_QUOTED_LABEL})"
 _ANNOTATED_PROSE = (
     rf"\[(?: |{_LABEL_WORD}(?:[^\S\r\n]+{_LABEL_WORD})*"
-    # Measurements need a unit to distinguish them from numeric credentials.
-    rf"|{_CAPTION_WORDS}[^\S\r\n]*=[^\S\r\n]*[+-]?\d+(?:\.\d+)?[°%])\]"
-    rf"[^\S\r\n]+(?!{_COOKIE_PAIR})\w"
+    rf"|{_CAPTION_WORDS}[^\S\r\n]*=[^\S\r\n]*{_MEASUREMENT})\]"
+    # Check for an assignment after any dash or bullet, including emphasis.
+    rf"[^\S\r\n]+{_LIST_PREFIX}(?!{_COOKIE_PAIR})\*{{0,3}}\w"
 )
 # A flat sequence ends at the first ']'. An apostrophe following a word
 # character is literal, so it cannot extend a label across the next one.
@@ -141,7 +153,7 @@ _QUOTED_PROSE = (
 _EMPTY_COOKIE = (
     rf"(?P<heading>(?P<indent>{_HEADER_START})Cookie:)"
     rf"(?=(?:[^\S\r\n]*{_LINE_BREAK}){{2,}}"
-    rf"(?:[^\S\r\n]*{_LIST_PREFIX}(?:{_INLINE_LINK}|{_ANNOTATED_PROSE})"
+    rf"(?:[^\S\r\n]*{_LIST_PREFIX}(?:{_INLINE_LINK}|{_ANNOTATED_PROSE}|{_BLOCKQUOTE})"
     # A quoted key at the heading's level starts a sibling field regardless
     # of the format of its contents. Indented keys may belong to Cookie.
     r"|(?!(?P=indent)[^\S\r\n]+)[^\S\r\n]*"
