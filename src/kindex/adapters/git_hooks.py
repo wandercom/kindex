@@ -1,7 +1,6 @@
 """Git hooks adapter — capture commits and surface constraints on push."""
 
 import json
-import locale
 import os
 import subprocess
 from pathlib import Path
@@ -156,38 +155,48 @@ def ingest_recent_commits(store: "Store", repo_path: str | Path = ".",
         raise ValueError(reason)
     repo_path = Path(repo_path).resolve()
 
-    def read_log(separator: str) -> list[str]:
-        fields = separator.join(("%H", "%s", "%an", "%aI"))
+    # Request UTF-8 for this Git subprocess without changing the ordinary
+    # log invocation or discarding options inherited from a parent git -c.
+    env = os.environ.copy()
+    env["GIT_CONFIG_PARAMETERS"] = (
+        env.get("GIT_CONFIG_PARAMETERS", "") + " 'i18n.logOutputEncoding=UTF-8'"
+    ).lstrip()
+
+    def read_git(*args: str, stdin: bytes | None = None) -> list[str]:
         try:
             result = subprocess.run(
-                ["git", "-C", str(repo_path), "log", f"--max-count={limit}",
-                 f"--pretty=format:{fields}"],
-                capture_output=True, timeout=10,
+                ["git", "-C", str(repo_path), *args],
+                env=env, input=stdin, capture_output=True, timeout=10,
             )
         except (FileNotFoundError, subprocess.TimeoutExpired):
             return []
         if result.returncode != 0:
             return []
-        # Match subprocess text mode's encoding without translating a literal
-        # CR in a subject into Git's LF record separator.
+        # Text mode would translate literal carriage returns in subjects.
         output = result.stdout
         if isinstance(output, bytes):
-            output = output.decode(locale.getpreferredencoding(False))
+            output = output.decode("utf-8")
         return output.split("\n")
 
-    separator = "|"
-    lines = read_log(separator)
-    # Both subject and author can contain pipes. Resolve the entire log before
-    # writing any nodes, since the store creates attribution links on insert.
-    if any(line.count(separator) > 3 for line in lines):
-        lines = read_log("%x00")
-        separator = "\0"
+    lines = read_git("log", f"--max-count={limit}", "--pretty=format:%H|%s|%an|%aI")
+    revisions = [line.split("|", 4) for line in lines]
+    if any(len(parts) > 4 for parts in revisions):
+        # Both subject and author may contain pipes. Read the selected objects
+        # by ID in log order, so advancing HEAD cannot displace a commit.
+        shas = [parts[0] for parts in revisions if len(parts) >= 4]
+        lines = read_git(
+            "show", "--no-patch", "--no-walk=unsorted", "--stdin",
+            "--pretty=format:%H%x00%s%x00%an%x00%aI",
+            stdin="\n".join(shas).encode("ascii"),
+        )
+        revisions = [line.split("\0") for line in lines]
+        if [parts[0] for parts in revisions if len(parts) == 4] != shas:
+            return 0
 
     count = 0
     repo_name = repo_path.name
 
-    for line in lines:
-        parts = line.split(separator)
+    for parts in revisions:
         if len(parts) != 4:
             continue
 

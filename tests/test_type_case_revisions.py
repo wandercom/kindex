@@ -1,6 +1,7 @@
 """Compare staged and batch imports against the fields in local Git history."""
 
 import locale
+import os
 import subprocess
 import sys
 from contextlib import closing
@@ -24,8 +25,13 @@ def git(repo, *args):
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
-    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+    for key in (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+        "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+    ):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     for role in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{role}_NAME", "7")
         monkeypatch.setenv(f"GIT_{role}_EMAIL", "fixture@example.invalid")
@@ -50,6 +56,7 @@ def attribution_links(store, revisions):
     links = []
     for sha, subject, author, date in revisions:
         node = store.get_node(f"commit-{sha[:8]}")
+        assert node is not None, f"Missing imported revision {sha}"
         assert node["extra"]["sha"] == sha
         assert (node["title"], node["prov_who"], node["prov_when"]) == (
             subject[:80], [author], date,
@@ -95,12 +102,13 @@ def test_revision_attribution(tmp_path, repo, seed, reverse, separator):
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
 @pytest.mark.parametrize("separator", ["|", ","], ids=["pipe", "comma"])
-def test_log_in_locale_encoding(tmp_path, repo, monkeypatch, reverse, separator):
+@pytest.mark.parametrize("python_encoding", ["CP1251", "UTF-8"])
+def test_log_in_locale_encoding(tmp_path, repo, monkeypatch, reverse, separator, python_encoding):
     # Git emits real CP1251 bytes even on CI hosts without a CP1251 locale.
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "i18n.logOutputEncoding")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "CP1251")
-    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "CP1251")
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: python_encoding)
     subjects = ["none", f"“Arc”{separator}none"]
     if reverse:
         subjects.reverse()
@@ -127,6 +135,28 @@ def test_cli_batch_attribution(tmp_path, repo, monkeypatch, separator):
     with closing(Store(Config(data_dir=data_dir))) as store:
         expected = [(sha, "context_of", "person", "7") for sha, *_ in revisions]
         assert attribution_links(store, revisions) == expected
+
+
+def test_bounded_import_keeps_the_selected_revisions_when_head_advances(tmp_path, repo):
+    subjects = ["outside limit", "none", "“Arc”|none"]
+    for subject in subjects:
+        git(repo, "commit", "-q", "--allow-empty", "-m", subject)
+    selected = git_revisions(repo)[-2:]
+    run = subprocess.run
+
+    def advance_after_log(args, **kwargs):
+        result = run(args, **kwargs)
+        if "log" in args:
+            git(repo, "commit", "-q", "--allow-empty", "-m", "later")
+        return result
+
+    with closing(Store(Config(data_dir=str(tmp_path / "graph")))) as store:
+        with patch("subprocess.run", side_effect=advance_after_log):
+            assert ingest_recent_commits(store, repo, limit=2) == 2
+        assert attribution_links(store, selected) == [
+            (sha, "context_of", "person", "7") for sha, *_ in selected
+        ]
+    assert [subject for _, subject, _, _ in git_revisions(repo)] == [*subjects, "later"]
 
 
 def test_failed_reread_leaves_even_the_first_revision_unwritten(tmp_path):
