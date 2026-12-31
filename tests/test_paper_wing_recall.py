@@ -102,15 +102,39 @@ def test_paper_wing_recall(monkeypatch, seed):
             sample = [{"id": "vowel", "title": title, "content": content}]
             check(order, sample, {content: copy}, gain=False)
 
-    # U+0897 (Arabic pepet) shares the madda's class. The hamza below
-    # must move ahead of both and compose with the alef.
-    composed = "\u0628\u0625\u0653\u0897"
-    split = "\u0628\u0627\u0653\u0897\u0655"
-    copy = extractors.ExtractionResult(engine="copy", concepts=[{"title": composed}])
-    for order, quoted in product(orders, (split, composed)):
-        content = f'"{quoted}" {composed}' + " fold." * 34
-        sample = [{"id": "wing", "title": composed, "content": content}]
-        check(order, sample, {content: copy}, gain=False)
+    # Use explicit NFC expectations even on runtimes that predate these marks.
+    for composed, split in (
+        # U+0897 (Arabic pepet) shares the madda's class. The hamza below
+        # must move ahead of both and compose with the alef.
+        ("\u0628\u0625\u0653\u0897", "\u0628\u0627\u0653\u0897\u0655"),
+        # U+1ADD (class 220) lets the acute compose across it. Composing
+        # only the lowercase j with caron would put recall below threshold.
+        ("J\u030c\u00e9\u1add", "J\u030ce\u1add\u0301"),
+        # The dot below moves before classes 234 and 230, which also swap.
+        ("\u1eb9\u1af0\u1aeb", "e\u1aeb\u1af0\u0323"),
+        # Unicode 18 marks in descending order (220, 216, 21, 10, 1).
+        ("\u00e9\U0001d25b\u05c8\u05c9\U0001d250\u1aee",
+         "e\u1aee\U0001d250\u05c9\u05c8\U0001d25b\u0301"),
+    ):
+        copy = extractors.ExtractionResult(engine="copy", concepts=[{"title": composed}])
+        for order, quoted in product(orders, (split, composed)):
+            content = f'"{quoted}" {composed}' + " fold." * 34
+            sample = [{"id": "wing", "title": composed, "content": content}]
+            check(order, sample, {content: copy}, gain=False)
+
+    # Sweep all 68 nonzero-class marks added in Unicode 17 and 18. None
+    # shares the cedilla's class (202), so e + cedilla always composes.
+    for codepoint in (
+        0x05C8, 0x05C9, *range(0x1ACF, 0x1AF1), *range(0x10ECB, 0x10ED0),
+        *range(0x10EF0, 0x10EFC), 0x1D127, 0x1D128, 0x1D250, 0x1D251, 0x1D252,
+        0x1D25B, 0x1D25C, 0x1D25F, 0x1D280, 0x1D281,
+        0x1E6E3, 0x1E6E6, 0x1E6EE, 0x1E6EF, 0x1E6F5,
+    ):
+        mark = chr(codepoint)
+        assert extract_eval._similar(f"e{mark}\u0327", f"\u0229{mark}") == 1.0, hex(codepoint)
+
+    # U+1AF0 has the same class as the acute, so it blocks composition.
+    assert extract_eval._similar("e\u1af0\u0301", "\u00e9\u1af0") == 0.4
 
     # Both the acute accent and Garay vowel sign E share class 230 with
     # the dot above, so either one blocks composition.

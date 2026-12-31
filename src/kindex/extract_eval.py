@@ -143,11 +143,12 @@ _TITLE_COMPOSITIONS = {
     "\U00016d69\U00016d67": "\U00016d6a",
 }
 # Nonzero canonical combining classes added after Unicode 13 (Python 3.10)
-# through Unicode 16, from UnicodeData.txt. Keep only marks the runtime
+# through Unicode 18, from UnicodeData.txt. Keep only marks the runtime
 # would otherwise mistake for starters, even in titles with no new pairs.
 _TITLE_MARKS = {
     char: combining
     for combining, chars in (
+        # Unicode 14–16
         (7, "\u0c3c"),
         (9, "\u1715\U00011070\U000113ce\U000113cf\U000113d0\U00011f41\U00011f42\U0001612f"),
         (218, "\u1dfa"),
@@ -158,6 +159,21 @@ _TITLE_MARKS = {
               "\U00010d69\U00010d6a\U00010d6b\U00010d6c\U00010d6d\U00010f82\U00010f84"
               "\U0001e08f\U0001e2ae\U0001e4ef\U0001e5ee"),
         (232, "\U0001e4ec\U0001e4ed"),
+        # Unicode 17
+        (220, "\u1add\u1ae6\U00010efa\U00010efb"),
+        (230, "\u1acf\u1ad0\u1ad1\u1ad2\u1ad3\u1ad4\u1ad5\u1ad6\u1ad7\u1ad8\u1ad9"
+              "\u1ada\u1adb\u1adc\u1ae0\u1ae1\u1ae2\u1ae3\u1ae4\u1ae5\u1ae7\u1ae8\u1ae9\u1aea"
+              "\U0001e6e3\U0001e6e6\U0001e6ee\U0001e6ef\U0001e6f5"),
+        (234, "\u1aeb"),
+        # Unicode 18
+        (1, "\U0001d25b\U0001d25c"),
+        (10, "\u05c8"),
+        (21, "\u05c9"),
+        (216, "\U0001d250\U0001d251\U0001d252\U0001d25f\U0001d280\U0001d281"),
+        (220, "\u1aee\u1aef\U00010ecc\U00010ecd\U00010ef0\U00010ef1\U00010ef2"
+              "\U00010ef4\U00010ef6\U0001d127\U0001d128"),
+        (230, "\u1ade\u1adf\u1aec\u1aed\u1af0\U00010ecb\U00010ece\U00010ecf"
+              "\U00010ef3\U00010ef5\U00010ef7\U00010ef8\U00010ef9"),
     )
     for char in chars
     if not unicodedata.combining(char)
