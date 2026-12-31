@@ -6,6 +6,7 @@ import json
 import sqlite3
 from contextlib import closing
 from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
@@ -136,6 +137,14 @@ def _entries(store: Store, request: EvidenceManifestRequest, evaluation: str) ->
     if not session or session["status"] != "active":
         return []
     query_context._client_binding(session, request.client_scope)
+    extra = session.get("extra")
+    # Match evidence._owner for JSON stored as a BLOB, which peek_node leaves as bytes.
+    if isinstance(extra, bytes):
+        extra = json.loads(extra)
+    # Register validation would resolve a relative owner against the reader's cwd.
+    if (not isinstance(extra, dict) or not isinstance(extra.get("project_path"), str)
+            or not Path(extra["project_path"]).is_absolute()):
+        return []
     register, records = evidence._selected_register(store, session, request.project_path)
     by_id = {record["evidence_id"]: record for record in records}
     entries = []
