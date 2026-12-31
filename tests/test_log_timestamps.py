@@ -4,6 +4,7 @@ import io
 import random
 import re
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -137,6 +138,64 @@ def test_a_write_accepted_during_a_rejected_one_keeps_its_line_position():
     stream = logstamp.TimestampedStream(raw, clock=lambda: T0)
     with pytest.raises(OSError):
         stream.write("lost\n")
+    stream.write("log is full\n")
+    assert raw.getvalue() == "2026-09-29T14:36:02-07:00 reported: log is full\n"
+
+
+@pytest.mark.parametrize("first_to_fail", ["p", "q"])
+def test_two_rejected_writes_that_overlap_leave_the_retry_stamped(first_to_fail):
+    last_to_fail = {"p": "q", "q": "p"}[first_to_fail]
+    entered = {"p": threading.Event(), "q": threading.Event()}
+    failed = threading.Event()
+
+    class Overlapping(RejectingLog):
+        def write(self, text):
+            if self.refusing:
+                entered[text[-1]].set()
+                gate = entered[last_to_fail] if text.endswith(first_to_fail) else failed
+                assert gate.wait(10)
+            return super().write(text)
+
+    raw = Overlapping()
+    stream = logstamp.TimestampedStream(raw, clock=lambda: T0)
+    raw.refusing = True
+    rejected = []
+
+    def attempt(text):
+        try:
+            stream.write(text)
+        except OSError:
+            rejected.append(text)
+        if text == first_to_fail:
+            failed.set()
+
+    writers = [threading.Thread(target=attempt, args=(text,)) for text in "pq"]
+    writers[0].start()
+    assert entered["p"].wait(10)
+    writers[1].start()
+    for writer in writers:
+        writer.join(10)
+    assert rejected == [first_to_fail, last_to_fail]
+    raw.refusing = False
+    stream.write("p\n")
+    assert raw.getvalue() == "2026-09-29T14:36:02-07:00 p\n"
+
+
+def test_a_line_opened_while_a_rejected_write_is_being_stamped_stays_open():
+    raw = RejectingLog()
+    opened = []
+
+    def clock():
+        if not opened:
+            opened.append(True)
+            stream.write("reported: ")
+            raw.refusing = True
+        return T0
+
+    stream = logstamp.TimestampedStream(raw, clock=clock)
+    with pytest.raises(OSError):
+        stream.write("lost\n")
+    raw.refusing = False
     stream.write("log is full\n")
     assert raw.getvalue() == "2026-09-29T14:36:02-07:00 reported: log is full\n"
 

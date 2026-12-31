@@ -16,6 +16,7 @@ child writes to the inherited log descriptor stays unstamped.
 
 from __future__ import annotations
 
+import itertools
 import os
 import sys
 from datetime import datetime
@@ -41,32 +42,36 @@ class TimestampedStream:
     def __init__(self, stream: TextIO, clock: Callable[[], datetime] = _now):
         self._stream = stream
         self._clock = clock
-        self._at_line_start = True
-        self._writes = 0
+        # Where each write leaves the line, numbered in the order the writes
+        # reached the log: True at the start of a line. The newest entry is
+        # the line's position now, and a write the log refuses takes its own
+        # entry out again.
+        self._line_starts = {0: True}
+        self._write_numbers = itertools.count(1)
 
     def write(self, text: str) -> int:
         if not text:
             return 0
-        before = at_line_start = self._at_line_start
+        # One call, so a writer in another thread can't drop the entry between
+        # finding it and reading it.
+        _, at_line_start = max(self._line_starts.items())
         out = []
         for line in text.splitlines(keepends=True):
             if at_line_start:
                 out.append(self._clock().isoformat(timespec="seconds") + " ")
             out.append(line)
             at_line_start = line.endswith("\n")
-        self._at_line_start = at_line_start
-        self._writes += 1
-        this_write = self._writes
+        number = next(self._write_numbers)
+        self._line_starts[number] = at_line_start
         try:
             self._stream.write("".join(out))
         except Exception:
-            # The log refused the text, so the next write still starts where
-            # this one did. A write accepted in the meantime moved the line
-            # on, and its position stands.
-            if self._writes == this_write:
-                self._at_line_start = before
-                self._writes -= 1
+            self._line_starts.pop(number, None)
             raise
+        # Text is in the log now, so no older write can move the line back.
+        for older in list(self._line_starts):
+            if older < number:
+                self._line_starts.pop(older, None)
         return len(text)
 
     def writelines(self, lines) -> None:
