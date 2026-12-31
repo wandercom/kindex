@@ -112,10 +112,73 @@ class EngineScore:
         }
 
 
+# Unicode 16.0 added these canonical pairs (the reverse of UnicodeData.txt's
+# decomposition field). Python 3.10–3.13 otherwise compose only the older
+# parts of a mixed title, which can lower similarity for equivalent text.
+_TITLE_COMPOSITIONS = {
+    # Todhri
+    "\U000105d2\u0307": "\U000105c9",
+    "\U000105da\u0307": "\U000105e4",
+    # Tulu-Tigalari
+    "\U00011382\U000113c9": "\U00011383",
+    "\U00011384\U000113bb": "\U00011385",
+    "\U0001138b\U000113c2": "\U0001138e",
+    "\U00011390\U000113c9": "\U00011391",
+    "\U000113c2\U000113c2": "\U000113c5",
+    "\U000113c2\U000113b8": "\U000113c7",
+    "\U000113c2\U000113c9": "\U000113c8",
+    # Gurung Khema
+    "\U0001611e\U0001611e": "\U00016121",
+    "\U0001611e\U00016129": "\U00016122",
+    "\U0001611e\U0001611f": "\U00016123",
+    "\U00016129\U0001611f": "\U00016124",
+    "\U0001611e\U00016120": "\U00016125",
+    "\U00016121\U0001611f": "\U00016126",
+    "\U00016122\U0001611f": "\U00016127",
+    "\U00016121\U00016120": "\U00016128",
+    # Kirat Rai
+    "\U00016d67\U00016d67": "\U00016d68",
+    "\U00016d63\U00016d67": "\U00016d69",
+    "\U00016d69\U00016d67": "\U00016d6a",
+}
+_TITLE_DECOMPOSITIONS: dict[int, str] = {}
+_TITLE_STARTERS: set[str] = set()
+for _pair, _composite in _TITLE_COMPOSITIONS.items():
+    if not unicodedata.decomposition(_composite):
+        # Three-part vowels use earlier pairs as their first component.
+        _TITLE_DECOMPOSITIONS[ord(_composite)] = _pair.translate(_TITLE_DECOMPOSITIONS)
+        _TITLE_STARTERS.add(_pair[0])
+
+
+def _title_key(title: str) -> str:
+    text = title.lower().strip()
+    if not _TITLE_STARTERS or text.isascii() or _TITLE_STARTERS.isdisjoint(text):
+        return unicodedata.normalize("NFC", text)
+
+    # Expand partial compositions first so both ways of splitting a
+    # three-part vowel produce the same left-to-right composition.
+    text = unicodedata.normalize("NFC", text.translate(_TITLE_DECOMPOSITIONS))
+    result: list[str] = []
+    starter = -1
+    last_class = 0
+    for char in text:
+        combining = unicodedata.combining(char)
+        # The Todhri dot above can compose across marks of a lower
+        # combining class. The other pairs must be adjacent.
+        if starter >= 0 and (last_class == 0 or last_class < combining):
+            composite = _TITLE_COMPOSITIONS.get(result[starter] + char)
+            if composite:
+                result[starter] = composite
+                continue
+        if not combining:
+            starter = len(result)
+        last_class = combining
+        result.append(char)
+    return "".join(result)
+
+
 def _similar(a: str, b: str) -> float:
-    a = unicodedata.normalize("NFC", a.lower().strip())
-    b = unicodedata.normalize("NFC", b.lower().strip())
-    return difflib.SequenceMatcher(None, a, b).ratio()
+    return difflib.SequenceMatcher(None, _title_key(a), _title_key(b)).ratio()
 
 
 def _word_char(char: str) -> bool:
