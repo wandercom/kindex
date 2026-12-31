@@ -31,7 +31,7 @@ _WARNING = (
 _WINDOW_BYTES = 768
 _TOKENS = re.compile(r"[^\W_]+", re.UNICODE)
 # A CRLF must stay one ending even if the regex backtracks.
-_LINE_END = r"(?:\r\n|\r(?!\n)|\n)"
+_LINE_END = r"(?:\r\n|\r(?!\n)|[\n\u2028])"
 _PARAGRAPH_BREAK = re.compile(rf"{_LINE_END}(?:[ \t]*{_LINE_END})+")
 
 
@@ -374,14 +374,14 @@ def _window_score(paragraph, start, literal, query_tokens):
 def _windows(text, query_tokens):
     cursor = 0
     byte_cursor = 0
-    after_bare_cr_break = False
+    protect_split_matches = False
     for boundary in [*list(_PARAGRAPH_BREAK.finditer(text)), None]:
         stop = boundary.start() if boundary else len(text)
         paragraph = text[cursor:stop]
         body = paragraph.encode("utf-8")
         # Only newly recognized breaks can require protecting a match
         # from a shifted cutoff. Keep established windows query-independent.
-        words = _TOKENS.finditer(paragraph) if after_bare_cr_break else iter(())
+        words = _TOKENS.finditer(paragraph) if protect_split_matches else iter(())
         word = next(words, None)
         char_start = 0
         offset = byte_cursor
@@ -424,7 +424,7 @@ def _windows(text, query_tokens):
             char_start += len(literal)
             start = end
         next_cursor = boundary.end() if boundary else len(text)
-        after_bare_cr_break = bool(boundary and re.search(r"\r(?!\n)", boundary.group()))
+        protect_split_matches = bool(boundary and re.search(r"\r(?!\n)|\u2028", boundary.group()))
         byte_cursor += len(body) + len(text[stop:next_cursor].encode("utf-8"))
         cursor = next_cursor
 
