@@ -298,36 +298,44 @@ def _sharp_s_terms(query: str, has_ligature: bool):
             yield match.start() + start, original, part[0]
 
 
-def _sharp_s_spellings(query: str):
-    """Recover indexed tokens and marked spellings from admitted text only."""
-    # Python gives 🤍 and 💙 the same category, but unicode61 joins only
-    # the former. In an isolated index, "a<symbol>b" matches "a b" exactly
-    # when the symbol is a separator. ASCII plus sharp s needs no probe.
+def _sharp_s_groups(query: str, has_ligature: bool) -> list[list[str]]:
+    """Use the cue index's tokenizer for symbol boundaries and case variants."""
     probe = None
 
     @lru_cache(maxsize=_MAX_QUERY_SPAN)
-    def joins_word(char: str) -> bool:
+    def indexed_char(char: str) -> str | None:
+        """Return the spelling inside a unicode61 word, or None for a separator."""
         nonlocal probe
         if char.isascii() or _SHARP_S.fullmatch(char):
-            return char.isalnum()
+            return char.lower() if char.isalnum() else None
         if char.isspace():
-            return False
+            return None
         if probe is None:
             probe = sqlite3.connect(":memory:")
             probe.execute("CREATE VIRTUAL TABLE words USING fts5(text)")
-            probe.execute("INSERT INTO words VALUES ('a b')")
-        separated = probe.execute("SELECT 1 FROM words WHERE words MATCH ?",
-                                  (f'"a{char}b"',)).fetchone()
-        return separated is None
+            probe.execute("CREATE VIRTUAL TABLE tokens USING fts5vocab(words, 'row')")
+        # The surrounding letters distinguish a separator (two tokens) from
+        # an ignored combining mark (one token, "ab"). Never write to the store.
+        probe.execute("INSERT OR REPLACE INTO words(rowid, text) VALUES (1, ?)", (f"a{char}b",))
+        terms = [row[0] for row in probe.execute("SELECT term FROM tokens")]
+        return terms[0][1:-1] if len(terms) == 1 else None
 
     try:
-        yield from _word_parts(query, joins_word)
+        return _group_spellings(query, has_ligature, indexed_char)
     finally:
         if probe is not None:
             probe.close()
 
 
-def _word_parts(query: str, joins_word: Callable[[str], bool]):
+def _word_parts(query: str, indexed_char: Callable[[str], str | None]):
+    def joins_word(char: str) -> bool:
+        return indexed_char(char) is not None
+
+    def in_run(char: str) -> bool:
+        # A separator in the literal index can become a letter on folding
+        # (U+0345 becomes ι), even across an indexed symbol.
+        return _FOLDABLE_WORD.fullmatch(char) is not None or joins_word(char)
+
     def attached_symbol(char: str) -> bool:
         return not char.isalnum() and unicodedata.category(char) != "Co" and joins_word(char)
 
@@ -339,14 +347,16 @@ def _word_parts(query: str, joins_word: Callable[[str], bool]):
         # Keep a symbol between letters, symbols at the word boundary and
         # the original span (including any private-use bullet) independently.
         # An identifier can continue past an indexed symbol (Weiß🤍Blau_Grau).
-        run = _intact_word(match, lambda char: char == "_" or joins_word(char))
+        run = _intact_word(match, in_run)
         attached = _intact_word(match, attached_symbol)
         # Search the identifier first, then its individual unicode61 words
         # as supplemental spellings without changing the OR term budget.
         tokens = ()
         if len(run) <= _MAX_QUERY_SPAN:
             tokens = tuple("".join(chars) for keep, chars in groupby(run, joins_word) if keep)
-            if len(tokens) > 1:
+            # A trailing separator may leave just one shortened literal token.
+            # Keep the complete run for its folded spelling as well.
+            if tokens != (run,):
                 tokens = (run, *tokens)
         cores = _LIGATURE_CORE if _LIGATURE.search(span) else _MARKED_WORD
         for core in cores.finditer(span):
@@ -370,7 +380,8 @@ def _folded_words(words: Iterable[str], has_ligature: bool) -> list[str]:
     return list(dict.fromkeys(normalized))
 
 
-def _sharp_s_groups(query: str, has_ligature: bool) -> list[list[str]]:
+def _group_spellings(query: str, has_ligature: bool,
+                     indexed_char: Callable[[str], str | None]) -> list[list[str]]:
     """Reserve priority for sharp-s hits, counting Weiß and Weiss as one word."""
     admitted: dict[str, str] = {}
     runs: dict[str, str] = {}
@@ -381,11 +392,28 @@ def _sharp_s_groups(query: str, has_ligature: bool) -> list[list[str]]:
     exact: dict[str, str] = {}
     parts: dict[str, str] = {}
     unmarked_parts: dict[str, str] = {}
+    sharp_variants: dict[str, str] = {}
     context: dict[str, str] = {}
+    context_variants: dict[str, str] = {}
+
+    def literal_key(word: str) -> str:
+        return "".join(" " if part is None else part for part in map(indexed_char, word))
 
     def remember(group: dict[str, str], spelling: str) -> None:
-        if len(group) < _MAX_QUERY_TERMS:
-            group.setdefault(_term_key(spelling), spelling)
+        key = _term_key(spelling)
+        first = group.get(key)
+        if first is None:
+            if len(group) < _MAX_QUERY_TERMS:
+                group[key] = spelling
+            return
+
+        # unicode61 can distinguish literals that Python folds together.
+        # Don't take another word's slot or promote context above sharp s.
+        variants = context_variants if group is context else sharp_variants
+        if spelling != first and len(variants) < _MAX_QUERY_TERMS:
+            literal = literal_key(spelling)
+            if literal != literal_key(first):
+                variants.setdefault(literal, spelling)
 
     for start, word, key in _sharp_s_terms(query, has_ligature):
         if len(admitted) == _MAX_QUERY_TERMS and key not in admitted:
@@ -403,7 +431,7 @@ def _sharp_s_groups(query: str, has_ligature: bool) -> list[list[str]]:
             # Python and unicode61 can disagree even on single-letter folds.
             remember(context, word)
 
-    for tokens, adjacent, span, original in _sharp_s_spellings(query):
+    for tokens, adjacent, span, original in _word_parts(query, indexed_char):
         for index, token in enumerate(tokens):
             if not _SHARP_S.search(token):
                 continue
@@ -418,11 +446,11 @@ def _sharp_s_groups(query: str, has_ligature: bool) -> list[list[str]]:
             remember(attached, adjacent)
         if span != original and len(span) <= _MAX_QUERY_SPAN:
             remember(intact, span)
-        if _term_key(original) not in exact:
-            remember(marked, original)
+        remember(exact if _term_key(original) in exact else marked, original)
 
     originals = [list(group.values()) for group in
-                 (runs, unmarked, attached, intact, marked, exact, parts, unmarked_parts)]
+                 (runs, unmarked, attached, intact, marked, exact, parts, unmarked_parts,
+                  sharp_variants)]
     if has_ligature:
         # Reserve slots for new words before case variants of context already
         # searched. Even those variants may be distinct in unicode61.
@@ -439,7 +467,7 @@ def _sharp_s_groups(query: str, has_ligature: bool) -> list[list[str]]:
         keys = _folded_words(group, has_ligature)
         fallbacks.append([key for key in keys if key not in seen][:_MAX_QUERY_TERMS])
         seen.update(keys)
-    return [*originals, list(context.values()), folded, *fallbacks]
+    return [*originals, list(context.values()), list(context_variants.values()), folded, *fallbacks]
 
 
 def _cue_searches(query: str) -> list[str]:

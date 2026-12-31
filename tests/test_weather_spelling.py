@@ -2,6 +2,7 @@
 
 import random
 from contextlib import closing
+from itertools import product
 
 import pytest
 
@@ -806,3 +807,89 @@ def test_ligature_inside_sharp_s_word_keeps_literal_context(weather_config):
         store.update_node("literal", title="ᏣᎳᎩ")
         build_cues(store, node_ids=["literal"])
         assert set(ids(store, query)) == {"exact", "literal", "folded"}
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_spelling_rotation(weather_config, seed):
+    rng = random.Random(seed)
+    spellings = ["Weiß", "GROẞ", "Straße", "Fußweg", "Grüße"]
+    rng.shuffle(spellings)
+    with closing(Store(weather_config)) as store:
+        store.add_node("Bruma", node_id="fog", audience="private")
+        store.add_node("Regen", node_id="plain", audience="private")
+        build_cues(store)
+        for title in spellings:
+            store.update_node("fog", title=title)
+            store.update_node("plain", title=title.casefold())
+            assert ids(store, title) == []
+            assert build_cues(store)["built"] == 2
+            assert ids(store, title) == ["fog", "plain"]
+            assert ids(store, title.casefold()) == ["plain"]
+
+    with closing(Store(weather_config, read_only=True)) as reopened:
+        last = spellings[-1]
+        for _ in range(3):
+            assert ids(reopened, last, limit=1) == ["fog"]
+            assert ids(reopened, last) == ["fog", "plain"]
+            assert ids(reopened, last.casefold()) == ["plain"]
+
+
+@pytest.mark.parametrize("suffix", ["ᾳ", "α\u0345"], ids=["composed", "decomposed"])
+def test_compound_with_iota(weather_config, suffix):
+    title = "Weiß🤍" + suffix
+    with closing(Store(weather_config)) as store:
+        store.add_node("weiss🤍αι", node_id="folded")
+        store.add_node("Bruma", node_id="fog")
+        build_cues(store)
+        assert ids(store, title) == ["folded"]
+        store.update_node("fog", title=title)
+        assert ids(store, title) == ["folded"]
+        assert build_cues(store, node_ids=["fog"])["built"] == 1
+        assert ids(store, title) == ["fog", "folded"]
+
+    with closing(Store(weather_config, read_only=True)) as reopened:
+        for query in (title, f"{title} heute", f"ﬁlm {title}"):
+            assert ids(reopened, query, limit=1) == ["fog"]
+            assert ids(reopened, query) == ["fog", "folded"]
+            assert ids(reopened, query, node_filter=lambda n: n["id"] != "fog") == ["folded"]
+
+
+@pytest.mark.parametrize("context", ["", "ﬁlm ", "ﬁlm ꮳꮃꭹweiss ᏣᎳᎩweiss "],
+                         ids=["plain", "ligature", "competing-context"])
+def test_distinct_indexed_case_variants(weather_config, context):
+    upper, lower = "ᏣᎳᎩWeiß", "ꮳꮃꭹWeiß"
+    assert upper.casefold() == lower.casefold()
+    with closing(Store(weather_config)) as store:
+        store.add_node(lower, node_id="literal")
+        store.add_node(lower.casefold(), node_id="folded")
+        build_cues(store)
+        queries = [f"{context}{upper} {lower}", f"{context}{lower} {upper}"]
+        for query in queries:
+            assert ids(store, query, limit=1) == ["literal"]
+            assert ids(store, query) == ["literal", "folded"]
+        store.add_node(upper, node_id="other")
+        build_cues(store, node_ids=["other"])
+        for query in queries:
+            assert set(ids(store, query, limit=2)) == {"literal", "other"}
+
+
+@pytest.mark.parametrize("letters", ["Wetter", "ÄÖÜäöü", "ΣԵДẞÄΣ"],
+                         ids=["ascii", "accented", "mixed"])
+def test_case_variants_leave_room_for_other_sharp_s_terms(weather_config, letters):
+    # These 64 spellings all match the same unicode61 token.
+    forms = product(*(char.upper() + char.lower() for char in letters))
+    prefix = " ".join("".join(chars) + "ß" for chars in forms)
+    terms = " ".join(f"w{i}" for i in range(30))
+    with closing(Store(weather_config)) as store:
+        store.add_node("Weiß", node_id="literal")
+        store.add_node("Weiss", node_id="folded")
+        build_cues(store)
+        assert ids(store, f"{prefix} {terms} Weiß") == ["literal", "folded"]
+        assert ids(store, f"{prefix} {terms} extra Weiß") == []
+
+        store.update_node("literal", title="ꮳꮃꭹWeiß")
+        store.update_node("folded", title="ᏣᎳᎩweiss")
+        build_cues(store)
+        pair = "ᏣᎳᎩWeiß ꮳꮃꭹWeiß"
+        assert ids(store, f"{prefix} {terms} {pair}") == ["literal", "folded"]
+        assert ids(store, f"{prefix} {terms} extra {pair}") == []
