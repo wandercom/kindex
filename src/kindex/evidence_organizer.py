@@ -102,8 +102,12 @@ def _timestamp(value):
         return None
     if type(value) is not str or not _TIME.fullmatch(value):
         _fail()
+    # Python 3.10's fromisoformat accepts only three or six fractional digits.
+    comparison, _, fraction = value[:-1].partition(".")
+    if fraction:
+        comparison += "." + fraction.ljust(6, "0")
     try:
-        return datetime.fromisoformat(value[:-1] + "+00:00")
+        return datetime.fromisoformat(comparison + "+00:00")
     except ValueError:
         _fail()
 
