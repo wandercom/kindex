@@ -298,7 +298,12 @@ def active_lock(node: dict) -> dict | None:
     expires_at = lock.get("expires_at")
     if expires_at:
         try:
-            if datetime.fromisoformat(expires_at) <= datetime.now():
+            if "expires_at_epoch" in lock:
+                expired = lock["expires_at_epoch"] <= datetime.now(timezone.utc).timestamp()
+            else:
+                # Older locks only recorded a local wall-clock deadline.
+                expired = datetime.fromisoformat(expires_at) <= datetime.now()
+            if expired:
                 return None
         except (ValueError, TypeError):
             pass  # unparseable expiry — keep the lock active rather than dropping it
