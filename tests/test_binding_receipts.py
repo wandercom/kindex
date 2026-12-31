@@ -6,9 +6,11 @@ import runpy
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from kindex.adapters import registry
 from kindex.adapters.base import AdapterMeta, IngestResult
 from kindex.adapters.pipeline import IngestConfig, run_adapter
 from kindex.config import Config
@@ -428,3 +430,38 @@ def test_renamed_csv_reader_matches_staged_import_after_reopen(tmp_path, at_limi
 
     (combined,) = import_batches(tmp_path / "combined", [rows])
     assert combined == replace(failure, created=first.created, skipped=repeat.skipped)
+
+
+@pytest.mark.parametrize("name", ["csv", "catalog"])
+def test_registered_csv_retry_reports_only_this_attempt(tmp_path, monkeypatch, name):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    reader = runpy.run_path(str(template / "kindex_adapter_csv.py"))["CSVAdapter"]
+
+    class Catalog(reader):
+        meta = replace(reader.meta, name="catalog")
+
+    plugin = reader() if name == "csv" else Catalog()
+    entry = SimpleNamespace(name=name, load=lambda: plugin)
+    monkeypatch.setattr(registry, "_cache", None)
+    monkeypatch.setattr(registry, "entry_points", lambda **kwargs: [entry])
+    adapter = registry.get(name)
+    assert adapter is plugin
+
+    target = Config(data_dir=str(tmp_path / "graph"))
+    path = tmp_path / "rows.csv"
+    prefix = "title,content\nPaste,leaf\nPaste,leaf\nGrain,"
+    path.write_text(prefix + "x" * (csv.field_size_limit() + 1), encoding="utf-8")
+    for created, skipped in [(1, 1), (0, 2)]:
+        with closing(Store(target)) as store:
+            result = run_adapter(adapter, store, path=str(path))
+        with closing(Store(target)) as reopened:
+            assert [node["title"] for node in reopened.all_nodes()] == ["Paste"]
+        assert (result.created, result.updated, result.skipped) == (created, 0, skipped)
+        assert len(result.errors) == 1
+        assert result.errors[0].startswith(f"{name}: Error: field larger than field limit")
+
+    path.write_text(prefix + "seed\n", encoding="utf-8")
+    with closing(Store(target)) as store:
+        assert run_adapter(adapter, store, path=str(path)) == IngestResult(created=1, skipped=2)
+    with closing(Store(target)) as reopened:
+        assert sorted(node["title"] for node in reopened.all_nodes()) == ["Grain", "Paste"]
