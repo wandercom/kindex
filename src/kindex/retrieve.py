@@ -1192,11 +1192,15 @@ def format_context_block(
 
             if not fits(tail, 600):
                 source = tail.split("\n", 2)[1] if tail.startswith("\n*Provenance: ") else ""
-                required = f"\n{source}" if source else ""
                 _, heading_text, constraints = tail.partition("\n\n### Active constraints\n")
+                tail = f"\n{source}" if source else ""
                 if heading_text:
-                    required += heading_text + constraints.partition("\n\n### ")[0].rstrip("\n")
-                tail = required + "\n" if required else ""
+                    rules = constraints.partition("\n\n### ")[0].rstrip("\n")
+                    # Keep actions and titles if verbose triggers consume the budget.
+                    if not fits(tail + heading_text + rules + "\n", 1):
+                        rules = "\n".join(line for line in rules.splitlines() if line.startswith("- ["))
+                    tail += heading_text + rules
+                tail = tail + "\n" if tail else ""
                 # With no constraints, a complete description and its source
                 # already precede the optional text. Allow a partial section.
                 if not heading_text and fits(tail, len(content)):

@@ -211,3 +211,16 @@ def test_open_questions_cannot_displace_blocking_constraint_or_source(store, bud
     assert block.count("### Active constraints\n- [block] Check ballast") == 1
     assert block.endswith("*[truncated to fit token budget]*")
     assert _estimate_tokens(block) <= budget
+
+
+def test_oversized_trigger_keeps_source_and_blocking_rule(store):
+    store.add_node("Check ballast", node_type="constraint",
+                   extra={"action": "block", "trigger": "launch " * 300})
+    row = {"id": "port", "title": "Port hull", "content": "keel" * 500,
+           "prov_source": "boat log"}
+    block = format_context_block(store, [row], level="full", max_tokens_approx=300)
+    assert "keel" * 150 in block
+    assert "*Provenance: source: boat log*" in block
+    assert "### Active constraints\n- [block] Check ballast" in block
+    assert block.endswith("*[truncated to fit token budget]*")
+    assert _estimate_tokens(block) <= 300
