@@ -141,3 +141,46 @@ def test_real_sim_replacement_settles_older_work_before_delivering_newest(b, ini
     assert summary["counts"].get("delivery", 0) == 1
     assert summary["last"].get("delivery") is not None
     assert summary["value"] == "unverified"
+
+
+def test_quiet_reviews_survive_health_outage_for_same_conversation(tmp_path, monkeypatch):
+    from kindex import sim_queue, supervisor
+    from kindex.config import Config
+    from kindex.store import Store
+
+    recorded = []
+    available = False
+
+    def record(scope, kind, **details):
+        if not available:
+            return False
+        recorded.append(details["event_id"])
+        return True
+
+    monkeypatch.setattr(supervisor, "record_health", record)
+    cfg = Config(data_dir=str(tmp_path))
+    store = Store(cfg)
+    try:
+        for review_id in ("r1", "r2"):
+            sim_queue.flush_receipts(store)
+            job = {"conversation_id": "c", "review_id": review_id, "scope": {}}
+            store.set_meta(sim_queue.QUEUE_META, json.dumps([job]))
+            claim, recovered = sim_queue.claim_next(store)
+            assert claim is not None and not recovered
+            sim_queue.acknowledge(store, claim, state="reviewed_quiet", reason="below_threshold",
+                                  health_state="reviewed_quiet", health_reason="no_findings",
+                                  outcome="quiet")
+            sim_queue.flush_receipts(store)
+    finally:
+        store.close()
+
+    available = True
+    store = Store(cfg)
+    try:
+        assert sim_queue.claim_next(store) == (None, False)
+        sim_queue.flush_receipts(store)
+        assert sorted(recorded) == ["r1:result", "r2:result"]
+        sim_queue.flush_receipts(store)
+        assert len(recorded) == 2
+    finally:
+        store.close()

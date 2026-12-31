@@ -12,6 +12,7 @@ from .privacy import redact
 CLAIM_META = "sim.claim"
 QUEUE_META = "sim.queue"
 PENDING_META = "sim.pending"
+HEALTH_RETRY_PREFIX = "sim.health_retry."
 
 
 class SavedSim(BaseModel):
@@ -206,8 +207,14 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
                 if health_state in {"completed", "reviewed_quiet"}:
                     updated["reviewed_at"] = receipt.completed_at
                 _put(store, state_key, updated)
-            # One latest terminal receipt per conversation, not a history/retry ledger.
-            _put(store, "sim.receipt." + conv, receipt.model_dump())
+            # Preserve only unsettled health work when replacing the latest receipt.
+            key = "sim.receipt." + conv
+            prior = store.get_meta(key)
+            if prior:
+                old = ReviewReceipt.model_validate_json(prior)
+                if old.health_pending:
+                    _put(store, HEALTH_RETRY_PREFIX + old.attempt_id, old.model_dump(exclude={"result"}))
+            _put(store, key, receipt.model_dump())
             store.conn.execute("DELETE FROM meta WHERE key=?", (CLAIM_META,))
             store.conn.commit()
         except BaseException:
@@ -219,7 +226,12 @@ def acknowledge(store, claim: ReviewClaim, *, state: str, reason: str,
 def flush_receipts(store) -> None:
     """Replay terminal health output after an interrupted post-commit handoff."""
     from .supervisor import record_health
-    for row in store.conn.execute("SELECT key,value FROM meta WHERE key LIKE 'sim.receipt.%'").fetchall():
+    rows = store.conn.execute(
+        "SELECT key,value FROM meta WHERE key GLOB ? "
+        "UNION ALL SELECT key,value FROM meta WHERE key GLOB 'sim.receipt.*'",
+        (HEALTH_RETRY_PREFIX + "*",),
+    ).fetchall()
+    for row in rows:
         receipt = ReviewReceipt.model_validate_json(row["value"])
         if not receipt.health_pending:
             continue
@@ -239,5 +251,9 @@ def flush_receipts(store) -> None:
         # event ids make a later replay idempotent.
         if not settled:
             continue
-        receipt.health_pending = False
-        store.set_meta(row["key"], receipt.model_dump_json())
+        if row["key"].startswith(HEALTH_RETRY_PREFIX):
+            store.conn.execute("DELETE FROM meta WHERE key=?", (row["key"],))
+            store.conn.commit()
+        else:
+            receipt.health_pending = False
+            store.set_meta(row["key"], receipt.model_dump_json())
