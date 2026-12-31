@@ -69,6 +69,16 @@ _QUOTED_LABEL = (
 # parameters are checked separately. Keep checking assignments in the label.
 _INLINE_LINK = r"[*_]{0,3}!?\[[^\]=\r\n]*\]\([^\r\n)]*\)(?![*_]{0,3}[^\S\r\n]*=)"
 _COOKIE_PAIR = r"[^\s=]+[^\S\r\n]*="
+# A flat caption has multiple words, without flow delimiters or assignments.
+_CAPTION_WORD = r'[^\s\[\]{},:"=]+'
+_CAPTION_TEXT = rf"(?=\w){_CAPTION_WORD}(?:[^\S\r\n]+{_CAPTION_WORD})+"
+_BRACKETED_CAPTION = rf"\[{_CAPTION_TEXT}\][^\S\r\n]*(?:[\r\n]|\Z)"
+# Require both a unit and trailing prose to distinguish a measurement from
+# a numeric credential or a cookie pair immediately after the annotation.
+_MEASUREMENT = (
+    rf"\[{_CAPTION_TEXT}[^\S\r\n]*=[^\S\r\n]*[+-]?\d+(?:\.\d+)?[°%]\]"
+    rf"[^\S\r\n]+(?!{_COOKIE_PAIR})\w"
+)
 # A flat sequence ends at the first ']'. An apostrophe following a word
 # character is literal, so it cannot extend a label across the next one.
 # Nested or quoted items can contain ']' and need the final bracket.
@@ -112,17 +122,19 @@ _QUOTED_PROSE = (
     r"(?P=quote)(?![^\S\r\n]*=)))"
 )
 # Both redaction passes must leave an empty heading's paragraph available
-# for independent credential checks. An inline link can stand alone even
-# when indented, so recognize it before testing for nested YAML values.
+# for independent credential checks. Links and annotated prose can be
+# indented, but a standalone bracketed caption could then be a YAML list.
 _EMPTY_COOKIE = (
     rf"(?P<heading>(?P<indent>{_HEADER_START})Cookie:)"
     rf"(?=(?:[^\S\r\n]*{_LINE_BREAK}){{2,}}"
-    rf"(?:[^\S\r\n]*(?:{_LIST_MARKER})?{_INLINE_LINK}"
-    # A block mapping belongs to Cookie only if its key is indented
-    # further than the heading. A label at the same level starts a paragraph.
-    r"|(?!(?P=indent)[^\S\r\n]+\S[^:\r\n]*:[^\S\r\n]+\S)"
-    # An indented scalar, including a list item, can end in a YAML comment.
-    rf"(?![^\S\r\n]+(?:{_LIST_MARKER})?\S+(?:[^\S\r\n]+#|[^\S\r\n]*(?:[\r\n]|\Z)))"
+    rf"(?:[^\S\r\n]*(?:{_LIST_MARKER})?(?:{_INLINE_LINK}|{_MEASUREMENT})"
+    rf"|(?!(?P=indent)[^\S\r\n]+)[^\S\r\n]*{_BRACKETED_CAPTION}"
+    # YAML permits a sequence dash aligned with its parent key. A mapping
+    # without the dash still needs deeper indentation to belong to Cookie.
+    r"|(?!(?P=indent)-?[^\S\r\n]+\S[^\r\n]*:[^\S\r\n]+\S)"
+    # A scalar, including an aligned sequence item, can end in a YAML comment.
+    rf"(?!(?:[^\S\r\n]+(?:{_LIST_MARKER})?|(?P=indent)-[^\S\r\n]+)"
+    r"\S+(?:[^\S\r\n]+#|[^\S\r\n]*(?:[\r\n]|\Z)))"
     # Always consume a marker so backtracking cannot mistake it for prose.
     rf"[^\S\r\n]*(?:{_LIST_MARKER}|(?!{_LIST_MARKER}))"
     # A cookie name can contain apostrophes. Check the entire leading
