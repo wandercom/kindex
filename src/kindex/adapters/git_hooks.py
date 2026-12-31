@@ -1,6 +1,7 @@
 """Git hooks adapter — capture commits and surface constraints on push."""
 
 import json
+import locale
 import os
 import subprocess
 from pathlib import Path
@@ -167,11 +168,11 @@ def ingest_recent_commits(store: "Store", repo_path: str | Path = ".",
             return []
         if result.returncode != 0:
             return []
-        # Git separates records with LF. Text mode would turn a literal CR
-        # in a subject into another LF before we can check the field count.
+        # Match subprocess text mode's encoding without translating a literal
+        # CR in a subject into Git's LF record separator.
         output = result.stdout
         if isinstance(output, bytes):
-            output = output.decode("utf-8")
+            output = output.decode(locale.getpreferredencoding(False))
         return output.split("\n")
 
     separator = "|"
