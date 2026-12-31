@@ -149,10 +149,10 @@ class _BindingChanged(Exception):
 
 
 _ACTIVE = "referent IS NOT NULL AND status = 'active'"
+_MAX_SWEEP_RETRIES = 4
 _CLEAR_SETTLE_SECONDS = 0.1
 _OBSERVATION = f"""
-    SELECT nodes.*, nodes.rowid AS binding_rowid, data_version,
-           total_changes() AS local_changes,
+    SELECT nodes.*, data_version, total_changes() AS local_changes,
            (SELECT COALESCE(MAX(id), 0) FROM activity_log) AS last_activity
     FROM nodes CROSS JOIN pragma_data_version
     WHERE nodes.id = ? AND {_ACTIVE}
@@ -169,8 +169,8 @@ def _snapshot_current(store: "Store", row: Row) -> bool:
 
 
 # An upsert can reuse every column, including the rowid, and commit before
-# its activity is logged. Only repeated contention on a marker write needs
-# a per-binding generation. A TEMP trigger would miss other connections.
+# its activity is logged. A contested read needs a per-binding generation
+# even when it finds no marker to write. TEMP triggers miss other connections.
 _WATCH_PREFIX = "_kindex.referent_watch."
 _WATCH_PATTERN = _WATCH_PREFIX + "[0-9a-f]" * 32
 _WATCH_EVENTS = (
@@ -294,30 +294,6 @@ def _watched_binding(store: "Store", key: str | None, node_id: str) -> Row | Non
     ).fetchone()
 
 
-def _same_binding(store: "Store", row: Row) -> Row | None:
-    """Refresh a snapshot across edits that leave the active binding intact."""
-    # A replacement import can correct populated dates without changing the
-    # file or digest. Its log entry commits with the update. Otherwise keep
-    # checking the dates: an upsert can commit before its activity is logged.
-    return store.conn.execute(
-        _OBSERVATION + """
-        AND nodes.rowid = ? AND referent = ?
-        AND (
-            (created_at, asserted_at, true_of) IS (?, ?, ?)
-            OR EXISTS (
-                SELECT 1 FROM activity_log WHERE id > ? AND target_id = nodes.id
-                AND action = 'import_node'
-            )
-        )
-        AND NOT EXISTS (
-            SELECT 1 FROM activity_log WHERE id > ? AND target_id = nodes.id
-            AND action IN ('bind_referent', 'add_node', 'delete_node')
-        )""",
-        (row["id"], row["binding_rowid"], row["referent"], row["created_at"],
-         row["asserted_at"], row["true_of"], row["last_activity"], row["last_activity"]),
-    ).fetchone()
-
-
 def _stale_marker(node: dict) -> object:
     extra = node.get("extra")
     return extra.get("referent_stale") if isinstance(extra, dict) else None
@@ -433,27 +409,25 @@ def _sweep_node(
     store: "Store", node_id: str, base: Path | None, lifetime: ExitStack
 ) -> tuple[Row, ReferentCheck, bool] | None:
     """Retry interrupted reads and marker writes without blocking later nodes."""
-    # After the initial attempts, retry only a contested generation or
-    # a file that changed during inspection, within the limits below.
-    binding_attempts = 3
     watches: list[str] = []
     watch_next = False
     generation: str | None = None
-    pending: Row | None = None
+    previous_target: str | None = None
+    stop_on_rebind = False
     settle_by: float | None = None
     for attempt in count():
-        if attempt < binding_attempts or watch_next:
-            if watch_next:
-                generation = _watch_binding(store, node_id, watches, lifetime)
-                watch_next = False
-            row = store.conn.execute(_OBSERVATION, (node_id,)).fetchone()
-        elif pending is not None:
-            row = _same_binding(store, pending)
-        else:
-            return None
-        pending = None
+        if watch_next:
+            generation = _watch_binding(store, node_id, watches, lifetime)
+            watch_next = False
+        row = store.conn.execute(_OBSERVATION, (node_id,)).fetchone()
         if row is None:
             return None
+        # An unrelated commit can interrupt any read. Only stop following
+        # a read-only retry if the target itself changed twice in a row.
+        rebound = previous_target is not None and row["referent"] != previous_target
+        if rebound and stop_on_rebind:
+            return None
+        previous_target = row["referent"]
         node = store._row_to_dict(row)
         marker = _stale_marker(node)
         before = _file_version(node, base) if attempt or marker else None
@@ -461,11 +435,12 @@ def _sweep_node(
         clearing = check.status == "fresh" and bool(marker)
         demoting = check.status in ("stale", "missing")
         needs_marker = demoting or clearing
+        stop_on_rebind = rebound and not needs_marker
 
         # A touch and a same-size rewrite look alike to stat(). If a clear
         # keeps racing the file, allow a short window for a stable re-read
         # without letting a continuous writer hold up the rest of the sweep.
-        final_attempt = attempt >= binding_attempts + 1
+        final_attempt = attempt >= _MAX_SWEEP_RETRIES
         if final_attempt and clearing:
             now = monotonic()
             if settle_by is None:
@@ -473,19 +448,17 @@ def _sweep_node(
             final_attempt = now >= settle_by
 
         def validate(observed: Row) -> Row | None:
-            nonlocal pending, watch_next
+            nonlocal watch_next
             current = observed
             if not _snapshot_current(store, observed):
-                if not attempt:
+                # Give a contested marker write one optimistic retry. A
+                # read-only result needs a watch on its very first retry.
+                if needs_marker and attempt < 2:
+                    watch_next = attempt == 1
                     return None
-                if needs_marker or generation is not None:
-                    # The upsert and its log commit separately. Only the
-                    # generation distinguishes a replacement from a late log.
-                    current = _watched_binding(store, generation, node_id)
-                    watch_next = current is None and not final_attempt
-                else:
-                    current = _same_binding(store, observed)
+                current = _watched_binding(store, generation, node_id)
                 if current is None:
+                    watch_next = True
                     return None
             elif not clearing:
                 return observed
@@ -503,13 +476,11 @@ def _sweep_node(
                 after = _file_version(node, base)
                 if before == after and (before is not None or not clearing):
                     return current
-            if not final_attempt:
-                pending = current
             return None
 
         current = validate(row)
         if current is None:
-            if attempt and not needs_marker and pending is None and not watch_next:
+            if final_attempt:
                 return None
             continue
         # A concurrent sweep may have recorded or cleared the finding.
@@ -521,7 +492,8 @@ def _sweep_node(
             row, cleared = _update_marker(store, current, check, validate, watches)
             return row, check, cleared
         except _BindingChanged:
-            continue
+            if final_attempt:
+                return None
 
 
 def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:

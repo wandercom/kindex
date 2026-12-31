@@ -521,6 +521,68 @@ def _add_sketch(store, key, path):
     )
 
 
+@pytest.mark.parametrize("replacement", ["upsert", "delete-recreate", "new-path"])
+@pytest.mark.parametrize("delayed", [False, True], ids=["logged", "before-log"])
+def test_fresh_retry_rechecks_replacement(tmp_path, monkeypatch, replacement, delayed):
+    from kindex import referent
+
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"gold")
+    target = tmp_path / ("x" * 256) if replacement == "new-path" else sketch
+    changed = tmp_path / "changed"
+    changed.write_bytes(b"lead")
+    monkeypatch.setattr("kindex.store._now", lambda: "2026-01-01T00:00:00")
+    monkeypatch.setattr("kindex.store._utc_now", lambda: "2026-01-01T00:00:00Z")
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "z", changed)
+        _add_sketch(store, "a", sketch)  # SQLite can reuse the last rowid.
+        expected = _library_state(store)
+        expected[0]["referent"]["path"] = target.name
+        is_file = Path.is_file
+        hash_file = referent.hash_file
+        reads = 0
+        log = writer._log
+        pending = []
+        if delayed:
+            monkeypatch.setattr(writer, "_log", lambda *args: pending.append(args))
+
+        def inspect(path):
+            if path == target == sketch and reads == 2:
+                # A transient inspection error need not change the file's stat.
+                raise OSError(errno.EIO, "inspection failed")
+            return is_file(path)
+
+        def replace_after_read(path):
+            nonlocal reads
+            digest = hash_file(path)
+            if path == sketch:
+                reads += 1
+                if reads == 1:
+                    writer.atomic_extra_update("z", lambda extra: extra.update(progress=True))
+                elif reads == 2:
+                    # The retry read the original file successfully. Both
+                    # operations commit before their best-effort log entries.
+                    if replacement == "delete-recreate":
+                        writer.delete_node("a")
+                    _add_sketch(writer, "a", target)
+                    assert writer.peek_node("a") == expected[0]
+            return digest
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        monkeypatch.setattr(referent, "hash_file", replace_after_read)
+        report = stale_sweep(store, tmp_path)
+        if delayed:
+            actions = ["delete_node", "add_node"] if replacement == "delete-recreate" else ["add_node"]
+            assert [args[0] for args in pending] == actions
+        for args in pending:
+            log(*args)
+        assert reads == 2
+        assert report["fresh"] == 0
+
+    _check_contested_sweep(config, report, expected)
+
+
 @pytest.mark.parametrize("replacement", ["upsert", "delete-recreate", "import"])
 @pytest.mark.parametrize("during", ["inspection", "marker"])
 @pytest.mark.parametrize("same_connection", [False, True], ids=["other", "same"])
