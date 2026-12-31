@@ -49,7 +49,7 @@ def _add(conn, drawer, label, at, *, submitted=False, lease=None, error=None):
     return alert_id
 
 
-def _check(conn, unread, state, at, *, error=None):
+def _check(conn, unread, state, at, *, accepted_at=None, error=None):
     before = notifications.inbox_snapshot(conn)
     assert before["unread_count"] == unread
     changes = conn.total_changes
@@ -58,7 +58,7 @@ def _check(conn, unread, state, at, *, error=None):
     assert notifications.inbox_snapshot(conn) == before
     assert desktop["state"] == state
     assert desktop["attempted_at"] == at.isoformat()
-    assert desktop["accepted_at"] == (at.isoformat() if state == "submitted" else None)
+    assert desktop["accepted_at"] == (accepted_at.isoformat() if accepted_at is not None else None)
     assert desktop["error"] == error
 
 
@@ -79,9 +79,9 @@ def test_unread_attempt_without_lease(inbox, seed):
     older = MIDNIGHT - timedelta(seconds=20)
     lease = _add(inbox, "cedar", "crest", older, lease=same_instant)
     _check(inbox, 3, "expired", MIDNIGHT)
-    failure = MIDNIGHT + rng.randint(1, 1000) * TICK
-    failed = _add(inbox, "mulberry", "crest", failure, error="timeout")
-    _check(inbox, 4, "failed", failure, error="timeout")
+    latest = MIDNIGHT + rng.randint(1, 1000) * TICK
+    failed = _add(inbox, "mulberry", "crest", latest, error="timeout")
+    _check(inbox, 4, "failed", latest, error="timeout")
     inbox.execute(
         "UPDATE health_alert_transports SET claim_until=? WHERE alert_id=?",
         ((MIDNIGHT + TICK).timestamp(), lease),
@@ -103,11 +103,22 @@ def test_unread_attempt_without_lease(inbox, seed):
                       (MIDNIGHT.timestamp(), cedar))
     else:
         inbox.execute("DELETE FROM health_alerts WHERE id=?", (cedar,))
-    _check(inbox, 3, "submitted", failure)
+    _check(inbox, 3, "submitted", latest, accepted_at=latest)
+
+    # A failed retry retains its earlier acceptance. Only the error gives it
+    # priority over the other drawer's success one microsecond later.
+    retry = latest - TICK
+    inbox.execute(
+        """UPDATE health_alert_transports SET attempted_at=?, error='timeout'
+           WHERE alert_id=? AND name='desktop'""",
+        (retry.timestamp(), lease),
+    )
+    _check(inbox, 3, "failed", retry, accepted_at=older, error="timeout")
 
     # An unread alert with a fresh desktop receipt has no attempt to report.
     inbox.execute(
-        "UPDATE health_alert_transports SET attempted_at=NULL, accepted_at=NULL WHERE alert_id=?",
+        """UPDATE health_alert_transports SET attempted_at=NULL, accepted_at=NULL, error=NULL
+           WHERE alert_id=?""",
         (lease,),
     )
-    _check(inbox, 3, "submitted", failure)
+    _check(inbox, 3, "submitted", latest, accepted_at=latest)
