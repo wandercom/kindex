@@ -83,9 +83,12 @@ def sample(clock, uncertainty_ms, anchor=None):
         raise ValueError("Invalid local clock")
     lower_ns = math.floor(before * 1_000_000_000)
     upper_ns = math.ceil(after * 1_000_000_000)
+    # Scaling a float first can round a fractional millisecond down to an integer.
+    numerator, denominator = wall.as_integer_ratio()
+    wall_ms = (numerator * 1000 + denominator - 1) // denominator
     # The wall sample lies somewhere inside this interval. Attribute the
     # entire bracket to elapsed time; a scheduler stall cannot extend expiry.
-    result = {"wall_upper_ms": math.ceil(wall * 1000) + uncertainty_ms
+    result = {"wall_upper_ms": wall_ms + uncertainty_ms
                             + (upper_ns - lower_ns + 999_999)//1_000_000,
               "monotonic_ns": upper_ns}
     if anchor is not None:
