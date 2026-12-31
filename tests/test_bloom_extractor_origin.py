@@ -52,12 +52,14 @@ class Claim(BaseModel, frozen=True):
 
 
 class Entry(BaseModel):
-    """Only opaque identifiers, digests and tokens come from the store."""
+    """The claim comes from the test. Keep the first receipt and review binding."""
 
     claim: Claim
     candidate_id: str
     source_digest: str
     payload_digest: str
+    created_at: str
+    expires_at: str
     token: str | None = None
     node_id: str | None = None
 
@@ -95,17 +97,18 @@ def _pending_entry(store, claim, candidate_id):
     return Entry(
         claim=claim, candidate_id=candidate_id,
         source_digest=shown["source_digest"], payload_digest=shown["payload_digest"],
+        created_at=shown["created_at"], expires_at=shown["expires_at"],
     )
 
 
 def _candidate_origin(candidate):
-    """Check the display fields on a fresh queue, independently of the decoder."""
+    """Read the public display fields independently of the decoder."""
     pair = candidate.get("engine"), candidate.get("engine_version")
     return None if pair == (None, None) else pair
 
 
 def _check_evidence(candidate, entry):
-    """A previously populated queue may have no computed display fields."""
+    assert _candidate_origin(candidate) == entry.claim.origin
     origin = extractors.ExtractorOrigin.from_candidate(candidate)
     if entry.claim.engine is None:
         assert origin is None
@@ -120,6 +123,7 @@ def _check_review(shown, entry):
     assert (shown["title"], shown["content"]) == (entry.claim.title, entry.claim.content)
     assert shown["source_digest"] == entry.source_digest
     assert shown["payload_digest"] == entry.payload_digest
+    assert (shown["created_at"], shown["expires_at"]) == (entry.created_at, entry.expires_at)
     assert entry.token and shown["review_token"] == entry.token
     assert _candidate_origin(shown) == entry.claim.origin
 
@@ -129,6 +133,7 @@ def _record_acceptance(entry, receipt):
     assert receipt["id"] == entry.candidate_id
     assert receipt["source_digest"] == entry.source_digest
     assert receipt["payload_digest"] == entry.payload_digest
+    assert (receipt["created_at"], receipt["expires_at"]) == (entry.created_at, entry.expires_at)
     assert receipt["reviewed_by"] == entry.claim.reviewer
     assert receipt["review_method"] == entry.claim.method
     assert receipt["reviewed_at"]
@@ -162,13 +167,13 @@ def _check_single_source(store, entry):
     """For an unambiguous source both lookup forms must agree with the proposal."""
     claim = entry.claim
     candidate = store.get_capture_candidate(entry.candidate_id)
-    assert _candidate_origin(candidate) == claim.origin
     _check_evidence(candidate, entry)
     assert _lookup(store, entry.source_digest, entry.candidate_id) == claim.origin
     origin = extractors.get_extractor_origin(store, entry.source_digest)
     assert origin is not None
     assert (origin.engine, origin.engine_version) == claim.origin
     assert origin.source_digest(claim.title, claim.content) == entry.source_digest
+    return origin
 
 
 def _node_origin(node):
@@ -201,6 +206,7 @@ def _review_and_promote(store, entry):
     node = store.get_node(entry.node_id)
     _check_node(node, entry)
     assert _node_origin(node) == entry.claim.origin
+    assert len(_proposing_agents(node, entry.claim)) == (0 if entry.claim.engine is None else 1)
     return node
 
 
@@ -224,6 +230,15 @@ def _cli(data, *args, payload=None, expected_exit=0):
 
 def _cli_json(data, *args):
     return json.loads(_cli(data, *args, "--json").stdout)
+
+
+def _check_cli_quarantine(data):
+    result = _cli(data, "search", "bloom", "--json")
+    if result.stdout.strip():
+        assert json.loads(result.stdout) == []
+    else:
+        # The CLI also reports an empty search on stderr with success status.
+        assert result.stderr.strip() == "No results."
 
 
 def _cli_review(data, entry):
@@ -252,7 +267,7 @@ def _cli_accept(data, entry):
 def test_clean_stores_distinguish_engine_and_version(tmp_path):
     claims = [
         Claim(), Claim(engine_version="2"), Claim(engine="deterministic"),
-        Claim(method="manual inspection"), Claim(engine_version=""),
+        Claim(reviewer="observer", method="manual inspection"), Claim(engine_version=""),
     ]
     entries = []
     for index, claim in enumerate(claims):
@@ -266,8 +281,10 @@ def test_clean_stores_distinguish_engine_and_version(tmp_path):
     assert len({entry.payload_digest for entry in entries}) == 1
     for index, entry in enumerate(entries):
         with closing(_store(tmp_path / str(index))) as store:
-            _check_single_source(store, entry)
-            _review_and_promote(store, entry)
+            origin = _check_single_source(store, entry)
+            node = _review_and_promote(store, entry)
+            assert _proposing_agents(node, entry.claim) == [origin.actor()]
+            assert [row["id"] for row in store.fts_search("bloom")] == [entry.node_id]
 
 
 def test_omitted_and_empty_versions_keep_the_same_source_reference(tmp_path):
@@ -378,6 +395,10 @@ def test_mixed_batch_preserves_the_first_proposer_of_each_item(tmp_path):
     pytest.param(Claim(), id="keyword-1"),
     pytest.param(Claim(engine_version="2"), id="keyword-2"),
     pytest.param(Claim(engine="llm", method="manual inspection"), id="llm-1"),
+    pytest.param(Claim(
+        title="Carré C", content="bloom rose\u0301 bud 🌱", engine="llm",
+        engine_version="trial-β.2", reviewer="observer", method="keyword",
+    ), id="independent-review-method"),
 ])
 def test_cli_promotes_exact_claim_with_the_original_engine_and_version(tmp_path, claim):
     data = tmp_path / "graph"
@@ -386,6 +407,7 @@ def test_cli_promotes_exact_claim_with_the_original_engine_and_version(tmp_path,
         assert extractors.stage_candidates(store, claim.extraction()) == [entry.candidate_id]
         assert store.fts_search("bloom") == []
 
+    _check_cli_quarantine(data)
     shown = _cli_review(data, entry)
     # A second engine cannot take over the proposal between show and accept.
     rival = claim.model_copy(update={"engine": "deterministic", "engine_version": "3.5"})
@@ -403,11 +425,54 @@ def test_cli_promotes_exact_claim_with_the_original_engine_and_version(tmp_path,
     _check_review(shown, entry)
     assert _node_origin(promoted) == claim.origin
     assert _node_origin(node) == claim.origin
-    assert _proposing_agents(promoted, claim)
+    assert len(_proposing_agents(promoted, claim)) == 1
     assert _proposing_agents(node, claim) == _proposing_agents(promoted, claim)
     with closing(_store(data)) as store:
         assert _lookup(store, entry.source_digest, entry.candidate_id) == claim.origin
         assert _lookup(store, entry.source_digest) == claim.origin
+
+
+def test_cli_manual_capture_stays_unattributed_in_a_mixed_queue(tmp_path):
+    data = tmp_path / "graph"
+    claim = Claim(engine=None, engine_version="", reviewer="observer", method="keyword")
+    created = json.loads(_cli(data, "candidate", "create", "--json", payload={
+        "title": claim.title, "content": claim.content, "source_digest": MANUAL_SOURCE,
+        "ttl_days": 5,
+    }).stdout)
+    assert set(created) == {"id", "status", "payload_digest", "created_at", "expires_at"}
+    assert created["status"] == "pending"
+    with closing(_store(data)) as store:
+        manual = _pending_entry(store, claim, created["id"])
+        assert manual.source_digest == MANUAL_SOURCE
+        assert created["payload_digest"] == manual.payload_digest
+        assert created["created_at"] == manual.created_at
+        assert created["expires_at"] == manual.expires_at
+    _check_review(_cli_review(data, manual), manual)
+
+    # The reviewer will use an engine name as the method. The first proposal
+    # must remain manual even after an extractor submits that same payload.
+    with closing(_store(data)) as store:
+        rival = claim.model_copy(update={"engine": "keyword", "engine_version": "1"})
+        assert extractors.stage_candidates(store, rival.extraction(), ttl_days=1) == [
+            manual.candidate_id
+        ]
+        other = _stage(store, Claim(
+            title="Plot B", content="sprout lilás stem", engine_version="2",
+        ))
+        assert store.candidate_review_token(manual.candidate_id) == manual.token
+        assert store.all_nodes(limit=10) == []
+    _check_review(_cli_json(data, "candidate", "show", manual.candidate_id), manual)
+    promoted = _cli_accept(data, manual)
+    displayed = _cli_json(data, "show", manual.node_id)
+    for node in (promoted, displayed):
+        _check_node(node, manual)
+        assert _node_origin(node) is None
+        assert not _proposing_agents(node, claim)
+    assert [row["id"] for row in _cli_json(data, "search", "bloom")] == [manual.node_id]
+    _check_review(_cli_review(data, other), other)
+    with closing(_store(data)) as store:
+        assert _lookup(store, MANUAL_SOURCE, manual.candidate_id) is None
+        _check_single_source(store, other)
 
 
 def test_cli_stale_review_keeps_the_proposal_for_a_fresh_review(tmp_path):
@@ -478,6 +543,34 @@ def test_shared_digest_does_not_attribute_an_unrelated_proposal(tmp_path, manual
         assert pending == [entry.claim.origin for entry in order]
         assert store.erase_capture_candidate(unrelated.candidate_id) is True
         assert _lookup(store, digest, extracted.candidate_id) == extracted.claim.origin
+
+
+def test_identical_payload_and_source_stay_local_to_the_selected_profile(tmp_path):
+    indoor = Config(data_dir=str(tmp_path / "graph-a"), active_profile="indoor")
+    outdoor = Config(data_dir=str(tmp_path / "graph-b"), active_profile="outdoor")
+    with closing(Store(indoor)) as first, closing(Store(outdoor)) as second:
+        extracted = _stage(first, Claim(engine_version="2"))
+        manual = _stage_manual(second, extracted.claim, extracted.source_digest)
+        assert manual.payload_digest == extracted.payload_digest
+        for store, entry in ((first, extracted), (second, manual)):
+            entry.token = store.candidate_review_token(entry.candidate_id)
+            assert store.fts_search("bloom") == []
+
+    for config, entry in ((outdoor, manual), (indoor, extracted)):
+        with closing(Store(config)) as store:
+            assert store.get_meta("kin_profile") == config.active_profile
+            assert store.db_path.parent == Path(config.data_dir)
+            (pending,) = store.list_capture_candidates(limit=10)
+            assert pending["id"] == entry.candidate_id
+            assert _lookup(store, entry.source_digest) == entry.claim.origin
+            _check_evidence(store.get_capture_candidate(entry.candidate_id), entry)
+            _accept(store, entry)
+        with closing(Store(config)) as store:
+            node = store.get_node(entry.node_id)
+            _check_node(node, entry)
+            assert _node_origin(node) == entry.claim.origin
+            assert _lookup(store, entry.source_digest) == entry.claim.origin
+            assert [r["id"] for r in store.fts_search("bloom")] == [entry.node_id]
 
 
 def test_mcp_candidate_show_returns_the_same_proposal_and_review_token(tmp_path, monkeypatch):
@@ -636,14 +729,31 @@ def _check_replay(result, entry):
     assert result["receipt"]["sha256"]
 
 
-def test_first_extraction_preserves_an_existing_manual_replay_receipt(tmp_path):
+@pytest.mark.parametrize("projected", [False, True], ids=["plain", "generated-fields"])
+def test_first_extraction_preserves_an_existing_manual_replay_receipt(tmp_path, projected):
     with closing(_store(tmp_path)) as store:
         manual = _stage_manual(store, Claim())
         at = _prepare_replay(store, manual)
-        original = store.get_capture_candidate(manual.candidate_id)
-        token = store.candidate_review_token(manual.candidate_id)
-        replay = _replay(store, manual, at)
+        database = store.db_path
+        config = store.config
+
+    if projected:
+        # Reproduce the older display layout for a manual row. Its virtual
+        # columns have no values. No historical origin encoding is needed.
+        with closing(sqlite3.connect(database)) as fixture:
+            fixture.executescript("""
+                ALTER TABLE capture_candidates ADD COLUMN engine TEXT AS (NULL) VIRTUAL;
+                ALTER TABLE capture_candidates ADD COLUMN engine_version TEXT AS (NULL) VIRTUAL;
+            """)
+
+    # Obtain a receipt on each original layout before the next writer opens.
+    with closing(open_query_store(config)) as reader:
+        original = reader.get_capture_candidate(manual.candidate_id)
+        assert _candidate_origin(original) is None
+        token = reader.candidate_review_token(manual.candidate_id)
+        replay = _replay(reader, manual, at)
         _check_replay(replay, manual)
+    with closing(_store(tmp_path)) as store:
         fresh = _stage(store, Claim(
             title="Plot B", content="bloom lilás stem", engine_version="2",
         ))
@@ -676,6 +786,8 @@ def test_competing_version_cannot_replace_a_reviewed_proposal(tmp_path, first, r
         assert store.get_capture_candidate(entry.candidate_id) == before
         assert store.candidate_review_token(entry.candidate_id) == entry.token
         assert _replay(store, entry, at) == issued
+        signature = issued["receipt"]["sha256"]
+        assert _replay(store, entry, at, expected_receipt_sha256=signature) == issued
         _accept(store, entry)
 
     with closing(_store(tmp_path)) as store:
@@ -713,26 +825,117 @@ def test_replay_counts_version_bytes_without_promoting_the_candidate(tmp_path, s
 
 
 def _migration_snapshots():
-    state = Path(os.environ["XDG_STATE_HOME"])
+    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
     return set(state.glob("kindex/snapshots/*/migrations/*.sqlite3"))
 
 
-def test_fresh_queue_exposes_origin_without_storing_engine_columns(tmp_path):
-    with closing(_store(tmp_path)) as store:
-        entry = _stage(store, Claim(engine_version="2"))
-        database = store.db_path
+def _restore_snapshot(snapshot, directory, db_name):
+    """Open a standalone recovery copy without the live database or its sidecars."""
+    with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True)) as reader:
+        assert reader.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    directory.mkdir()
+    shutil.copyfile(snapshot, directory / db_name)
+    return _store(directory)
 
-    # Check the file as an independent SQLite reader. Virtual columns (hidden=2)
-    # are computed on read and do not extend the stored candidate record.
+
+def _schema_revision(database):
+    """Check the actual v16 file, including generated columns invisible to table_info."""
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as reader:
         assert reader.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-        stored = {row[0] for row in reader.execute(
-            "SELECT name FROM pragma_table_xinfo('capture_candidates') WHERE hidden <> 2"
-        )}
-        assert {"id", "source_digest", "payload_digest"} <= stored
-        assert stored.isdisjoint({"engine", "engine_version"})
-    with closing(_store(tmp_path)) as store:
-        _check_single_source(store, entry)
+        columns = reader.execute("PRAGMA table_xinfo(capture_candidates)").fetchall()
+        assert {row[1] for row in columns} == {
+            "id", "title", "content", "node_type", "domains", "connections",
+            "source_digest", "payload_digest", "status", "created_at", "updated_at",
+            "expires_at", "reviewed_at", "reviewed_by", "review_method",
+            "disposition_code", "conflict_ids", "conflict_codes", "created_node_id",
+        }
+        assert reader.execute(
+            "SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='capture_candidates'"
+        ).fetchall() == []
+        # SQLite increments this on DDL, separately from Kindex's application version.
+        return reader.execute("PRAGMA schema_version").fetchone()[0]
+
+
+@pytest.mark.parametrize("migrate", [True, False], ids=["enabled", "disabled"])
+def test_attributed_capture_preserves_the_current_schema(tmp_path, migrate):
+    config = Config(data_dir=str(tmp_path / "graph"))
+    with closing(Store(config)) as initial:
+        assert initial.get_meta("schema_version") == "16"
+        database = initial.db_path
+    revision = _schema_revision(database)
+    assert not _migration_snapshots()
+
+    with (
+        closing(Store(config, migrate=migrate)) as writer,
+        closing(open_query_store(config)) as reader,
+    ):
+        # Open the read connection before staging, so reopening cannot mask a
+        # connection-dependent display or a missing commit.
+        assert reader.list_capture_candidates(limit=10) == []
+        entry = _stage(writer, Claim(engine_version="2"))
+        original = writer.get_capture_candidate(entry.candidate_id)
+        assert reader.get_capture_candidate(entry.candidate_id, strict=True) == original
+        entry.token = reader.candidate_review_token(entry.candidate_id)
+        pending_origin = _lookup(reader, entry.source_digest, entry.candidate_id)
+        assert reader.fts_search("bloom") == []
+        assert writer.get_meta("schema_version") == "16"
+        assert config.active_profile is None and writer.get_meta("kin_profile") is None
+        assert _schema_revision(database) == revision
+        snapshots = _migration_snapshots()
+        assert len(snapshots) == int(migrate)
+
+    with closing(Store(config, migrate=migrate)) as writer:
+        assert writer.get_capture_candidate(entry.candidate_id) == original
+        assert writer.candidate_review_token(entry.candidate_id) == entry.token
+        _accept(writer, entry)
+    with closing(open_query_store(config)) as reader:
+        assert reader.get_meta("schema_version") == "16"
+        assert _schema_revision(database) == revision
+        assert _migration_snapshots() == snapshots
+        node = reader.peek_node(entry.node_id)
+        _check_node(node, entry)
+        assert [r["id"] for r in reader.fts_search("bloom")] == [entry.node_id]
+        _check_evidence(original, entry)
+        assert pending_origin == entry.claim.origin
+        assert _node_origin(node) == entry.claim.origin
+        assert _lookup(reader, entry.source_digest, entry.candidate_id) == entry.claim.origin
+
+
+def test_first_enabled_write_protects_an_earlier_migration_disabled_capture(tmp_path):
+    config = Config(data_dir=str(tmp_path / "graph"))
+    with closing(Store(config)) as initial:
+        assert initial.list_capture_candidates(limit=10) == []
+        db_name = initial.db_path.name
+    with closing(Store(config, migrate=False)) as writer:
+        held = _stage(writer, Claim(engine_version="2"))
+        before = writer.get_capture_candidate(held.candidate_id)
+        held.token = writer.candidate_review_token(held.candidate_id)
+    assert not _migration_snapshots()
+
+    with closing(Store(config)) as writer:
+        assert extractors.stage_candidates(writer, Claim().extraction()) == [held.candidate_id]
+        assert writer.get_capture_candidate(held.candidate_id) == before
+        assert not _migration_snapshots()
+        fresh = _stage(writer, Claim(title="Plot B", content="sprout vert"))
+        snapshots = _migration_snapshots()
+        assert len(snapshots) == 1, "The first new capture with migrations enabled needs a backup"
+        assert writer.candidate_review_token(held.candidate_id) == held.token
+        _accept(writer, held)
+
+    with closing(Store(config)) as reader:
+        _check_single_source(reader, fresh)
+        node = reader.get_node(held.node_id)
+        _check_node(node, held)
+        assert _node_origin(node) == held.claim.origin
+        assert [row["id"] for row in reader.fts_search("bloom")] == [held.node_id]
+        assert reader.fts_search("sprout") == []
+
+    (snapshot,) = snapshots
+    with closing(_restore_snapshot(snapshot, tmp_path / "restored", db_name)) as restored:
+        assert restored.get_capture_candidate(held.candidate_id) == before
+        assert restored.get_capture_candidate(fresh.candidate_id) is None
+        assert restored.fts_search("bloom") == []
+        _check_single_source(restored, held)
 
 
 def test_zero_day_ttl_rejected_before_any_capture_or_snapshot(tmp_path):
@@ -755,7 +958,13 @@ def test_zero_day_ttl_rejected_before_any_capture_or_snapshot(tmp_path):
     assert not _migration_snapshots()
 
 
-def test_first_new_extraction_takes_one_recoverable_pre_change_snapshot(tmp_path):
+@pytest.mark.parametrize("state_home", ["xdg", "default"])
+def test_first_new_extraction_takes_one_recoverable_pre_change_snapshot(
+    tmp_path, monkeypatch, state_home,
+):
+    if state_home == "default":
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.delenv("XDG_STATE_HOME")
     data = tmp_path / "graph"
     claim = Claim()
     with closing(_store(data)) as store:
@@ -777,38 +986,36 @@ def test_first_new_extraction_takes_one_recoverable_pre_change_snapshot(tmp_path
         fresh = _stage(store, Claim(title="Plot B", content="bloom lilás stem"))
         snapshots = _migration_snapshots()
         assert len(snapshots) == 1
-        upgraded_schema = store.get_meta("schema_version")
+        assert store.get_meta("schema_version") == schema
         assert store.get_node(old_node)["content"] == "Prior observation"
         manual = store.get_capture_candidate(manual_id)
         assert manual == before
         assert _candidate_origin(manual) is None
         assert _lookup(store, MANUAL_SOURCE, manual_id) is None
-        assert _lookup(store, fresh.source_digest, fresh.candidate_id) == fresh.claim.origin
+        first_read = store.get_capture_candidate(fresh.candidate_id)
+        _check_single_source(store, fresh)
 
     with closing(_store(data)) as store:
         reopened = store.get_capture_candidate(fresh.candidate_id)
+        assert reopened == first_read
         _check_evidence(reopened, fresh)
         assert extractors.stage_candidates(store, fresh.claim.extraction()) == [fresh.candidate_id]
-        _stage(store, Claim(title="Plot C", content="bloom violet leaf"))
-        assert store.get_meta("schema_version") == upgraded_schema
+        assert store.get_capture_candidate(fresh.candidate_id) == first_read
+        unrelated = _stage(store, Claim(title="Plot C", content="bloom violet leaf", engine="llm"))
+        _check_single_source(store, unrelated)
+        assert store.get_meta("schema_version") == schema
         assert store.get_capture_candidate(manual_id) == before
         assert store.get_capture_candidate(fresh.candidate_id) == reopened
         _review_and_promote(store, fresh)
     assert _migration_snapshots() == snapshots
 
-    # Exercise the documented recovery path without touching the live database.
-    restored = tmp_path / "restored"
-    restored.mkdir()
     (snapshot,) = snapshots
-    with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True)) as reader:
-        assert reader.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-    shutil.copyfile(snapshot, restored / db_name)
-    with closing(_store(restored)) as store:
+    with closing(_restore_snapshot(snapshot, tmp_path / "restored", db_name)) as store:
         assert store.get_meta("schema_version") == schema
         assert store.get_node(old_node)["content"] == "Prior observation"
         assert store.get_capture_candidate(manual_id) == before
         assert store.get_capture_candidate(fresh.candidate_id) is None
-        # A pre-migration copy must still perform its own first migration.
+        # A restored copy must still protect its own first attributed capture.
         assert _migration_snapshots() == snapshots
         retry = _stage(store, fresh.claim)
         assert retry.source_digest == fresh.source_digest
@@ -842,7 +1049,12 @@ def test_unavailable_snapshot_leaves_proposal_unstaged_and_retryable(tmp_path, m
         assert store.list_capture_candidates(limit=10) == []
         entry = _stage(store, claim)
         assert len(_migration_snapshots()) == 1
-        assert _lookup(store, entry.source_digest, entry.candidate_id) == claim.origin
+        _check_single_source(store, entry)
+        _review_and_promote(store, entry)
+    with closing(_store(data)) as store:
+        assert [row["id"] for row in store.fts_search("bloom")] == [entry.node_id]
+        assert _node_origin(store.get_node(entry.node_id)) == claim.origin
+        assert store.get_node(old_node)["content"] == "Prior observation"
 
 
 def test_concurrent_first_submissions_keep_one_coherent_proposal(tmp_path):
@@ -1022,9 +1234,14 @@ def _actions(rng, seed):
 
 def _check_ledger(store, ledger, step, action, mismatches):
     for status in ("pending", "accepted"):
-        expected_ids = sorted(e.candidate_id for e in ledger.values() if e.status == status)
+        expected = sorted(
+            (e.candidate_id, e.created_at, e.expires_at)
+            for e in ledger.values() if e.status == status
+        )
         receipts = store.list_capture_candidates(status=status, limit=50)
-        assert sorted(row["id"] for row in receipts) == expected_ids
+        assert sorted((r["id"], r["created_at"], r["expires_at"]) for r in receipts) == expected
+        for receipt in receipts:
+            assert {"title", "content", "node_type", "domains", "connections"}.isdisjoint(receipt)
     # Keep multiplicity and ignore ranking. Some accepted claims are distractors.
     accepted = sorted(
         (e.node_id, e.claim.title, e.claim.content) for e in ledger.values() if e.node_id
@@ -1043,7 +1260,10 @@ def _check_ledger(store, ledger, step, action, mismatches):
     for entry in ledger.values():
         claim = entry.claim
         receipt = store.get_capture_candidate(entry.candidate_id)
+        assert receipt["id"] == entry.candidate_id
         assert receipt["status"] == entry.status
+        assert receipt["created_at"] == entry.created_at
+        assert receipt["expires_at"] == entry.expires_at
         assert receipt["source_digest"] == entry.source_digest
         assert receipt["payload_digest"] == entry.payload_digest
         assert receipt["created_node_id"] == entry.node_id
@@ -1063,6 +1283,9 @@ def _check_ledger(store, ledger, step, action, mismatches):
             observed = _node_origin(node)
             if observed != claim.origin:
                 mismatches.setdefault("node", (step, claim.origin, observed))
+            proposers = _proposing_agents(node, claim)
+            if len(proposers) != 1:
+                mismatches.setdefault("proposers", (step, claim.origin, proposers))
         observed = _lookup(store, entry.source_digest, entry.candidate_id)
         if observed != claim.origin:
             mismatches.setdefault(entry.status, (step, claim.origin, observed))
@@ -1106,7 +1329,7 @@ def test_capture_review_sequence(tmp_path, seed):
                 elif action == "other_engine":
                     rival = "llm" if claim.engine == "keyword" else "keyword"
                     claim = claim.model_copy(update={"engine": rival})
-                assert extractors.stage_candidates(store, claim.extraction()) == [
+                assert extractors.stage_candidates(store, claim.extraction(), ttl_days=3) == [
                     ledger[index].candidate_id
                 ]
             elif action == "accept":
