@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -133,13 +134,34 @@ def _snapshot_time(graph: dict[str, Any], mtime_ns: int) -> datetime:
     return datetime.fromtimestamp(mtime_ns // 1_000_000_000, timezone.utc)
 
 
-def _replacement_extra(current: dict, imported: dict) -> dict:
-    """Replace document metadata, retaining only state owned by the store."""
-    from ..store import RESERVED_EXTRA_KEYS
+class _DocumentExtra:
+    """A SQLite parameter that reads reserved keys at statement binding time.
 
-    # Carrying an old document's expiry forward would hide the new version
-    # from search. Locks and other reserved state belong to the node itself.
-    return imported | {key: value for key, value in current.items() if key in RESERVED_EXTRA_KEYS}
+    Store.update_node writes the entire document and fires its search trigger.
+    A separate atomic_extra_update would issue a second metadata write.
+    """
+
+    def __init__(self, store: Store, node_id: str, imported: dict):
+        self.store = store
+        self.node_id = node_id
+        self.imported = imported
+
+    def __conform__(self, protocol: type) -> str | None:
+        if protocol is not sqlite3.PrepareProtocol:
+            return None
+        from ..privacy import redact
+        from ..store import RESERVED_EXTRA_KEYS
+
+        # Replace document metadata, dropping any old expiry that would
+        # hide the new text. Only Store-owned keys like locks and claims stay.
+        node = self.store.peek_node(self.node_id)
+        if node is None:
+            raise KeyError(f"No node with id '{self.node_id}'")
+        current = node["extra"] if isinstance(node["extra"], dict) else {}
+        reserved = {k: v for k, v in current.items() if k in RESERVED_EXTRA_KEYS}
+        # A bound parameter must return a SQLite scalar. Redact the structured
+        # data before serializing it so nested sensitive fields are protected.
+        return json.dumps(redact(self.imported | reserved))
 
 
 class _ImportStore:
@@ -158,58 +180,32 @@ class _ImportStore:
     def update_node(self, node_id: str, **fields: Any) -> None:
         if self._source is not None:
             fields["prov_source"] = self._source
-        if self._store.conn.in_transaction:
-            # The caller's transaction already protects this read and write.
-            # atomic_extra_update would try to start a second BEGIN IMMEDIATE.
-            # Keep update_node's single statement and normal commit here.
-            node = self._store.peek_node(node_id)
-            if node is None:
-                raise KeyError(f"No node with id '{node_id}'")
-            if isinstance(node["extra"], dict):
-                fields["extra"] = _replacement_extra(node["extra"], fields["extra"])
+        # Bind extra inside the same transaction as the document UPDATE, so
+        # a lock acquired after the importer's lookup is included as well.
+        fields["extra"] = _DocumentExtra(self._store, node_id, fields["extra"])
+        conn = self._store.conn
+        if conn.in_transaction:
             self._store.update_node(node_id, **fields)
             return
-
-        # Preserve the importer's field list for the changelog even though
-        # extra is merged separately within the same transaction.
-        field_names = list(fields)
-        update = _DocumentUpdate(self._store, node_id, fields.pop("extra"))
-        update.apply(**fields)
-        self._store._log("update_node", node_id, details={"fields": field_names})
+        with conn:
+            conn.execute("BEGIN")
+            try:
+                self._store.update_node(node_id, **fields)
+            except sqlite3.OperationalError as exc:
+                # A writer can commit between binding extra and the UPDATE.
+                # Retry a stale snapshot once, reserving the writer before
+                # reading again. Python 3.10 exposes only the error text.
+                if not conn.in_transaction or getattr(exc, "sqlite_errorname", str(exc)) not in (
+                    "SQLITE_BUSY", "SQLITE_BUSY_SNAPSHOT", "database is locked",
+                ):
+                    raise
+                conn.rollback()
+                conn.execute("BEGIN IMMEDIATE")
+                self._store.update_node(node_id, **fields)
 
     def add_edge(self, *args: Any, **kwargs: Any) -> None:
         self._store.add_edge(*args, **kwargs)
         self.edges_created += 1
-
-
-class _DocumentUpdate:
-    """Run update_node's statement and the metadata merge in one transaction."""
-
-    def __init__(self, store: Store, node_id: str, extra: dict):
-        self.store = store
-        self.connection = store.conn
-        self.node_id = node_id
-        self.extra = extra
-
-    def apply(self, **fields: Any) -> None:
-        # Use update_node for validation and redaction. The caller logs the
-        # complete update once both the document and its metadata commit.
-        try:
-            self.store._conn = self
-            self.store.update_node(self.node_id, _log_activity=False, **fields)
-        finally:
-            self.store._conn = self.connection
-
-    def execute(self, statement: str, values: list) -> None:
-        # Restore the connection before taking the writer lock. Merge into
-        # fresh metadata so a lock or claim acquired after lookup survives.
-        self.store._conn = self.connection
-
-        def write(current: dict) -> dict:
-            self.connection.execute(statement, values)
-            return _replacement_extra(current, self.extra)
-
-        self.store.atomic_extra_update(self.node_id, write)
 
 
 adapter = UnderstandAnythingAdapter()

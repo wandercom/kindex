@@ -649,3 +649,80 @@ def test_reimport_restores_search_visibility_like_direct_import(tmp_path, since,
         assert visible_base(adapted) == ["base version 3"]
         assert graph_facts(adapted) == graph_facts(direct)
         assert_snapshot(adapted, incoming, 3)
+
+
+@pytest.mark.parametrize("mode", ["shared", "unfiltered", "filtered"])
+def test_refresh_replaces_summary_and_metadata_in_one_update(tmp_path, mode):
+    first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
+    incoming = write_graph(tmp_path / "next", 3, ["leg", "rail"])
+    graph = json.loads(incoming.read_text(encoding="utf-8"))
+    graph["nodes"][0].update(
+        summary="Reinforced footing", languageNotes={"password": "example-only"}
+    )
+    incoming.write_text(json.dumps(graph), encoding="utf-8")
+
+    with closing(Store(Config(data_dir=str(tmp_path / "data")))) as store:
+        assert ingest_understand_anything(store, first, limit=1).created == 1
+        base = store.get_node_by_title("base")["id"]
+        store.edit_node(base, content="Timber foundation", expires="2024-02-02")
+        assert [n["id"] for n in store.fts_search("timber")] == [base]
+        # Observe row changes, including intermediate versions inside a transaction.
+        store.conn.execute("CREATE TEMP TABLE refreshes (content, extra, source)")
+        store.conn.execute(
+            "CREATE TEMP TRIGGER record_refresh AFTER UPDATE OF content, extra ON nodes "
+            "BEGIN INSERT INTO refreshes VALUES (NEW.content, NEW.extra, NEW.prov_source); END"
+        )
+
+        if mode == "shared":
+            result = ingest_understand_anything(store, incoming, limit=1)
+        else:
+            since = "2024-02-02" if mode == "filtered" else None
+            result = adapter.ingest(store, directory=incoming, since=since, limit=1)
+        assert not result.errors
+        assert (result.created, result.updated, result.skipped) == (0, 1, 0)
+        refreshes = store.conn.execute("SELECT * FROM refreshes").fetchall()
+        assert len(refreshes) == 1
+        refresh = refreshes[0]
+        assert refresh["content"] == "Reinforced footing"
+        assert refresh["source"] == str(incoming.resolve())
+        extra = json.loads(refresh["extra"])
+        assert extra["relative_path"] == "v3/base.py"
+        assert extra["language_notes"] == {"password": "[REDACTED]"}
+        assert "expires" not in extra
+        store.check_fts_integrity()
+        assert store.fts_search("timber") == []
+        hits = hybrid_search(store, "footing", expand_graph=False, use_vectors=False)
+        assert [(n["id"], n["content"]) for n in hits] == [(base, "Reinforced footing")]
+
+
+@pytest.mark.parametrize("since", [None, "2024-02-02"])
+def test_refresh_keeps_lock_committed_during_metadata_read(tmp_path, monkeypatch, since):
+    first = write_graph(tmp_path / "first", 1, ["rail", "leg"])
+    incoming = write_graph(tmp_path / "next", 3, ["leg", "rail"])
+    config = Config(data_dir=str(tmp_path / "data"))
+    with closing(Store(config)) as store, closing(Store(config)) as other:
+        assert ingest_understand_anything(store, first).created == 3
+        base = store.get_node_by_title("base")["id"]
+        store.edit_node(base, expires="2024-02-02")
+        peek = store.peek_node
+        lock = None
+
+        def read_then_lock(node_id):
+            nonlocal lock
+            node = peek(node_id)
+            if node_id == base and lock is None:
+                lock = lock_node(other, base, "editor")
+            return node
+
+        monkeypatch.setattr(store, "peek_node", read_then_lock)
+        result = adapter.ingest(store, directory=incoming, since=since)
+        assert not result.errors
+        assert (result.created, result.updated) == (0, 3)
+        extra = other.peek_node(base)["extra"]
+        assert lock and extra["lock"] == lock
+        assert "expires" not in extra
+        updates = [entry["target_id"] for entry in other.recent_activity()
+                   if entry["action"] == "update_node"]
+        assert updates.count(base) == 1
+        assert_snapshot(other, incoming, 3)
+        assert not store.conn.in_transaction
