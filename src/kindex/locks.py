@@ -1,6 +1,8 @@
 """Advisory node locks for multi-agent collaboration.
 
-A lock lives in nodes.extra['lock'] = {agent, acquired_at, expires_at, note}.
+A lock lives in nodes.extra['lock']. The local acquired_at and expires_at
+strings remain available to older clients. New locks also record the expiry
+as Unix seconds so readers in other time zones see the same deadline.
 Expiry is lazy: ``store.active_lock`` treats an expired lock as absent, so a
 stale lock never blocks anyone. ``cleanup_expired_locks`` (run from the daemon
 cron pass) clears expired locks from storage. All mutations go through
@@ -40,18 +42,19 @@ def lock_node(store: Store, node_id: str, agent: str, ttl_minutes: int = 60,
                 f" until {current.get('expires_at', '?')} — pass force to override"
             )
         acquired_at = datetime.now()
-        expires_at = acquired_at + timedelta(minutes=ttl_minutes)
+        duration = timedelta(minutes=ttl_minutes)
+        deadline = acquired_at.timestamp() + duration.total_seconds()
+        expires_at = acquired_at + duration
         if ttl_minutes > 0:
-            # The store compares naive local times. Extend across forward
-            # jumps, but never shorten the legacy deadline at fall-back.
-            elapsed_deadline = type(acquired_at).fromtimestamp(
-                acquired_at.timestamp() + ttl_minutes * 60
-            )
-            expires_at = max(expires_at, elapsed_deadline)
+            # Guarantee the elapsed TTL without shortening the legacy local
+            # deadline at fall-back. Compare instants, even in a repeated hour.
+            deadline = max(deadline, expires_at.timestamp())
+            expires_at = type(acquired_at).fromtimestamp(deadline)
         lock = {
             "agent": agent,
             "acquired_at": acquired_at.isoformat(timespec="seconds"),
             "expires_at": expires_at.isoformat(),
+            "expires_at_epoch": deadline,
             "note": note,
         }
         extra["lock"] = lock
