@@ -18,6 +18,7 @@ changing an identifier would break every reference to it.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections import Counter
 from contextlib import closing
@@ -206,6 +207,13 @@ def _apply_archive(path: Path, mask: SecretMask, report: MaskScanReport) -> None
         conn.close()
 
 
+def _display_table(name: str) -> str:
+    """Keep ordinary labels readable and delimit ambiguous list entries."""
+    if not name or name != name.strip() or ',' in name or '"' in name or not name.isprintable():
+        return json.dumps(name)
+    return name
+
+
 def format_report(report: MaskScanReport) -> str:
     """Human summary: key names, counts and locations only."""
     lines = [f"Secret masking: {len(report.names)} key name(s) from "
@@ -224,7 +232,7 @@ def format_report(report: MaskScanReport) -> str:
             lines.append("Identifiers containing a known secret (not rewritten; rename by hand):")
             lines.extend(f"  {loc}: {count}" for loc, count in report.unmaskable.items())
     if report.skipped_tables:
-        lines.append("Skipped tables: " + ", ".join(report.skipped_tables))
+        lines.append("Skipped tables: " + ", ".join(map(_display_table, report.skipped_tables)))
     if report.applied and (report.rows or report.unmaskable):
         lines.append("Snapshots taken before the rewrite (they still hold the old "
                      "values; delete them once you have checked the result):")
