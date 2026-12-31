@@ -27,6 +27,7 @@ def check_books(books):
     for store, ids, notes in books:
         for label, node_id in ids.items():
             assert store.get_node(node_id)["content"] == notes[label]
+            assert store.get_node_by_title(label)["content"] == notes[label]
         for word in ("outward", "inward", "clockwise"):
             expected = {ids[label] for label, note in notes.items() if word in note.casefold()}
             assert {row["id"] for row in store.fts_search(word)} == expected
@@ -48,6 +49,8 @@ def check_books(books):
     ("disk", 'Cookie:\n\n"Outward":\n→ disk pleated along the rim'),
     ("disk", 'Cookie.\n\n"Outward":\n→ disk pleated along the rim'),
     ("rosette", "Cookie:\r\n\r\n'Clockwise':\r\n  ↳ rosette folded at the center"),
+    ("rosette", "Cookie:\r\n\r\n'Clockwise':\r\n  ↳rosette folded at the center"),
+    ("rosette", "Cookie:\r\n\r\n  [paper rosette] twisted clockwise [detail]"),
     ("disk", 'Cookie:\n\n"Disk":\n> pleated outward'),
     ("disk", 'Cookie:\n\n"Disk":\n[pleated outward](#fold)'),
     ("rosette", "Cookie:\r\n\r\n'Rosette':\r\n> - [twisted clockwise](#fold)"),
@@ -107,6 +110,24 @@ def test_one_edit(notebooks, label, note):
     store.update_node(ids[label], content=note)
     notes[label] = note
     check_books(notebooks)
+
+
+@pytest.mark.parametrize("heading,stored_heading", [
+    ("Cookie:", "Cookie:"),
+    ("Cookie.", "Cookie."),
+    ("Cookie: session=paperfold; other=sample", f"Cookie: {REDACTED}"),
+])
+@pytest.mark.parametrize("paragraph", [
+    "disk pleated outward",
+    "[disk] pleated outward [figure 2]",
+    '"Outward":\n→disk pleated along the rim',
+])
+def test_disk_title_lookup_after_edit(notebooks, heading, stored_heading, paragraph):
+    store, ids, notes = notebooks[0]
+    store.edit_node(ids["disk"], content=f"{heading}\n\n{paragraph}")
+    notes["disk"] = f"{stored_heading}\n\n{paragraph}"
+    check_books(notebooks)
+    assert not store.fts_search("paperfold")
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -181,6 +202,9 @@ def check_cookie_edit(notebooks, text, expected):
     ("headers:\n  Cookie:\n\n    ", "- paperfold"),
     ("headers:\n  Cookie:\n\n    ", "&shared sid=paperfold"),
     ("headers:\n  Cookie:\n\n    ", '[ "sid=paperfold" ]'),
+    ("headers:\n  Cookie:\n\n    ", "[sid=paperfold] [other=sample]"),
+    ("headers:\n  Cookie:\n\n    ", "[[paperfold], sample]"),
+    ("headers:\n  Cookie:\n\n    ", '["left] and [right", paperfold] # values'),
     ("headers:\n  Cookie:\n\n    ", "- !!str sid=paperfold"),
     ("headers:\n  Cookie:\n\n    ", "{ sid: paperfold }"),
 ])
@@ -211,6 +235,11 @@ def test_cookie_pair_after_blank_line(notebooks, prefix, suffix):
     ('"session id=paperfold"', REDACTED),
     ("'session id = paperfold'", REDACTED),
     ('"sid=paperfold"\n→ disk pleated along the rim', f"{REDACTED}\n→ disk pleated along the rim"),
+    ('"sid=paperfold"\n→disk pleated along the rim', f"{REDACTED}\n→disk pleated along the rim"),
+    ('"Outward":\n→disk pleated, password=paperfold',
+     f'"Outward":\n→disk pleated, password={REDACTED}'),
+    ("[disk] pleated outward, password=paperfold [figure 2]",
+     f"[disk] pleated outward, password={REDACTED} [figure 2]"),
     ('"Outward":\n→ disk pleated, password=paperfold', f'"Outward":\n→ disk pleated, password={REDACTED}'),
     ("'Twas folded outward at angle=30 degrees.", "'Twas folded outward at angle=30 degrees."),
 ])

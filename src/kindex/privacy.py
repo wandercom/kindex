@@ -59,13 +59,18 @@ _AUTH = re.compile(
 _HEADER_START = r"(?<![^\r\n])[^\S\r\n]*"
 # Even when the matcher backtracks, one CRLF is only one line break.
 _LINE_BREAK = r"(?:\r\n|\r(?!\n)|\n)"
-_LIST_MARKER = r"(?:[-*+]|[^\x00-\x7f\w\s])[^\S\r\n]+"
+_SYMBOL_MARKER = r"[^\x00-\x7f\w\s]"
+_LIST_MARKER = rf"(?:[-*+]|{_SYMBOL_MARKER})[^\S\r\n]+"
 _QUOTED_LABEL = r"""(?:'[^'=\\\r\n]+'|"[^"=\\\r\n]+")"""
+# A flat sequence ends at its first ']', so two annotations separated by
+# prose cannot form one collection. Quotes and nested sequences can contain
+# an inner ']', in which case keep masking through the final bracket.
+_YAML_SEQUENCE = r"""\[[^\[\]"'\r\n]*(?:[\["'][^\r\n]*)?\]"""
 # YAML anchors and tags can precede a scalar. Protect a flow collection or
 # a cookie pair inside it, without treating an '=' after a task box as one.
 _YAML_VALUE = (
     r"(?:[&!][^\s,\[\]{}]*[^\S\r\n]+"
-    r"|(?:\[[^\r\n]*\]|\{[^\r\n]*\})[^\S\r\n]*(?:#|[\r\n]|\Z)"
+    rf"|(?:{_YAML_SEQUENCE}|\{{[^\r\n]*\}})[^\S\r\n]*(?:#|[\r\n]|\Z)"
     r"|[\[{][^\]}\r\n]*=)"
 )
 # Match a standalone empty heading first in both passes. Leave the following
@@ -85,7 +90,8 @@ _EMPTY_COOKIE = (
     rf"""|{_QUOTED_LABEL}[^\w\s='"\\]+(?:\w|{_QUOTED_LABEL}(?![^\S\r\n]*=))"""
     # Check the first word after a label and any blockquote, list or task markers.
     rf"|{_QUOTED_LABEL}:?[^\S\r\n]*{_LINE_BREAK}[^\S\r\n]*(?:>[^\S\r\n]*)*"
-    rf"(?:{_LIST_MARKER}(?:\[[ x]\][^\S\r\n]+)?)?"
+    # A symbol such as an arrow can touch the text on the continuation line.
+    rf"(?:{_LIST_MARKER}(?:\[[ x]\][^\S\r\n]+)?|{_SYMBOL_MARKER})?"
     r"(?![^\s=]+[^\S\r\n]*=)\*{0,3}"
     rf"(?:\w|(?:{_QUOTED_LABEL}|`[^`=\r\n]+`)(?![^\S\r\n]*=)"
     r"|\(\w[^)\r\n]*\)|\[[^\]\r\n]+\]\([^\r\n)]*\))"
