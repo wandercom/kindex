@@ -1,4 +1,4 @@
-"""Read-only query excerpts at exact escaped-envelope byte limits."""
+"""Read-only excerpts at exact byte limits, run by the CI test job's pytest step."""
 
 import json
 from contextlib import closing
@@ -23,7 +23,8 @@ def _variable_bytes(body, literal):
     return len(json.dumps([literal, _span(body, literal)], ensure_ascii=True))
 
 
-def _check_document(path, title, description, excerpt, actions, *, smaller=None):
+def _check_document(path, title, description, excerpt, actions, *, smaller=None,
+                    query="none", competing=False, former=None):
     project = str(path.parent.resolve())
     config = Config(data_dir=str(path), embedding={"provider": "none"}, llm={"enabled": False})
     config._project_path = path.parent
@@ -43,7 +44,7 @@ def _check_document(path, title, description, excerpt, actions, *, smaller=None)
             # An omitted action and the literal action "none" must give the same baseline.
             first, second = [
                 prepare_query_context(
-                    reader, query="none", project_path=project, retrieval_max_bytes=limit,
+                    reader, query=query, project_path=project, retrieval_max_bytes=limit,
                     client_scope=TrustedClientScope(mode="unscoped_only"),
                     evaluation_time="2030-01-02T12:00:00Z", **action,
                 )
@@ -65,9 +66,12 @@ def _check_document(path, title, description, excerpt, actions, *, smaller=None)
                 return
 
             assert wire, result["omissions"]
-            if literal == body or literal == excerpt:
+            if literal == body or (literal == excerpt and not competing):
                 assert first["status"] == "prepared"
                 assert result["omissions"] == []
+            elif competing:
+                assert first["status"] == "partial"
+                assert [item["reason"] for item in result["omissions"]] == ["budget"]
             entry, = json.loads(wire)["entries"]
             span = _span(body, literal)
             assert entry["text"] == literal
@@ -87,9 +91,13 @@ def _check_document(path, title, description, excerpt, actions, *, smaller=None)
             return
         check(whole - 1, excerpt)
         target = smaller or excerpt
-        fit = whole - _variable_bytes(body, body) + _variable_bytes(body, target)
-        assert len(check(fit, target)) == fit
+        fixed = whole - _variable_bytes(body, body)
+        fit = fixed + _variable_bytes(body, target)
         check(fit - 1, None)
+        if former is not None:
+            # A previously fitting tail must still yield its paragraph-local part.
+            check(fixed + _variable_bytes(body, former), target)
+        assert len(check(fit, target)) == fit
         return whole, fit
 
 
@@ -134,3 +142,21 @@ def test_costume_paragraphs(tmp_path, seed):
         for name, description in [("missing", None), ("empty", ""), ("literal", "none"),
                                   ("single", "none\u2029x")]:
             _check_document(tmp_path / name, '"none"', description, None, actions)
+
+        # The first U+2028 pair moves the paragraph start to byte 9. The
+        # original cut at 768 must still stop at the next blank line and
+        # compete by token overlap, then byte offset, with a later excerpt.
+        query, suffix, competing = [
+            ("none", "\u2029\u2029x", False),
+            ("none", "\r\n\u2029x", False),
+            ("none", "\n\nNONE\u2029\u2029x", True),
+            ("none elm", "\n\nNONE ...\u2029\u2029x", True),
+            ("none", "\n\nx", False),
+        ][seed % 5]
+        head = "abc\u2028\u2028"
+        padded = "." * (768 - len(head.encode())) + query
+        body = head + padded + suffix
+        assert body.encode().index(query.encode()) == 768
+        former = query + suffix if not suffix.startswith("\n\n") else None
+        _check_document(tmp_path / "earlier", query, body, padded, actions,
+                        smaller=query, query=query, competing=competing, former=former)
