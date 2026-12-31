@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -51,7 +50,7 @@ class UnderstandAnythingAdapter:
         cutoff = None
         if since is not None:
             try:
-                cutoff = date.fromisoformat(since)
+                cutoff = datetime.combine(date.fromisoformat(since), time.max, timezone.utc)
             except ValueError:
                 return IngestResult(errors=[f"Invalid ISO date for --since: {since}"])
 
@@ -75,34 +74,29 @@ class UnderstandAnythingAdapter:
         except json.JSONDecodeError as exc:
             return IngestResult(errors=[f"Invalid JSON in {path}: {exc}"])
 
-        if cutoff is not None and _snapshot_date(graph, after.st_mtime_ns) <= cutoff:
+        if cutoff is not None and _snapshot_time(graph, after.st_mtime_ns) <= cutoff:
             return IngestResult(skipped=len((graph.get("nodes") or [])[:limit]))
         return _import_snapshot(store, graph, path, limit, verbose)
 
 
-def _snapshot_date(graph: dict[str, Any], mtime_ns: int) -> date:
-    """Prefer the analysis date because copying a graph can change its mtime."""
+def _snapshot_time(graph: dict[str, Any], mtime_ns: int) -> datetime:
+    """Prefer the analysis time because copying a graph can change its mtime."""
+    from dateutil.parser import isoparse
+
     analyzed = (graph.get("project") or {}).get("analyzedAt")
-    if isinstance(analyzed, str):
+    analyzed = analyzed.strip() if isinstance(analyzed, str) else ""
+    # isoparse also accepts a bare year or year-month, which lacks a day.
+    if len(analyzed) >= 8:
         try:
-            # Python 3.10 accepts only three or six fractional digits and
-            # requires an explicit offset for UTC. Never round into tomorrow.
-            analyzed = re.sub(
-                r"(?<=\d\d:\d\d:\d\d)[.,]([0-9]+)",
-                lambda match: "." + match[1][:6].ljust(6, "0"),
-                analyzed,
-                count=1,
-            )
-            if analyzed.endswith("Z"):
-                analyzed = analyzed[:-1] + "+00:00"
-            stamp = datetime.fromisoformat(analyzed)
-            if stamp.tzinfo is not None:
-                stamp = stamp.astimezone(timezone.utc)
-            return stamp.date()
+            stamp = isoparse(analyzed)
         except (ValueError, OverflowError):
             pass
+        else:
+            # Compare aware instants directly. Converting to a UTC calendar
+            # date first can overflow for valid offsets at the year limits.
+            return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
     # Float timestamps can round the last nanosecond up to the next day.
-    return datetime.fromtimestamp(mtime_ns // 1_000_000_000, timezone.utc).date()
+    return datetime.fromtimestamp(mtime_ns // 1_000_000_000, timezone.utc)
 
 
 def _import_snapshot(
