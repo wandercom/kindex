@@ -9,8 +9,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from kindex.config import Config
 from kindex.secret_mask import SecretMask
-from kindex.secret_scan import MaskScanReport, _scan, format_report
+from kindex.secret_scan import MaskScanReport, _scan, format_report, scan
+from kindex.store import Store
 
 
 class TestMaskScanReport(TestCase):
@@ -21,6 +23,26 @@ class TestMaskScanReport(TestCase):
         self.assertEqual(format_report(report).splitlines()[1:], [
             "No stored occurrences of known secret values in scanned tables.",
             "Skipped tables: live_extra",
+        ])
+
+    def test_no_matches_lists_skipped_archive_table(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            profile = root / "fake.env"
+            profile.write_text("MADE_UP_KEY=ExampleValueForScan42\n", encoding="utf-8")
+            (root / "archive").mkdir()
+            with closing(sqlite3.connect(root / "archive" / "old.db")) as conn:
+                conn.executescript("""
+                    CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT) WITHOUT ROWID;
+                    INSERT INTO notes VALUES ('one', 'ExampleValueForScan42');
+                """)
+            with closing(Store(Config(data_dir=directory))) as store:
+                report = scan(store, SecretMask(files=[profile]))
+
+        self.assertEqual(report.skipped_tables, ["archive/old.db:notes"])
+        self.assertEqual(format_report(report).splitlines()[1:], [
+            "No stored occurrences of known secret values in scanned tables.",
+            "Skipped tables: archive/old.db:notes",
         ])
 
     def test_skipped_table_names_are_unambiguous(self):
@@ -40,13 +62,29 @@ class TestMaskScanReport(TestCase):
         )
 
     def test_cli_reports_skipped_unicode_table_on_latin1_and_utf8(self):
+        self._check_cli_skipped_table(
+            'CREATE TABLE "履歴" (id TEXT PRIMARY KEY) WITHOUT ROWID;',
+            "履歴", "latin-1",
+        )
+
+    def test_cli_cp932_distinguishes_skipped_table_from_scanned_table(self):
+        # CP932 encodes both names identically and decodes them with U+FF5E.
+        self._check_cli_skipped_table(
+            """
+            CREATE TABLE "notes\u301c" (id TEXT PRIMARY KEY) WITHOUT ROWID;
+            CREATE TABLE "notes\uff5e" (id TEXT PRIMARY KEY);
+            """,
+            "notes\u301c", "cp932",
+        )
+
+    def _check_cli_skipped_table(self, schema, skipped, limited_encoding):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             config = root / "kin.yaml"
             config.write_text("secret_mask:\n  files: [fake.env]\n", encoding="utf-8")
             (root / "fake.env").write_text("MADE_UP_KEY=ExampleValueForScan42\n", encoding="utf-8")
             with closing(sqlite3.connect(root / "kindex.db")) as conn:
-                conn.execute('CREATE TABLE "履歴" (id TEXT PRIMARY KEY) WITHOUT ROWID')
+                conn.executescript(schema)
 
             def run_scan(encoding, *flags):
                 result = subprocess.run(
@@ -65,13 +103,13 @@ class TestMaskScanReport(TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 return result.stdout
 
-            report = json.loads(run_scan("latin-1", "--json"))
+            report = json.loads(run_scan(limited_encoding, "--json"))
             self.assertEqual(report["names"], ["MADE_UP_KEY"])
             self.assertEqual(report["rows"], 0)
             self.assertEqual(report["unmaskable"], {})
-            self.assertEqual(report["skipped_tables"], ["履歴"])
+            self.assertEqual(report["skipped_tables"], [skipped])
 
-            for encoding, label in (("latin-1", json.dumps("履歴")), ("utf-8", "履歴")):
+            for encoding, label in ((limited_encoding, json.dumps(skipped)), ("utf-8", skipped)):
                 with self.subTest(encoding=encoding):
                     lines = run_scan(encoding).splitlines()
                     self.assertEqual(lines[-1], f"Skipped tables: {label}")

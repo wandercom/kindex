@@ -209,14 +209,17 @@ def _apply_archive(path: Path, mask: SecretMask, report: MaskScanReport) -> None
 
 
 def _display_table(name: str) -> str:
-    """Quote ambiguous labels and escape names stdout cannot represent."""
+    """Quote ambiguous labels and escape names that cannot round-trip on stdout."""
     if not name or name != name.strip() or ',' in name or '"' in name or not name.isprintable():
         return json.dumps(name)
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
     try:
-        name.encode(getattr(sys.stdout, "encoding", None) or "utf-8")
-    except UnicodeEncodeError:
-        return json.dumps(name)
-    return name
+        # Some codecs, including CP932, encode distinct names to the same bytes.
+        if name.encode(encoding).decode(encoding) == name:
+            return name
+    except UnicodeError:
+        pass
+    return json.dumps(name)
 
 
 def format_report(report: MaskScanReport) -> str:
