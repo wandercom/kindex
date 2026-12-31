@@ -11,7 +11,7 @@ from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
 from threading import Lock, RLock
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 
 import yaml
 from pydantic import TypeAdapter, ValidationError
@@ -21,7 +21,15 @@ from .config import Config, load_config
 from .models import Edge, SkillNode, TopicNode
 
 
-_vault_locks = WeakValueDictionary()
+class _VaultViews:
+    """Serialize writes and track live views of one directory without retaining them."""
+
+    def __init__(self):
+        self.lock = RLock()
+        self.views: WeakSet[Vault] = WeakSet()
+
+
+_vault_views = WeakValueDictionary()
 _registry_lock = Lock()
 
 _OPENING = re.compile(r"---(?:[ \t]+(?:#[^\n]*)?)?\n")
@@ -247,7 +255,8 @@ class Vault:
         self._topic_backlink_count: dict[str, int] = defaultdict(int)
         # Views of the same directory must serialize the entire read-modify-write.
         with _registry_lock:
-            self._write_lock = _vault_locks.setdefault(self.data_path.resolve(), RLock())
+            self._group = _vault_views.setdefault(self.data_path.resolve(), _VaultViews())
+        self._write_lock = self._group.lock
 
     @property
     def data_path(self) -> Path:
@@ -273,6 +282,7 @@ class Vault:
             self._load_topics()
             self._load_skills()
             self._build_indexes()
+            self._group.views.add(self)
         return self
 
     def _load_topics(self) -> None:
@@ -324,6 +334,21 @@ class Vault:
             topic_links = self._saved_links(self.config.topics_dir / f"{slug}.md")
             skill_links = node.connects_to
 
+        self._replace_links(slug, topic_links, skill_links)
+        # A clean, already loaded copy can follow the commit immediately.
+        # Leave other views' local edits for their own merge with disk.
+        for view in self._group.views:
+            if view is self or node.path not in view._baseline:
+                continue
+            collection = view.topics if isinstance(node, TopicNode) else view.skills
+            registered = collection.get(slug)
+            previous = view._baseline[node.path]
+            if registered == previous:
+                _sync_node(registered, previous, node)
+                view._baseline[node.path] = node
+                view._replace_links(slug, topic_links, skill_links)
+
+    def _replace_links(self, slug: str, topic_links: list[Edge], skill_links: list[Edge]) -> None:
         for target in {edge.target for edge in self.forward.pop(slug, [])}:
             incoming = self.reverse[target]
             split = self._topic_backlink_count.pop(target)
@@ -369,38 +394,51 @@ class Vault:
             raise
 
     def _save_node(self, node: _Node, path: Path, *, links: list[Edge] | None = None) -> None:
-        # A separate draft may replace a registered node. Keep its local edits
-        # and edits made to the caller's node during replacement independent.
+        directory = self.config.topics_dir if isinstance(node, TopicNode) else self.config.skills_dir
+        # load() only sees immediate Markdown children. An explicit export
+        # must never acquire a graph identity from an unrelated file's stem.
+        member = path.name.endswith(".md") and (
+            path.parent == directory or path.parent.resolve() == directory.resolve()
+        )
+        if member:
+            path = directory / path.name
+        # Preserve edits made to the caller's draft during replacement.
         before = node.model_copy(deep=True)
         draft = before if links is None else before.model_copy(update={"connects_to": links})
         snapshot, content = _serialize_node(draft, path)
-        previous = self._baseline.get(path)
-        collection = self.topics if isinstance(node, TopicNode) else self.skills
-        registered = collection.get(snapshot.slug)
+        if not member:
+            self._atomic_write(path, content)
+            _sync_node(node, before, snapshot)
+            return
+
         try:
             self._atomic_write(path, content)
-            self._baseline[path] = snapshot
-            self._publish_links(snapshot)
+            self._record_save(node, before, snapshot)
         except BaseException:
-            # If replacement completed, a later revert is an edit relative
-            # to this snapshot. Never adopt an unrelated writer's version.
-            try:
-                persisted = path.read_bytes()
-            except OSError:
-                persisted = None
-            if persisted == content.encode("utf-8"):
-                self._baseline[path] = snapshot
-            # Other nodes may contain drafts or be stale. Read durable links
-            # without replacing those nodes or their merge baselines.
-            self._recover_links(path)
+            # Cancellation can arrive after replacement or during publication.
+            # Don't repeat an interrupted publication or adopt another writer's
+            # file as the caller's sanitized draft.
+            if self._baseline.get(path) is not snapshot:
+                try:
+                    persisted = path.read_bytes()
+                except OSError:
+                    persisted = None
+                if persisted == content.encode("utf-8"):
+                    self._record_save(node, before, snapshot)
+            self._recover_from_disk(path, force_links=links is not None)
             raise
-        finally:
-            # A write interrupted after replacement is already durable. A
-            # subsequent edit must not undo it by starting from an older draft.
-            if self._baseline.get(path) is snapshot:
-                _sync_node(node, before, snapshot)
-                if registered is not None and registered is not node and previous is not None:
-                    _sync_node(registered, previous, snapshot)
+
+    def _record_save(self, node: _Node, before: _Node, snapshot: _Node) -> None:
+        previous = self._baseline.get(snapshot.path)
+        self._baseline[snapshot.path] = snapshot
+        _sync_node(node, before, snapshot)
+        collection = self.topics if isinstance(node, TopicNode) else self.skills
+        registered = collection.get(snapshot.slug)
+        if (registered is not None and registered is not node and previous is not None
+                and registered.path == snapshot.path):
+            _sync_node(registered, previous, snapshot)
+        self._group.views.add(self)
+        self._publish_links(snapshot)
 
     def _saved_links(self, path: Path) -> list[Edge]:
         """Read links without validating unrelated draft fields."""
@@ -414,20 +452,43 @@ class Vault:
             previous = self._baseline.get(path)
             return previous.connects_to if previous is not None else []
 
-    def _recover_links(self, attempted: Path) -> None:
-        """Rebuild both indexes from disk, including other writers' links."""
+    def _recover_from_disk(self, attempted: Path, *, force_links: bool) -> None:
+        """Reconcile source files and both indexes from the same disk reads."""
         saved = Vault(self.config)
-        for directory, skill in ((self.config.topics_dir, False), (self.config.skills_dir, True)):
+        for directory, model, collection in (
+            (self.config.topics_dir, TopicNode, self.topics),
+            (self.config.skills_dir, SkillNode, self.skills),
+        ):
             # glob can silently return nothing when listing is denied. Known
             # names may still be readable, including files edited by others.
+            paths = {p for p in (*self._baseline, attempted)
+                     if p.parent == directory and p.name.endswith(".md")}
             try:
-                paths = {path for path in directory.iterdir() if path.name.endswith(".md")}
+                paths.update(path for path in directory.iterdir() if path.name.endswith(".md"))
             except OSError:
-                paths = {p for p in (*self._baseline, attempted)
-                         if p.parent == directory and p.name.endswith(".md")}
                 paths.update(directory / f"{slug}.md" for slug in self.forward)
             for path in sorted(paths):
-                saved._index_links(path.stem, self._saved_links(path), skill=skill)
+                previous = self._baseline.get(path)
+                try:
+                    current = _node_from_fields(model, path, *parse_frontmatter(path))
+                except FileNotFoundError:
+                    if previous is not None:
+                        del self._baseline[path]
+                        collection.pop(path.stem, None)
+                    continue
+                except (OSError, UnicodeError, ValidationError, TypeError):
+                    # An unfinished field need not invalidate the file's links.
+                    links = self._saved_links(path)
+                else:
+                    node = collection.get(current.slug)
+                    restore_links = force_links and path == attempted
+                    if node is None or node.path not in (None, path):
+                        collection[current.slug] = current.model_copy(deep=True)
+                    elif restore_links or previous != current:
+                        _sync_node(node, previous, current, force_links=restore_links)
+                    self._baseline[path] = current
+                    links = current.connects_to
+                saved._index_links(path.stem, links, skill=model is SkillNode)
         self.forward, self.reverse = saved.forward, saved.reverse
         self._topic_backlink_count = saved._topic_backlink_count
 
@@ -449,25 +510,6 @@ class Vault:
         with self._write_lock:
             self._add_edge(source, target, weight, reason)
 
-    def _refresh_source(
-        self, node: _Node, path: Path, *, force: bool = False
-    ) -> None:
-        """Refresh the caller's node in place, including links saved by other views."""
-        try:
-            meta, body = parse_frontmatter(path)
-        except FileNotFoundError:
-            if not force:
-                raise
-            # A previously saved source may have moved out of the vault.
-            if self._baseline.pop(path, None) is not None:
-                collection = self.topics if isinstance(node, TopicNode) else self.skills
-                collection.pop(node.slug, None)
-            return
-        current = _node_from_fields(type(node), path, meta, body)
-        previous = self._baseline.get(path)
-        self._baseline[path] = current
-        _sync_node(node, previous, current, force_links=force)
-
     def _add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
         node = self.get(source)
         if node is None:
@@ -476,7 +518,9 @@ class Vault:
         directory = self.config.topics_dir if isinstance(node, TopicNode) else self.config.skills_dir
         path = node.path or directory / f"{source}.md"
         if path.exists():
-            self._refresh_source(node, path)
+            current = _node_from_fields(type(node), path, *parse_frontmatter(path))
+            _sync_node(node, self._baseline.get(path), current)
+            self._baseline[path] = current
 
         existing = node.edge_to(target) if hasattr(node, "edge_to") else None
         # Stage the write separately to preserve caller references on failure.
@@ -484,9 +528,4 @@ class Vault:
         edges = [edge if item is existing else item for item in node.connects_to]
         if existing is None:
             edges.append(edge)
-        try:
-            self._save_node(node, path, links=edges)
-        except BaseException:
-            # Replacement may have succeeded before the interruption.
-            self._refresh_source(node, path, force=True)
-            raise
+        self._save_node(node, path, links=edges)

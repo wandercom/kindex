@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from kindex.models import Edge, SkillNode, TopicNode
-from kindex.vault import Vault
+from kindex.vault import Vault, parse_frontmatter
 
 
 class Note(NamedTuple):
@@ -917,3 +917,193 @@ def test_masking_preserves_prefixed_yaml_assignments(tmp_vault):
         assert saved.recipe_password == "[REDACTED]"
         assert saved.tasting_note == "password=[REDACTED]\nMore---text"
         assert saved.notes == [{"sample_secret": "[REDACTED]", "review_token": "page-1"}]
+
+
+@pytest.mark.parametrize("destination", ["inbox/a.md", "topics/a.txt", "topics/archive/a.md"])
+@pytest.mark.parametrize("outcome", ["save", "before", "after"])
+def test_same_stem_copy_is_not_a_topic_edit(tmp_vault, destination, outcome):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    links = {("a", "b"): (0.6, "original")}
+    tmp_vault.add_edge("a", "b", *links["a", "b"])
+    original = tmp_vault.topics["a"]
+    copy = original.model_copy(deep=True)
+    copy.path = tmp_vault.data_path / destination
+    copy.path.parent.mkdir(exist_ok=True)
+    tmp_vault.save_topic(copy)
+    check(tmp_vault, notes, links)
+
+    revised = Note("copy only", "New page", "New")
+    copy.description, copy.body, copy.excerpt = revised
+    copy.connects_to = [Edge(target="c", weight=0.2, reason="copy")]
+    replace = os.replace
+
+    def interrupt(src, dst):
+        if outcome == "after":
+            replace(src, dst)
+        raise InterruptedError
+
+    if outcome == "save":
+        tmp_vault.save_topic(copy)
+    else:
+        with patch("kindex.vault.os.replace", interrupt), pytest.raises(InterruptedError):
+            tmp_vault.save_topic(copy)
+    meta, body = parse_frontmatter(copy.path)
+    expected = notes["a"] if outcome == "before" else revised
+    assert (meta["description"], body, meta["excerpt"]) == expected
+    assert meta["connects_to"][0]["target"] == ("b" if outcome == "before" else "c")
+    assert tmp_vault.get("a") is original
+    check(tmp_vault, notes, links)
+    tmp_vault.add_edge("a", "c", 0.7, "next")
+    check(tmp_vault, notes, {**links, ("a", "c"): (0.7, "next")})
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_interrupted_markdown_rename_keeps_source_resolvable(tmp_vault, committed):
+    for slug in "abc":
+        save(tmp_vault, slug, Note(slug, f"Page {slug}", slug))
+    tmp_vault.add_edge("a", "b", 0.6, "original")
+    renamed = tmp_vault.config.topics_dir / "part.a.md"
+    replace = os.replace
+
+    def interrupt(src, dst):
+        if committed:
+            replace(src, dst)
+        dst.rename(renamed)
+        raise OSError("renamed")
+
+    with patch("kindex.vault.os.replace", interrupt), pytest.raises(OSError, match="renamed"):
+        tmp_vault.add_edge("a", "c", 0.7, "new")
+    original = Edge(target="b", weight=0.6, reason="original")
+    added = Edge(target="c", weight=0.7, reason="new")
+    for view in (tmp_vault, Vault(tmp_vault.config).load()):
+        assert view.all_slugs() == ["b", "c", "part.a"]
+        assert view.get("a") is None
+        assert view.edges_from("a") == []
+        node = view.get("part.a")
+        assert (node.slug, node.topic, node.path) == ("part.a", "id-a", renamed)
+        assert (node.description, node.body, node.excerpt) == ("a", "Page a", "a")
+        assert node.connects_to == view.edges_from("part.a") == (
+            [original, added] if committed else [original]
+        )
+        assert view.edges_to("b") == [("part.a", original)]
+        assert view.edges_to("c") == ([("part.a", added)] if committed else [])
+
+    tmp_vault.add_edge("part.a", "c", 0.8, "retry")
+    retry = Edge(target="c", weight=0.8, reason="retry")
+    for view in (tmp_vault, Vault(tmp_vault.config).load()):
+        assert view.get("part.a").connects_to == view.edges_from("part.a") == [original, retry]
+        assert view.edges_to("c") == [("part.a", retry)]
+
+
+@pytest.mark.parametrize("pending_body", [False, True])
+def test_body_edit_keeps_another_writers_recovered_link(tmp_vault, pending_body):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    source = tmp_vault.topics["c"]
+    revised = "New page c"
+    if pending_body:
+        source.body = revised
+    other = Vault(tmp_vault.config).load()
+    other.add_edge("c", "b", 0.4, "other writer")
+    interrupted_link(tmp_vault, "a", "b")
+    edge = Edge(target="b", weight=0.4, reason="other writer")
+    assert tmp_vault.edges_from("c") == [edge]
+    assert tmp_vault.edges_to("b") == [("c", edge)]
+    assert tmp_vault.get("c") is source
+    assert source.connects_to == [edge]
+    if pending_body:
+        assert source.body == revised
+    else:
+        source.body = revised
+    tmp_vault.save_topic(source)
+    notes["c"] = notes["c"]._replace(body=revised)
+    check(tmp_vault, notes, {("c", "b"): (0.4, "other writer")})
+
+
+@pytest.mark.parametrize("action", ["add", "change", "remove"])
+def test_recovery_imports_disk_edits_before_next_body_save(tmp_vault, action):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    source = tmp_vault.topics["c"]
+    if action != "add":
+        tmp_vault.add_edge("c", "b", 0.3, "old")
+
+    # A Markdown editor can replace a file without going through any Vault.
+    links = {}
+    header = ""
+    if action != "remove":
+        header = "connects_to:\n  - {target: b, weight: 0.4, reason: revised}\n"
+        links["c", "b"] = (0.4, "revised")
+    source.path.write_text(
+        "---\ntopic: id-c\ntitle: Notebook\ndescription: up---down\nexcerpt: New\n"
+        f"{header}---\nNew page\n",
+        encoding="utf-8",
+    )
+    interrupted_link(tmp_vault, "a", "b")
+    notes["c"] = Note("up---down", "New page", "New")
+    assert tmp_vault.topics["c"] is source
+    check(tmp_vault, notes, links)
+    notes["c"] = notes["c"]._replace(body="Local revision")
+    source.body = notes["c"].body
+    tmp_vault.save_topic(source)
+    check(tmp_vault, notes, links)
+
+
+def test_clean_views_follow_only_their_own_directory(tmp_vault):
+    from kindex.config import Config
+
+    separate = Vault(Config(data_dir=str(tmp_vault.data_path / "second")))
+    separate.ensure_dirs()
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    for vault in (tmp_vault, separate):
+        for slug, note in notes.items():
+            save(vault, slug, note)
+    reader = Vault(tmp_vault.config).load()
+    source = reader.topics["a"]
+    tmp_vault.add_edge("a", "b", 0.4, "published")
+    assert reader.topics["a"] is source
+    check(reader, notes, {("a", "b"): (0.4, "published")})
+    check(separate, notes, {})
+    source.edge_to("b").reason = "unpublished"
+    check(tmp_vault, notes, {("a", "b"): (0.4, "published")})
+
+
+def test_skill_copy_does_not_publish_shared_slug_links(tmp_vault):
+    for slug in "abc":
+        save(tmp_vault, slug, Note(slug, f"Page {slug}", slug))
+    topic = Edge(target="b", weight=0.4, reason="topic")
+    skill = Edge(target="c", weight=0.6, reason="skill")
+    tmp_vault.add_edge("a", "b", topic.weight, topic.reason)
+    tmp_vault.save_skill(SkillNode(slug="a", skill="drawing", connects_to=[skill]))
+    tmp_vault.load()
+    copy = tmp_vault.skills["a"].model_copy(deep=True)
+    copy.path = tmp_vault.data_path / "a.md"
+    copy.connects_to.clear()
+    tmp_vault.save_skill(copy)
+    assert parse_frontmatter(copy.path)[0]["connects_to"] == []
+    for view in (tmp_vault, Vault(tmp_vault.config).load()):
+        assert view.skills["a"].connects_to == [skill]
+        assert view.topics["a"].connects_to == [topic]
+        assert view.edges_from("a") == [topic, skill]
+        assert view.edges_to("b") == [("a", topic)]
+        assert view.edges_to("c") == [("a", skill)]
+
+
+def test_interruption_reading_sibling_after_replace(tmp_vault):
+    notes = {s: Note(s, f"Page {s}", s) for s in "ab"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    sibling = tmp_vault.config.skills_dir / "a.md"
+
+    def interrupt(path):
+        if path == sibling:
+            raise KeyboardInterrupt
+        return parse_frontmatter(path)
+
+    with patch("kindex.vault.parse_frontmatter", interrupt), pytest.raises(KeyboardInterrupt):
+        tmp_vault.add_edge("a", "b", 0.6, "split")
+    check(tmp_vault, notes, {("a", "b"): (0.6, "split")})
