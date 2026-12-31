@@ -234,6 +234,7 @@ _ORIGIN_PREFIX = "candidate_extractor_origin:"
 _LEGACY_ORIGIN_PREFIX = "extractor_origin:"
 _ORIGIN_LABEL = "Extractor: "
 _ORIGIN_SCHEMA = "extractor_origin_schema_version"
+_RECEIPT_ORIGIN_VERSION = "1"
 _COLUMN_ORIGIN_VERSION = "2"
 # v4 used one stamp for several different SELECT * shapes. Each v5 writer
 # must agree with both the Store version and the actual candidate layout.
@@ -387,13 +388,14 @@ def _create_origin_triggers(conn: sqlite3.Connection) -> None:
     """)
 
 
-def _registered_origin_triggers(conn: sqlite3.Connection) -> set[str]:
+def _registered_origin_triggers(conn: sqlite3.Connection) -> dict[str, str]:
     """Include source-keyed triggers from before the registry was versioned."""
-    names = {row[0] for row in conn.execute(
-        """SELECT name FROM sqlite_master
+    known = _ORIGIN_TRIGGERS | _LEGACY_TRIGGERS
+    rows = conn.execute(
+        """SELECT name, sql FROM main.sqlite_master
             WHERE type = 'trigger' AND tbl_name = 'capture_candidates'"""
-    )}
-    return names & (_ORIGIN_TRIGGERS | _LEGACY_TRIGGERS)
+    )
+    return {name: sql for name, sql in rows if name in known}
 
 
 def _upgrade_origin_registry(conn: sqlite3.Connection, previous: str | None) -> None:
@@ -406,7 +408,7 @@ def _upgrade_origin_registry(conn: sqlite3.Connection, previous: str | None) -> 
 
     # Replay hashes SELECT * including nulls. Even virtual fields would
     # invalidate outstanding receipts on a populated queue.
-    if previous in (None, "1") and conn.execute(
+    if previous in (None, _RECEIPT_ORIGIN_VERSION) and conn.execute(
         "SELECT 1 FROM capture_candidates LIMIT 1"
     ).fetchone() is None:
         for field in ExtractorOrigin.model_fields:
@@ -436,16 +438,31 @@ def _origin_layout(conn: sqlite3.Connection) -> str:
     raise SchemaMigrationError("Inconsistent extractor origin columns")
 
 
-def _writable_versions(layout: str, *, migrate: bool) -> tuple[str, ...]:
-    """Registry versions that can handle an insert without any schema writes."""
+def _can_write_origin(store: "Store", layout: str, version: str | None) -> bool:
+    """Select a compatible writer without changing the installed registry."""
+    triggers = _registered_origin_triggers(store.conn)
+    if triggers.keys() != _ORIGIN_TRIGGERS:
+        return False
     # v4 already has both current handlers. Changing just the version
     # would prevent another v4 writer from staging in the same queue.
-    versions = (layout, "4")
-    if not migrate:
-        # v2 promotes from its writable columns, v3 from the pending record.
-        # Both can still receive new proposals in their existing format.
-        versions += (_COLUMN_ORIGIN_VERSION if layout == _STORED_ORIGIN else "3",)
-    return versions
+    if version in (layout, "4"):
+        return True
+    if store._migrate:
+        return False
+    if version == _COLUMN_ORIGIN_VERSION:
+        return layout == _STORED_ORIGIN
+    if version == "3":
+        return layout in (_INLINE_ORIGIN, _VIRTUAL_ORIGIN)
+    if layout != _INLINE_ORIGIN or version not in (None, _RECEIPT_ORIGIN_VERSION):
+        return False
+    # The first candidate-keyed handlers predate the v1 stamp. Both must
+    # use the same ID, with no source-keyed handler left in parallel. Later
+    # handlers copy the pending disposition themselves at review time.
+    return (
+        f"meta.key = '{_ORIGIN_PREFIX}' || NEW.id" in triggers[_PROMOTE_TRIGGER]
+        and "OLD.disposition_code" not in triggers[_PROMOTE_TRIGGER]
+        and f"key = '{_ORIGIN_PREFIX}' || OLD.id" in triggers[_ERASE_TRIGGER]
+    )
 
 
 def _ensure_origin_registry(store: "Store") -> None:
@@ -460,11 +477,11 @@ def _ensure_origin_registry(store: "Store") -> None:
             raise SchemaMigrationPending("Store schema changed during extractor initialization")
         layout = _origin_layout(store.conn)
         version = store.get_meta(_ORIGIN_SCHEMA)
-        if version in _writable_versions(layout, migrate=store._migrate):
-            if _registered_origin_triggers(store.conn) != _ORIGIN_TRIGGERS:
-                raise SchemaMigrationError("Incomplete extractor origin registry")
+        if _can_write_origin(store, layout, version):
             return  # A concurrent first writer already initialized the registry.
-        if version not in (None, "1", _COLUMN_ORIGIN_VERSION, "3"):
+        if version in (layout, "4"):
+            raise SchemaMigrationError("Incomplete extractor origin registry")
+        if version not in (None, _RECEIPT_ORIGIN_VERSION, _COLUMN_ORIGIN_VERSION, "3"):
             raise UnsupportedSchemaVersionError("Unsupported extractor origin schema")
 
         snapshot = None
@@ -497,50 +514,69 @@ def _ensure_origin_registry(store: "Store") -> None:
             store._record_schema_migration_snapshot(snapshot, reason)
 
 
-@contextmanager
-def _on_candidate_insert(store: "Store", digest: str, origin: ExtractorOrigin):
-    """Bind origin and check writer compatibility in the actual INSERT transaction."""
+def _origin_insert_sql(store: "Store", origin: ExtractorOrigin) -> str:
+    """Prepare the write for the installed version, then recheck it at insertion."""
     from .schema import SCHEMA_VERSION
 
-    # SQLite trigger definitions cannot bind parameters. Quote both literals
-    # with SQLite, and keep this trigger local to the one staging call.
     conn = store.conn
-    source, value = conn.execute(
-        "SELECT quote(?), quote(?)", (digest, redact_serialized(origin.model_dump_json()))
-    ).fetchone()
+    # SQLite advances this counter on DDL, even for early registries
+    # without a version stamp. Check it under Store's write lock so the
+    # selected handlers and column layout cannot change before insertion.
+    schema_cookie = conn.execute("PRAGMA main.schema_version").fetchone()[0]
+    version = store.get_meta(_ORIGIN_SCHEMA)
     layout = _origin_layout(conn)
-    versions = ", ".join(
-        f"'{v}'" for v in _writable_versions(layout, migrate=store._migrate)
-    )
-    # Only v2 queues already have writable projections. Do not add any.
-    legacy_projection = ""
+    abort = f"SELECT RAISE(ABORT, '{_ORIGIN_MIGRATION_REQUIRED}')"
+    if not _can_write_origin(store, layout, version):
+        # Let Store validate and resolve live duplicates before requesting
+        # a migration. Only an actual insert executes this statement.
+        return abort + ";"
+
+    value, stamp = conn.execute(
+        "SELECT quote(?), quote(?)", (redact_serialized(origin.model_dump_json()), version)
+    ).fetchone()
+    # Old handlers consume either a candidate-keyed receipt or writable
+    # fields. Bind that representation in the same transaction as the
+    # pending JSON, so even a later review in another process sees it.
+    legacy_write = ""
     if layout == _STORED_ORIGIN:
-        legacy_projection = """
+        legacy_write = """
             UPDATE capture_candidates
                SET engine = json_extract(disposition_code, '$.engine'),
                    engine_version = json_extract(disposition_code, '$.engine_version')
              WHERE id = NEW.id;"""
-    # Check both handlers under Store's write lock. A version stamp alone
-    # cannot ensure that another process will record the origin at review.
-    # Replay counts the pending disposition. A duplicate never fires this
-    # trigger or replaces the first proposer.
+    elif version in (None, _RECEIPT_ORIGIN_VERSION):
+        legacy_write = f"""
+            INSERT INTO meta(key, value)
+            SELECT '{_ORIGIN_PREFIX}' || NEW.id, disposition_code
+              FROM capture_candidates WHERE id = NEW.id;"""
+    # IS NOT also compares the NULL stamp of a pre-versioned registry.
+    # Replay counts the pending disposition in its native byte limit.
+    return f"""
+        {abort}
+         WHERE (SELECT schema_version FROM pragma_schema_version) IS NOT {schema_cookie}
+            OR (SELECT value FROM meta WHERE key = '{_ORIGIN_SCHEMA}') IS NOT {stamp}
+            OR NOT EXISTS (
+                SELECT 1 FROM meta WHERE key = 'schema_version' AND value = '{SCHEMA_VERSION}'
+            );
+        UPDATE capture_candidates SET disposition_code = {value} WHERE id = NEW.id;
+        {legacy_write}
+    """
+
+
+@contextmanager
+def _on_candidate_insert(store: "Store", digest: str, origin: ExtractorOrigin):
+    """Bind evidence only to an actual INSERT in Store's own transaction."""
+    # SQLite cannot bind parameters in trigger definitions. Use its own
+    # quoting for literals and keep the trigger local to this staging call.
+    conn = store.conn
+    source = conn.execute("SELECT quote(?)", (digest,)).fetchone()[0]
+    statement = _origin_insert_sql(store, origin)
     conn.execute(f"""
         CREATE TEMP TRIGGER stage_extractor_origin
         AFTER INSERT ON main.capture_candidates
         WHEN NEW.source_digest = {source}
         BEGIN
-            SELECT RAISE(ABORT, '{_ORIGIN_MIGRATION_REQUIRED}')
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM meta WHERE key = '{_ORIGIN_SCHEMA}' AND value IN ({versions})
-             ) OR NOT EXISTS (
-                 SELECT 1 FROM meta WHERE key = 'schema_version' AND value = '{SCHEMA_VERSION}'
-             ) OR (
-                 SELECT count(*) FROM main.sqlite_master
-                  WHERE type = 'trigger' AND tbl_name = 'capture_candidates'
-                    AND name IN ('{_PROMOTE_TRIGGER}', '{_ERASE_TRIGGER}')
-             ) <> 2;
-            UPDATE capture_candidates SET disposition_code = {value} WHERE id = NEW.id;
-            {legacy_projection}
+            {statement}
         END
     """)
     try:
@@ -609,6 +645,8 @@ def stage_candidates(store: "Store", result: ExtractionResult, *,
     unstaged. On a current Store with migrate=False, a new registry uses
     the existing candidate fields and only installs review/erase triggers.
     Compatible registries keep their version when migrations are disabled.
+    Older handlers that read the proposer by candidate ID also receive
+    that record atomically with the new proposal.
     """
     from .store import SchemaMigrationError, UnsupportedSchemaVersionError
 
