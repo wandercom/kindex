@@ -180,25 +180,44 @@ _WATCH_EVENTS = (
 )
 
 
-def _watch_lock(store: "Store") -> sqlite3.Connection:
-    """Open the lock file shared by all sweeps of this library.
+def _watch_lock(store: "Store", lifetime: ExitStack, *, recover: bool = False) -> bool:
+    """Hold a shared lock for a reader, or an exclusive lock for recovery.
 
-    SQLite releases readers' locks on process exit. Using an empty, separate
-    rollback-journal database keeps those reads off the library's WAL.
+    SQLite releases locks on process exit. A separate rollback-journal
+    database keeps these reads off the library's WAL.
     """
-    # Use SQLite's opened filename so a symlink to the same library shares
-    # the lock with clients that opened the database directly.
+    # Use SQLite's opened filename so aliases agree. Keep existing locks
+    # for short names and bound longer ones to the size of a hex digest.
     database = Path(store.conn.execute(
         "SELECT file FROM pragma_database_list WHERE name = 'main'"
     ).fetchone()[0])
-    path = database.with_name(f".{database.name}.referent-watch.lock")
-    return sqlite3.connect(path, timeout=0)
+    name = database.name
+    if not name:
+        return False
+    encoded = name.encode()
+    if len(encoded) > 64:
+        name = hashlib.sha256(encoded).hexdigest()
+    path = database.with_name(f".{name}.referent-watch.lock")
+    try:
+        guard = lifetime.enter_context(closing(sqlite3.connect(path, timeout=0)))
+        if recover:
+            guard.execute("BEGIN EXCLUSIVE")
+        else:
+            guard.execute("BEGIN")
+            # A deferred transaction takes its shared lock on the first read.
+            guard.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    except (OSError, sqlite3.Error):
+        # An open WAL may still be writable after a directory move or a
+        # change in permissions. Only reclaim other readers' watches when
+        # we can prove no reader holds the lock.
+        return False
+    return True
 
 
-def _try_begin(conn: sqlite3.Connection, statement: str) -> bool:
+def _try_begin(conn: sqlite3.Connection) -> bool:
     """A busy writer must not prevent a read-only result or deferred cleanup."""
     try:
-        conn.execute(statement)
+        conn.execute("BEGIN IMMEDIATE")
     except sqlite3.OperationalError as exc:
         # Python 3.10 does not expose sqlite_errorname.
         if (getattr(exc, "sqlite_errorname", None) == "SQLITE_BUSY"
@@ -222,15 +241,13 @@ def _release_watches(store: "Store", keys: list[str], *, recover: bool = False) 
     """Release our own watches, or reclaim abandoned ones if no reader is live."""
     if not keys or store.read_only or store.conn.in_transaction:
         return
-    if not _try_begin(store.conn, "BEGIN IMMEDIATE"):
+    if not _try_begin(store.conn):
         return
-    with store.conn as conn:
-        if recover:
-            # Registration also takes the library write lock first. No new
-            # watch can appear between this liveness check and the deletion.
-            with closing(_watch_lock(store)) as guard:
-                if not _try_begin(guard, "BEGIN EXCLUSIVE"):
-                    return
+    with store.conn as conn, ExitStack() as lifetime:
+        # Registration also takes the library write lock first. No new
+        # watch can appear between this liveness check and the deletion.
+        if recover and not _watch_lock(store, lifetime, recover=True):
+            return
         _delete_watches(conn, keys)
 
 
@@ -239,14 +256,16 @@ def _watch_binding(
 ) -> str | None:
     """Issue a one-use generation revoked in the binding writer's transaction."""
     # Empty text is the revoked state even on legacy NOT NULL meta tables.
-    if not node_id or store.read_only or not _try_begin(store.conn, "BEGIN IMMEDIATE"):
+    if not node_id or store.read_only or not _try_begin(store.conn):
         return None
     with store.conn as conn:
+        # A missing lock needn't prevent registration. If another sweep
+        # reclaimed an unprotected key, retry the lock for its replacement.
+        if not keys or conn.execute(
+            "SELECT 1 FROM meta WHERE key = ?", (keys[-1],)
+        ).fetchone() is None:
+            _watch_lock(store, lifetime)
         if not keys:
-            guard = lifetime.enter_context(closing(_watch_lock(store)))
-            guard.execute("BEGIN")
-            # A deferred transaction acquires its shared lock on the first read.
-            guard.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             lifetime.callback(_release_watches, store, keys)
         key = _WATCH_PREFIX + uuid4().hex
         conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (key, node_id))

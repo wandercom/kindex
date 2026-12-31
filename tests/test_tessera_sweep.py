@@ -1975,3 +1975,133 @@ def test_locked_activity_log_does_not_interrupt_sweep(
             assert inspection_error
             assert node["extra"]["referent_stale"]["reason"] == "referent-missing"
         assert node["referent"] == before[0]["referent"]
+
+
+def _check_contested_sweep(config, report, before):
+    assert report["checked"] == 2
+    assert [entry["id"] for entry in report["missing"]] == ["a"]
+    assert [entry["id"] for entry in report["stale"]] == ["z"]
+    with closing(Store(config)) as reopened:
+        node, metadata, triggers = _library_state(reopened)
+        assert (metadata, triggers) == before[1:]
+        assert node["content"] == "Note a" and node["referent"] == before[0]["referent"]
+        missing = node["extra"]["referent_stale"]
+        assert missing["reason"] == "referent-missing"
+        assert missing["expected_digest"] == GOLD and missing["actual_digest"] is None
+        changed = reopened.peek_node("z")
+        assert changed["content"] == "Note z" and changed["referent"]["content_digest"] == GOLD
+        marker = changed["extra"]["referent_stale"]
+        assert marker["reason"] == "digest-mismatch"
+        assert marker["actual_digest"] == sha256(b"lead").hexdigest()
+
+
+@pytest.mark.parametrize("length,busy", [
+    pytest.param(234, False, id="234-control"),
+    pytest.param(235, False, id="235-long-lock"),
+    pytest.param(235, True, id="235-busy-library"),
+])
+def test_contested_sweep_with_long_link_target(
+    tmp_path, monkeypatch, inspection_error, length, busy
+):
+    # SQLite can open both targets and their journals. Adding 21 bytes
+    # to the second name would exceed the 255-byte component limit.
+    config = Config(data_dir=str(tmp_path / "library"))
+    config.data_path.mkdir()
+    database = tmp_path / ("d" * length)
+    database.touch()
+    (config.data_path / "kindex.db").symlink_to(database)
+    blocked = tmp_path / "blocked"
+    changed = tmp_path / "changed"
+    changed.write_bytes(b"lead")
+    original = Path.is_file
+    edits = []
+
+    with closing(Store(config, sqlite_timeout=0)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", blocked)
+        _add_sketch(store, "z", changed)
+        writer.add_node("Other", node_id="other", queue_embedding=False)
+        before = _library_state(store)
+
+        def inspect(path):
+            if path in (blocked, changed) and len(edits) < 2:
+                edits.append(writer.edit_node("other", intent=f"Edit {len(edits)}")["intent"])
+            return original(path)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        if busy:
+            # A real library write failure must still reach the caller. Hold
+            # the write lock through cleanup, then let the next sweep recover.
+            update = store.atomic_extra_update
+
+            def block_marker(key, mutate):
+                writer.conn.execute("BEGIN IMMEDIATE")
+                return update(key, mutate)
+
+            with monkeypatch.context() as locked:
+                locked.setattr(store, "atomic_extra_update", block_marker)
+                try:
+                    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                        stale_sweep(store, tmp_path)
+                finally:
+                    writer.conn.rollback()
+            assert store.peek_node("a") == before[0]
+            assert not store.conn.in_transaction
+
+        report = stale_sweep(store, tmp_path)
+        assert inspection_error and len(edits) == 2
+        assert writer.peek_node("other")["intent"] == edits[-1]
+        assert not store.conn.in_transaction
+
+    _check_contested_sweep(config, report, before)
+
+
+@pytest.mark.parametrize("layout", ["relocated", "no-new-files", "first-open-fails"])
+def test_contested_sweep_uses_open_library_without_a_lock_file(
+    tmp_path, monkeypatch, inspection_error, layout
+):
+    config = Config(data_dir=str(tmp_path / "library"))
+    blocked = tmp_path / "blocked"
+    changed = tmp_path / "changed"
+    changed.write_bytes(b"lead")
+    other_root = tmp_path / "other"
+    other_root.mkdir()
+    for path in (blocked, changed):
+        (other_root / path.name).write_bytes(b"gold")
+
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", blocked)
+        _add_sketch(store, "z", changed)
+        writer.add_node("Other", node_id="other", queue_embedding=False)
+        before = _library_state(store)
+        original = Path.is_file
+
+        def inspect(path):
+            if path == blocked:
+                # The nested sweep attempts recovery during the outer read.
+                writer.edit_node("other", intent=f"Edit {len(inspection_error)}")
+                assert stale_sweep(writer, other_root)["fresh"] == 2
+            return original(path)
+
+        with monkeypatch.context() as racing:
+            if layout == "relocated":
+                moved = config.data_path.rename(tmp_path / "moved")
+                config = Config(data_dir=str(moved))
+            else:
+                # Both WAL connections remain writable even if the directory
+                # no longer allows new files. Model that without chmod.
+                connect = sqlite3.connect
+
+                def existing_only(path, *args, **kwargs):
+                    if not Path(path).exists():
+                        if layout == "first-open-fails":
+                            racing.setattr(sqlite3, "connect", connect)
+                        raise sqlite3.OperationalError("unable to open database file")
+                    return connect(path, *args, **kwargs)
+
+                racing.setattr(sqlite3, "connect", existing_only)
+            racing.setattr(Path, "is_file", inspect)
+            report = stale_sweep(store, tmp_path)
+        assert inspection_error
+        assert not store.conn.in_transaction and not writer.conn.in_transaction
+
+    _check_contested_sweep(config, report, before)
