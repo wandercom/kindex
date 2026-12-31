@@ -261,33 +261,34 @@ def extract_shell_command(payload: dict[str, Any] | None) -> str:
 
 
 _PYTHON_NAME = r"python(?:3(?:\.[0-9]+)?)?"
-# Find control operators before shlex removes quoting and escapes.
+# Match comments as a unit so operators in them cannot start commands.
 _SHELL_PARTS = re.compile(
-    r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?P<separator>[;&|\n]+)""",
+    r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|"""
+    r"(?P<comment>(?:^|(?<=[ \t;&|\n]))#[^\n]*)|(?P<separator>[;&|\n]+)",
     re.DOTALL,
 )
 
 
 def _writes_config(tokens: list[str]) -> bool:
-    idx = 0
-    while idx < len(tokens):
-        base = tokens[idx].rsplit("/", 1)[-1]
-        if base == "env" or re.match(r"[A-Za-z_]\w*=", tokens[idx]):
-            idx += 1
-        elif base == "uv" and tokens[idx + 1:idx + 2] == ["run"]:
-            idx += 2
-        elif base == "kin":
-            idx += 1
-            break
+    # Wrappers may take arbitrary options and arguments before the executable.
+    for idx, token in enumerate(tokens):
+        if re.match(r"[A-Za-z_]\w*=", token):
+            continue
+        base = token.rsplit("/", 1)[-1]
+        if base in {"echo", "printf"}:
+            return False
+        if base == "kin":
+            action = idx + 1
         elif (
             re.fullmatch(_PYTHON_NAME, base)
             and tokens[idx + 1:idx + 3] == ["-m", "kindex.cli"]
         ):
-            idx += 3
-            break
+            action = idx + 3
         else:
-            return False
-    return tokens[idx:idx + 2] in (["config", "set"], ["agent-config", "set"])
+            continue
+        if tokens[action:action + 2] in (["config", "set"], ["agent-config", "set"]):
+            return True
+    return False
 
 
 def is_kindex_config_write(payload: dict[str, Any] | None) -> bool:

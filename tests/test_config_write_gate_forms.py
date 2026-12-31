@@ -36,6 +36,7 @@ def test_config_write_requires_approval(command):
     "kin config get x",
     "python3.12 -m kindex.cli config show",
     "echo config set",
+    "echo demo # example; python3.12 -m kindex.cli config set a b",
     "echo python3.12 -m kindex.cli config set a b",
     "printf '%s' uv run python -m kindex.cli config set a b",
     "echo 'demo; python3.12 -m kindex.cli config set a b'",
@@ -47,3 +48,13 @@ def test_config_write_requires_approval(command):
 ])
 def test_reads_and_unrelated_commands_need_no_prompt(command):
     assert _gate(command) == ""
+
+
+def test_wrapper_with_arguments_requires_approval():
+    command = "timeout 10 python3.12 -m kindex.cli config set a b"
+    assert json.loads(_gate(command))["decision"] == "force_ask"
+
+
+def test_comment_ends_before_next_command():
+    command = "echo demo # ignored; example\npython3.12 -m kindex.cli config set a b"
+    assert json.loads(_gate(command))["decision"] == "force_ask"
