@@ -74,7 +74,28 @@ def test_unread_count_includes_occurrences_beyond_limit(inbox):
     ]
 
 
-def test_acknowledgment_after_listing_keeps_snapshot_consistent():
+def test_history_orders_acknowledged_and_resolved_together(inbox):
+    inbox.executemany(INSERT, [
+        occurrence("pea", 4, resolved=True),
+        occurrence("bean", 3, acknowledged=True),
+        occurrence("radish", 1),
+        occurrence("carrot", 4, acknowledged=True),
+        occurrence("apple", 3, resolved=True),
+        occurrence("turnip", 2, resolved=True),
+    ])
+    snapshot = notifications.inbox_snapshot(inbox)
+    assert snapshot["unread_count"] == 1
+    assert [(a["id"], a["state"]) for a in snapshot["alerts"]] == [
+        ("radish-1", "unread"),
+        ("carrot-4", "acknowledged"),
+        ("pea-4", "resolved"),
+        ("apple-3", "resolved"),
+        ("bean-3", "acknowledged"),
+        ("turnip-2", "resolved"),
+    ]
+
+
+def test_acknowledgment_after_first_read_keeps_snapshot_consistent():
     uri = "file:inbox-ack?mode=memory&cache=shared"
     with closing(sqlite3.connect(uri, uri=True)) as writer, closing(
         sqlite3.connect(uri, uri=True)
@@ -87,10 +108,23 @@ def test_acknowledgment_after_listing_keeps_snapshot_consistent():
         writer.commit()
 
         class AckAfterFetch(sqlite3.Cursor):
-            def fetchall(self):
-                rows = super().fetchall()
+            acknowledged = False
+
+            def acknowledge_once(self):
+                if self.acknowledged:
+                    return
                 assert notifications.acknowledge(writer, "radish-1", 1003)["ok"]
                 writer.commit()
+                self.acknowledged = True
+
+            def fetchone(self):
+                row = super().fetchone()
+                self.acknowledge_once()
+                return row
+
+            def fetchall(self):
+                rows = super().fetchall()
+                self.acknowledge_once()
                 return rows
 
         snapshot = notifications.inbox_snapshot(reader.cursor(factory=AckAfterFetch))
