@@ -181,6 +181,46 @@ def _same_binding(store: "Store", row: Row) -> Row | None:
     ).fetchone()
 
 
+def _stale_marker(node: dict) -> object:
+    extra = node.get("extra")
+    return extra.get("referent_stale") if isinstance(extra, dict) else None
+
+
+def _same_finding(marker: object, check: ReferentCheck) -> bool:
+    """A retry can confirm another sweep's finding without writing it again."""
+    if not isinstance(marker, dict) or check.status not in ("stale", "missing"):
+        return False
+    reason = REASON_MISSING if check.status == "missing" else REASON_MISMATCH
+    return (
+        marker.get("reason") == reason
+        and marker.get("expected_digest") == check.expected_digest
+        and marker.get("actual_digest") == check.actual_digest
+        and bool(marker.get("detected_at"))
+    )
+
+
+def _marker_conflict(
+    store: "Store", row: Row, current: Row, marker: object, check: ReferentCheck
+) -> bool:
+    """An overlapping sweep or import can change trust without rebinding."""
+    latest = marker
+    if current["extra"] != row["extra"]:
+        latest = _stale_marker(store._row_to_dict(current))
+    if _same_finding(latest, check):
+        return False
+    if latest != marker:
+        return True
+    # Two sweeps within one second can record identical markers. A newer
+    # observation still invalidates a pending clear, even in that case.
+    if not marker or current["last_activity"] == row["last_activity"]:
+        return False
+    return store.conn.execute(
+        """SELECT 1 FROM activity_log WHERE id > ? AND target_id = ?
+           AND action = 'referent_stale' LIMIT 1""",
+        (row["last_activity"], row["id"]),
+    ).fetchone() is not None
+
+
 def _file_version(node: dict, base: Path | None) -> tuple[int, ...] | None:
     """Detect file replacement during a retry, even before an upsert is logged."""
     binding = node.get("referent")
@@ -245,7 +285,7 @@ def _sweep_node(
     """Retry interrupted reads and marker writes without blocking later nodes."""
     pending = None
     for attempt in range(4):
-        # Reserve the last read for confirming a file change on a stable
+        # Reserve the last read for a file or marker change on a stable
         # binding. A succession of new bindings must not hold up the sweep.
         if attempt == 3 and pending is None:
             break
@@ -254,6 +294,7 @@ def _sweep_node(
         if row is None:
             return None
         node = store._row_to_dict(row)
+        marker = _stale_marker(node)
         before = _file_version(node, base) if attempt else None
         check = check_node_referent(node, base)
 
@@ -269,32 +310,34 @@ def _sweep_node(
             current = _same_binding(store, observed)
             if current is None:
                 return None
+            # Never clear a marker using a read that predates it. Repeat
+            # the check outside the write lock against the new marker.
+            conflict = _marker_conflict(store, observed, current, marker, check)
             after = _file_version(node, base)
-            if before == after:
+            if not conflict and before == after:
                 return current
-            # A touch and an in-place rewrite can both change the timestamps.
-            # For the same device, inode and size, require matching checks
-            # across the change. The next read runs outside the write lock.
-            identity = before[:3] if before else None
-            evidence = (observed["referent"], identity, check)
-            if after and after[:3] == identity and previous == evidence:
+            # A touch can only confirm another read of that inode. Atomic
+            # saves replace it each time, so require matching digests across
+            # successive replacements of the same size.
+            size = before[2] if before else None
+            inode = before[:2] if before and after and before[:2] == after[:2] else None
+            evidence = (observed["binding_rowid"], observed["referent"], marker, inode, size)
+            comparable = not conflict and after is not None and after[2] == size
+            if comparable and previous == (evidence, check):
                 return current
-            pending = evidence
+            # Retry even when this read cannot corroborate the next one.
+            pending = (evidence, check if comparable else None)
             return None
 
         current = validate(row)
-        # A partial import can add a stale marker without changing the binding.
-        extra = node.get("extra")
-        if current is not None and current["extra"] != row["extra"]:
-            extra = store._row_to_dict(current)["extra"]
         needs_marker = check.status in ("stale", "missing") or (
-            check.status == "fresh" and bool((extra or {}).get("referent_stale"))
+            check.status == "fresh" and bool(marker)
         )
         if current is None:
             if attempt and not needs_marker and pending is None:
                 return None
             continue
-        if not needs_marker:
+        if not needs_marker or (attempt and _same_finding(marker, check)):
             return current, check, False
         try:
             row, cleared = _update_marker(store, current, check, validate)

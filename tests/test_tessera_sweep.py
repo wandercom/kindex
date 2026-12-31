@@ -15,6 +15,7 @@ from kindex.config import Config
 from kindex.graph_transfer import import_records
 from kindex.referent import rebind, stale_sweep
 from kindex.store import Store
+from kindex.trust import node_trust_decision
 
 
 GOLD = sha256(b"gold").hexdigest()
@@ -1070,3 +1071,161 @@ def test_fresh_retry_accepts_imported_creation_date(tmp_path, monkeypatch, impor
         assert node["intent"] == "Review"
         assert node["referent"] == binding
         assert "referent_stale" not in node["extra"]
+
+
+@pytest.mark.parametrize("during", ["inspection", "marker"])
+def test_sweep_marks_repeated_atomic_saves(tmp_path, monkeypatch, inspection_error, during):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"lead")
+    digest = sha256(b"lead").hexdigest()
+    saves = 0
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", tmp_path / "blocked")
+        _add_sketch(store, "z", sketch)
+        store.verify_node("z", verified_by="reviewer", prov_method="source-check")
+        assert node_trust_decision(store, store.peek_node("z")).eligible
+        writer.add_node("Other", node_id="other", queue_embedding=False)
+        original = Path.is_file
+        update = store.atomic_extra_update
+
+        def save():
+            nonlocal saves
+            # Like Vault._atomic_write, publish the same bytes under a new inode.
+            assert not store.conn.in_transaction
+            pending = tmp_path / "pending"
+            pending.write_bytes(b"lead")
+            pending.replace(sketch)
+            saves += 1
+            writer.edit_node("other", intent=f"Revision {saves}")
+
+        def inspect(path):
+            if during == "inspection" and path == sketch:
+                save()
+            return original(path)
+
+        def mark(key, mutate):
+            if during == "marker" and key == "z":
+                save()
+            return update(key, mutate)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        monkeypatch.setattr(store, "atomic_extra_update", mark)
+        report = stale_sweep(store, tmp_path)
+        assert inspection_error and saves >= 2
+        assert report["checked"] == 2
+        assert [entry["id"] for entry in report["missing"]] == ["a"]
+        assert [(entry["id"], entry["actual_digest"]) for entry in report["stale"]] == [
+            ("z", digest)
+        ]
+
+    with closing(Store(config)) as reopened:
+        node = reopened.peek_node("z")
+        assert reopened.peek_node("other")["intent"] == f"Revision {saves}"
+        assert node["content"] == "Note z" and node["referent"]["content_digest"] == GOLD
+        marker = node["extra"]["referent_stale"]
+        assert marker["reason"] == "digest-mismatch"
+        assert marker["expected_digest"] == GOLD and marker["actual_digest"] == digest
+        assert node_trust_decision(reopened, node).reason == "stale_referent"
+
+
+@pytest.mark.parametrize("during", ["inspection", "marker", "same-marker", "atomic-replace"])
+@pytest.mark.parametrize("replacement", [b"lead", b"silver"], ids=["same-size", "longer"])
+def test_old_fresh_result_cannot_clear_after_rewrite(
+    tmp_path, monkeypatch, during, replacement
+):
+    from kindex import referent
+
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    digest = sha256(replacement).hexdigest()
+    monkeypatch.setattr("kindex.store._utc_now", lambda: "2026-01-01T00:00:00Z")
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "z", sketch)
+        store.verify_node("z", verified_by="reviewer", prov_method="source-check")
+        if during in ("marker", "atomic-replace"):
+            # Give the older sweep a missing marker to clear under the write lock.
+            assert stale_sweep(store, tmp_path)["missing"]
+        elif during == "same-marker":
+            # The file can change back within the same clock tick. The two
+            # mismatch markers then have identical digests and timestamps.
+            sketch.write_bytes(replacement)
+            assert stale_sweep(store, tmp_path)["stale"]
+        before = store.peek_node("z")["extra"].get("referent_stale")
+        sketch.write_bytes(b"gold")
+        writer.add_node("Other", node_id="other", queue_embedding=False)
+        check = referent.check_node_referent
+        update = store.atomic_extra_update
+        observations = 0
+
+        def refresh():
+            nonlocal observations
+            observations += 1
+            if observations <= 2:
+                info = sketch.stat()
+                os.utime(sketch, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+                writer.edit_node("other", intent=f"Revision {observations}")
+            elif during == "atomic-replace":
+                # A touch of the old inode says nothing about a new file.
+                pending = tmp_path / "pending"
+                pending.write_bytes(replacement)
+                pending.replace(sketch)
+                writer.edit_node("other", intent="Replaced")
+            elif observations == 3:
+                sketch.write_bytes(replacement)
+                newer = stale_sweep(writer, tmp_path)
+                assert newer["stale"][0]["actual_digest"] == digest
+                node = writer.peek_node("z")
+                if during == "same-marker":
+                    assert node["extra"]["referent_stale"] == before
+                assert node_trust_decision(writer, node).reason == "stale_referent"
+
+        def inspect(node, base):
+            result = check(node, base)
+            if during == "inspection" and result.status == "fresh":
+                refresh()
+            return result
+
+        def mark(key, mutate):
+            if during != "inspection" and observations < 3:
+                refresh()
+            return update(key, mutate)
+
+        monkeypatch.setattr(referent, "check_node_referent", inspect)
+        monkeypatch.setattr(store, "atomic_extra_update", mark)
+        report = stale_sweep(store, tmp_path)
+        assert observations == 3
+        assert report["checked"] == 1 and report["fresh"] == 0
+        assert report["cleared"] == []
+        assert report["stale"][0]["actual_digest"] == digest
+
+    with closing(Store(config)) as reopened:
+        node = reopened.peek_node("z")
+        assert node["extra"]["referent_stale"]["actual_digest"] == digest
+        assert node_trust_decision(reopened, node).reason == "stale_referent"
+        assert not reopened.conn.execute(
+            "SELECT 1 FROM activity_log WHERE action = 'referent_fresh' AND target_id = 'z'"
+        ).fetchone()
+
+
+def test_overlapping_sweeps_agree_on_changed_sketch(tmp_path, monkeypatch):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"lead")
+    reports = []
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "z", sketch)
+        update = store.atomic_extra_update
+
+        def mark(key, mutate):
+            reports.append(stale_sweep(writer, tmp_path))
+            return update(key, mutate)
+
+        monkeypatch.setattr(store, "atomic_extra_update", mark)
+        report = stale_sweep(store, tmp_path)
+        assert reports and report == reports[-1]
+        assert report["checked"] == 1
+        assert report["stale"][0]["actual_digest"] == sha256(b"lead").hexdigest()
+        assert store.conn.execute(
+            "SELECT COUNT(*) FROM activity_log WHERE action = 'referent_stale' AND target_id = 'z'"
+        ).fetchone()[0] == 1
