@@ -432,6 +432,49 @@ def test_cli_cutoff_for_local_export_times(tmp_path, zone, analyzed, eligible):
     assert f"base version {day}" in shown
 
 
+@pytest.mark.parametrize(
+    "zone, copied", [("Asia/Tokyo", False), ("America/Los_Angeles", False), ("UTC", True)]
+)
+def test_cli_cutoff_for_sqlite_export_times(tmp_path, zone, copied):
+    # With no Git timestamp, code-map exports can carry the schema's UTC
+    # datetime('now') format, distinct from Store's local ISO timestamps.
+    config = Config(data_dir=str(tmp_path / "target"))
+    paths = {
+        3: write_graph(tmp_path / "current", 3, ["rail", "leg"]),
+        2: write_graph(tmp_path / "equal", 2, ["leg", "rail"]),
+    }
+    for day, hour, expected in [(3, 0, "3 created"), (2, 20, "3 skipped")]:
+        stamp = datetime(2024, 2, day, hour, tzinfo=timezone.utc)
+        path = paths[day]
+        root = path.parent.parent
+        with closing(Store(Config(data_dir=str(root / "source")))) as source:
+            assert ingest_understand_anything(source, path).created == 3
+            with source.conn:
+                source.conn.execute(
+                    "UPDATE nodes SET updated_at = datetime(?)", (stamp.isoformat(),)
+                )
+            graph = export_understand_anything(source)
+        assert graph["project"]["analyzedAt"] == stamp.strftime("%Y-%m-%d %H:%M:%S")
+        if day == 2:
+            for edge in graph["edges"]:
+                edge["source"], edge["target"] = edge["target"], edge["source"]
+        path.write_text(json.dumps(graph), encoding="utf-8")
+        mtime = stamp.replace(day=4) if copied else stamp
+        os.utime(path, (mtime.timestamp(), mtime.timestamp()))
+
+        result = subprocess.run(
+            [sys.executable, "-m", "kindex.cli", "ingest", "understand-anything",
+             "--directory", str(path if day == 3 else root), "--since", "2024-02-02",
+             "--data-dir", config.data_dir],
+            cwd=tmp_path, env={**os.environ, "TZ": zone},
+            capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == 0, result.stderr
+        assert expected in result.stdout
+        with closing(Store(config)) as target:
+            assert_snapshot(target, paths[3], 3)
+
+
 @pytest.mark.parametrize("mode", ["shared", "unfiltered", "filtered"])
 def test_overlapping_imports_keep_content_and_file_path_together(tmp_path, monkeypatch, mode):
     paths = {day: write_graph(tmp_path / str(day), day, ["rail", "leg"]) for day in (1, 3, 4)}

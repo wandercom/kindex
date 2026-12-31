@@ -121,21 +121,22 @@ def _snapshot_time(graph: dict[str, Any], mtime_ns: int) -> datetime:
     from dateutil.parser import isoparser
 
     analyzed = (graph.get("project") or {}).get("analyzedAt")
-    # The default parser treats any separator (even the sign of a bare
-    # offset) as the start of a time. Accept ISO T/t and local wall times.
-    analyzed = analyzed.strip().upper().replace(" ", "T") if isinstance(analyzed, str) else ""
+    # The exporter retains the separator from Store's local ISO time (T)
+    # or SQLite's UTC datetime('now') default (space).
+    analyzed = analyzed.strip().upper() if isinstance(analyzed, str) else ""
     day, separator, _ = analyzed.partition("T")
+    if not separator:
+        day, separator, _ = analyzed.partition(" ")
     # A year, month or week alone would silently acquire its first day.
     if day and not re.fullmatch(r"\d{4}(?:-?W?\d{2})?", day):
         try:
-            stamp = isoparser(sep="T").isoparse(analyzed)
+            # An explicit separator prevents a bare offset from being read as a time.
+            stamp = isoparser(sep=separator or "T").isoparse(analyzed)
             # Compare aware instants directly. Converting to a UTC calendar
             # date first can overflow for valid offsets at the year limits.
             if stamp.tzinfo is not None:
                 return stamp
-            # The exporter falls back to Store's local wall clock when no
-            # git commit time is available. A date alone stays a UTC day.
-            if separator:
+            if separator == "T":
                 return stamp.astimezone()
             return stamp.replace(tzinfo=timezone.utc)
         except (ValueError, OverflowError, OSError):
