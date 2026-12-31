@@ -81,6 +81,14 @@ function degraded($: EngineInterface) {
   $.ui.status("Kindex unavailable — durable task writes blocked; run kin integration-doctor");
 }
 
+async function superviseRecentWork($: EngineInterface, state: SessionState) {
+  try {
+    await rpc($, state, {action: "supervisor", text: state.recentWork, initial_goal: state.originalGoal, deliver: false});
+  } catch {
+    if (state.current) $.ui.status("Kindex supervisor unavailable; no fresh lookback completed");
+  }
+}
+
 // Context rides down with the prompt: the host drops context put on the
 // result after next() resolves ("not attached, the prompt had entered").
 // The kin side redacts the query and lookback before use; session state
@@ -185,8 +193,7 @@ export const register: Register = (on) => {
       const result = await next(e);
       if (!state.current) return result;
       state.recentWork = (state.recentWork + "\nTOOL " + e.tool + ": " + JSON.stringify(result).slice(-4000)).slice(-12000);
-      try {await rpc($, state, {action: "supervisor", text: state.recentWork, initial_goal: state.originalGoal, deliver: false});}
-      catch {if (state.current) $.ui.status("Kindex supervisor unavailable; no fresh lookback completed");}
+      await superviseRecentWork($, state);
       return result;
     }
     if (e.tool !== state.memoryTool && !state.qualified) return {deny: "Kindex task ownership is unqualified or changed. Reload plugins after running kin integration-doctor; no ephemeral fallback."};
@@ -223,10 +230,11 @@ export const register: Register = (on) => {
       state.recentWork = (state.recentWork + "\nASSISTANT: " + e.answer).slice(-12000);
       state.busy = true;
       try {
-        await rpc($, state, {action: "supervisor", text: state.recentWork, initial_goal: state.originalGoal, deliver: false});
-        if (!state.current) return next(e);
-        const r = await rpc($, state, {action: "capture", text: e.answer});
-        if (!r.ok && state.current) degraded($);
+        await superviseRecentWork($, state);
+        if (state.current) {
+          const r = await rpc($, state, {action: "capture", text: e.answer});
+          if (!r.ok && state.current) degraded($);
+        }
       } catch { if (state.current) degraded($); }
       finally { state.busy = false; }
     }
