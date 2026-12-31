@@ -1956,9 +1956,35 @@ class Store:
                    VALUES (?, ?, ?, ?, ?, 'bridge')""",
                 (concept_a, concept_b, reason, source, identity_kind),
             )
+            if identity_kind == "title" and source == CROSS_COMPONENT_SUGGESTION_SOURCE:
+                self._bind_suggestion_aliases(cur.lastrowid, concept_a, concept_b)
         self._log("add_suggestion", f"{concept_a}->{concept_b}", "",
                   details={"reason": reason, "source": source})
         return cur.lastrowid
+
+    def _bind_suggestion_aliases(self, suggestion_id: int, a: str, b: str) -> None:
+        """Fill gaps left by the title-only trigger in the insertion transaction."""
+        # Exact titles take precedence over aliases, even for inactive nodes.
+        # Leave those pairs entirely to the schema trigger.
+        if self.conn.execute(
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM nodes WHERE title = ? COLLATE NOCASE) "
+            "AND EXISTS (SELECT 1 FROM nodes WHERE title = ? COLLATE NOCASE)",
+            (a, b),
+        ).fetchone():
+            return
+        try:
+            first = self._resolve_suggestion_node(a, "title")
+            second = self._resolve_suggestion_node(b, "title")
+        except ValueError:
+            # An ambiguous name has no unique endpoint to bind.
+            return
+        if not first or not second or first["id"] == second["id"]:
+            return
+        if first["status"] == second["status"] == "active":
+            self.conn.execute(
+                "INSERT INTO suggestion_pairs (suggestion_id, node_a, node_b) VALUES (?, ?, ?)",
+                (suggestion_id, *sorted((first["id"], second["id"]))),
+            )
 
     def prune_activity(self, *, older_than_days: int = ACTIVITY_RETENTION_DAYS) -> int:
         """Delete activity entries older than the retention window; the log

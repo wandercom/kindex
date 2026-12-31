@@ -19,6 +19,8 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   and rejection still covers every recorded pair. Older stores missing the
   suggestions table now create it before applying v17 indexes.
   Schema v19 records active candidate IDs when cron proposes a title pair.
+  Store also records the pair when a unique alias identifies an endpoint,
+  so a successor taking that alias as its title cannot inherit the proposal.
   Deleting a node and reusing its title, or superseding it with a same-title
   successor, no longer redirects an outstanding proposal. New proposals can
   still name the successor. Upgrade preserves recorded pairs and captures

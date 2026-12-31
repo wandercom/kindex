@@ -621,7 +621,7 @@ def test_repeated_peer_edits_cannot_redirect_legacy_suggestion(store, tmp_path, 
 
 
 @pytest.mark.parametrize("consumer", ["cli", "dream"])
-@pytest.mark.parametrize("change", ["delete", "supersede"])
+@pytest.mark.parametrize("change", ["delete", "supersede", "alias_supersede"])
 @pytest.mark.parametrize("endpoint", [0, 1])
 def test_legacy_endpoint_replacement(store, tmp_path, consumer, change, endpoint):
     import os
@@ -630,7 +630,11 @@ def test_legacy_endpoint_replacement(store, tmp_path, consumer, change, endpoint
     from kindex import dream
 
     titles = ("Ledger schedule", "Ledger schedule notes")
-    ids = [store.add_node(title) for title in titles]
+    ids = [
+        store.add_node("Original schedule", aka=[title])
+        if change == "alias_supersede" and i == endpoint else store.add_node(title)
+        for i, title in enumerate(titles)
+    ]
     legacy = store.add_suggestion(*titles, source="cron-auto-suggest")
     if change == "delete":
         store.delete_node(ids[endpoint])
