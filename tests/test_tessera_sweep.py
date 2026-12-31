@@ -190,3 +190,41 @@ def test_sweep_revalidates_retry(tmp_path, monkeypatch, race):
             assert store.get_node("a") is None
         else:
             assert "referent_stale" not in store.get_node("a")["extra"]
+
+
+@pytest.mark.parametrize("same_connection", [False, True])
+def test_sweep_rejects_observation_before_replacement(tmp_path, monkeypatch, same_connection):
+    from kindex import referent
+
+    config = Config(data_dir=str(tmp_path / "library"))
+    path = tmp_path / "sketch"
+    path.write_bytes(b"changed")
+    binding = {"path": path.name, "digest_scope": "file", "content_digest": GOLD}
+    monkeypatch.setattr("kindex.store._now", lambda: "2026-01-01T00:00:00")
+    original = referent.check_node_referent
+    observations = []
+    with closing(Store(config)) as store, closing(Store(config)) as other:
+        writer = store if same_connection else other
+
+        def replace(content):
+            writer.add_node("Sketch", content, node_id="a", referent=binding,
+                            true_of="2026-01-01T00:00:00Z", queue_embedding=False)
+
+        replace("Original")
+        # The replacement commits before its best-effort activity log entry.
+        monkeypatch.setattr(writer, "_log", lambda *args, **kwargs: None)
+
+        def inspect(node, base):
+            result = original(node, base)
+            observations.append((node["content"], result.status))
+            if len(observations) == 1:
+                path.write_bytes(b"gold")
+                replace("Replacement")
+            return result
+
+        monkeypatch.setattr(referent, "check_node_referent", inspect)
+        report = stale_sweep(store, tmp_path)
+        assert observations == [("Original", "stale"), ("Replacement", "fresh")]
+        assert report["fresh"] == report["checked"] == 1
+        assert report["stale"] == []
+        assert "referent_stale" not in store.get_node("a")["extra"]

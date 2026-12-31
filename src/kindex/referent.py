@@ -140,27 +140,18 @@ class _BindingChanged(Exception):
     """Roll back a marker update based on a superseded binding."""
 
 
-# Each bind_referent transaction appends an activity row, even when both
-# digest and observation time repeat. Capture the log position in the same
-# SQLite snapshot as the binding, then check only newer events for this node.
-_ACTIVE_BINDINGS = """
-    SELECT nodes.*, (SELECT MAX(id) FROM activity_log) AS log_position
-    FROM nodes WHERE referent IS NOT NULL AND status = 'active'
-"""
+# add_node can replace a binding before its best-effort activity log write.
+# SQLite's data_version tracks other connections' commits, total_changes()
+# covers this connection. Capture both per observation so our earlier marker
+# writes don't invalidate later nodes. Unrelated writes can also cause a retry.
+_ACTIVE = "referent IS NOT NULL AND status = 'active'"
 
 
 def _binding_current(store: "Store", row) -> bool:
-    from .privacy import redact_text
-
     return store.conn.execute(
-        """SELECT 1 FROM nodes
-           WHERE id = ? AND status = 'active' AND referent = ? AND true_of IS ?
-             AND NOT EXISTS (
-                 SELECT 1 FROM activity_log
-                 WHERE id > ? AND action = 'bind_referent' AND target_id = ?
-             )""",
-        (row["id"], row["referent"], row["true_of"],
-         row["log_position"] or 0, redact_text(row["id"])),
+        """SELECT 1 FROM pragma_data_version
+           WHERE data_version = ? AND total_changes() = ?""",
+        (row["data_version"], row["local_changes"]),
     ).fetchone() is not None
 
 
@@ -215,17 +206,20 @@ def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
         "checked": 0, "fresh": 0, "unhashable": 0,
         "stale": [], "missing": [], "cleared": [],
     }
-    rows = store.conn.execute(_ACTIVE_BINDINGS + " ORDER BY id").fetchall()
-    for row in rows:
-        # Retry once on a concurrent rebind. A continuously changing binding
-        # must not hold up later nodes or contribute an obsolete result.
-        for attempt in range(2):
-            if attempt:
-                row = store.conn.execute(
-                    _ACTIVE_BINDINGS + " AND id = ?", (row["id"],)
-                ).fetchone()
-                if row is None:
-                    continue
+    ids = store.conn.execute(
+        f"SELECT id FROM nodes WHERE {_ACTIVE} ORDER BY id"
+    ).fetchall()
+    for (node_id,) in ids:
+        # Bound retries so concurrent writers cannot hold up later nodes.
+        for _ in range(2):
+            row = store.conn.execute(
+                f"""SELECT nodes.*, data_version, total_changes() AS local_changes
+                    FROM nodes CROSS JOIN pragma_data_version
+                    WHERE id = ? AND {_ACTIVE}""",
+                (node_id,),
+            ).fetchone()
+            if row is None:
+                continue
             node = store._row_to_dict(row)
             check = check_node_referent(node, base)
             cleared = False
