@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 
 # Legacy imports can carry the successor marker without a status change.
 # Match canonical_status before ranking. SQLite returns false as numeric
@@ -196,6 +196,7 @@ CREATE TABLE IF NOT EXISTS edges (
     provenance TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT '',
+    supersedes_reverse INTEGER NOT NULL DEFAULT 0,
     UNIQUE(from_id, to_id, type)
 );
 
@@ -532,3 +533,71 @@ WHERE s.source = '{CROSS_COMPONENT_SUGGESTION_SOURCE}'
   AND (s.status = 'rejected' OR s.concept_a = s.concept_b COLLATE NOCASE
        OR EXISTS (SELECT 1 FROM suggestion_pairs p WHERE p.suggestion_id = s.id))
 """
+
+# A private active-only transfer can retain the successor's provenance
+# without its predecessor, the linking edge or the extra.supersedes marker.
+SUPERSESSION_SOURCE_INDEX = """
+CREATE INDEX IF NOT EXISTS idx_nodes_supersession_source ON nodes(prov_source)
+    WHERE prov_activity = 'supersede' AND prov_source != '';
+"""
+CREATE_TABLES += SUPERSESSION_SOURCE_INDEX
+SUPERSESSION_MARKERS = f"""
+SELECT id AS successor, json_extract(extra, '$.supersedes') AS predecessor
+FROM nodes WHERE {SUPERSEDES_TEXT}
+UNION ALL
+SELECT id, prov_source FROM nodes WHERE prov_activity = 'supersede' AND prov_source != ''
+"""
+
+# Before v22 the explicit direction of a bidirectional link survived in
+# add_edge activity, even when the reverse had a greater weight. Do not
+# guess from weights if both directions were declared or evidence is gone.
+RECOVER_SUPERSEDES_DIRECTION = """
+WITH declared AS (
+    SELECT target_id FROM activity_log
+    WHERE action = 'add_edge'
+      AND CASE WHEN json_valid(details) THEN json_extract(details, '$.type') END = 'supersedes'
+)
+UPDATE edges AS e SET supersedes_reverse = 1
+WHERE e.type = 'supersedes'
+  AND instr(e.from_id, '->') = 0 AND instr(e.to_id, '->') = 0
+  AND (e.to_id || '->' || e.from_id) IN declared
+  AND (e.from_id || '->' || e.to_id) NOT IN declared
+  AND EXISTS (SELECT 1 FROM edges r WHERE r.from_id = e.to_id
+              AND r.to_id = e.from_id AND r.type = 'supersedes')
+"""
+
+# Keep one indexed, unordered pair lookup for both generations of cron
+# receipts. A legacy title may still have several possible pairs.
+BIND_CRON_IDS = f"""
+INSERT OR IGNORE INTO suggestion_pairs (suggestion_id, node_a, node_b)
+SELECT id, min(concept_a, concept_b), max(concept_a, concept_b) FROM suggestions
+WHERE kind = 'bridge' AND source = '{CROSS_COMPONENT_SUGGESTION_SOURCE}'
+  AND identity_kind = 'node_id' AND status IN ('pending', 'rejected')
+"""
+BIND_CRON_IDS_TRIGGER = f"""
+CREATE TRIGGER IF NOT EXISTS bind_cron_ids AFTER INSERT ON suggestions
+WHEN NEW.identity_kind = 'node_id' AND NEW.source = '{CROSS_COMPONENT_SUGGESTION_SOURCE}'
+BEGIN
+    {BIND_CRON_IDS} AND id = NEW.id;
+END;
+"""
+
+RETIRE_REJECTED_DUPLICATES = f"""
+UPDATE suggestions SET status = 'stale'
+WHERE status = 'pending' AND kind = 'bridge' AND source = '{CROSS_COMPONENT_SUGGESTION_SOURCE}'
+  AND id IN (
+    SELECT duplicate.suggestion_id FROM suggestions decision
+    JOIN suggestion_pairs rejected ON rejected.suggestion_id = decision.id
+    JOIN suggestion_pairs duplicate USING (node_a, node_b)
+    WHERE decision.status = 'rejected' {{scope}}
+  )
+"""
+REJECT_CRON_PAIR_TRIGGER = f"""
+CREATE TRIGGER IF NOT EXISTS reject_cron_pair AFTER UPDATE OF status ON suggestions
+WHEN NEW.status = 'rejected' AND NEW.kind = 'bridge'
+  AND NEW.source = '{CROSS_COMPONENT_SUGGESTION_SOURCE}'
+BEGIN
+    {RETIRE_REJECTED_DUPLICATES.format(scope="AND decision.id = NEW.id")};
+END;
+"""
+CREATE_TABLES += BIND_CRON_IDS_TRIGGER + REJECT_CRON_PAIR_TRIGGER

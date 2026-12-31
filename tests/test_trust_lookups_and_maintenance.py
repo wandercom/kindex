@@ -13,8 +13,13 @@
 from __future__ import annotations
 
 import datetime
+import json
+import os
+import sqlite3
 import subprocess
+import sys
 import time
+from contextlib import closing
 
 import pytest
 
@@ -38,16 +43,16 @@ def twins(store):
     return first, second
 
 
-def _accept_cli(tmp_path, suggestion_id):
-    import os
-    import sys
-
+def _kin(tmp_path, *args, graph="kindex"):
     return subprocess.run(
-        [sys.executable, "-m", "kindex.cli", "suggest", "--accept", str(suggestion_id),
-         "--data-dir", str(tmp_path / "kindex")],
+        [sys.executable, "-m", "kindex.cli", *args, "--data-dir", str(tmp_path / graph)],
         capture_output=True, text=True, timeout=60,
         env=dict(os.environ, HOME=str(tmp_path / "home")),
     )
+
+
+def _accept_cli(tmp_path, suggestion_id):
+    return _kin(tmp_path, "suggest", "--accept", str(suggestion_id))
 
 
 def test_a_title_naming_two_live_nodes_is_refused_for_writes(store, monkeypatch):
@@ -362,6 +367,127 @@ def test_reciprocal_supersedes_arc_does_not_disqualify_the_successor(store):
     assert [edge["to_id"] for edge in store.edges_from(peer)] == [successor]
 
 
+def _import_active_snapshot(tmp_path, destination):
+    from kindex.graph_transfer import import_records
+
+    result = _kin(tmp_path, "export", "--active-only", "--audience", "private",
+                  "--format", "json", graph="source")
+    assert result.returncode == 0, result.stderr
+    return import_records(destination, json.loads(result.stdout))
+
+
+@pytest.mark.parametrize("evidence", ["reweighted", "active_only_import"])
+@pytest.mark.parametrize("endpoint", ["concept_a", "concept_b"])
+@pytest.mark.parametrize("consumer", ["cli", "dream", "store", "ranking"])
+def test_supersession_direction_survives_reweighting_and_active_only_import(
+    store, tmp_path, evidence, endpoint, consumer,
+):
+    from kindex import daemon, dream, graph
+
+    if evidence == "active_only_import":
+        with closing(Store(Config(data_dir=str(tmp_path / "source")))) as source:
+            twins(source)
+        assert _import_active_snapshot(tmp_path, store)["created"] == 2
+    else:
+        twins(store)
+    assert daemon._suggest_links(store) == 1
+    (proposal,) = store.pending_suggestions()
+    old = proposal[endpoint]
+    peer = proposal["concept_b" if endpoint == "concept_a" else "concept_a"]
+    if evidence == "active_only_import":
+        with closing(Store(Config(data_dir=str(tmp_path / "source")))) as source:
+            successor = source.supersede_node(old, TITLE)["id"]
+        assert _import_active_snapshot(tmp_path, store)["created"] == 1
+        record = store.peek_node(successor)
+        assert record["prov_activity"] == "supersede" and record["prov_source"] == old
+        assert "supersedes" not in record["extra"] and not store.edges_to(old)
+    else:
+        successor = store.add_node(TITLE, node_id="replacement")
+        for weight in ("0.9", "0.5"):
+            result = _kin(tmp_path, "link", successor, old, "supersedes", "--weight", weight)
+            assert result.returncode == 0, result.stderr
+    assert store.peek_node(old)["status"] == "active"
+    if consumer == "cli":
+        result = _accept_cli(tmp_path, proposal["id"])
+        assert result.returncode == 1, (result.stdout, result.stderr)
+        assert f"node {old} is superseded" in result.stderr
+    elif consumer == "dream":
+        assert dream.auto_apply_suggestions(store) == 0
+    elif consumer == "store":
+        with pytest.raises(ValueError, match=f"node {old} is superseded"):
+            store.update_suggestion(proposal["id"], "accepted")
+    else:
+        store.update_node(old, weight=1.0)
+        store.update_node(successor, weight=0.1)
+        assert set(graph.build_nx_from_store(store, active_only=True, limit=2)) == {peer, successor}
+        (fresh,) = graph.suggest_cross_component_links(store, max_suggestions=1)
+        assert {fresh["id_a"], fresh["id_b"]} == {peer, successor}
+        assert daemon._suggest_links(store) == 1
+        assert dream.auto_apply_suggestions(store) == 1
+        assert [e["to_id"] for e in store.edges_from(peer)] == [successor]
+    assert store.pending_suggestions() == [proposal]
+    assert not store.conn.execute(
+        "SELECT 1 FROM edges WHERE type = 'relates_to' AND (from_id = ? OR to_id = ?)", (old, old)
+    ).fetchone()
+
+
+def test_provenance_source_alone_does_not_supersede_an_endpoint(store):
+    from kindex import daemon, dream
+
+    first, second = twins(store)
+    store.add_node("Unrelated reference", prov_activity="import", prov_source=first)
+    assert store.suggestion_predecessors() == set()
+    assert daemon._suggest_links(store) == 1
+    assert dream.auto_apply_suggestions(store) == 1
+    assert [e["to_id"] for e in store.edges_from(first)] == [second]
+
+
+def test_reweighted_supersession_survives_graph_transfer_and_replay(store, tmp_path):
+    from kindex import graph_transfer
+
+    old, peer = twins(store)
+    successor = store.add_node(TITLE)
+    store.add_edge(successor, old, "supersedes", weight=0.9)
+    store.add_edge(successor, old, "supersedes", weight=0.5)
+    result = _kin(tmp_path, "export", "--audience", "private", "--format", "json")
+    assert result.returncode == 0, result.stderr
+    records = json.loads(result.stdout)
+    with closing(Store(Config(data_dir=str(tmp_path / "dest")))) as dest:
+        assert graph_transfer.import_records(dest, records)["edges"] == 2
+        assert graph_transfer.import_records(dest, records[::-1])["edges"] == 0
+        assert dest.suggestion_predecessors() == {old}
+        assert dest.suggestion_predecessors((successor, peer)) == set()
+        for endpoint in (successor, old):
+            assert dest.edges_from(endpoint)[0]["weight"] == store.edges_from(endpoint)[0]["weight"]
+    active = _kin(tmp_path, "export", "--active-only", "--audience", "private",
+                  "--format", "json", graph="dest")
+    assert active.returncode == 0, active.stderr
+    assert {node["id"] for node in json.loads(active.stdout)} == {successor, peer}
+
+
+def test_legacy_import_marks_only_implied_supersedes_arcs_as_reverse(store):
+    from kindex.graph_transfer import import_records
+
+    old, new = twins(store)
+    records = [{"id": new, "edges": [{"to": old, "type": "supersedes"}]}]
+    assert import_records(store, records)["edges"] == 2
+    assert store.suggestion_predecessors() == {old}
+    # An explicit declaration in the other direction is competing evidence.
+    store.add_edge(old, new, "supersedes", weight=0.1, bidirectional=False)
+    assert store.suggestion_predecessors() == {new, old}
+
+
+@pytest.mark.parametrize("reverse", [True, "true", 1])
+def test_import_cannot_hide_a_declared_supersession_with_an_unpaired_reverse(store, reverse):
+    from kindex.graph_transfer import import_records
+
+    old, new = twins(store)
+    edge = {"to": old, "type": "supersedes", "bidirectional": False, "supersedes_reverse": reverse}
+    with pytest.raises(ValueError, match="supersedes_reverse"):
+        import_records(store, [{"id": new, "edges": [edge]}])
+    assert not store.edges_from(old) and not store.edges_from(new)
+
+
 def test_directed_supersedes_edge_added_after_dream_scoring(store, monkeypatch):
     from kindex import daemon, dream
 
@@ -654,6 +780,113 @@ def test_accept_rolls_back_both_edges_if_status_write_fails(store):
     ).fetchone()
 
 
+def test_cron_reports_a_failed_suggestion_pass(store, monkeypatch):
+    from kindex import daemon, graph
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(graph, "suggest_cross_component_links", locked)
+    monkeypatch.setattr("kindex.config.record_degraded", lambda *args, **kwargs: None)
+    results = daemon.cron_run(store.config, store)
+    assert results["link_suggestions"] == 0
+    assert "database is locked" in results["errors"]["suggestions"]
+
+
+@pytest.mark.parametrize("operation", [
+    "cron", "propose", "dream", "accept", "status", "reject", "retire_title", "retire_departed",
+])
+def test_suggestion_transaction_does_not_discard_unrelated_edits(store, operation):
+    from kindex import daemon, dream
+
+    ids = twins(store)
+    if operation == "retire_title":
+        store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
+    elif operation not in ("cron", "propose"):
+        assert daemon._suggest_links(store) == 1
+        (proposal,) = store.pending_suggestions()
+        if operation == "retire_departed":
+            store.delete_node(ids[0])
+    before = store.pending_suggestions()
+    other = store.add_node("Unrelated reference", content="before")
+    with closing(sqlite3.connect(store.db_path)) as reader:
+        sql = "SELECT content FROM nodes WHERE id = ?"
+        store.conn.execute("UPDATE nodes SET content = 'pending' WHERE id = ?", (other,))
+        with pytest.raises(sqlite3.OperationalError, match="within a transaction"):
+            if operation == "cron":
+                daemon._suggest_links(store)
+            elif operation == "propose":
+                store.add_suggestion(*ids, source="cron-auto-suggest", identity_kind="node_id",
+                                     scanned_titles=(TITLE, TITLE))
+            elif operation == "dream":
+                dream.auto_apply_suggestions(store)
+            elif operation == "accept":
+                store.accept_suggestion(proposal["id"], proposal["concept_a"], proposal["concept_b"])
+            elif operation == "retire_title":
+                store.retire_unresolvable_title_suggestions(TITLE, TITLE, source="cron-auto-suggest")
+            elif operation == "retire_departed":
+                store.retire_departed_suggestions()
+            else:
+                store.update_suggestion(proposal["id"], "accepted" if operation == "status" else "rejected")
+        assert store.conn.in_transaction
+        assert store.conn.execute(sql, (other,)).fetchone()[0] == "pending"
+        assert reader.execute(sql, (other,)).fetchone() == ("before",)
+        store.conn.commit()
+        assert reader.execute(sql, (other,)).fetchone() == ("pending",)
+    assert store.pending_suggestions() == before
+    assert not store.conn.execute("SELECT 1 FROM edges").fetchone()
+
+
+def test_rejection_and_retiring_its_duplicate_commit_together(store):
+    from kindex import daemon
+
+    twins(store)
+    assert daemon._suggest_links(store) == 1
+    (proposal,) = store.pending_suggestions()
+    duplicate = store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
+    before = store.pending_suggestions()
+    assert {s["id"] for s in before} == {proposal["id"], duplicate}
+    store.conn.execute("""
+        CREATE TEMP TRIGGER interrupt_retirement BEFORE UPDATE OF status ON suggestions
+        WHEN NEW.status = 'stale'
+        BEGIN SELECT RAISE(ABORT, 'retirement interrupted'); END
+    """)
+    with pytest.raises(sqlite3.IntegrityError, match="retirement interrupted"):
+        store.update_suggestion(proposal["id"], "rejected")
+    assert not store.conn.in_transaction
+    assert store.pending_suggestions() == before
+    store.conn.execute("DROP TRIGGER interrupt_retirement")
+    store.update_suggestion(proposal["id"], "rejected")
+    assert dict(store.conn.execute("SELECT id, status FROM suggestions")) == {
+        proposal["id"]: "rejected", duplicate: "stale",
+    }
+
+
+@pytest.mark.parametrize("endpoint", ["concept_a", "concept_b"])
+def test_rejecting_retired_id_does_not_report_success_for_a_replacement(store, tmp_path, endpoint):
+    from kindex import archive, daemon, dream
+
+    twins(store)
+    assert daemon._suggest_links(store) == 1
+    (original,) = store.pending_suggestions()
+    departing = original[endpoint]
+    assert archive.archive_nodes(store.config, store, [departing]) == 1
+    assert store.retire_departed_suggestions() == 1
+    assert archive.restore_node(store.config, store, departing)
+    assert daemon._suggest_links(store) == 1
+    (replacement,) = store.pending_suggestions()
+    assert replacement["id"] != original["id"]
+    rejected = _kin(tmp_path, "suggest", "--reject", str(original["id"]))
+    assert rejected.returncode == 1, (rejected.stdout, rejected.stderr)
+    assert "List suggestions again" in rejected.stderr
+    assert store.pending_suggestions() == [replacement]
+    assert store.suggestion_exists("twin-a", "twin-b", status="stale", identity_kind="node_id")
+    current = _kin(tmp_path, "suggest", "--reject", str(replacement["id"]))
+    assert current.returncode == 0, current.stderr
+    assert daemon._suggest_links(store) == dream.auto_apply_suggestions(store) == 0
+    assert not store.edges_from(departing)
+
+
 def test_cron_does_not_re_raise_a_pair_answered_by_title(store):
     """A pair suggested before cron kept node ids is keyed by its titles;
     rejecting it there still answers it."""
@@ -817,6 +1050,8 @@ def test_dream_refuses_legacy_self_link_before_cron(store):
 
 def _restore_v16_suggestion_schema(store):
     store.conn.executescript("""
+        DROP TRIGGER bind_cron_ids;
+        DROP TRIGGER reject_cron_pair;
         DROP INDEX idx_nodes_supersedes;
         DROP TRIGGER bind_suggestion_pairs;
         DROP TABLE suggestion_pairs;
@@ -830,6 +1065,378 @@ def _upgrade_through_v20(store):
     store._migrate_v18()
     store._migrate_v19()
     store._migrate_v20()
+
+
+def _restore_v21_schema(store):
+    """Retain the v21 title pairs, audit trail and independent arc weights."""
+    store.conn.executescript("""
+        DROP TRIGGER bind_cron_ids;
+        DROP TRIGGER reject_cron_pair;
+        DROP INDEX idx_nodes_supersession_source;
+        ALTER TABLE edges DROP COLUMN supersedes_reverse;
+        DELETE FROM suggestion_pairs WHERE suggestion_id IN (
+            SELECT id FROM suggestions WHERE identity_kind = 'node_id'
+        );
+        UPDATE meta SET value = '21' WHERE key = 'schema_version';
+    """)
+
+
+@pytest.mark.parametrize("opposite_declared", [False, True])
+def test_v21_recovers_declared_direction_independently_of_weights(store, opposite_declared):
+    from kindex import daemon, dream
+
+    old, peer = twins(store)
+    assert daemon._suggest_links(store) == 1
+    (proposal,) = store.pending_suggestions()
+    new = store.add_node(TITLE)
+    store.add_edge(new, old, "supersedes", weight=0.9)
+    store.add_edge(new, old, "supersedes", weight=0.5)
+    if opposite_declared:
+        store.add_edge(old, new, "supersedes", weight=0.1, bidirectional=False)
+    _restore_v21_schema(store)
+    store.close()
+
+    with closing(Store(store.config)) as upgraded:
+        assert upgraded.get_meta("schema_version") == "22"
+        # The next maintenance pass can prune the audit log.
+        upgraded.conn.execute("UPDATE activity_log SET timestamp = '2000-01-01'")
+        upgraded.conn.commit()
+        assert upgraded.prune_activity() > 0
+        assert upgraded.suggestion_predecessors() == ({old, new} if opposite_declared else {old})
+        assert dream.auto_apply_suggestions(upgraded) == 0
+        assert upgraded.pending_suggestions() == [proposal]
+        assert not upgraded.edges_from(peer)
+        if not opposite_declared:
+            assert daemon._suggest_links(upgraded) == 1
+            assert dream.auto_apply_suggestions(upgraded) == 1
+            assert [e["to_id"] for e in upgraded.edges_from(peer)] == [new]
+
+
+def test_v21_does_not_guess_direction_from_weights_when_activity_was_pruned(store):
+    old, new = twins(store)
+    store.add_edge(new, old, "supersedes", weight=0.9)
+    store.add_edge(new, old, "supersedes", weight=0.5)
+    _restore_v21_schema(store)
+    with store.conn as db:
+        db.execute("UPDATE activity_log SET timestamp = '2000-01-01'")
+    assert store.prune_activity() > 0
+    store.close()
+    with closing(Store(store.config)) as upgraded:
+        # Either side could have been the reweighted declaration.
+        assert upgraded.suggestion_predecessors() == {old, new}
+
+
+def test_v22_rollback_preserves_the_pre_upgrade_graph_and_receipts(store):
+    from kindex import daemon
+    from kindex.store import SchemaMigrationError
+
+    first, second = twins(store)
+    assert daemon._suggest_links(store) == 1
+    (proposal,) = store.pending_suggestions()
+    _restore_v21_schema(store)
+    store.conn.executescript("""
+        CREATE TRIGGER interrupt_v22 BEFORE UPDATE OF value ON meta
+        WHEN NEW.key = 'schema_version' AND NEW.value = '22'
+        BEGIN SELECT RAISE(ABORT, 'upgrade interrupted'); END;
+    """)
+    store.close()
+    with pytest.raises(SchemaMigrationError, match="upgrade interrupted"):
+        Store(store.config).conn
+    with closing(sqlite3.connect(store.db_path)) as db:
+        assert db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() == ("21",)
+        assert not db.execute("SELECT 1 FROM suggestion_pairs").fetchone()
+        assert "supersedes_reverse" not in {r[1] for r in db.execute("PRAGMA table_info(edges)")}
+        assert not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name IN "
+            "('bind_cron_ids', 'reject_cron_pair', 'idx_nodes_supersession_source')"
+        ).fetchone()
+        db.execute("DROP TRIGGER interrupt_v22")
+    with closing(Store(store.config)) as upgraded:
+        assert upgraded.get_meta("schema_version") == "22"
+        assert upgraded.pending_suggestions() == [proposal]
+        assert [tuple(row) for row in upgraded.conn.execute(
+            "SELECT suggestion_id, node_a, node_b FROM suggestion_pairs"
+        )] == [(proposal["id"], first, second)]
+
+
+@pytest.mark.parametrize("case_edit", [False, True])
+def test_v21_fresh_unicode_receipt_keeps_only_its_original_active_pair(store, case_edit):
+    titles = ("Été planning schedule", "Été planning schedule notes")
+    old = store.add_node(titles[0])
+    peer = store.add_node(titles[1])
+    if case_edit:
+        store.edit_node(old, title=titles[0].lower())
+    current = store.supersede_node(old, titles[0])["id"]
+    sid = store.add_suggestion(*titles, source="cron-auto-suggest")
+    _restore_v21_schema(store)
+    store.close()
+
+    with closing(Store(store.config)) as upgraded:
+        upgraded.accept_suggestion(sid, current, peer)
+        assert [e["to_id"] for e in upgraded.edges_from(peer)] == [current]
+
+
+def test_v21_inactive_twin_does_not_invalidate_an_existing_binding(store):
+    names = ("Ledger schedule", "Ledger schedule notes")
+    inactive = store.add_node(names[0], status="archived")
+    current, peer = [store.add_node(name) for name in names]
+    sid = store.add_suggestion(*names, source="cron-auto-suggest")
+    _restore_v21_schema(store)
+    assert [tuple(row) for row in store.conn.execute(
+        "SELECT node_a, node_b FROM suggestion_pairs WHERE suggestion_id = ?", (sid,)
+    )] == [tuple(sorted((current, peer)))]
+    store.close()
+    with closing(Store(store.config)) as upgraded:
+        # Name lookup must still refuse both rows until the archived twin
+        # leaves. Its add_node activity did not record that it was inactive.
+        with pytest.raises(ValueError, match="ambiguous"):
+            upgraded.accept_suggestion(sid, current, peer)
+        upgraded.delete_node(inactive)
+        upgraded.accept_suggestion(sid, current, peer)
+        assert [e["to_id"] for e in upgraded.edges_from(peer)] == [current]
+
+
+@pytest.mark.parametrize("endpoint", [0, 1])
+@pytest.mark.parametrize("change", ["archived", "unicode_case", "retitled"])
+@pytest.mark.parametrize("consumer", ["cli", "dream", "store"])
+def test_legacy_proposal_predates_current_title_owner(store, tmp_path, endpoint, change, consumer):
+    from kindex import archive, daemon, dream
+
+    _restore_v16_suggestion_schema(store)
+    titles = ("Été planning schedule", "Été planning schedule notes")
+    ids = [store.add_node(title) for title in titles]
+    sid = store.add_suggestion(*titles, source="cron-auto-suggest")
+    old, peer = ids[endpoint], ids[1 - endpoint]
+    if change == "archived":
+        new = store.supersede_node(old, titles[endpoint])["id"]
+        assert archive.archive_nodes(store.config, store, [old]) == 1
+        assert store.peek_node(old) is None
+    else:
+        if change == "unicode_case":
+            store.edit_node(old, title=titles[endpoint].lower())
+        else:
+            # update_node, unlike edit_node, records no alias on rename.
+            store.update_node(old, title="Previous plan")
+        assert not store.peek_node(old)["aka"]
+        new = store.add_node(titles[endpoint])
+    store.close()
+
+    with closing(Store(store.config)) as upgraded:
+        if consumer == "cli":
+            result = _accept_cli(tmp_path, sid)
+            assert result.returncode == 1, (result.stdout, result.stderr)
+            assert "Cannot accept" in result.stderr
+        elif consumer == "dream":
+            with pytest.raises(ValueError, match="endpoints changed"):
+                dream.auto_apply_suggestions(upgraded)
+        else:
+            with pytest.raises(ValueError, match="endpoints changed"):
+                upgraded.update_suggestion(sid, "accepted")
+        assert not upgraded.conn.in_transaction
+        assert not upgraded.conn.execute("SELECT 1 FROM edges WHERE type = 'relates_to'").fetchone()
+        assert {tuple(row) for row in upgraded.conn.execute(
+            "SELECT node_a, node_b FROM suggestion_pairs WHERE suggestion_id = ?", (sid,),
+        )} >= {tuple(sorted((old, peer))), tuple(sorted((new, peer)))}
+        if change == "archived":
+            assert daemon._suggest_links(upgraded) == 1
+            (fresh,) = upgraded.pending_suggestions()
+            assert fresh["id"] != sid and fresh["identity_kind"] == "node_id"
+            result = _accept_cli(tmp_path, fresh["id"])
+            assert result.returncode == 0, result.stderr
+            assert [e["to_id"] for e in upgraded.edges_from(peer)] == [new]
+
+
+@pytest.mark.parametrize("endpoint", [0, 1])
+def test_cli_accepts_only_fresh_legacy_proposal_after_archival(store, tmp_path, endpoint):
+    from kindex import archive
+
+    _restore_v16_suggestion_schema(store)
+    titles = ("Ledger schedule", "Ledger schedule notes")
+    ids = [store.add_node(title) for title in titles]
+    old, peer = ids[endpoint], ids[1 - endpoint]
+    current = store.supersede_node(old, titles[endpoint])["id"]
+    assert archive.archive_nodes(store.config, store, [old]) == 1
+    sid = store.add_suggestion(*titles, source="cron-auto-suggest")
+    store.close()
+
+    result = _accept_cli(tmp_path, sid)
+    assert result.returncode == 0, result.stderr
+    with closing(Store(store.config)) as upgraded:
+        assert [e["to_id"] for e in upgraded.edges_from(peer)] == [current]
+
+
+@pytest.mark.parametrize("prune_proposal", [False, True])
+def test_supersession_after_proposal_survives_partial_activity_pruning(store, prune_proposal):
+    from kindex import archive, daemon
+
+    _restore_v16_suggestion_schema(store)
+    names = ("Ledger schedule", "Ledger schedule notes")
+    old, peer = [store.add_node(name) for name in names]
+    sid = store.add_suggestion(*names, source="cron-auto-suggest")
+    # A maintenance pass may have pruned the creation events for older
+    # nodes and even the proposal's own event. Its row still has a date.
+    with store.conn as db:
+        db.execute("UPDATE activity_log SET timestamp = '2000-01-01' WHERE action = 'add_node'")
+        if prune_proposal:
+            db.execute("UPDATE activity_log SET timestamp = '2000-01-02' WHERE action = 'add_suggestion'")
+            db.execute("UPDATE suggestions SET created_at = '2000-01-02' WHERE id = ?", (sid,))
+    assert store.prune_activity() == 2 + int(prune_proposal)
+    current = store.supersede_node(old, names[0])["id"]
+    assert archive.archive_nodes(store.config, store, [old]) == 1
+    store.close()
+    with closing(Store(store.config)) as upgraded:
+        with pytest.raises(ValueError, match="endpoints changed"):
+            upgraded.accept_suggestion(sid, current, peer)
+        assert not upgraded.edges_from(peer)
+        assert daemon._suggest_links(upgraded) == 1
+        (fresh,) = upgraded.pending_suggestions()
+        assert {fresh["concept_a"], fresh["concept_b"]} == {current, peer}
+        assert fresh["id"] != sid
+
+
+@pytest.mark.parametrize("surviving_evidence", ["marker", "provenance"])
+def test_archived_v16_owner_requires_fresh_proposal_after_activity_pruning(store, surviving_evidence):
+    from kindex import archive, daemon, dream
+
+    _restore_v16_suggestion_schema(store)
+    names = ("Ledger schedule", "Ledger schedule notes")
+    old, peer = [store.add_node(name) for name in names]
+    sid = store.add_suggestion(*names, source="cron-auto-suggest")
+    current = store.supersede_node(old, names[0])["id"]
+    assert archive.archive_nodes(store.config, store, [old]) == 1
+    if surviving_evidence == "marker":
+        store.update_node(current, prov_activity="import", prov_source="")
+    else:
+        store.update_node(current, extra={})
+    with store.conn as db:
+        db.execute("UPDATE activity_log SET timestamp = '2000-01-01'")
+    assert store.prune_activity() > 0
+    store.close()
+    with closing(Store(store.config)) as upgraded:
+        with pytest.raises(ValueError, match="endpoints changed"):
+            upgraded.accept_suggestion(sid, current, peer)
+        assert not upgraded.edges_from(peer)
+        assert daemon._suggest_links(upgraded) == 1
+        (fresh,) = upgraded.pending_suggestions()
+        assert fresh["id"] != sid and fresh["identity_kind"] == "node_id"
+        assert dream.auto_apply_suggestions(upgraded) == 1
+        assert [e["to_id"] for e in upgraded.edges_from(peer)] == [current]
+
+
+@pytest.mark.parametrize("endpoint", [0, 1])
+@pytest.mark.parametrize("title", ["Été planning schedule", "Σχέδιο meeting schedule"])
+@pytest.mark.parametrize("prune", [False, True])
+def test_v16_rejected_pair_survives_case_only_edit(store, endpoint, title, prune):
+    from kindex import daemon, dream
+
+    _restore_v16_suggestion_schema(store)
+    ids = [store.add_node(title, node_id=name) for name in ("first", "second")]
+    sid = store.add_suggestion(title, title, source="cron-auto-suggest")
+    store.update_suggestion(sid, "rejected")
+    store.edit_node(ids[endpoint], title=title.lower())
+    assert not store.peek_node(ids[endpoint])["aka"]
+    if prune:
+        with store.conn as db:
+            db.execute("UPDATE activity_log SET timestamp = '2000-01-01'")
+        assert store.prune_activity() > 0
+    store.close()
+    with closing(Store(store.config)) as upgraded:
+        assert daemon._suggest_links(upgraded) == 0
+        assert dream.auto_apply_suggestions(upgraded) == 0
+        assert [tuple(r) for r in upgraded.conn.execute(
+            "SELECT node_a, node_b FROM suggestion_pairs WHERE suggestion_id = ?", (sid,),
+        )] == [tuple(ids)]
+        assert not upgraded.pending_suggestions()
+        assert not upgraded.edges_from(ids[0])
+
+
+@pytest.mark.parametrize("consumer", ["cli", "dream", "store"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_v16_rejection_blocks_renamed_title_proposal(store, tmp_path, consumer, reverse):
+    from kindex import daemon, dream
+
+    _restore_v16_suggestion_schema(store)
+    first, second = twins(store)
+    rejected = store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
+    store.update_suggestion(rejected, "rejected")
+    store.edit_node(first, title=TITLE + " revised")
+    # The v16 cron producer compared only the two display strings.
+    names = (TITLE + " revised", TITLE)
+    duplicate = store.add_suggestion(*(names[::-1] if reverse else names), source="cron-auto-suggest")
+    assert duplicate != rejected
+    store.close()
+    with closing(Store(store.config)) as upgraded:
+        if consumer == "cli":
+            result = _accept_cli(tmp_path, duplicate)
+            assert result.returncode == 1, (result.stdout, result.stderr)
+        elif consumer == "dream":
+            assert dream.auto_apply_suggestions(upgraded) == 0
+        else:
+            with pytest.raises(ValueError, match="no longer pending"):
+                upgraded.update_suggestion(duplicate, "accepted")
+        assert upgraded.suggestion_exists(*names, status="stale", identity_kind="title")
+        assert upgraded.suggestion_exists(TITLE, TITLE, status="rejected", identity_kind="title")
+        assert daemon._suggest_links(upgraded) == 0
+        assert not upgraded.edges_from(first) and not upgraded.edges_from(second)
+
+
+@pytest.mark.parametrize("reject_kind", ["title", "node_id"])
+def test_rejection_after_v21_recovers_pending_duplicate(store, tmp_path, reject_kind):
+    from kindex import daemon, dream
+
+    _restore_v16_suggestion_schema(store)
+    first, second = twins(store)
+    legacy = store.add_suggestion(TITLE, TITLE, source="cron-auto-suggest")
+    store.edit_node(first, title=TITLE + " revised")
+    _upgrade_through_v20(store)
+    assert daemon._suggest_links(store) == 1
+    proposals = {s["identity_kind"]: s["id"] for s in store.pending_suggestions()}
+    assert proposals["title"] == legacy
+    store._migrate_v21()
+    assert {s["id"] for s in store.pending_suggestions()} == set(proposals.values())
+    store.close()
+
+    with closing(Store(store.config)) as upgraded:
+        rejected = proposals.pop(reject_kind)
+        result = _kin(tmp_path, "suggest", "--reject", str(rejected))
+        assert result.returncode == 0, result.stderr
+        (duplicate,) = proposals.values()
+        assert dream.auto_apply_suggestions(upgraded) == 0
+        assert _accept_cli(tmp_path, duplicate).returncode == 1
+        assert upgraded.pending_suggestions() == []
+        assert daemon._suggest_links(upgraded) == 0
+        assert not upgraded.edges_from(first) and not upgraded.edges_from(second)
+        assert dict(upgraded.conn.execute("SELECT id, status FROM suggestions")) == {
+            rejected: "rejected", duplicate: "stale",
+        }
+
+
+@pytest.mark.parametrize("prune", [False, True])
+def test_rejecting_a_case_edited_v16_title_retires_the_v20_id_proposal(store, tmp_path, prune):
+    from kindex import daemon, dream
+
+    _restore_v16_suggestion_schema(store)
+    names = ("Été planning schedule", "Été planning schedule notes")
+    first, peer = [store.add_node(name) for name in names]
+    legacy = store.add_suggestion(*names, source="cron-auto-suggest")
+    store.edit_node(first, title=names[0].lower())
+    _upgrade_through_v20(store)
+    assert daemon._suggest_links(store) == 1
+    (duplicate,) = [s["id"] for s in store.pending_suggestions() if s["id"] != legacy]
+    if prune:
+        with store.conn as db:
+            db.execute("UPDATE activity_log SET timestamp = '2000-01-01'")
+        assert store.prune_activity() > 0
+    store.close()
+    with closing(Store(store.config)) as upgraded:
+        result = _kin(tmp_path, "suggest", "--reject", str(legacy))
+        assert result.returncode == 0, result.stderr
+        assert dream.auto_apply_suggestions(upgraded) == 0
+        assert dict(upgraded.conn.execute("SELECT id, status FROM suggestions")) == {
+            legacy: "rejected", duplicate: "stale",
+        }
+        assert daemon._suggest_links(upgraded) == 0
+        assert not upgraded.edges_from(first) and not upgraded.edges_from(peer)
 
 
 @pytest.mark.parametrize("consumer", ["cli", "dream"])
@@ -990,7 +1597,7 @@ def test_v20_alias_recovery_rolls_back_and_preserves_both_candidate_pairs(store)
 
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "21"
+        assert upgraded.get_meta("schema_version") == "22"
         assert {tuple(r) for r in upgraded.conn.execute(pairs, (sid,))} == {
             wrong_pair, tuple(sorted((old, peer))),
         }
@@ -1015,7 +1622,7 @@ def test_v16_legacy_rejection_after_both_titles_change(store):
     store.close()
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "21"
+        assert upgraded.get_meta("schema_version") == "22"
         upgraded.update_node(first, title=TITLE + " v2")
         upgraded.update_node(second, title=TITLE + " v3")
         upgraded.update_suggestion(legacy, "rejected")
@@ -1138,7 +1745,7 @@ def test_v18_pending_suggestion_bound_before_title_reuse(store):
 
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "21"
+        assert upgraded.get_meta("schema_version") == "22"
         upgraded.delete_node(original)
         replacement = upgraded.add_node("Schedule")
         with pytest.raises(ValueError, match="endpoints changed"):
@@ -1204,7 +1811,7 @@ def test_v19_ambiguous_alias_cannot_bind_on_a_later_rename(store):
 
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "21"
+        assert upgraded.get_meta("schema_version") == "22"
         new = upgraded.supersede_node(old, "Schedule")
         upgraded.update_node(peer, title="Other notes")
         upgraded.update_node(peer, title="Schedule notes")
@@ -1250,7 +1857,7 @@ def test_v19_alias_upgrade_rolls_back_trigger_and_version_on_failure(store):
 
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "21"
+        assert upgraded.get_meta("schema_version") == "22"
         assert upgraded.pending_suggestions() == [proposal]
         upgraded.accept_suggestion(proposal["id"], first, peer)
         assert [e["to_id"] for e in upgraded.edges_from(first)] == [peer]
@@ -1278,7 +1885,7 @@ def test_v17_accumulated_pairs_cannot_authorize_acceptance(store):
 
     upgraded = Store(store.config)
     try:
-        assert upgraded.get_meta("schema_version") == "21"
+        assert upgraded.get_meta("schema_version") == "22"
         with pytest.raises(ValueError, match="endpoints changed"):
             upgraded.accept_suggestion(legacy, newcomer, peer)
         assert not upgraded.edges_from(newcomer)

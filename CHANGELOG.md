@@ -26,6 +26,18 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   identity evidence. Acceptance requires one matching pair. Rejection still
   covers all recorded pairs. A title that changed hands before migration
   without leaving evidence cannot identify its original owner.
+- Reweighting a `supersedes` link no longer reverses which node cron, Dream
+  and `kin suggest` consider current. Graph transfers keep the distinction
+  between a declared link and its generated reverse. Private active-only
+  imports can also identify a predecessor from the successor's provenance.
+- Schema versions 21–22 recover competing aliases, Unicode case changes and
+  title ownership recorded before archival. If a successor names an archived
+  predecessor and the order of events is unclear, cron proposes the current
+  IDs for fresh review. Rejecting a proposal retires pending cron duplicates
+  of the same pair in the same transaction. Rejecting an already retired ID
+  now fails and asks for the current list.
+- Link suggestions leave a caller's open transaction intact when they cannot
+  acquire their own write lock. Cron reports failed suggestion runs.
 
 ## [0.57.0] - 2026-12-31
 

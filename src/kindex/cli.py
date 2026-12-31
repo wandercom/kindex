@@ -2141,12 +2141,7 @@ def cmd_export(args):
         # Decide retirement against the full graph before audience projection:
         # a visible predecessor can be superseded by a hidden successor. Only
         # target IDs are used for filtering; edge serialization remains scoped.
-        superseded_ids = {
-            row["to_id"]
-            for row in store.conn.execute(
-                "SELECT DISTINCT to_id FROM edges WHERE type = 'supersedes'"
-            ).fetchall()
-        }
+        superseded_ids = store.suggestion_predecessors()
         nodes = [node for node in nodes if canonical_status(node) == "active"
                  and node["id"] not in superseded_ids]
 

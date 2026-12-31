@@ -11,9 +11,10 @@ import os
 import re
 import sqlite3
 import uuid
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from itertools import islice
+from itertools import islice, product
 from pathlib import Path
 from typing import Any, Callable
 
@@ -43,15 +44,21 @@ from .config import Config
 from .schema import (
     SEARCH_FENCE,
     ALL_NODE_TYPES,
+    BIND_CRON_IDS,
+    BIND_CRON_IDS_TRIGGER,
     BIND_SUGGESTION_PAIRS,
     BIND_SUGGESTION_TRIGGER,
     CREATE_TABLES,
     RECALL_CUES_SCHEMA,
     RECOVER_SUGGESTION_ALIASES,
+    RECOVER_SUPERSEDES_DIRECTION,
+    REJECT_CRON_PAIR_TRIGGER,
+    RETIRE_REJECTED_DUPLICATES,
     SUGGESTIONS_SCHEMA,
     SUGGESTION_PAIRS_SCHEMA,
     SUPERSEDES_INDEX,
-    SUPERSEDES_TEXT,
+    SUPERSESSION_MARKERS,
+    SUPERSESSION_SOURCE_INDEX,
     FREEZE_SUGGESTION_PAIRS,
     LEGACY_DREAM_DOMAIN_EDGE_PROVENANCE,
     NODE_ID_SUGGESTION_SOURCES,
@@ -1058,6 +1065,9 @@ class Store:
         if current_version < 21:
             self._migrate_v21()
 
+        if current_version < 22:
+            self._migrate_v22()
+
     def _migrate_v8(self) -> None:
         """Atomically upgrade a version-7 store to the state-resilience schema.
 
@@ -1678,6 +1688,194 @@ class Store:
                 )
             conn.execute("UPDATE meta SET value = '21' WHERE key = 'schema_version'")
 
+    def _migrate_v22(self) -> None:
+        """Preserve supersession direction and historical cron decisions."""
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            # Some early, minimal stores have neither edges nor an audit log.
+            edges = {r["name"] for r in conn.execute("PRAGMA table_info(edges)")}
+            nodes = {r["name"] for r in conn.execute("PRAGMA table_info(nodes)")}
+            activity = {r["name"] for r in conn.execute("PRAGMA table_info(activity_log)")}
+            if edges and "supersedes_reverse" not in edges:
+                conn.execute("ALTER TABLE edges ADD COLUMN supersedes_reverse INTEGER NOT NULL DEFAULT 0")
+                if {"action", "target_id", "details"} <= activity:
+                    conn.execute(RECOVER_SUPERSEDES_DIRECTION)
+            if {"prov_activity", "prov_source"} <= nodes:
+                conn.execute(SUPERSESSION_SOURCE_INDEX)
+            self._recover_cron_title_owners(activity)
+            conn.execute(BIND_CRON_IDS)
+            conn.execute(RETIRE_REJECTED_DUPLICATES.format(scope=""))
+            conn.execute(BIND_CRON_IDS_TRIGGER)
+            conn.execute(REJECT_CRON_PAIR_TRIGGER)
+            conn.execute("UPDATE meta SET value = '22' WHERE key = 'schema_version'")
+
+    def _recover_cron_title_owners(self, activity_columns: set[str]) -> None:
+        """Add surviving evidence to legacy pairs without replacing any ID."""
+        conn = self._conn
+        rows = conn.execute(
+            """SELECT id, concept_a, concept_b, created_at,
+                      lower(concept_a) AS sqlite_a, lower(concept_b) AS sqlite_b,
+                      (status = 'rejected' OR concept_a = concept_b COLLATE NOCASE OR EXISTS (
+                          SELECT 1 FROM suggestion_pairs WHERE suggestion_id = s.id
+                      )) AS allow_alias
+               FROM suggestions s
+               WHERE source = ? AND kind = 'bridge' AND identity_kind = 'title'
+                 AND status IN ('pending', 'rejected')""",
+            (CROSS_COMPONENT_SUGGESTION_SOURCE,),
+        ).fetchall()
+        if not rows:
+            return
+
+        # edit_node uses Python lower() to decide whether to keep an alias.
+        # SQLite NOCASE misses non-ASCII case changes for which there is no
+        # alias. Only collect names that still matter to one of these rows.
+        names = {s[key].lower() for s in rows for key in ("concept_a", "concept_b")}
+        current: dict[str, set[tuple[str, str]]] = {name: set() for name in names}
+        aliases: dict[str, set[tuple[str, str]]] = {name: set() for name in names}
+        for node_id, name, sql_name, is_alias in conn.execute(
+            """SELECT id, title, lower(title), 0 FROM nodes UNION ALL
+               SELECT n.id, alias.value, lower(alias.value), 1 FROM nodes n,
+                 json_each(CASE WHEN json_valid(n.aka) THEN n.aka ELSE '[]' END) alias
+               WHERE alias.type = 'text'"""
+        ):
+            if name.lower() in current:
+                names_by_kind = aliases if is_alias else current
+                names_by_kind[name.lower()].add((node_id, sql_name))
+
+        if {"id", "action", "target_id", "target_title", "timestamp", "details"} <= activity_columns:
+            proposals, supersessions = self._replay_cron_title_history(rows, current)
+        else:
+            proposals, supersessions = {}, {}
+
+        # Both events can age out while the successor still identifies
+        # an archived predecessor. Without their order, either ID could
+        # have owned the name. An ID proposal is needed to disambiguate.
+        unordered: dict[str, set[str]] = {}
+        for successor, old in conn.execute(f"""
+            SELECT successor, predecessor FROM ({SUPERSESSION_MARKERS}) AS marker
+            WHERE predecessor != '' AND NOT EXISTS (
+                SELECT 1 FROM nodes WHERE id = marker.predecessor
+            )
+        """):
+            if successor not in supersessions or supersessions[successor][2] != old:
+                unordered.setdefault(successor, set()).add(old)
+
+        # A title variant can identify an old owner, unless it belonged
+        # to a node already superseded when the proposal was made.
+        retired = {old: (event_id, stamp) for event_id, stamp, old in supersessions.values()}
+
+        def before_proposal(row: sqlite3.Row, event_id: int, stamp: str) -> bool:
+            # If the proposal's event aged out, compare SQLite UTC times.
+            # A tie without an event order is ambiguous.
+            proposed = proposals.get(row["id"])
+            return event_id < proposed if proposed is not None else stamp < row["created_at"]
+
+        def candidates(row: sqlite3.Row, key: str) -> Iterable[tuple[str, str]]:
+            name = row[key].lower()
+            # As in v21, aliases alone cannot authorize an unbound proposal.
+            matches = current[name] | aliases[name] if row["allow_alias"] else current[name]
+            for node, spelling in matches:
+                if node not in retired or not before_proposal(row, *retired[node]):
+                    yield node, spelling
+
+        for row in rows:
+            sid = row["id"]
+            left = candidates(row, "concept_a")
+            right = candidates(row, "concept_b")
+            # Only add case variants SQLite missed. Rebinding exact names
+            # here could add an already retired twin to a valid proposal.
+            self._record_legacy_pairs(sid, (
+                (first, second) for (first, a), (second, b) in product(left, right)
+                if a != row["sqlite_a"] or b != row["sqlite_b"]
+            ))
+            # Creation events can age out before a supersession. A successor
+            # created *after* the proposal cannot be its original endpoint.
+            if not supersessions and not unordered:
+                continue
+            pairs = conn.execute(
+                "SELECT node_a, node_b FROM suggestion_pairs WHERE suggestion_id = ?", (sid,),
+            ).fetchall()
+            for a, b in pairs:
+                for node, peer in ((a, b), (b, a)):
+                    if node in unordered:
+                        self._record_legacy_pairs(sid, ((old, peer) for old in unordered[node]))
+                    if node in supersessions:
+                        event_id, stamp, old = supersessions[node]
+                        if not before_proposal(row, event_id, stamp):
+                            self._record_legacy_pairs(sid, [(old, peer)])
+
+    def _record_legacy_pairs(self, sid: int, pairs: Iterable[tuple[str, str]]) -> None:
+        self._conn.executemany(
+            "INSERT OR IGNORE INTO suggestion_pairs (suggestion_id, node_a, node_b) "
+            "VALUES (?, ?, ?)",
+            ((sid, *sorted((a, b))) for a, b in pairs if a != b),
+        )
+
+    def _replay_cron_title_history(
+        self, rows: list[sqlite3.Row], current: dict[str, set[tuple[str, str]]],
+    ) -> tuple[dict[int, int], dict[str, tuple[int, str, str]]]:
+        """Record displaced owners and return the order of proposals and supersessions.
+
+        The old producer logged the two names together, without a proposal ID.
+        Creation, proposal, supersession and archival can all have the same
+        second-resolution timestamp, so replay events in insertion order.
+        """
+        by_label: dict[str, list[sqlite3.Row]] = {}
+        for row in rows:
+            by_label.setdefault(f"{row['concept_a']}->{row['concept_b']}", []).append(row)
+
+        owners: dict[str, set[str]] = {name: set() for name in current}
+        titles: dict[str, str] = {}
+        proposals: dict[int, int] = {}
+        supersessions: dict[str, tuple[int, str, str]] = {}
+
+        def forget(node_id: str) -> None:
+            if node_id in titles:
+                owners[titles.pop(node_id)].discard(node_id)
+
+        events = self._conn.execute(
+            """SELECT id, action, target_id, target_title, timestamp, details FROM activity_log
+               WHERE action IN ('add_node', 'import_node', 'restore_node', 'update_node',
+                                'edit_node', 'delete_node', 'supersede_node', 'add_suggestion')
+               ORDER BY id"""
+        )
+        for event in events:
+            event_id, action, target, title, stamp, details = event
+            if action == "add_suggestion":
+                if (target not in by_label
+                        or _extra_dict(details).get("source") != CROSS_COMPONENT_SUGGESTION_SOURCE):
+                    continue
+                for row in by_label[target]:
+                    if stamp >= row["created_at"]:
+                        proposals.setdefault(row["id"], event_id)
+                        left, right = row["concept_a"].lower(), row["concept_b"].lower()
+                        # An add_node entry does not record status. Do not
+                        # expand a binding with an inactive, unchanged twin.
+                        self._record_legacy_pairs(row["id"], (
+                            (a, b) for a, b in product(owners[left], owners[right])
+                            if (a, row["sqlite_a"]) not in current[left]
+                            or (b, row["sqlite_b"]) not in current[right]
+                        ))
+                continue
+            if action == "supersede_node":
+                old = _extra_dict(details).get("superseded")
+                if isinstance(old, str):
+                    supersessions[target] = (event_id, stamp, old)
+                    forget(old)
+            if action == "update_node":
+                # This action lists changed fields but has no title value.
+                if "title" in (_extra_dict(details).get("fields") or []):
+                    forget(target)
+                continue
+            if action == "import_node" and not title:
+                continue
+            forget(target)
+            if action != "delete_node" and title.lower() in owners:
+                titles[target] = title.lower()
+                owners[titles[target]].add(target)
+        return proposals, supersessions
+
     # Columns each table must carry for the code that queries it to work.
     # Checked by `kin doctor`, which is the only place that catches the failure
     # class v10 repairs: a table that exists with the right name and the wrong
@@ -1692,7 +1890,7 @@ class Store:
             "id", "title", "content", "type", "weight", "status",
             "audience", "referent", "asserted_at", "true_of", "standing",
         },
-        "edges": {"from_id", "to_id", "type", "weight"},
+        "edges": {"from_id", "to_id", "type", "weight", "supersedes_reverse"},
         "capture_candidates": {"payload_digest", "status"},
         "suggestion_pairs": {"suggestion_id", "node_a", "node_b"},
         "suggestions": {"concept_a", "concept_b", "identity_kind"},
@@ -1987,10 +2185,13 @@ class Store:
         cron_pair = identity_kind == "node_id" and source == CROSS_COMPONENT_SUGGESTION_SOURCE
         if existing is not None and not (cron_pair and scanned_titles is not None):
             return existing["id"]
+        # Acquire the lock before entering the connection context. A failed
+        # nested BEGIN must not roll back a transaction owned by the caller.
+        if source == CROSS_COMPONENT_SUGGESTION_SOURCE:
+            self.conn.execute("BEGIN IMMEDIATE")
         with self.conn:
             if cron_pair:
                 # The graph scan and existence checks predate this write.
-                self.conn.execute("BEGIN IMMEDIATE")
                 titles = self._require_active_endpoints(concept_a, concept_b)
                 if scanned_titles is not None and titles != scanned_titles:
                     raise ValueError("Suggestion titles changed since the scan.")
@@ -2135,12 +2336,13 @@ class Store:
 
         departed = [row["id"] for row in rows if endpoint_left(row)]
         if departed and not dry_run:
-            self.conn.executemany(
-                "UPDATE suggestions SET status = 'stale' "
-                "WHERE id = ? AND status = 'pending'",
-                [(suggestion_id,) for suggestion_id in departed],
-            )
-            self.conn.commit()
+            self.conn.execute("BEGIN IMMEDIATE")
+            with self.conn:
+                self.conn.executemany(
+                    "UPDATE suggestions SET status = 'stale' "
+                    "WHERE id = ? AND status = 'pending'",
+                    [(suggestion_id,) for suggestion_id in departed],
+                )
             self._log("retire_suggestions", "", "",
                       details={"count": len(departed), "ids": departed[:50]})
         return len(departed)
@@ -2247,6 +2449,8 @@ class Store:
         Only pending rows of ``source`` are touched: a decision the user
         already made (accepted or rejected) stands. Returns the count retired.
         """
+        if self.conn.in_transaction:
+            raise sqlite3.OperationalError("cannot retire suggestions within a transaction")
         with self.conn:
             return self._retire_unresolvable_title_suggestions(title_a, title_b, source=source)
 
@@ -2288,21 +2492,20 @@ class Store:
     def suggestion_predecessors(self, pair: tuple[str, str] | None = None) -> set[str]:
         """Find replaced IDs from the whole graph, or recheck just one pair.
 
-        An archive move can remove the edge while leaving extra.supersedes
-        on the successor. Conversely a directed edge needs no marker on
-        either node. Ignore the weaker reciprocal arc written by add_edge.
+        The successor can retain a marker or provenance after the edge is
+        gone. Only a declared supersession counts, never its generated
+        reverse arc. The two weights can change independently.
         """
         query = f"""
-            SELECT e.to_id AS predecessor FROM edges e
-            WHERE e.type = 'supersedes' AND NOT EXISTS (
-                SELECT 1 FROM edges r WHERE r.type = 'supersedes'
-                  AND r.from_id = e.to_id AND r.to_id = e.from_id AND r.weight > e.weight
+            SELECT predecessor FROM (
+                SELECT from_id AS successor, to_id AS predecessor FROM edges
+                WHERE type = 'supersedes' AND supersedes_reverse = 0
+                UNION ALL
+                {SUPERSESSION_MARKERS}
             )
-            UNION ALL
-            SELECT json_extract(extra, '$.supersedes') FROM nodes WHERE {SUPERSEDES_TEXT}
         """
         if pair is not None:
-            query = f"SELECT predecessor FROM ({query}) WHERE predecessor IN (?, ?)"
+            query += " WHERE predecessor IN (?, ?)"
         return {row[0] for row in self.conn.execute(query, pair or ())}
 
     def _require_active_endpoints(self, from_id: str, to_id: str) -> tuple[str, str]:
@@ -2359,6 +2562,12 @@ class Store:
             ).fetchall()
             if len(pairs) != 1 or list(pairs[0]) != sorted(current):
                 raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
+        if cron and self.conn.execute(
+            "SELECT 1 FROM suggestion_pairs p JOIN suggestions s ON s.id = p.suggestion_id "
+            "WHERE p.node_a = ? AND p.node_b = ? AND s.status = 'rejected' LIMIT 1",
+            sorted(current),
+        ).fetchone():
+            raise ValueError(f"suggestion {suggestion_id} pair was rejected.")
         return suggestion
 
     def _set_suggestion_status(self, suggestion_id: int, status: str) -> None:
@@ -2385,8 +2594,8 @@ class Store:
         self, suggestion_id: int, from_id: str, to_id: str, *, auto_apply: bool = False,
     ) -> None:
         """Recheck the proposed pair and commit the link and decision together."""
+        self.conn.execute("BEGIN IMMEDIATE")
         with self.conn as conn:
-            conn.execute("BEGIN IMMEDIATE")
             suggestion = self._check_suggestion_acceptance(suggestion_id, (from_id, to_id))
             # Dream leaves an existing semantic link intact, even a one-way link.
             if not auto_apply or not self._has_semantic_link(from_id, to_id):
@@ -2401,22 +2610,16 @@ class Store:
 
     def update_suggestion(self, suggestion_id: int, status: str) -> None:
         """Record a decision without creating a link."""
-        with self.conn as conn:
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.conn:
             if status == "accepted":
-                conn.execute("BEGIN IMMEDIATE")
                 self._check_suggestion_acceptance(suggestion_id)
             elif status == "rejected":
-                # A retired title cannot reliably identify its replacement:
-                # either endpoint may have been renamed since insertion.
-                conn.execute("BEGIN IMMEDIATE")
-                retired = conn.execute(
-                    "SELECT 1 FROM suggestions WHERE id = ? AND status = 'stale' "
-                    "AND source = ? AND identity_kind = 'title' AND kind = 'bridge'",
-                    (suggestion_id, CROSS_COMPONENT_SUGGESTION_SOURCE),
-                ).fetchone()
-                if retired:
+                # A replacement has its own receipt, even when both IDs
+                # returned from the archive and the pair is identical.
+                if self.pending_suggestion(suggestion_id) is None:
                     raise ValueError(
-                        f"suggestion {suggestion_id} is retired. List suggestions again."
+                        f"suggestion {suggestion_id} is no longer pending. List suggestions again."
                     )
             self._set_suggestion_status(suggestion_id, status)
 
@@ -4214,9 +4417,9 @@ class Store:
         if bidirectional:
             self.conn.execute(
                 """INSERT OR IGNORE INTO edges
-                   (from_id, to_id, type, weight, provenance, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (to_id, from_id, edge_type, weight * 0.8, provenance, now),
+                   (from_id, to_id, type, weight, provenance, updated_at, supersedes_reverse)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (to_id, from_id, edge_type, weight * 0.8, provenance, now, edge_type == "supersedes"),
             )
 
     def expand_multihop(
