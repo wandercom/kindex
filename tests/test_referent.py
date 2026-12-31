@@ -26,7 +26,7 @@ from kindex.referent import (
 )
 from kindex.schema import SCHEMA_VERSION
 from kindex.store import Store
-from kindex.trust import TRUST_REASONS, node_trust_decision
+from kindex.trust import TRUST_REASONS, node_trust_decision, state_of
 
 
 @pytest.fixture
@@ -266,7 +266,8 @@ def test_stale_marker_demotes_from_trusted_recall(store, tmp_path):
     assert decision.reason == "stale_referent"
     # Ordinary recall still serves it, visibly marked (recorded fact beats
     # the age heuristics).
-    assert _staleness_caveat(node) == " [stale-referent]"
+    assert state_of(store, node).mark() == " [check: the file it describes has changed since]"
+    assert _staleness_caveat(node) == ""
 
     rebind(store, "bound", tmp_path)
     node = store.get_node("bound")
@@ -489,7 +490,7 @@ def test_mcp_add_binding_and_stale_check(tmp_path, monkeypatch):
     """MCP add binds a referent; stale_check sweeps, marks search output,
     and rebinds.
 
-    Mutation that reddens this: search output missing [stale-referent], or
+    Mutation that reddens this: search output not saying the file changed, or
     stale_check not recording the demotion marker.
     """
     pytest.importorskip("mcp", reason="mcp not installed")
@@ -514,7 +515,7 @@ def test_mcp_add_binding_and_stale_check(tmp_path, monkeypatch):
     assert "re-verification candidates" in out
 
     found = mcp_search("svc handler retries")
-    assert "[stale-referent]" in found
+    assert "[check: the file it describes has changed since]" in found
 
     nid = store.conn.execute(
         "SELECT id FROM nodes WHERE referent IS NOT NULL").fetchone()[0]

@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from kindex.config import Config
-from kindex.retrieve import hybrid_search
+from kindex.retrieve import ENDED_HEADING, hybrid_search
 from kindex.store import Store
 
 
@@ -105,7 +105,7 @@ def test_r3_1_cli_fence_note_promises_exactly_what_flag_reveals(tmp_path):
     Reversion: restoring the text "archived/superseded" while the flag still
     excludes superseded content turns this red.  Reachability/non-degeneracy:
     one live, one archived, and one superseded node share a unique query token;
-    default output must contain the live title and omit both retired titles,
+    default output must rank the live title and name both retired titles only as ended,
     while a second real CLI process uses ``--include-archived``.  Parsing the
     note's status words and comparing them to two independently identifiable
     titles discriminates either allowed fix (narrow note or broaden flag).
@@ -131,8 +131,10 @@ def test_r3_1_cli_fence_note_promises_exactly_what_flag_reveals(tmp_path):
     assert default.returncode == 0, default.stderr
     assert expanded.returncode == 0, expanded.stderr
     assert titles["live"] in default.stdout
-    assert titles["archived"] not in default.stdout
-    assert titles["superseded"] not in default.stdout
+    live, _, ended = default.stdout.partition(ENDED_HEADING)
+    for retired in ("archived", "superseded"):
+        assert titles[retired] not in live
+        assert titles[retired] in ended
     _assert_note_matches_flag(default.stdout, expanded.stdout, titles)
 
 
@@ -165,8 +167,10 @@ def test_r3_1_mcp_fence_note_promises_exactly_what_flag_reveals(
             "v8promisetoken", top_k=10, include_archived=True
         )
         assert titles["live"] in default
-        assert titles["archived"] not in default
-        assert titles["superseded"] not in default
+        live, _, ended = default.partition(ENDED_HEADING)
+        for retired in ("archived", "superseded"):
+            assert titles[retired] not in live
+            assert titles[retired] in ended
         _assert_note_matches_flag(default, expanded, titles)
     finally:
         store.close()
@@ -289,13 +293,27 @@ def test_r5_1_window_disclosure_only_when_candidate_window_binds(tmp_path):
 
     bounded = Store(Config(data_dir=str(data_dir)))
     for i in range(25):
-        bounded.add_node(f"Window scope expired {i}", content="window-scope-bound", node_id=f"expired-{i}", weight=1.0, extra={"expires": "2020-01-01"})
+        bounded.add_node(f"Window scope untagged {i}", content="window-scope-bound", node_id=f"untagged-{i}", weight=1.0)
     for i in range(5):
-        bounded.add_node(f"Window scope survivor {i}", content="window-scope-bound", node_id=f"survivor-{i}", weight=0.1)
+        bounded.add_node(f"Window scope survivor {i}", content="window-scope-bound", node_id=f"survivor-{i}", weight=0.1,
+                         tags=["rare"])
     bounded.close()
-    limited = _run_cli(tmp_path, "search", "window-scope-bound", "--top-k", "5", data_dir=data_dir)
+    limited = _run_cli(tmp_path, "search", "window-scope-bound", "--tags", "rare", "--top-k", "5", data_dir=data_dir)
     assert limited.returncode == 0, limited.stderr
     assert "Window scope survivor" not in limited.stdout, (
         "reachability control: bounded fixture unexpectedly returned live survivors"
     )
     assert _bound_is_stated(_fence_note(limited.stdout), top_k=5), limited.stdout
+
+
+def test_ended_notes_do_not_crowd_live_ones_out_of_search(tmp_path):
+    """Ended notes are listed apart, so they take no place in the candidate window."""
+    store = Store(Config(data_dir=str(tmp_path / "crowded")))
+    for i in range(25):
+        store.add_node(f"Crowd ended {i}", content="crowdtoken crowdtoken", node_id=f"ended-{i}",
+                       weight=1.0, extra={"expires": "2020-01-01"})
+    for i in range(5):
+        store.add_node(f"Crowd live {i}", content="crowdtoken", node_id=f"live-{i}", weight=0.1)
+    found = hybrid_search(store, "crowdtoken", top_k=5, expand_graph=False)
+    store.close()
+    assert {node["id"] for node in found} == {f"live-{i}" for i in range(5)}

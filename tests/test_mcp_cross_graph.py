@@ -1,5 +1,6 @@
 """MCP discovery across an implicit project graph and the home graph."""
 
+import datetime
 import pytest
 import sqlite3
 import json
@@ -593,24 +594,17 @@ def test_context_uses_one_evaluation_instant_across_graphs(graphs, monkeypatch):
 
 
 def test_recent_context_keeps_legacy_local_day_expiry(graphs, monkeypatch):
-    import kindex.store as store_module
-
     server, local, _, _ = graphs
-    local.add_node("Local date canary")
-    observed = []
-    original = store_module.node_expired
+    today = datetime.date.today()
+    local.add_node("Local date canary", extra={"expires": today.isoformat()})
+    local.add_node("Ran out yesterday",
+                   extra={"expires": (today - datetime.timedelta(days=1)).isoformat()})
+    # The UTC instant of the read may already be tomorrow's date.
+    monkeypatch.setattr(server, "operation_now", lambda: f"{today + datetime.timedelta(days=1)}T00:00:00Z")
 
-    def expiry(node, today=None):
-        if node.get("title") == "Local date canary":
-            observed.append(today)
-        return original(node, today=today)
-
-    monkeypatch.setattr(store_module, "node_expired", expiry)
-    monkeypatch.setattr(server, "operation_now", lambda: "2026-09-28T00:00:00Z")
-
-    assert "Local date canary" in server.context(graph="project")
-    assert "Local date canary" in server.prime(graph="project")
-    assert observed == [None, None]
+    for text in (server.context(graph="project"), server.prime(graph="project")):
+        assert "Local date canary" in text
+        assert "Ran out yesterday" not in text
 
 
 def test_context_client_filter_and_outer_read_does_not_touch_access_time(graphs, monkeypatch):

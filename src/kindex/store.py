@@ -305,6 +305,15 @@ def active_lock(node: dict) -> dict | None:
     return lock
 
 
+def _extra_dict(raw: str | None) -> dict:
+    """A stored ``extra`` column as a dict; malformed values read as empty."""
+    try:
+        extra = json.loads(raw or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return extra if isinstance(extra, dict) else {}
+
+
 def node_expired(node: dict, today: str | None = None) -> bool:
     """True if extra['expires'] (YYYY-MM-DD) is strictly in the past.
 
@@ -2884,7 +2893,7 @@ class Store:
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
-                "SELECT id, title FROM nodes WHERE id = ?", (node_id,)
+                "SELECT id, title, extra FROM nodes WHERE id = ?", (node_id,)
             ).fetchone()
             if row is None:
                 raise ValueError(f"Node not found: {node_id}")
@@ -2896,6 +2905,11 @@ class Store:
                     WHERE id = ?""",
                 (verified, reviewer, method, valid, invalid, updated, node_id),
             )
+            # A new interval replaces the old end, and the reason for it.
+            if "end_reason" in (extra := _extra_dict(row["extra"])):
+                del extra["end_reason"]
+                conn.execute("UPDATE nodes SET extra = ? WHERE id = ?",
+                             (_jdumps(extra), node_id))
             self._log_in_transaction(
                 conn,
                 "verify_node",
@@ -2998,7 +3012,9 @@ class Store:
         """Record an exclusive valid-time end without deleting the node.
 
         `invalidated_by` is the actor the log names; `asserted_by`, when a
-        caller claimed a different one, is recorded beside it."""
+        caller claimed a different one, is recorded beside it.
+        `disposition_code` is why, in words or a code; it stays on the node so
+        every later read can say why the note ended."""
         from .trust import normalize_rfc3339, validate_interval
 
         actor = _clean_audit_text(invalidated_by, field="invalidated_by")
@@ -3013,15 +3029,16 @@ class Store:
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
-                "SELECT id, title, valid_at FROM nodes WHERE id = ?", (node_id,)
+                "SELECT id, title, valid_at, extra FROM nodes WHERE id = ?", (node_id,)
             ).fetchone()
             if row is None:
                 raise ValueError(f"Node not found: {node_id}")
             _, invalid = validate_interval(row["valid_at"], invalid)
             updated = _utc_now()
             conn.execute(
-                "UPDATE nodes SET invalid_at = ?, updated_at = ? WHERE id = ?",
-                (invalid, updated, node_id),
+                "UPDATE nodes SET invalid_at = ?, extra = ?, updated_at = ? WHERE id = ?",
+                (invalid, _jdumps({**_extra_dict(row["extra"]), "end_reason": code}),
+                 updated, node_id),
             )
             self._log_in_transaction(
                 conn,
@@ -4719,12 +4736,14 @@ class Store:
 
     def operational_summary(self, trigger: str | None = None,
                             owner: str | None = None) -> dict:
-        """Summary of all active operational nodes."""
-        constraints = self.active_constraints(trigger)
-        checkpoints = self.active_checkpoints(trigger)
-        watches = self.active_watches()
+        """Summary of all active operational nodes that still hold."""
+        from .trust import holds
+
+        constraints = [n for n in self.active_constraints(trigger) if holds(n)]
+        checkpoints = [n for n in self.active_checkpoints(trigger) if holds(n)]
+        watches = [n for n in self.active_watches() if holds(n)]
         directives = [d for d in self.all_nodes(node_type="directive", status="active")
-                      if not unconfirmed_digest_directive(d)]
+                      if holds(d) and not unconfirmed_digest_directive(d)]
 
         if owner:
             watches = [w for w in watches if (w.get("extra") or {}).get("owner") == owner]

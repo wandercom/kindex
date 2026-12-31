@@ -661,8 +661,8 @@ def attach_unknowns(store, node, *, node_filter=None):
         question = store._row_to_dict(row)
         if node_filter is not None and not node_filter(question):
             continue
-        from .store import node_expired
-        if node_expired(question):
+        from .trust import holds
+        if not holds(question):
             continue
         data = question["extra"]["kinbase"]
         node["kinbase_unknowns"].append({"id": question["id"], "question": question["content"],

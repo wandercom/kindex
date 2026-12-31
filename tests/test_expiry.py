@@ -1,10 +1,12 @@
 """Expiry enforcement: prime_context sections, attention candidates, daemon sweep."""
 
 import datetime
+import re
 
 import pytest
 
 from kindex.config import Config
+from kindex.retrieve import ENDED_HEADING
 from kindex.store import Store, node_expired
 
 PAST = "2020-01-01"
@@ -251,6 +253,13 @@ class TestHybridSearchExpiry:
         assert "Falcon today fact" in titles
 
 
+def assert_only_listed_as_ended(title, output):
+    """An expired note never ranks as an answer; it is named as ended, with its date."""
+    live, _, ended = output.partition(ENDED_HEADING)
+    assert title not in live
+    assert re.search(rf"{re.escape(title)} .*ended {PAST}: ", ended)
+
+
 class TestMCPSurfacesExpiry:
     @pytest.fixture
     def mcp_patched(self, store, monkeypatch):
@@ -267,12 +276,12 @@ class TestMCPSurfacesExpiry:
         from kindex.mcp_server import search
         out = search("quantum")
         assert "Quantum live concept" in out
-        assert "Quantum stale concept" not in out
+        assert_only_listed_as_ended("Quantum stale concept", out)
 
     def test_mcp_context_filters_expired(self, mcp_patched):
         from kindex.mcp_server import context
         out = context(topic="quantum")
-        assert "Quantum stale concept" not in out
+        assert_only_listed_as_ended("Quantum stale concept", out)
 
     def test_mcp_context_recent_fallback_filters_expired(self, mcp_patched):
         from kindex.mcp_server import context
@@ -282,7 +291,7 @@ class TestMCPSurfacesExpiry:
     def test_mcp_ask_filters_expired(self, mcp_patched):
         from kindex.mcp_server import ask
         out = ask("what is quantum decoherence?")
-        assert "Quantum stale concept" not in out
+        assert_only_listed_as_ended("Quantum stale concept", out)
 
     def test_mcp_prime_prompt_filters_expired(self, mcp_patched):
         from kindex.mcp_server import prime
@@ -326,8 +335,8 @@ class TestCLISurfacesExpiry:
         r = run(["search", "quantum"])
         assert r.returncode == 0, r.stderr
         assert "Quantum live concept" in r.stdout
-        assert "Quantum stale concept" not in r.stdout
+        assert_only_listed_as_ended("Quantum stale concept", r.stdout)
 
         r = run(["context", "--topic", "quantum"])
         assert r.returncode == 0, r.stderr
-        assert "Quantum stale concept" not in r.stdout
+        assert_only_listed_as_ended("Quantum stale concept", r.stdout)

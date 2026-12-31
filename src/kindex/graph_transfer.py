@@ -24,7 +24,8 @@ VERIFICATION_FIELDS = ("verified_at", "verified_by", "prov_method")
 # Deliberately exclude locks, actors, tasks, reminders and executable actions.
 LIFECYCLE_KEYS = (
     "expires", "expired_at", "referent_stale", "superseded_by", "supersedes",
-    "supersede_reason", "imported_verification", "imported_referent", "kinbase",
+    "supersede_reason", "end_reason", "imported_verification", "imported_referent",
+    "kinbase",
 )
 
 

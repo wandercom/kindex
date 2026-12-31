@@ -4,6 +4,34 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+- A note says whether it still holds wherever it is read: search, ask, context,
+  show, lists, recent, status and session start, over MCP and the command line.
+  It has ended (with the day, the reason and what replaced it), has not begun,
+  is disputed by another current note, or describes a file that changed since.
+  The state is worked out on each read from what the note already records, so
+  there is nothing to migrate. JSON output carries it as `state`.
+- Search, ask and context name the matching notes that no longer hold, up to
+  five, apart from the results: `No longer in force (these match, but don't act
+  on them)`. A search that finds only those says so instead of "No results".
+  `trusted_only` still returns verified notes alone.
+
+### Changed
+- `[stale-referent]` in search and context reads
+  `[check: the file it describes has changed since]`.
+- Session start shows up to ten constraints and ten directives, not three, and
+  says how many it leaves out. Context blocks say how many they leave out too.
+
+### Fixed
+- A withdrawn note (`invalidate`) no longer reads as live. Search, ask, context,
+  status, attention and session start took a note's archive status and `expires`
+  into account but not `invalid_at` or `valid_at`, so a rule that had been lifted
+  came back as a current one, and one dated for later applied at once.
+- `invalidate` keeps its reason (`disposition_code`) with the note, where every
+  read shows it. It was only written to the activity log. A reason logged before
+  this version is read from there.
+- Expired notes no longer fill the search window and push live matches out.
+
 ## [0.56.0] - 2026-12-29
 
 ### Added
