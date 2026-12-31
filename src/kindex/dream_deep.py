@@ -31,7 +31,7 @@ CLUSTER_SUMMARY_SOURCE = "dream-deep-cluster-summary"
 
 
 class _DeepDreamStore:
-    """Keep generated summaries out of the full cycle's fuzzy duplicate scan.
+    """Keep legacy concept summaries out of the full cycle's fuzzy duplicate scan.
 
     Summary identity depends on cluster membership. Delegate all other
     operations to the original store, including snapshots and writes.
@@ -50,20 +50,21 @@ class _DeepDreamStore:
         ]
 
 
-def _summary_title(store: Store, base: str) -> str:
-    """Reserve a distinct four-character bucket for routine dream.find_duplicates."""
-    occupied = {
-        row["title"].lower()[:4]
-        for row in store.conn.execute("SELECT title FROM nodes WHERE status = 'active'")
-    }
-    # Keep the usual short qualifier, then try distinct prefixes even when
-    # two signatures share leading digits. Check aliases and IDs as well.
+def _summary_title(store: Store, base: str, *, legacy: bool = False) -> str:
+    """Avoid shadowing existing titles, aliases and IDs."""
+    # Only legacy concepts need a separate four-character fuzzy-match bucket.
+    occupied = set()
+    if legacy:
+        occupied = {
+            row["title"].lower()[:4]
+            for row in store.conn.execute("SELECT title FROM nodes WHERE status = 'active'")
+        }
     for number in range(1, 0x10000):
         prefix = str(number) if number < 10 else f"{number:04x}"
         candidate = base if number == 1 else f"{prefix} · {base}"
         if candidate[:4] in occupied:
             continue
-        if not store.get_node_by_title(candidate) and not store.get_node(candidate):
+        if not store.get_node_by_title(candidate) and not store.peek_node(candidate):
             return candidate
     raise ValueError("No available cluster summary title prefix")
 
@@ -104,8 +105,9 @@ def dream_deep(
     summaries_created = 0
     existing_signatures: dict[str, str] = {}
     existing_member_sets: list[set[str]] = []
+    legacy_summaries: dict[str, str] = {}
     for row in store.conn.execute(
-        """SELECT id, extra FROM nodes
+        """SELECT id, type, extra FROM nodes
              WHERE status = 'active' AND prov_source = ? AND json_valid(extra)""",
         (CLUSTER_SUMMARY_SOURCE,),
     ).fetchall():
@@ -113,20 +115,22 @@ def dream_deep(
         signature = extra.get("cluster_signature")
         if isinstance(signature, str) and signature:
             existing_signatures[signature] = row["id"]
+            if row["type"] not in PROTECTED_TYPES:
+                legacy_summaries[row["id"]] = signature
         members = extra.get("cluster_members")
         if isinstance(members, list):
             member_ids = {member for member in members if isinstance(member, str)}
             if member_ids:
                 existing_member_sets.append(member_ids)
 
-    # A note added since the last deep cycle can now match a generated
-    # title. Move only summaries at risk of a routine automatic merge.
-    if existing_signatures and not dry_run:
+    # Previously generated concepts can still match a later note. Only run
+    # the extra duplicate scan for graphs containing those legacy summaries.
+    if legacy_summaries and not dry_run:
         at_risk = {
             nid for left, right, _ in find_duplicates(store)["merge"]
             for nid in (left, right)
         }
-        for signature, nid in existing_signatures.items():
+        for nid, signature in legacy_summaries.items():
             if nid not in at_risk:
                 continue
             title = store.get_node(nid)["title"]
@@ -134,7 +138,7 @@ def dream_deep(
             marker = f"{signature[:8]} · "
             _, separator, label = title.partition(marker)
             base = marker + label if separator else marker + title
-            store.update_node(nid, title=_summary_title(store, base))
+            store.update_node(nid, title=_summary_title(store, base, legacy=True))
 
     attempts = 0
     for cluster in clusters:
@@ -163,12 +167,16 @@ def dream_deep(
             continue
 
         title = _summary_title(store, f"{signature[:8]} · {summary['title']}")
+        # Record the grouping decision as an additive node. Routine cycles
+        # can run in a fresh process before the next deep cycle, and protect
+        # additive records even if a later note copies their title and body.
         nid = store.add_node(
             title=title,
             content=summary["content"],
-            node_type="concept",
+            node_type="decision",
             prov_activity="dream-cycle",
             prov_source=CLUSTER_SUMMARY_SOURCE,
+            prov_why="Deep Dream grouped these connected members by shared domain.",
             weight=max(n.get("weight", 0.5) for n in cluster),
             extra={
                 "cluster_signature": signature,

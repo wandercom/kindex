@@ -1,6 +1,9 @@
 """Cluster identity must survive unrelated display-title collisions."""
 
 import hashlib
+import json
+import subprocess
+import sys
 from contextlib import closing
 
 import pytest
@@ -259,3 +262,84 @@ def test_late_note_survives_routine_merge(tmp_path, monkeypatch, modes, copy_tit
             assert store.get_node(summary["id"])["status"] == "active"
             assert sorted(e["to_id"] for e in store.edges_from(summary["id"])
                           if e["type"] == "context_of") == ["cue", "light", "moon", "rope"]
+
+
+def _add_moon_cluster(store):
+    members = ["cue", "light", "moon", "rope"]
+    for key in members:
+        store.add_node(key, node_id=key, domains=["stage"])
+    for key in ("cue", "light", "rope"):
+        store.add_edge(key, "moon")
+    return members
+
+
+@pytest.mark.parametrize("mode,copy_weight", [("lightweight", 0.2), ("full", 0.8)])
+def test_fresh_routine_run_keeps_exact_copy_independent(
+    tmp_path, local_summary, mode, copy_weight,
+):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        members = _add_moon_cluster(store)
+        assert dream.dream_cycle(config, store, mode="deep")["cluster_summaries"] == 1
+        summary, = [
+            node for node in store.all_nodes()
+            if node["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE
+        ]
+        # Store accepts a copied title and body under a different ID. Vary
+        # weight so both merge directions are exercised across the two runs.
+        store.add_node(
+            summary["title"], summary["content"], node_id="copy", weight=copy_weight,
+        )
+        for key in ("prop-a", "prop-b"):
+            store.add_node("Prop inventory", "Count the chairs.", node_id=key)
+
+    # Scheduled runs can start without importing the deep module at all.
+    command = [
+        sys.executable, "-m", "kindex.cli", "dream", "--data-dir", str(tmp_path), "--json",
+    ]
+    if mode == "lightweight":
+        command.append("--lightweight")
+    proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout)
+    assert result["mode"] == mode
+    assert result["merged"] == 1
+
+    with closing(Store(config)) as store:
+        assert sorted(store.get_node(key)["status"] for key in ("prop-a", "prop-b")) == [
+            "active", "archived",
+        ]
+        assert store.get_node("copy")["status"] == "active"
+        assert not store.edges_from("copy")
+        assert store.get_node(summary["id"])["status"] == "active"
+        assert sorted(
+            edge["to_id"] for edge in store.edges_from(summary["id"], semantic_only=True)
+            if edge["type"] == "context_of"
+        ) == members
+        assert dream.dream_cycle(config, store, mode="deep")["cluster_summaries"] == 0
+
+
+def test_deep_retry_preserves_legacy_concept_and_late_note(tmp_path, local_summary):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        members = _add_moon_cluster(store)
+        signature = hashlib.sha256("\n".join(members).encode()).hexdigest()
+        store.add_node(
+            "Final beat", "Lift moon", node_id="legacy", node_type="concept",
+            prov_activity="dream-cycle", prov_source=dream_deep.CLUSTER_SUMMARY_SOURCE,
+            extra={"cluster_signature": signature, "cluster_members": members},
+        )
+        for member in members:
+            store.add_edge("legacy", member, edge_type="context_of")
+        store.add_node("Final beat", "Lift moon", node_id="copy")
+
+    with closing(Store(config)) as store:
+        assert dream_deep.dream_deep(config, store, dry_run=True)["cluster_summaries"] == 0
+        assert store.get_node("legacy")["title"] == "Final beat"
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        assert dream.dream_lightweight(config, store)["merged"] == 0
+        assert store.resolve_node_for_write("Final beat")["id"] == "copy"
+        assert not store.edges_from("copy")
+        assert store.get_node("legacy")["type"] == "concept"
+        assert store.get_node("legacy")["status"] == "active"
+        assert sorted(edge["to_id"] for edge in store.edges_from("legacy")) == members
