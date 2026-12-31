@@ -60,7 +60,8 @@ def test_second_acknowledgment_preserves_first_timestamp(inbox):
         assert tuple(row) == (START + 10, now)
 
 
-def test_desktop_retry_at_cooldown_expiry(inbox, monkeypatch):
+@pytest.mark.parametrize("retry_delay", [0, 90])
+def test_desktop_retry_at_cooldown_expiry(inbox, monkeypatch, retry_delay):
     conn, alert = inbox
     desktop = Mock(return_value={"accepted": True, "error": None})
     monkeypatch.setattr(notifications, "submit_desktop", desktop)
@@ -72,16 +73,18 @@ def test_desktop_retry_at_cooldown_expiry(inbox, monkeypatch):
 
     check(first_send)
     desktop.assert_called_once()
-    for expiry in (first_send + cooldown, first_send + 2 * cooldown):
+    retry = first_send + cooldown + retry_delay
+    for accepted_at, next_send in ((first_send, retry), (retry, retry + cooldown)):
         desktop.reset_mock()
-        check(expiry - 1)
+        check(accepted_at + cooldown - 1)
         desktop.assert_not_called()
-        check(expiry)
+        check(next_send)
         desktop.assert_called_once()
         assert desktop.call_args.args[0]["id"] == alert["id"]
 
 
-def test_resolved_alert_and_transports_retained_through_day_30(inbox):
+@pytest.mark.parametrize("acknowledged", [False, True])
+def test_resolved_alert_and_transports_retained_through_day_30(inbox, acknowledged):
     conn, alert = inbox
     resolved = START + DAY
 
@@ -98,11 +101,12 @@ def test_resolved_alert_and_transports_retained_through_day_30(inbox):
 
     retained = ([resolved], {"desktop", "mail"})
     assert sweep(resolved) == retained
-    assert notifications.acknowledge(conn, alert["id"], resolved + DAY)["ok"]
+    if acknowledged:
+        assert notifications.acknowledge(conn, alert["id"], resolved + DAY)["ok"]
     row = conn.execute(
         "SELECT resolved_at, updated_at FROM health_alerts WHERE id = ?", (alert["id"],)
     ).fetchone()
-    assert tuple(row) == (resolved, resolved + DAY)
+    assert tuple(row) == (resolved, resolved + DAY if acknowledged else resolved)
     assert sweep(resolved + 29.5 * DAY) == retained
     assert sweep(resolved + 30 * DAY) == retained
     assert sweep(resolved + 30 * DAY + 1) == ([], set())
