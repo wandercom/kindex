@@ -140,6 +140,30 @@ class _BindingChanged(Exception):
     """Roll back a marker update based on a superseded binding."""
 
 
+# Each bind_referent transaction appends an activity row, even when both
+# digest and observation time repeat. Capture the log position in the same
+# SQLite snapshot as the binding, then check only newer events for this node.
+_ACTIVE_BINDINGS = """
+    SELECT nodes.*, (SELECT MAX(id) FROM activity_log) AS log_position
+    FROM nodes WHERE referent IS NOT NULL AND status = 'active'
+"""
+
+
+def _binding_current(store: "Store", row) -> bool:
+    from .privacy import redact_text
+
+    return store.conn.execute(
+        """SELECT 1 FROM nodes
+           WHERE id = ? AND status = 'active' AND referent = ? AND true_of IS ?
+             AND NOT EXISTS (
+                 SELECT 1 FROM activity_log
+                 WHERE id > ? AND action = 'bind_referent' AND target_id = ?
+             )""",
+        (row["id"], row["referent"], row["true_of"],
+         row["log_position"] or 0, redact_text(row["id"])),
+    ).fetchone() is not None
+
+
 def _update_marker(store: "Store", row, check: ReferentCheck) -> bool:
     """Apply a check to its original binding and return whether a marker cleared."""
     from .store import _utc_now
@@ -158,19 +182,18 @@ def _update_marker(store: "Store", row, check: ReferentCheck) -> bool:
     def mutate(extra: dict) -> None:
         nonlocal cleared
         # atomic_extra_update holds the write lock here, never during file I/O.
-        current = store.conn.execute(
-            "SELECT 1 FROM nodes WHERE id = ? AND status = 'active' "
-            "AND referent = ? AND true_of IS ?",
-            (node_id, row["referent"], row["true_of"]),
-        ).fetchone()
-        if current is None:
+        if not _binding_current(store, row):
             raise _BindingChanged
         if marker is None:
             cleared = extra.pop("referent_stale", None) is not None
         else:
             extra["referent_stale"] = marker
 
-    store.atomic_extra_update(node_id, mutate)
+    try:
+        store.atomic_extra_update(node_id, mutate)
+    except KeyError as exc:
+        # The node disappeared before the mutator acquired the write lock.
+        raise _BindingChanged from exc
     if marker is not None:
         store._log("referent_stale", node_id, "", "", details=marker)
     elif cleared:
@@ -192,18 +215,14 @@ def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
         "checked": 0, "fresh": 0, "unhashable": 0,
         "stale": [], "missing": [], "cleared": [],
     }
-    rows = store.conn.execute(
-        "SELECT * FROM nodes WHERE referent IS NOT NULL AND status = 'active' "
-        "ORDER BY id"
-    ).fetchall()
+    rows = store.conn.execute(_ACTIVE_BINDINGS + " ORDER BY id").fetchall()
     for row in rows:
         # Retry once on a concurrent rebind. A continuously changing binding
         # must not hold up later nodes or contribute an obsolete result.
         for attempt in range(2):
             if attempt:
                 row = store.conn.execute(
-                    "SELECT * FROM nodes WHERE id = ? AND status = 'active' "
-                    "AND referent IS NOT NULL", (node["id"],)
+                    _ACTIVE_BINDINGS + " AND id = ?", (row["id"],)
                 ).fetchone()
                 if row is None:
                     continue
@@ -213,7 +232,9 @@ def stale_sweep(store: "Store", base_dir: Path | str | None = None) -> dict:
             if check.status == "unhashable" or (
                 check.status == "fresh" and not (node.get("extra") or {}).get("referent_stale")
             ):
-                break
+                if _binding_current(store, row):
+                    break
+                continue
             try:
                 cleared = _update_marker(store, row, check)
                 break

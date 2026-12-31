@@ -141,3 +141,52 @@ def test_sweep_respects_concurrent_rebind(tmp_path, monkeypatch, during):
         assert report["checked"] == 2
         assert report["fresh"] == 1
         assert report["stale"] == []
+
+
+@pytest.mark.parametrize("race", ["same_digest", "delete", "second_rebind"])
+def test_sweep_revalidates_retry(tmp_path, monkeypatch, race):
+    from kindex import referent
+
+    config = Config(data_dir=str(tmp_path / "library"))
+    monkeypatch.setattr("kindex.store._utc_now", lambda: "2026-01-01T00:00:00Z")
+    records = []
+    for key in ("a", "z"):
+        (tmp_path / key).write_bytes(b"changed")
+        records.append({
+            "id": key, "title": f"Sketch {key}", "content": f"Note {key}",
+            "referent": {"path": key, "digest_scope": "file", "content_digest": GOLD},
+        })
+
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        assert import_records(store, records)["created"] == 2
+        writer.bind_referent("a", records[0]["referent"])
+        original = referent.check_node_referent
+        checks = []
+
+        def inspect(node, base):
+            result = original(node, base)
+            if node["id"] == "a":
+                checks.append(result.status)
+                if len(checks) == 1:
+                    if race == "same_digest":
+                        (tmp_path / "a").write_bytes(b"gold")
+                    rebind(writer, "a", tmp_path)
+                    if race == "delete":
+                        (tmp_path / "a").write_bytes(b"newer")
+                elif race == "delete":
+                    writer.delete_node("a")
+                elif race == "second_rebind":
+                    writer.bind_referent("a", records[0]["referent"])
+            return result
+
+        monkeypatch.setattr(referent, "check_node_referent", inspect)
+        report = stale_sweep(store, tmp_path)
+        assert checks == ["stale", "stale" if race == "delete" else "fresh"]
+        assert report["fresh"] == int(race == "same_digest")
+        assert report["checked"] == 1 + report["fresh"]
+        assert [entry["id"] for entry in report["stale"]] == ["z"]
+        assert store.get_node("z")["extra"]["referent_stale"]["reason"] == "digest-mismatch"
+        if race == "delete":
+            assert store.get_node("a") is None
+        else:
+            assert "referent_stale" not in store.get_node("a")["extra"]
