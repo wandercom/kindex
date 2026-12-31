@@ -141,6 +141,33 @@ def test_buffered_line_before_overlapping_write(prior, flush_first, reject):
         assert buffer.read() == single_batch(prior + ("q" if reject else "qp"))
 
 
+@pytest.mark.parametrize("backend", [StringIO, TextIOWrapper])
+def test_callback_catches_its_own_rejection(backend):
+    error = OSError("diagnostic rejected")
+    caught = []
+
+    class CallbackBuffer(backend):
+        def write(self, text):
+            if text.endswith("diagnostic\n"):
+                raise error
+            count = super().write(text)
+            if text.endswith("p"):
+                try:
+                    stream.write("diagnostic\n")
+                except OSError as exc:
+                    caught.append(exc)
+            return count
+
+    args = (BytesIO(), "utf-8") if backend is TextIOWrapper else ()
+    with CallbackBuffer(*args) as buffer:
+        stream = TimestampedStream(buffer, fixed_clock)
+        assert stream.write("p") == 1
+        assert caught == [error]
+        assert stream.write("q") == 1
+        buffer.seek(0)
+        assert buffer.read() == single_batch("pq")
+
+
 def test_failed_diagnostic_preserves_original_rejection():
     original = OSError("write rejected")
     attempts = []

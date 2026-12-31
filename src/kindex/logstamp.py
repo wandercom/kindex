@@ -151,19 +151,13 @@ class TimestampedStream:
     def write(self, text: str) -> int:
         if not text:
             return 0
-        # Even a seekable sink can have earlier text buffered. A callback
-        # probing tell() could flush that text and mistake it for acceptance
-        # of this write. Wait for its outcome before stamping callbacks.
         deferred = getattr(self._callbacks, "deferred", None)
         if deferred is not None:
             deferred.append(text)
             return len(text)
-        deferred = self._callbacks.deferred = []
+        deferred = []
         try:
-            try:
-                self._write(text)
-            finally:
-                del self._callbacks.deferred
+            self._write(text, deferred)
         except Exception:
             try:
                 self.writelines(deferred)
@@ -174,12 +168,12 @@ class TimestampedStream:
         self.writelines(deferred)
         return len(text)
 
-    def _write(self, text: str) -> None:
+    def _write(self, text: str, deferred: list[str]) -> None:
         with self._state_lock:
             at_line_start = self._at_line_start
             position = self._position(observe_overlap=bool(self._pending))
-            # Only same-thread callbacks can be deferred. An independent
-            # caller must perform its own write and receive its own error.
+            # A cursor advance shows that a pending write reached the
+            # sink before this callback or concurrent writer.
             for start, line_end in reversed(self._pending.values()):
                 if start is not None and position is not None and position > start:
                     at_line_start = line_end
@@ -196,9 +190,16 @@ class TimestampedStream:
             self._pending[token] = (position, at_line_start)
         succeeded = False
         try:
+            # Only opaque sinks need to wait for the outer outcome to
+            # distinguish callbacks before rejection from those after
+            # acceptance. Otherwise nested writes get their errors directly.
+            if position is None:
+                self._callbacks.deferred = deferred
             self._stream.write(rendered)
             succeeded = True
         finally:
+            if position is None:
+                del self._callbacks.deferred
             with self._state_lock:
                 if succeeded:
                     self._accepted_chars += len(rendered)
