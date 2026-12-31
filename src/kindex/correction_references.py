@@ -120,7 +120,11 @@ def _incoming_time(value):
     _str(value, 64)
     if not re.search(r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\Z", value):
         _fail()
-    return _time(value)
+    try:
+        return _time(value)
+    except OverflowError:
+        # Applying the offset can move an otherwise valid date outside years 1–9999.
+        _fail()
 
 
 def _interval(start, end):
