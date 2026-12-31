@@ -40,12 +40,14 @@ jobs:
         with:
           script: |
             await exec.exec('ruff', ['check', '.'])
-            // A fresh path must still catch unused imports despite per-file exceptions.
-            const probe = await exec.getExecOutput(
-              'ruff', ['check', '--stdin-filename', 'lint_probe.py', '-'],
-              { input: Buffer.from('import os\n'), ignoreReturnCode: true }
-            )
-            if (probe.exitCode !== 1 || !probe.stdout.includes('F401')) {
-              core.setFailed('Expected Ruff to reject the unused import with F401')
+            // Check a fresh path and one that used to have an F401 exception.
+            for (const filename of ['lint_probe.py', 'src/kindex/adapters/projects.py']) {
+              const probe = await exec.getExecOutput(
+                'ruff', ['check', '--stdin-filename', filename, '-'],
+                { input: Buffer.from('import os\n'), ignoreReturnCode: true }
+              )
+              if (probe.exitCode !== 1 || !probe.stdout.includes('F401')) {
+                core.setFailed(`Expected Ruff to reject the unused import in ${filename} with F401`)
+              }
             }
       - run: pytest -n auto --dist loadfile --timeout 300
