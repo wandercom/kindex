@@ -30,7 +30,7 @@ import functools
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 
 from .config import Config
 from .llm import calculate_cost, get_client, response_text
@@ -319,24 +319,61 @@ def answer_clock(store: Store, as_of=None) -> datetime | None:
 
 
 @functools.lru_cache(maxsize=4096)
-def _parse_date(raw: str) -> datetime | None:
-    from dateutil import parser
-
+def _parse_date(raw: str, *, aware: bool = False) -> datetime | None:
     try:
-        return parser.parse(raw, fuzzy=True).replace(tzinfo=None)
+        try:
+            stamp = raw.strip()
+            parsed = datetime.fromisoformat(stamp)
+            # fromisoformat can collapse offsets smaller than one second to UTC.
+            if aware and parsed.tzinfo is timezone.utc:
+                fraction = re.search(r"([+-])(?:00:00:00|000000)[.,](\d{1,6})\d*$", stamp)
+                if fraction:
+                    micros = int(fraction[1] + fraction[2].ljust(6, "0"))
+                    parsed = parsed.replace(tzinfo=timezone(timedelta(microseconds=micros)))
+        except ValueError:
+            from dateutil import parser
+
+            # dateutil reverses the sign after GMT or UTC. Strip the prefix
+            # independently of any trailing zone label.
+            raw = re.sub(
+                r"(?<![a-z])(?:GMT|UTC)([+-]\d+(?::\d{2})?)"
+                r"(?:\s*(?:\([^()]*\)|\[[^\]]*\]))?",
+                r"\1", raw, flags=re.IGNORECASE,
+            )
+            parsed = parser.parse(raw, fuzzy=True)
+        # Treat naive recordings as UTC. Annotations use the local calendar day.
+        if aware:
+            return parsed if parsed.utcoffset() is not None else parsed.replace(tzinfo=timezone.utc)
+        return parsed.replace(tzinfo=None)
     except (ValueError, OverflowError):
         return None
 
 
-def node_date(node: dict) -> datetime | None:
-    """When a node's content was recorded: its provenance time, else its creation."""
+def _recording(node: dict, *, aware: bool) -> tuple[datetime | None, str]:
     for key in ("prov_when", "created_at"):
         raw = node.get(key)
         if raw:
-            parsed = _parse_date(str(raw))
+            parsed = _parse_date(str(raw), aware=aware)
             if parsed is not None:
-                return parsed
-    return None
+                return parsed, str(raw)
+    return None, ""
+
+
+def node_date(node: dict) -> datetime | None:
+    """When a node's content was recorded: its provenance time, else its creation."""
+    return _recording(node, aware=False)[0]
+
+
+def _recording_key(node: dict) -> tuple[timedelta, str] | None:
+    recorded, raw = _recording(node, aware=True)
+    if recorded is None:
+        return None
+    # datetime truncates fractional seconds at six digits. Compare the remaining
+    # decimal places lexically, treating trailing zeroes as equal precision.
+    fraction = re.search(r"[Tt\s]\d{2}:?\d{2}:?\d{2}[.,]\d{6}(\d+)", raw)
+    # Subtraction accounts for the offset even when the UTC year would be 0 or 10000.
+    elapsed = recorded - datetime.min.replace(tzinfo=timezone.utc)
+    return elapsed, fraction[1].rstrip("0") if fraction else ""
 
 
 def node_text(node: dict) -> str:
@@ -944,11 +981,12 @@ def assemble(results: list[dict], directives: list[dict], budget_tokens: int,
         return Assembly(text, estimate_tokens(text), chosen, omitted, truncated, lines)
 
     def source_key(node):
+        recorded = _recording_key(node) or (timedelta.max, "")
         if not history_coverage and not source_order:
-            return (node_date(node) or datetime.max, node.get("created_at") or "", order[node["id"]])
+            return (recorded, node.get("created_at") or "", order[node["id"]])
         extra = node.get("extra") or {}
         position = extra.get("position")
-        return (node_date(node) or datetime.max,
+        return (recorded,
                 str(extra.get("conversation_id") or node.get("prov_source") or node["id"]),
                 position if isinstance(position, int) else -1, order[node["id"]])
     chosen.sort(key=source_key)
@@ -1069,7 +1107,7 @@ def surface_latest(results: list[dict], terms: set[str], window: int = 30, earli
     best, best_when = None, None
     for i, node in enumerate(results[:window]):
         words = {_stem(w) for w in _WORD.findall((node_text(node) or "").lower())}
-        when = node_date(node)
+        when = _recording_key(node)
         if len(terms & words) >= need and when and (best_when is None or (when < best_when if earliest else when > best_when)):
             best, best_when = i, when
     if best is None or best == 0:
