@@ -5,7 +5,9 @@
 # the pin equal to pyproject's version). stdout is the MCP channel: nothing else
 # may write to it.
 if [ -f "$HOME/.profile" ]; then
-    . "$HOME/.profile" >/dev/null 2>&1
+    # A failed dot command can terminate sh. Open once on the group so a
+    # replacement of .profile cannot race a separate readability check.
+    { . /dev/fd/3; } >/dev/null 2>&1 3<"$HOME/.profile"
 fi
 if command -v kin-mcp >/dev/null 2>&1; then
     exec kin-mcp "$@"
