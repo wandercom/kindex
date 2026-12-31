@@ -434,3 +434,34 @@ def test_parallel_links_keep_independent_edits(tmp_vault, edited, other_writer):
         assert [(s, e.weight, e.reason) for s, e in view.edges_to("b")] == [
             ("a", weight, reason) for weight, reason in expected
         ]
+
+
+@pytest.mark.parametrize("edit", ["append", "remove", "revise", "other_writer"])
+def test_interruption_indexes_only_saved_links(tmp_vault, edit):
+    notes = {s: Note(s, f"Page {s}", s) for s in "abc"}
+    for slug, note in notes.items():
+        save(tmp_vault, slug, note)
+    draft = tmp_vault.topics["c"].connects_to
+    edge = Edge(target="b", weight=0.4, reason="saved")
+    if edit == "append":
+        draft.append(edge)
+        expected = []
+    else:
+        writer = Vault(tmp_vault.config).load() if edit == "other_writer" else tmp_vault
+        writer.add_edge("c", "b", edge.weight, edge.reason)
+        expected = [edge]
+        if edit == "remove":
+            draft.clear()
+        elif edit == "revise":
+            draft[0].reason = "draft"
+
+    pending = [item.model_copy() for item in draft]
+    interrupted_link(tmp_vault, "a", "b")
+    assert tmp_vault.topics["c"].connects_to == pending
+    for view in (tmp_vault, Vault(tmp_vault.config).load()):
+        assert view.edges_from("a") == []
+        assert view.edges_from("c") == expected
+        assert view.edges_to("b") == [("c", item) for item in expected]
+
+    tmp_vault.add_edge("c", "b", 0.7, "published")
+    check(tmp_vault, notes, {("c", "b"): (0.7, "published")})

@@ -179,14 +179,29 @@ class Vault:
             self._baseline[f] = node.model_copy(deep=True)
 
     def _build_indexes(self) -> None:
-        for slug, node in self.topics.items():
-            for edge in node.connects_to:
-                self.forward[slug].append(edge)
-                self.reverse[edge.target].append((slug, edge))
-        for slug, node in self.skills.items():
-            for edge in node.connects_to:
-                self.forward[slug].append(edge)
-                self.reverse[edge.target].append((slug, edge))
+        for node in self._baseline.values():
+            self._index_links(node)
+
+    def _index_links(self, node: TopicNode | SkillNode) -> None:
+        for saved in node.connects_to:
+            # Keep both indexes independent of drafts and the merge baseline.
+            edge = saved.model_copy(deep=True)
+            self.forward[node.slug].append(edge)
+            self.reverse[edge.target].append((node.slug, edge))
+
+    def _publish_links(self, node: TopicNode | SkillNode) -> None:
+        """Replace only this source's links after a successful save."""
+        slug = node.slug
+        for target in {edge.target for edge in self.forward.pop(slug, [])}:
+            incoming = self.reverse[target]
+            incoming[:] = [pair for pair in incoming if pair[0] != slug]
+            if not incoming:
+                del self.reverse[target]
+        self._index_links(node)
+        # A topic and skill can share a slug in separate directories.
+        other = self.skills if isinstance(node, TopicNode) else self.topics
+        if slug in other and other[slug].path in self._baseline:
+            self._index_links(self._baseline[other[slug].path])
 
     def get(self, slug: str) -> TopicNode | SkillNode | None:
         return self.topics.get(slug) or self.skills.get(slug)
@@ -227,6 +242,7 @@ class Vault:
         snapshot = node.model_copy(deep=True)
         self._atomic_write(snapshot.path, _serialize_node(snapshot))
         self._baseline[snapshot.path] = snapshot
+        self._publish_links(snapshot)
 
     def save_topic(self, node: TopicNode) -> None:
         with self._write_lock:
@@ -259,7 +275,6 @@ class Vault:
             if self._baseline.pop(path, None) is not None:
                 collection = self.topics if isinstance(node, TopicNode) else self.skills
                 collection.pop(node.slug, None)
-                self._rebuild_indexes()
             return
         current = type(node)(slug=node.slug, path=path, body=body, **meta)
         if isinstance(current, TopicNode):
@@ -292,17 +307,9 @@ class Vault:
                 current.connects_to = _merge_links(
                     previous.connects_to, node.connects_to, current.connects_to
                 )
-            # A direct list edit can leave both indexes stale even when the
-            # merged links already equal the caller's list.
             elif node.connects_to == current.connects_to:
                 return
         node.connects_to = current.connects_to
-        self._rebuild_indexes()
-
-    def _rebuild_indexes(self) -> None:
-        self.forward.clear()
-        self.reverse.clear()
-        self._build_indexes()
 
     def _add_edge(self, source: str, target: str, weight: float, reason: str) -> None:
         node = self.get(source)
@@ -315,8 +322,7 @@ class Vault:
             self._refresh_source(node, path)
 
         existing = node.edge_to(target) if hasattr(node, "edge_to") else None
-        # Existing edges are shared by the node and both indexes. Stage the
-        # write separately so none of those references change on failure.
+        # Stage the write separately to preserve caller references on failure.
         edge = Edge(target=target, weight=weight, reason=reason)
         edges = [edge if item is existing else item for item in node.connects_to]
         if existing is None:
@@ -334,9 +340,11 @@ class Vault:
                 existing.reason = edge.reason
             else:
                 node.connects_to.append(edge)
-                self.forward[source].append(edge)
-                self.reverse[target].append((source, edge))
         except BaseException:
             # Replacement may have succeeded before the interruption.
             self._refresh_source(node, path, force=True)
+            # Other nodes may contain drafts or be stale. Read durable links
+            # without replacing those nodes or their merge baselines.
+            saved = Vault(self.config).load()
+            self.forward, self.reverse = saved.forward, saved.reverse
             raise
