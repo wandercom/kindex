@@ -195,35 +195,58 @@ def get_extractor(engine: str, config: "Config" | None = None,
 
 
 class ExtractorOrigin(BaseModel):
+    """The engine and optional version that proposed a capture."""
+
     engine: str
     engine_version: str
 
     def source_digest(self, title: str, content: str) -> str:
-        source = [self.engine, self.engine_version, title, content]
+        # Unversioned engines already have stable source references in graphs.
+        source = [self.engine]
+        if self.engine_version:
+            source.append(self.engine_version)
+        source.extend((title, content))
         return hashlib.sha256(json.dumps(source).encode("utf-8")).hexdigest()
 
 
-_ORIGIN_PREFIX = "extractor_origin:"
+_ORIGIN_PREFIX = "candidate_extractor_origin:"
 _ORIGIN_LABEL = "Extractor: "
 
 
-def get_extractor_origin(store: "Store", source_digest: str) -> ExtractorOrigin | None:
+def get_extractor_origin(
+    store: "Store", source_digest: str, *, candidate_id: str | None = None,
+) -> ExtractorOrigin | None:
     """Resolve a candidate's source_digest or an accepted node's prov_source.
 
-    Erasing the last receipt removes the local lookup. The promoted node
-    still carries structured attribution in extra, and private graph transfers
-    keep the provenance line in prov_why even though they filter custom extra
-    fields. Older captures and other sources may have no record.
+    Several proposals can cite the same source. Supply candidate_id to look
+    up a specific proposal. After erasure the accepted node retains its ID
+    and origin in extra. Private graph transfers filter custom extra fields
+    but preserve the provenance line for lookup by digest.
     """
-    value = store.get_meta(_ORIGIN_PREFIX + source_digest)
-    if value is not None:
-        return ExtractorOrigin.model_validate_json(value)
-    for stored, reason in store.conn.execute(
+    row = store.conn.execute(
+        """SELECT m.value FROM capture_candidates AS c
+             JOIN meta AS m ON m.key = ? || c.id
+            WHERE c.source_digest = ? AND (? IS NULL OR c.id = ?) LIMIT 1""",
+        (_ORIGIN_PREFIX, source_digest, candidate_id, candidate_id),
+    ).fetchone()
+    if row is not None:
+        return ExtractorOrigin.model_validate_json(row[0])
+    if candidate_id is None:
+        # Early snapshots keyed an origin only by source. Keep it available
+        # for source lookups without assigning it to any particular receipt.
+        legacy = store.get_meta("extractor_origin:" + source_digest)
+        if legacy is not None:
+            return ExtractorOrigin.model_validate_json(legacy)
+    for stored, reason, accepted_id in store.conn.execute(
         """SELECT CASE WHEN json_valid(extra)
-                       THEN json_extract(extra, '$.extractor_origin') END, prov_why
+                       THEN json_extract(extra, '$.extractor_origin') END, prov_why,
+                  CASE WHEN json_valid(extra)
+                       THEN json_extract(extra, '$.capture_candidate_id') END
              FROM nodes WHERE prov_source = ? AND prov_activity = 'capture-review'""",
         (source_digest,),
     ):
+        if candidate_id is not None and accepted_id != candidate_id:
+            continue
         # A reviewer can edit the reason or append notes after the JSON line.
         transferred = (reason or "").partition("\n" + _ORIGIN_LABEL)[2]
         for payload in (stored, transferred.partition("\n")[0]):
@@ -239,7 +262,7 @@ def get_extractor_origin(store: "Store", source_digest: str) -> ExtractorOrigin 
 def _ensure_origin_triggers(conn):
     """Review and erasure may happen on a different connection after reopening."""
     conn.execute(f"""
-        CREATE TRIGGER IF NOT EXISTS promote_extractor_origin
+        CREATE TRIGGER IF NOT EXISTS promote_candidate_extractor_origin
         AFTER UPDATE OF status ON capture_candidates
         WHEN NEW.status = 'accepted' AND OLD.status IN ('pending', 'conflicted')
         BEGIN
@@ -247,21 +270,17 @@ def _ensure_origin_triggers(conn):
                SET extra = json_set(extra, '$.extractor_origin', json(meta.value)),
                    prov_why = prov_why || char(10) || '{_ORIGIN_LABEL}' || meta.value
               FROM meta
-             WHERE meta.key = '{_ORIGIN_PREFIX}' || NEW.source_digest
+             WHERE meta.key = '{_ORIGIN_PREFIX}' || NEW.id
                AND nodes.id = NEW.created_node_id
                AND nodes.prov_source = NEW.source_digest
                AND nodes.prov_activity = 'capture-review';
         END
     """)
     conn.execute(f"""
-        CREATE TRIGGER IF NOT EXISTS erase_extractor_origin
+        CREATE TRIGGER IF NOT EXISTS erase_candidate_extractor_origin
         AFTER DELETE ON capture_candidates
         BEGIN
-            DELETE FROM meta
-             WHERE key = '{_ORIGIN_PREFIX}' || OLD.source_digest
-               AND NOT EXISTS (
-                   SELECT 1 FROM capture_candidates WHERE source_digest = OLD.source_digest
-               );
+            DELETE FROM meta WHERE key = '{_ORIGIN_PREFIX}' || OLD.id;
         END
     """)
 
@@ -281,25 +300,34 @@ def _stage_origin(store: "Store", digest: str, origin: ExtractorOrigin):
         return
 
     conn = store.conn
-    _ensure_origin_triggers(conn)
-    # SQLite trigger definitions cannot bind parameters. Let SQLite quote
-    # the redacted JSON literal. The digest is generated locally as hex.
-    value = conn.execute(
-        "SELECT quote(?)", (redact_serialized(origin.model_dump_json()),)
-    ).fetchone()[0]
-    conn.execute(f"""
-        CREATE TEMP TRIGGER stage_extractor_origin
-        AFTER INSERT ON main.capture_candidates
-        WHEN NEW.source_digest = '{digest}'
-        BEGIN
-            INSERT OR IGNORE INTO meta(key, value)
-            VALUES ('{_ORIGIN_PREFIX}{digest}', {value});
-        END
-    """)
+    value = redact_serialized(origin.model_dump_json())
+
+    def bind_origin(candidate_id: str, source_digest: str) -> None:
+        if source_digest != digest:
+            return
+        _ensure_origin_triggers(conn)
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?, ?)",
+            (_ORIGIN_PREFIX + candidate_id, value),
+        )
+
+    # SQLite cannot bind parameters in a trigger definition. The temporary
+    # callback runs only after validation and a real insert, before commit.
+    conn.create_function("bind_extractor_origin", 2, bind_origin)
     try:
-        yield
+        conn.execute("""
+            CREATE TEMP TRIGGER stage_extractor_origin
+            AFTER INSERT ON main.capture_candidates
+            BEGIN
+                SELECT bind_extractor_origin(NEW.id, NEW.source_digest);
+            END
+        """)
+        try:
+            yield
+        finally:
+            conn.execute("DROP TRIGGER temp.stage_extractor_origin")
     finally:
-        conn.execute("DROP TRIGGER temp.stage_extractor_origin")
+        conn.create_function("bind_extractor_origin", 2, None)
 
 
 def stage_candidates(store: "Store", result: ExtractionResult, *,
@@ -312,7 +340,8 @@ def stage_candidates(store: "Store", result: ExtractionResult, *,
     an accepted candidate never passes for a human assertion.
 
     Live duplicates return the existing id and retain the first proposal's
-    source digest. Use get_extractor_origin to resolve it before or after review.
+    source digest. Use get_extractor_origin with the digest and candidate_id
+    to resolve the proposing engine before or after review.
     """
     staged: list[str] = []
     origin = ExtractorOrigin(engine=result.engine, engine_version=result.engine_version)
