@@ -1,4 +1,4 @@
-"""Desktop status must keep unfinished attempts on unread alerts visible."""
+"""Transport status must keep unfinished attempts on unread alerts visible."""
 
 import sqlite3
 from contextlib import closing
@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
+from kindex import supervisor_health as health
 from kindex import supervisor_notifications as notifications
 
 
@@ -62,8 +63,54 @@ def _check(conn, unread, state, at, *, accepted_at=None, error=None):
     assert desktop["error"] == error
 
 
+def _check_ack_during_status(tmp_path, at):
+    cfg = {**CONFIG, "mail_enabled": True}
+    with (
+        patch.object(health, "health_dir", return_value=tmp_path / "health"),
+        patch.object(health, "settings", return_value=cfg),
+        patch.object(health, "_time", return_value=at.timestamp()),
+    ):
+        with health._db() as writer:
+            # Let a second connection commit while the status reader is active.
+            writer.execute("PRAGMA journal_mode=WAL")
+            cedar = _add(writer, "cedar", "wave", at)
+            _add(writer, "mulberry", "wave", MIDNIGHT, submitted=True)
+            writer.execute(
+                """INSERT INTO health_alert_transports (alert_id, name, attempted_at, accepted_at)
+                   SELECT alert_id, 'mail', attempted_at, accepted_at
+                   FROM health_alert_transports WHERE name='desktop'"""
+            )
+
+        def ack_on_first_receipt(cursor, values):
+            # Commit exactly once, after SQLite has selected the first receipt.
+            cursor.row_factory = sqlite3.Row
+            ack = health.ack(cedar)
+            assert ack["ok"]
+            return sqlite3.Row(cursor, values)
+
+        snapshot = notifications.transport_snapshot
+
+        def read_during_ack(conn, cfg):
+            with closing(conn.cursor()) as cursor:
+                cursor.row_factory = ack_on_first_receipt
+                return snapshot(cursor, cfg)
+
+        with patch.object(notifications, "transport_snapshot", read_during_ack):
+            during = health.status()
+        after = health.status()
+
+    assert during["unread_count"] == 2
+    assert after["unread_count"] == 1
+    for name in ("desktop", "mail"):
+        assert during["transports"][name]["state"] == "expired"
+        assert during["transports"][name]["attempted_at"] == MIDNIGHT.isoformat()
+        assert during["transports"][name]["accepted_at"] is None
+        assert after["transports"][name]["state"] == "submitted"
+        assert after["transports"][name]["accepted_at"] == MIDNIGHT.isoformat()
+
+
 @pytest.mark.parametrize("seed", range(10))
-def test_unread_attempt_without_lease(inbox, seed):
+def test_unread_attempt_without_lease(inbox, seed, tmp_path):
     rng = Random(seed)
     offset = timezone(timedelta(minutes=rng.choice((-480, -210, 60, 330, 525))))
     same_instant = MIDNIGHT.astimezone(offset)
@@ -122,3 +169,5 @@ def test_unread_attempt_without_lease(inbox, seed):
         (lease,),
     )
     _check(inbox, 3, "submitted", latest, accepted_at=latest)
+
+    _check_ack_during_status(tmp_path, same_instant)

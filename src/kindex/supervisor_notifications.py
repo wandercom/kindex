@@ -336,29 +336,36 @@ def inbox_snapshot(conn):
 def transport_snapshot(conn, cfg):
     result = {}
     lease_now = time.time()
-    for name in TRANSPORTS:
-        # Live ownership comes first. Among unread alerts, show the newest
-        # expired attempt or failure before any unrelated successful submission.
-        row = conn.execute(
-            """SELECT t.* FROM health_alert_transports AS t
+    # Select both receipts in one snapshot so an acknowledgment cannot split them.
+    # Live ownership comes first. Among unread alerts, show the newest
+    # expired attempt or failure before any unrelated successful submission.
+    rows = conn.execute(
+        """WITH requested(name) AS (VALUES (?), (?))
+           SELECT receipt.* FROM requested
+           JOIN health_alert_transports AS receipt
+             ON receipt.name = requested.name AND receipt.alert_id = (
+               SELECT t.alert_id FROM health_alert_transports AS t
                LEFT JOIN health_alerts AS a ON a.id = t.alert_id
-               WHERE name=? AND attempted_at IS NOT NULL
-               ORDER BY CASE WHEN claim_until > ? THEN 0
-                             WHEN (claim_until IS NOT NULL OR t.error <> ''
+               WHERE t.name = requested.name AND t.attempted_at IS NOT NULL
+               ORDER BY CASE WHEN t.claim_until > ? THEN 0
+                             WHEN (t.claim_until IS NOT NULL OR t.error <> ''
                                    OR t.accepted_at IS NULL)
                                   AND a.id IS NOT NULL
                                   AND a.acknowledged_at IS NULL AND a.resolved_at IS NULL THEN 1
                              ELSE 2 END,
-                        attempted_at DESC,
+                        t.attempted_at DESC,
                         (a.acknowledged_at IS NOT NULL OR a.resolved_at IS NOT NULL),
-                        (a.id IS NOT NULL AND claim_until IS NOT NULL) DESC,
-                        CASE WHEN claim_until IS NULL AND
-                                  (accepted_at IS NOT NULL OR error <> '') THEN 0
+                        (a.id IS NOT NULL AND t.claim_until IS NOT NULL) DESC,
+                        CASE WHEN t.claim_until IS NULL AND
+                                  (t.accepted_at IS NOT NULL OR t.error <> '') THEN 0
                              ELSE 1 END,
-                        claim_until DESC, alert_id LIMIT 1""",
-            (name, lease_now),
-        ).fetchone()
-        record = _record(TransportRecord, row) if row else None
+                        t.claim_until DESC, t.alert_id LIMIT 1
+             )""",
+        (*TRANSPORTS, lease_now),
+    ).fetchall()
+    records = {row["name"]: _record(TransportRecord, row) for row in rows}
+    for name in TRANSPORTS:
+        record = records.get(name)
         enabled = cfg["enabled"] and cfg[name + "_enabled"]
         if not enabled:
             state = "disabled"
