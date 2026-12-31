@@ -32,7 +32,9 @@ _WINDOW_BYTES = 768
 _TOKENS = re.compile(r"[^\W_]+", re.UNICODE)
 # A CRLF must stay one ending even if the regex backtracks.
 _LINE_END = r"(?:\r\n|\r(?!\n)|[\n\u2028])"
-_PARAGRAPH_BREAK = re.compile(rf"{_LINE_END}(?:[ \t]*{_LINE_END})+")
+# Match Unicode whitespace without consuming either surrounding line ending.
+_PARAGRAPH_BREAK = re.compile(rf"{_LINE_END}(?:[^\S\r\n\u2028]*{_LINE_END})+")
+_ASCII_GAP_BREAK = re.compile(rf"{_LINE_END}(?:[ \t]*{_LINE_END})+")
 _OLD_LINE_END = r"(?:\r\n|\r(?!\n)|\n)"
 _OLD_BREAK = re.compile(rf"{_OLD_LINE_END}(?:[ \t]*{_OLD_LINE_END})+")
 
@@ -383,7 +385,7 @@ def _paragraphs(text, breaks):
         body = paragraph.encode("utf-8")
         yield byte_cursor, paragraph, body, protect_split_matches
         if boundary:
-            protect_split_matches = bool(re.search(r"\r(?!\n)|\u2028", boundary.group()))
+            protect_split_matches = bool(re.search(r"\r(?!\n)|[^\S \t\r\n]", boundary.group()))
             byte_cursor += len(body) + len(boundary.group().encode("utf-8"))
             cursor = boundary.end()
 
@@ -435,16 +437,32 @@ def _windows(text, query_tokens, breaks=_PARAGRAPH_BREAK):
             start = end
 
 
-def _fallback_windows(text, tokens):
+def _fallback_windows(text, tokens, breaks):
     # A paragraph reset can move a match from a short tail into a full
     # window. Retry the former cuts only inside a single current paragraph.
-    windows = _windows(text, tokens, _OLD_BREAK)
+    windows = _windows(text, tokens, breaks)
     window = next(windows, None)
-    for offset, _, body, _ in _paragraphs(text, _PARAGRAPH_BREAK):
+    for offset, paragraph, body, _ in _paragraphs(text, _PARAGRAPH_BREAK):
         limit = offset + len(body)
+        cursor = char_start = 0
         while window and window[0] < limit:
-            if offset <= window[0] and window[1] <= limit and window[3]:
-                yield window
+            start, end = max(offset, window[0]), min(limit, window[1])
+            if breaks is _OLD_BREAK:
+                # Legacy line-ending cuts must already fit one paragraph.
+                if offset <= window[0] and window[1] <= limit and window[3]:
+                    yield window
+            elif start < end:
+                # Legacy cuts and paragraph edges are both UTF-8 boundaries.
+                # Track character offsets incrementally for whole-token scoring.
+                char_start += len(body[cursor:start - offset].decode("utf-8"))
+                literal = body[start - offset:end - offset].decode("utf-8")
+                score = _window_score(paragraph, char_start, literal, tokens)
+                if score:
+                    yield start, end, literal, score
+                cursor = end - offset
+                char_start += len(literal)
+            if window[1] > limit:
+                break  # The same window may also cover the next paragraph.
             window = next(windows, None)
         if not window:
             break
@@ -523,19 +541,34 @@ def _baseline(store, request, graph, evaluation, scope):
             text = candidate
             continue
         def ranked_windows():
-            yield from sorted((-score, start, end, literal)
-                              for start, end, literal, score in _windows(node["content"], tokens)
-                              if score)
-            if not selected and "\u2028" in node["content"]:
-                yield from sorted((-score, start, end, literal)
-                                  for start, end, literal, score in _fallback_windows(node["content"], tokens)
-                                  if (start, end) not in attempted)
+            content = node["content"]
+            cuts = [_windows(content, tokens)]
+            # Compare shifted cuts only for newly recognized blank lines.
+            if re.search(r"[^\S \t\r\n\u2028]", content):
+                cuts.append(_fallback_windows(content, tokens, _ASCII_GAP_BREAK))
+            yield from sorted(
+                (-score, start, priority, end, literal)
+                for priority, windows in enumerate(cuts)
+                for start, end, literal, score in windows if score
+            )
+            # Pre-U+2028 cuts are a last resort after all current cuts fail.
+            if not selected and "\u2028" in content:
+                yield from sorted(
+                    (-score, start, 0, end, literal)
+                    for start, end, literal, score in _fallback_windows(content, tokens, _OLD_BREAK)
+                )
+
         # Consider score order with whole-piece backfill. At most two fitting
         # windows are emitted, in document order; their serialization length is
         # independent of that final ordering.
         selected = []
         attempted = set()
-        for _, start, end, literal in ranked_windows():
+        for _, start, _, end, literal in ranked_windows():
+            if (start, end) in attempted or any(
+                start < piece["span"]["end_byte"] and end > piece["span"]["start_byte"]
+                for piece in selected
+            ):
+                continue
             attempted.add((start, end))
             key = (node["id"], snapshot["source_sha256"], snapshot["metadata_sha256"], start, end)
             if key in seen:
