@@ -42,17 +42,31 @@ class TimestampedStream:
         self._stream = stream
         self._clock = clock
         self._at_line_start = True
+        self._writes = 0
 
     def write(self, text: str) -> int:
         if not text:
             return 0
+        before = at_line_start = self._at_line_start
         out = []
         for line in text.splitlines(keepends=True):
-            if self._at_line_start:
+            if at_line_start:
                 out.append(self._clock().isoformat(timespec="seconds") + " ")
             out.append(line)
-            self._at_line_start = line.endswith("\n")
-        self._stream.write("".join(out))
+            at_line_start = line.endswith("\n")
+        self._at_line_start = at_line_start
+        self._writes += 1
+        this_write = self._writes
+        try:
+            self._stream.write("".join(out))
+        except Exception:
+            # The log refused the text, so the next write still starts where
+            # this one did. A write accepted in the meantime moved the line
+            # on, and its position stands.
+            if self._writes == this_write:
+                self._at_line_start = before
+                self._writes -= 1
+            raise
         return len(text)
 
     def writelines(self, lines) -> None:
