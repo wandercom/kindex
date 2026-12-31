@@ -66,8 +66,9 @@ _EMPTY_COOKIE = (
     # Punctuation can join a quoted label to a word or another quoted label.
     # Require it outside the quotes and exclude assignment and escape syntax.
     rf"""|{_QUOTED_LABEL}[^\w\s='"\\]+(?:\w|{_QUOTED_LABEL}(?![^\S\r\n]*=))"""
-    # Check the first word after a standalone label, including in a list item.
-    rf"|{_QUOTED_LABEL}:?[ \t]*\r?\n[ \t]*(?:[-*+•—][ \t]+)?"
+    # Check the first word after a label, list bullet and optional task marker.
+    rf"|{_QUOTED_LABEL}:?[ \t]*\r?\n[ \t]*"
+    r"(?:[-*+•—][ \t]+(?:\[[ x]\][ \t]+)?)?"
     r"(?![^\s=]+[ \t]*=)\w"
     # A second word can complete a cookie name ("session id=value").
     # Check both leading tokens for assignment, allowing measurements later.
