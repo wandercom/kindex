@@ -508,3 +508,257 @@ def test_old_fresh_check_cannot_clear_marker_after_import(tmp_path, monkeypatch)
         assert not store.conn.execute(
             "SELECT 1 FROM activity_log WHERE action = 'referent_fresh'"
         ).fetchone()
+
+
+def _add_sketch(store, key, path):
+    store.add_node(
+        f"Sketch {key}", f"Note {key}", node_id=key, queue_embedding=False,
+        referent={"path": path.name, "digest_scope": "file", "content_digest": GOLD},
+    )
+
+
+def test_inspection_recovers_without_rebinding(tmp_path, monkeypatch):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"gold")
+    original = Path.is_file
+
+    def inspect(path):
+        if path == sketch:
+            raise PermissionError(errno.EACCES, "inspection denied")
+        return original(path)
+
+    with closing(Store(config)) as store:
+        _add_sketch(store, "a", sketch)
+        before = store.peek_node("a")
+        with monkeypatch.context() as denied:
+            denied.setattr(Path, "is_file", inspect)
+            assert [row["id"] for row in stale_sweep(store, tmp_path)["missing"]] == ["a"]
+        assert store.peek_node("a")["extra"]["referent_stale"]["reason"] == "referent-missing"
+
+    with closing(Store(config)) as reopened:
+        report = stale_sweep(reopened, tmp_path)
+        assert report["checked"] == report["fresh"] == 1
+        assert [row["id"] for row in report["cleared"]] == ["a"]
+        after = reopened.peek_node("a")
+        assert "referent_stale" not in after["extra"]
+        for field in ("referent", "content", "asserted_at", "true_of"):
+            assert after[field] == before[field]
+
+
+@pytest.mark.parametrize("during", ["inspection", "marker"])
+def test_sweep_marks_changed_file_during_title_edits(
+    tmp_path, monkeypatch, inspection_error, during
+):
+    config = Config(data_dir=str(tmp_path / "library"))
+    changed = tmp_path / "changed"
+    changed.write_bytes(b"changed")
+    edits = []
+
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", tmp_path / "blocked")
+        _add_sketch(store, "z", changed)
+
+        def rename():
+            if len(edits) < 3:
+                edits.append(writer.edit_node("z", title=f"Revision {len(edits)}")["title"])
+
+        if during == "inspection":
+            original = Path.is_file
+
+            def inspect(path):
+                if path == changed:
+                    rename()
+                return original(path)
+
+            monkeypatch.setattr(Path, "is_file", inspect)
+        else:
+            update = store.atomic_extra_update
+
+            def mark(key, mutate):
+                if key == "z":
+                    rename()
+                return update(key, mutate)
+
+            monkeypatch.setattr(store, "atomic_extra_update", mark)
+        report = stale_sweep(store, tmp_path)
+        assert inspection_error and edits
+
+    with closing(Store(config)) as reopened:
+        node = reopened.peek_node("z")
+        assert node["title"] == edits[-1]
+        assert node["content"] == "Note z"
+        assert node["referent"]["content_digest"] == GOLD
+        marker = node["extra"]["referent_stale"]
+        assert marker["reason"] == "digest-mismatch"
+        assert marker["actual_digest"] == sha256(b"changed").hexdigest()
+        assert report["checked"] == 2
+        assert [row["id"] for row in report["missing"]] == ["a"]
+        assert [row["id"] for row in report["stale"]] == ["z"]
+        assert report["stale"][0]["title"] == node["title"]
+
+
+def test_overlapping_sweep_counts_unchanged_binding(tmp_path, monkeypatch):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"gold")
+    original = Path.is_file
+    inspections = []
+    nested = []
+
+    with closing(Store(config)) as store, closing(Store(config)) as other:
+        _add_sketch(store, "a", sketch)
+
+        def inspect(path):
+            if path == sketch:
+                inspections.append(path)
+                if len(inspections) == 1:
+                    rebind(other, "a", tmp_path)
+                elif len(inspections) == 2:
+                    nested.append(stale_sweep(other, tmp_path))
+            return original(path)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        report = stale_sweep(store, tmp_path)
+        assert len(nested) == 1
+        assert nested[0]["checked"] == nested[0]["fresh"] == 1
+        assert report == nested[0]
+        assert "referent_stale" not in store.peek_node("a")["extra"]
+
+
+@pytest.mark.parametrize("edited,fields", [
+    ("other", {"intent": "Review"}),
+    ("a", {"intent": "Review"}),
+    ("a", {"title": "Renamed"}),
+], ids=["other-note", "same-note", "rename"])
+@pytest.mark.parametrize("replace_at", [1, 2], ids=["initial", "retry"])
+def test_sweep_rechecks_replacement_after_an_edit(
+    tmp_path, monkeypatch, edited, fields, replace_at
+):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"changed")
+    monkeypatch.setattr("kindex.store._now", lambda: "2026-01-01T00:00:00")
+    monkeypatch.setattr("kindex.store._utc_now", lambda: "2026-01-01T00:00:00Z")
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", sketch)
+        writer.add_node("Other", node_id="other", queue_embedding=False)
+        update = store.atomic_extra_update
+        attempts = 0
+        # add_node commits the upsert before its best-effort activity log.
+        monkeypatch.setattr(writer, "_log", lambda *args, **kwargs: None)
+
+        def replace_before_write(key, mutate):
+            nonlocal attempts
+            attempts += 1
+            if attempts < replace_at:
+                writer.bind_referent(key, writer.peek_node(key)["referent"])
+                return update(key, mutate)
+            writer.edit_node(edited, **fields)
+            node = writer.peek_node("a")
+            sketch.write_bytes(b"gold")
+            writer.add_node(
+                node["title"], node["content"], node_id="a", referent=node["referent"],
+                aka=node["aka"], queue_embedding=False,
+            )
+            return update(key, mutate)
+
+        monkeypatch.setattr(store, "atomic_extra_update", replace_before_write)
+        report = stale_sweep(store, tmp_path)
+        assert attempts == replace_at
+        assert sketch.read_bytes() == b"gold"
+        assert report["checked"] == report["fresh"] == 1
+        assert report["stale"] == []
+        assert "referent_stale" not in store.peek_node("a")["extra"]
+        assert not store.conn.execute(
+            "SELECT 1 FROM activity_log WHERE action = 'referent_stale' AND target_id = 'a'"
+        ).fetchone()
+
+
+@pytest.mark.parametrize("filename", ["x" * 256, "bad\0name"], ids=["long", "nul"])
+def test_inaccessible_path_during_retry(tmp_path, monkeypatch, filename):
+    config = Config(data_dir=str(tmp_path / "library"))
+    inaccessible = tmp_path / filename
+    changed = tmp_path / "changed"
+    changed.write_bytes(b"changed")
+    original = Path.is_file
+    with closing(Store(config)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", inaccessible)
+        _add_sketch(store, "z", changed)
+
+        def inspect(path):
+            if path == inaccessible:
+                writer.edit_node("a", title="Renamed")
+            return original(path)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        report = stale_sweep(store, tmp_path)
+        assert [row["id"] for row in report["missing"]] == ["a"]
+        assert [row["id"] for row in report["stale"]] == ["z"]
+        assert store.peek_node("a")["extra"]["referent_stale"]["reason"] == "referent-missing"
+        assert store.peek_node("z")["extra"]["referent_stale"]["reason"] == "digest-mismatch"
+
+
+def test_sketch_moves_between_inspection_and_read(tmp_path, monkeypatch):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"gold")
+    changed = tmp_path / "changed"
+    changed.write_bytes(b"changed")
+    original = Path.is_file
+
+    def inspect(path):
+        exists = original(path)
+        if path == sketch and exists:
+            path.rename(tmp_path / "moved")
+        return exists
+
+    with closing(Store(config)) as store:
+        _add_sketch(store, "a", sketch)
+        _add_sketch(store, "z", changed)
+        monkeypatch.setattr(Path, "is_file", inspect)
+        report = stale_sweep(store, tmp_path)
+        assert [row["id"] for row in report["missing"]] == ["a"]
+        assert [row["id"] for row in report["stale"]] == ["z"]
+        with pytest.raises(FileNotFoundError):
+            rebind(store, "a", tmp_path)
+
+    with closing(Store(config)) as reopened:
+        node = reopened.peek_node("a")
+        assert node["referent"]["content_digest"] == GOLD
+        assert node["content"] == "Note a"
+        assert node["extra"]["referent_stale"]["reason"] == "referent-missing"
+        assert reopened.peek_node("z")["extra"]["referent_stale"]["reason"] == "digest-mismatch"
+
+
+def test_fresh_check_between_unrelated_writes(tmp_path, monkeypatch):
+    config = Config(data_dir=str(tmp_path / "library"))
+    sketch = tmp_path / "sketch"
+    sketch.write_bytes(b"gold")
+    original = Path.is_file
+
+    with closing(Store(config, sqlite_timeout=0)) as store, closing(Store(config)) as writer:
+        _add_sketch(store, "a", sketch)
+        writer.add_node("Other", node_id="other", queue_embedding=False)
+        changes = store.conn.total_changes
+        after_edit = None
+
+        def inspect(path):
+            nonlocal after_edit
+            if path == sketch and not writer.conn.in_transaction:
+                writer.edit_node("other", title="Renamed")
+                # The edit also enqueues the renamed note for embedding.
+                after_edit = _library_state(writer)
+                writer.conn.execute("BEGIN IMMEDIATE")
+            return original(path)
+
+        monkeypatch.setattr(Path, "is_file", inspect)
+        try:
+            report = stale_sweep(store, tmp_path)
+            assert writer.conn.in_transaction
+            assert report["fresh"] == report["checked"] == 1
+            assert not store.conn.in_transaction
+            assert store.conn.total_changes == changes
+            assert _library_state(store) == after_edit
+        finally:
+            writer.conn.rollback()
