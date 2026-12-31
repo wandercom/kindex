@@ -7,7 +7,7 @@ from kindex import mcp_remote
 
 
 class TestRemoteLoopbackHost(unittest.TestCase):
-    def check_listener(self, host, local_host, port=8767):
+    def check_listener(self, host, *local_hosts, port=8767):
         public_host = "graph.example.test"
         argv = [
             "kindex-remote", "--access-team-domain", "access.example.test",
@@ -35,7 +35,7 @@ class TestRemoteLoopbackHost(unittest.TestCase):
         transport = fast_mcp.call_args.kwargs["transport_security"]
         self.assertTrue(transport.enable_dns_rebinding_protection)
         self.assertCountEqual(transport.allowed_hosts, [
-            public_host, local_host, f"localhost:{port}",
+            public_host, *local_hosts, f"localhost:{port}",
         ])
         self.assertEqual(transport.allowed_origins, [f"https://{public_host}"])
 
@@ -44,6 +44,9 @@ class TestRemoteLoopbackHost(unittest.TestCase):
 
     def test_ipv6_loopback(self):
         self.check_listener("::1", "[::1]:8767")
+
+    def test_expanded_ipv6_loopback_accepts_compressed_host_header(self):
+        self.check_listener("0:0:0:0:0:0:0:1", "[0:0:0:0:0:0:0:1]:8767", "[::1]:8767")
 
     def test_ipv4_loopback_alias(self):
         self.check_listener("127.0.0.2", "127.0.0.2:8767")
