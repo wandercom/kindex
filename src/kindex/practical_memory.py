@@ -1176,6 +1176,10 @@ def organize(store, request):
             if reason:
                 counts[reason] += 1
                 continue
+            # Even omitted records appear in retrieval_ids. Fail the whole
+            # request so a correction peer cannot be delivered on its own.
+            if len(node_id.encode("utf-8")) > 128:
+                _fail("unavailable")
             nodes[node_id] = node
         retrieval_ids = list(nodes)
         relations = evidence_organizer._RELATIONS
