@@ -88,6 +88,10 @@ def test_paper_wing_recall(monkeypatch, seed):
         ("\U00016d63\U00016d68", "\U00016d6a"),
         # A dot below does not block the Todhri dot above.
         ("\U000105d2\u0323\u0307", "\U000105c9\u0323"),
+        # The same holds for Ol Onal ikir, a Unicode 16 mark of class 220.
+        ("\U000105d2\U0001e5ef\u0307" * 2, "\U000105c9\U0001e5ef" * 2),
+        # A class-9 Tulu-Tigalari virama also permits a native composition.
+        ("e\U000113ce\u0301", "\u00e9\U000113ce"),
     ):
         known = "o\u0304=" + nfc
         quoted = "o\u0304=" + split
@@ -98,9 +102,21 @@ def test_paper_wing_recall(monkeypatch, seed):
             sample = [{"id": "vowel", "title": title, "content": content}]
             check(order, sample, {content: copy}, gain=False)
 
-    # An intervening acute accent blocks the dot above. Gurung Khema O
-    # and OO also remain distinct even though two of their parts match.
+    # U+0897 (Arabic pepet) shares the madda's class. The hamza below
+    # must move ahead of both and compose with the alef.
+    composed = "\u0628\u0625\u0653\u0897"
+    split = "\u0628\u0627\u0653\u0897\u0655"
+    copy = extractors.ExtractionResult(engine="copy", concepts=[{"title": composed}])
+    for order, quoted in product(orders, (split, composed)):
+        content = f'"{quoted}" {composed}' + " fold." * 34
+        sample = [{"id": "wing", "title": composed, "content": content}]
+        check(order, sample, {content: copy}, gain=False)
+
+    # Both the acute accent and Garay vowel sign E share class 230 with
+    # the dot above, so either one blocks composition.
     assert extract_eval._similar("\U000105d2\u0301\u0307", "\U000105c9\u0301") == 0.4
+    assert extract_eval._similar("\U000105d2\U00010d69\u0307", "\U000105c9\U00010d69") == 0.4
+    # Gurung Khema O and OO remain distinct even though two parts match.
     assert extract_eval._similar(
         "\U00016100\U0001611e\U0001611e\U0001611f", "\U00016100\U00016127"
     ) == 0.5

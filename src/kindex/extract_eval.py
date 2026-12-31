@@ -25,6 +25,7 @@ import logging
 import unicodedata
 from dataclasses import dataclass, field
 from fractions import Fraction
+from itertools import groupby
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -141,33 +142,61 @@ _TITLE_COMPOSITIONS = {
     "\U00016d63\U00016d67": "\U00016d69",
     "\U00016d69\U00016d67": "\U00016d6a",
 }
+# Nonzero canonical combining classes added after Unicode 13 (Python 3.10)
+# through Unicode 16, from UnicodeData.txt. Keep only marks the runtime
+# would otherwise mistake for starters, even in titles with no new pairs.
+_TITLE_MARKS = {
+    char: combining
+    for combining, chars in (
+        (7, "\u0c3c"),
+        (9, "\u1715\U00011070\U000113ce\U000113cf\U000113d0\U00011f41\U00011f42\U0001612f"),
+        (218, "\u1dfa"),
+        (220, "\u0899\u089a\u089b\u08cf\u08d0\u08d1\u08d2\u1ac3\u1ac4\u1aca"
+              "\U00010efd\U00010efe\U00010eff\U00010f83\U00010f85\U0001e4ee\U0001e5ef"),
+        (230, "\u0897\u0898\u089c\u089d\u089e\u089f\u08ca\u08cb\u08cc\u08cd\u08ce"
+              "\u1ac1\u1ac2\u1ac5\u1ac6\u1ac7\u1ac8\u1ac9\u1acb\u1acc\u1acd\u1ace"
+              "\U00010d69\U00010d6a\U00010d6b\U00010d6c\U00010d6d\U00010f82\U00010f84"
+              "\U0001e08f\U0001e2ae\U0001e4ef\U0001e5ee"),
+        (232, "\U0001e4ec\U0001e4ed"),
+    )
+    for char in chars
+    if not unicodedata.combining(char)
+}
 _TITLE_DECOMPOSITIONS: dict[int, str] = {}
-_TITLE_STARTERS: set[str] = set()
+_TITLE_FALLBACK = set(_TITLE_MARKS)
 for _pair, _composite in _TITLE_COMPOSITIONS.items():
     if not unicodedata.decomposition(_composite):
         # Three-part vowels use earlier pairs as their first component.
         _TITLE_DECOMPOSITIONS[ord(_composite)] = _pair.translate(_TITLE_DECOMPOSITIONS)
-        _TITLE_STARTERS.add(_pair[0])
+        _TITLE_FALLBACK.add(_pair[0])
+
+
+def _title_combining(char: str) -> int:
+    return _TITLE_MARKS.get(char, unicodedata.combining(char))
 
 
 def _title_key(title: str) -> str:
     text = title.lower().strip()
-    if not _TITLE_STARTERS or text.isascii() or _TITLE_STARTERS.isdisjoint(text):
+    if not _TITLE_FALLBACK or text.isascii() or _TITLE_FALLBACK.isdisjoint(text):
         return unicodedata.normalize("NFC", text)
 
-    # Expand partial compositions first so both ways of splitting a
-    # three-part vowel produce the same left-to-right composition.
-    text = unicodedata.normalize("NFC", text.translate(_TITLE_DECOMPOSITIONS))
+    # Decompose before ordering. A newly recognized mark can let a lower
+    # class move ahead of an accent that Python would compose too early.
+    text = unicodedata.normalize("NFD", text.translate(_TITLE_DECOMPOSITIONS))
+    ordered: list[str] = []
+    for marks, run in groupby(text, key=lambda c: bool(_title_combining(c))):
+        ordered.extend(sorted(run, key=_title_combining) if marks else run)
+
     result: list[str] = []
     starter = -1
     last_class = 0
-    for char in text:
-        combining = unicodedata.combining(char)
-        # The Todhri dot above can compose across marks of a lower
-        # combining class. The other pairs must be adjacent.
+    for char in ordered:
+        combining = _title_combining(char)
+        # Both native and new pairs can compose across lower-class marks.
         if starter >= 0 and (last_class == 0 or last_class < combining):
-            composite = _TITLE_COMPOSITIONS.get(result[starter] + char)
-            if composite:
+            pair = result[starter] + char
+            composite = _TITLE_COMPOSITIONS.get(pair) or unicodedata.normalize("NFC", pair)
+            if len(composite) == 1:
                 result[starter] = composite
                 continue
         if not combining:
