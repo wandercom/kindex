@@ -77,8 +77,22 @@ class TestRemoteLoopbackHost(unittest.TestCase):
     def test_expanded_ipv6_loopback_accepts_compressed_host_header(self):
         self.check_listener("0:0:0:0:0:0:0:1", "[0:0:0:0:0:0:0:1]:8767", "[::1]:8767")
 
+    def test_scoped_loopback_http_header(self):
+        # http.client omits the zone ID from Host even on a scoped connection.
+        self.check_listener("::1%0", "[::1%0]:8767", "[::1]:8767")
+
+    def test_expanded_scoped_ipv6_loopback_on_http_port(self):
+        literals = ("[0:0:0:0:0:0:0:1%0]", "[0:0:0:0:0:0:0:1]", "[::1%0]", "[::1]")
+        self.check_listener(
+            "0:0:0:0:0:0:0:1%0", *(f"{name}:80" for name in literals),
+            *literals, "127.0.0.1", "localhost", port=80,
+        )
+
     def test_ipv4_loopback_alias(self):
         self.check_listener("127.0.0.2", "127.0.0.2:8767")
+
+    def test_ipv4_loopback_alias_with_custom_port(self):
+        self.check_listener("127.23.45.67", "127.23.45.67:49153", port=49153)
 
     def test_ipv6_custom_port(self):
         self.check_listener("::1", "[::1]:9001", port=9001)
@@ -97,6 +111,13 @@ class TestRemoteLoopbackHost(unittest.TestCase):
 
     def test_default_loopback_on_http_port(self):
         self.check_listener(None, "127.0.0.1", "localhost", port=80)
+
+    def test_cli_rejects_non_loopback_and_invalid_literals(self):
+        for host in ("192.0.2.1", "fe80::1%0", "localhost", "[::1]"):
+            with self.subTest(host=host):
+                with self.assertRaises(SystemExit) as error:
+                    self.check_listener(host)
+                self.assertEqual(error.exception.code, 2)
 
     def test_direct_server_rejects_non_loopback(self):
         with remote_module() as mcp_remote, self.assertRaisesRegex(ValueError, "loopback"):

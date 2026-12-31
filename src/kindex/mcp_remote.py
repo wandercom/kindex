@@ -161,10 +161,12 @@ def create_server(*, public_host: str, port: int, host: str = _DEFAULT_HOST):
     # Proxies may still forward the original loopback Host on an alternate bind.
     local_hosts = [_DEFAULT_HOST, "localhost"]
     if address.version == 6:
-        # Clients may compress the IPv6 literal when forming the Host header.
-        local_hosts.append(f"[{host}]")
-        if host != address.compressed:
-            local_hosts.append(f"[{address.compressed}]")
+        # HTTP clients may compress the IPv6 literal, omit its zone ID, or both.
+        for literal in dict.fromkeys((host, address.compressed)):
+            local_hosts.append(f"[{literal}]")
+            unscoped, _, zone = literal.partition("%")
+            if zone:
+                local_hosts.append(f"[{unscoped}]")
     elif host != _DEFAULT_HOST:
         local_hosts.append(host)
 
