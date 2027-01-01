@@ -7394,9 +7394,6 @@ def _kindex_agents_md_block() -> str:
 Kindex is a persistent knowledge graph the user relies on as memory across \
 sessions. Use the tools of the `kindex` MCP server proactively, as described below.
 
-### Startup environment
-- At the start of each session, source `~/.profile` into the shell environment before running project commands when feasible.
-
 ### Session lifecycle
 1. **Start**: call `tag_start` with a name and focus for the current task, OR \
 `tag_resume` if continuing previous work.

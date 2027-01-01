@@ -126,8 +126,30 @@ def test_every_installed_hook_command_is_one_the_cli_accepts(tmp_path):
     from kindex.cli import build_parser
     for event, entries in setup.grok_hook_manifest(config, "kin").items():
         command = entries[0]["hooks"][0]["command"]
-        words = command.rsplit("exec kin ", 1)[1].rstrip("'").split()
+        words = command.removeprefix("kin ").split()
         assert build_parser().parse_args(words).adapter == "grok", event
+
+
+def test_no_installed_hook_runs_the_users_shell_profile(tmp_path):
+    """Run each command as Grok Build does, in a home whose profile leaves a mark."""
+    for name in (".profile", ".bash_profile", ".bash_login"):
+        (tmp_path / name).write_text('touch "$HOME/profile-ran"\n')
+    fake = tmp_path / "bin of mine" / "kin"
+    fake.parent.mkdir()
+    fake.write_text('#!/bin/sh\necho "$@" >> "$HOME/kin-ran"\n')
+    fake.chmod(0o755)
+    manifest = setup.grok_hook_manifest(Config(), str(fake))
+    for [entry] in manifest.values():
+        subprocess.run(["sh", "-c", entry["hooks"][0]["command"]], check=True,
+                       env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"})
+    assert len((tmp_path / "kin-ran").read_text().splitlines()) == len(manifest)
+    assert not (tmp_path / "profile-ran").exists()
+
+
+@pytest.mark.parametrize("block", ["_kindex_agents_md_block", "_kindex_grok_rule_block", "_kindex_cursor_rule_block"])
+def test_no_generated_instructions_send_an_agent_to_the_shell_profile(block):
+    from kindex import cli
+    assert ".profile" not in getattr(cli, block)()
 
 
 def test_the_session_is_primed_once_with_its_first_tool_call(tmp_path):
@@ -171,7 +193,7 @@ def _own(**changes):
     _own(command="true"),
     _own(command="echo agent-prime-hook --adapter grok --event PreToolUse"),
     _own(command="/bin/bash -lc '; exec echo agent-prime-hook --adapter grok --event PreToolUse'"),
-    _own(command=lambda own: own.replace("exec ", "exec echo ")),
+    _own(command=lambda own: setup._kin_hook_command("echo", own.split())),
     _own(command=lambda own: f"echo {shlex.quote(own)}"),
     _own(command=lambda own: own.replace(KIN, "/no/such/kin")),
     _own(command=lambda own: own.replace("--event PreToolUse", "--event Stop")),
@@ -183,7 +205,12 @@ def test_a_grok_hook_file_that_does_not_prime_silences_no_prime(tmp_path, hooks)
     _expect_prime(tmp_path, hooks, printed=True)
 
 
-@pytest.mark.parametrize("hooks", [_own(), _own(timeout=20)])
+@pytest.mark.parametrize("hooks", [
+    _own(), _own(timeout=20),
+    # What 0.57.0 and earlier installed.
+    _own(command=setup._kin_hook_command(
+        KIN, ["agent-prime-hook", "--adapter", "grok", "--event", "PreToolUse"])),
+])
 def test_a_grok_hook_file_that_primes_silences_the_copied_prime(tmp_path, hooks):
     _expect_prime(tmp_path, hooks, printed=False)
 

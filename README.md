@@ -330,6 +330,9 @@ Checked against grok 1.0.122 in real headless runs. What to expect from it:
   and Cursor settings. Once `setup-grok-hooks` has run, Kindex's hooks for those
   clients stay silent inside Grok Build, so nothing is recorded or shown twice.
 - A hook that fails or times out never blocks Grok Build.
+- The hooks run `kin` directly and never load your shell profile. They get the
+  environment Grok Build was started with, so an API key that Kindex needs has to
+  be set there.
 
 ### Remote agents (HTTPS behind Cloudflare Access)
 

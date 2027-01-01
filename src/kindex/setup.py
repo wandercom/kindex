@@ -374,11 +374,14 @@ def grok_hook_manifest(config: "Config", kin_path: str) -> dict[str, list]:
     Grok Build drops what SessionStart and UserPromptSubmit hooks print, so the
     session's memory context goes in with its first tool call, and the prompt
     hook only records the goal for the supervisor.
+
+    The commands run `kin` by its full path, without a login shell: no hook may
+    load the user's shell profile into an agent's run.
     """
     import math
 
     def entry(args: list[str], seconds: int) -> list:
-        return [{"hooks": [{"type": "command", "command": _kin_hook_command(kin_path, args),
+        return [{"hooks": [{"type": "command", "command": _kin_shell_command(kin_path, args),
                             "timeout": seconds}]}]
 
     return {
@@ -397,6 +400,7 @@ def grok_runs_own_hook(config: "Config", event: str) -> bool:
     Only the entry the installer writes counts, whichever `kin` it names and
     whatever its timeout is: a command that mentions the hook, one behind a
     matcher, one switched off or one whose Kindex does not start does not run it.
+    Installs from 0.57.0 and earlier wrapped the command in a login shell.
     """
     path = grok_hooks_path(config)
     switched_off = config.grok_path / "disabled-hooks"
@@ -408,13 +412,19 @@ def grok_runs_own_hook(config: "Config", event: str) -> bool:
     for entry in json.loads(path.read_text(encoding="utf-8"))["hooks"][event]:
         for hook in entry["hooks"]:
             command = hook["command"]
-            words = shlex.split(shlex.split(command)[-1].rpartition("; exec ")[2])
+            words = shlex.split(command)
+            wrapped = words[:2] == ["/bin/bash", "-lc"]
+            if wrapped:
+                words = shlex.split(words[-1].rpartition("; exec ")[2])
             program = words[:1] if words[1:2] != ["-m"] else words[:3]
             if not program or (Path(program[0]).name != "kin" and program[1:] != ["-m", "kindex.cli"]):
                 continue
             named = program[0] if len(program) == 1 else shlex.join(program)
             [expected] = grok_hook_manifest(config, named)[event]
             expected["hooks"][0]["timeout"] = hook.get("timeout")
+            if wrapped:
+                args = shlex.split(expected["hooks"][0]["command"])[len(program):]
+                expected["hooks"][0]["command"] = _kin_hook_command(named, args)
             if {**entry, "hooks": [hook]} == expected and _kindex_starts(program):
                 return True
     return False

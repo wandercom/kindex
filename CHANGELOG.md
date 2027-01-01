@@ -4,6 +4,15 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Changed
+- Kindex's Grok Build hooks run `kin` directly and no longer load `~/.profile`.
+  Run `kin setup-grok-hooks` again to replace the installed ones. Until then the
+  old ones keep working.
+- The instructions that Kindex writes for agents (`AGENTS.md`, `GEMINI.md`, the
+  Cursor rule and the Grok Build rule) no longer tell them to source
+  `~/.profile`. Setup leaves an installed block alone, so delete its `Startup
+  environment` section by hand.
+
 ## [0.57.0] - 2026-12-31
 
 ### Added
