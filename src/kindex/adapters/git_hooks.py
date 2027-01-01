@@ -147,6 +147,19 @@ def uninstall_hooks(repo_path: str | Path) -> list[str]:
     return actions
 
 
+def _commit_cutoff(since: str) -> int:
+    """First eligible Git second, with date-only cutoffs at local midnight."""
+    from dateutil.parser import isoparse
+
+    instant = isoparse(since)
+    seconds = int(instant.replace(microsecond=0).timestamp())
+    # Git timestamps are whole seconds. Check the original fraction because
+    # datetime drops digits beyond microseconds, e.g. .000000001.
+    if re.search(r"[.,]0*[1-9]", since):
+        seconds += 1
+    return max(0, seconds)
+
+
 def ingest_recent_commits(store: "Store", repo_path: str | Path = ".",
                           limit: int = 20, verbose: bool = False,
                           *, since: str | None = None) -> int:
@@ -164,7 +177,7 @@ def ingest_recent_commits(store: "Store", repo_path: str | Path = ".",
         env.get("GIT_CONFIG_PARAMETERS", "") + " 'i18n.logOutputEncoding=UTF-8'"
     ).lstrip()
 
-    def read_git(*args: str, stdin: bytes | None = None) -> list[str]:
+    def read_git(*args: str, stdin: bytes | None = None) -> list[str] | None:
         try:
             result = subprocess.run(
                 ["git", "-C", str(repo_path), *args],
@@ -173,34 +186,43 @@ def ingest_recent_commits(store: "Store", repo_path: str | Path = ".",
         except (FileNotFoundError, subprocess.TimeoutExpired):
             return []
         if result.returncode != 0:
-            return []
+            # Distinguish a rejected command from a successful empty log.
+            return None
         # Text mode would translate literal carriage returns in subjects.
         output = result.stdout
         if isinstance(output, bytes):
             output = output.decode("utf-8")
         return output.split("\n")
 
-    # Git fills a bare date with the current time of day. Pin it to local
-    # midnight so replaying the same cutoff selects the same commits.
-    if since and re.fullmatch(r"\d{4}-\d{2}-\d{2}", since):
-        since += "T00:00:00"
-
+    since = (since or "").strip()
+    cutoff = _commit_cutoff(since) if since else None
     # Ordinary --since can stop at a backdated tip and miss newer ancestors.
-    date_filter = [f"--since-as-filter={since}"] if since else []
+    date_filter = [f"--since-as-filter=@{cutoff} +0000"] if cutoff is not None else []
     lines = read_git(
         "log", *date_filter, f"--max-count={limit}", "--pretty=format:%H|%s|%an|%aI"
     )
-    revisions = [line.split("|", 4) for line in lines]
-    if any(len(parts) > 4 for parts in revisions):
+    revisions = [line.split("|", 4) for line in lines or ()]
+    shas = []
+    if lines is None and cutoff is not None:
+        # Git before 2.37 lacks --since-as-filter. Walk committer timestamps
+        # in revision order and fetch details only for the selected IDs.
+        for row in read_git("rev-list", "--timestamp", "HEAD") or ():
+            if len(shas) == limit:
+                break
+            timestamp, _, sha = row.partition(" ")
+            if sha and int(timestamp) >= cutoff:
+                shas.append(sha)
+    elif any(len(parts) > 4 for parts in revisions):
         # Both subject and author may contain pipes. Read the selected objects
         # by ID in log order, so advancing HEAD cannot displace a commit.
         shas = [parts[0] for parts in revisions if len(parts) >= 4]
+    if shas:
         lines = read_git(
             "show", "--no-patch", "--no-walk=unsorted", "--stdin",
             "--pretty=format:%H%x00%s%x00%an%x00%aI",
             stdin="\n".join(shas).encode("ascii"),
         )
-        revisions = [line.split("\0") for line in lines]
+        revisions = [line.split("\0") for line in lines or ()]
         if [parts[0] for parts in revisions if len(parts) == 4] != shas:
             return 0
 
