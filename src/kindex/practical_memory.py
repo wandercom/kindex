@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from functools import wraps
 from typing import Any, Literal
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from .agent_adapters import ADAPTER_SCOPE_NAMES, node_scope_clients, normalize_adapter
 from .privacy import redact, redact_serialized
@@ -40,6 +40,13 @@ _MEMORY = "practical_memory_v1"
 _INDEX = "practical_index_v1"
 
 
+def _require_integer_version(value: Any) -> int:
+    # Even in strict mode, Literal[1] can match True and 1.0 by equality.
+    if type(value) is not int:
+        raise ValueError("version must be an integer")
+    return value
+
+
 class PracticalMemoryRegister(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
     version: Literal[1]
@@ -47,6 +54,8 @@ class PracticalMemoryRegister(BaseModel):
     retained: dict[str, Any]
     operations: dict[str, Any]
     projections: dict[str, Any]
+
+    _validate_version = field_validator("version", mode="before")(_require_integer_version)
 
 
 class PracticalIndexRegister(BaseModel):
@@ -59,6 +68,8 @@ class PracticalIndexRegister(BaseModel):
     current: dict[str, Any]
     history: dict[str, Any]
     operations: dict[str, Any]
+
+    _validate_version = field_validator("version", mode="before")(_require_integer_version)
 
 
 class PracticalMemoryError(ValueError):
