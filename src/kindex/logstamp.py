@@ -16,11 +16,12 @@ child writes to the inherited log descriptor stays unstamped.
 
 from __future__ import annotations
 
-import itertools
 import os
 import sys
+from contextlib import nullcontext
 from datetime import datetime
-from io import StringIO
+from io import StringIO, TextIOWrapper
+from threading import RLock
 from typing import Callable, TextIO
 
 ENV_VAR = "KIN_LOG_TIMESTAMPS"
@@ -46,51 +47,59 @@ class TimestampedStream:
     def __init__(self, stream: TextIO, clock: Callable[[], datetime] = _now):
         self._stream = stream
         self._clock = clock
-        # Keep the last character of each write in log order so a refused
-        # write can remove its own entry. Start as if a newline preceded us.
-        self._last_chars = {0: "\n"}
-        self._write_numbers = itertools.count(1)
-        self._translates_cr: bool | None = None
+        # Keep ordinary writes in order. A custom write() can itself wait for
+        # another writer, so don't hold a lock across such callbacks.
+        self._custom_write = getattr(type(stream), "write", None) not in (
+            StringIO.write, TextIOWrapper.write,
+        )
+        self._lock = nullcontext() if self._custom_write else RLock()
+        self._last_char = "\n"
 
-    def _starts_line(self, previous: str, text: str) -> bool:
-        if previous != "\r" or not text.startswith("\n"):
-            return previous in _LINE_BREAKS
+    def _visible_text(self, text: str) -> str:
+        if text.isascii():
+            return text
+        encoding = getattr(self._stream, "encoding", None)
+        errors = getattr(self._stream, "errors", None)
+        if not encoding or not errors or errors == "strict":
+            return text
+        try:
+            text.encode(encoding)
+        except UnicodeEncodeError:
+            # stderr can escape a separator as literal ASCII, or a stream
+            # can discard it entirely. Split only the text that survives.
+            return text.encode(encoding, errors).decode(encoding, errors)
+        return text
 
-        # A split CRLF normally continues the same break. StringIO(newline=None)
-        # already translated the CR to LF, so the next LF starts a blank line.
-        # Check once, at the first split pair, without reading from log files.
-        if self._translates_cr is None:
-            self._translates_cr = (
-                isinstance(self._stream, StringIO)
-                and self._stream.getvalue().endswith("\n", 0, self._stream.tell())
-            )
-        return self._translates_cr
+    def _starts_line(self, text: str) -> bool:
+        previous = self._last_char
+        split_crlf = previous == "\r" and text.startswith("\n")
+        if isinstance(self._stream, StringIO) and (self._custom_write or split_crlf):
+            # A custom writer can pause before or after storing text. Only the
+            # character at the cursor tells us what reached the log. It also
+            # distinguishes a literal CR from one translated by newline=None.
+            cursor = self._stream.tell()
+            previous = self._stream.getvalue()[cursor - 1:cursor] or "\n"
+        return previous in _LINE_BREAKS and not (previous == "\r" and text.startswith("\n"))
 
     def write(self, text: str) -> int:
         if not text:
             return 0
-        # One call, so a writer in another thread can't drop the entry between
-        # finding it and reading it.
-        _, previous = max(self._last_chars.items())
-        at_line_start = self._starts_line(previous, text)
+        with self._lock:
+            self._write(self._visible_text(text))
+        return len(text)
+
+    def _write(self, text: str) -> None:
+        at_line_start = self._starts_line(text)
         out = []
         for line in text.splitlines(keepends=True):
             if at_line_start:
                 out.append(self._clock().isoformat(timespec="seconds") + " ")
             out.append(line)
             at_line_start = True
-        number = next(self._write_numbers)
-        self._last_chars[number] = text[-1]
-        try:
-            self._stream.write("".join(out))
-        except Exception:
-            self._last_chars.pop(number, None)
-            raise
-        # Text is in the log now, so no older write can move the line back.
-        for older in list(self._last_chars):
-            if older < number:
-                self._last_chars.pop(older, None)
-        return len(text)
+        self._stream.write("".join(out))
+        # Refused or entirely ignored text leaves the last line alone.
+        if text:
+            self._last_char = text[-1]
 
     def writelines(self, lines) -> None:
         for line in lines:

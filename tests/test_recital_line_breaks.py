@@ -1,8 +1,10 @@
 """Each visible line gets the time its first character was written."""
 
 import random
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO, TextIOWrapper
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -77,6 +79,118 @@ def test_rejected_text_does_not_split_a_crlf_on_a_log_stream():
             b"2040-06-01T12:00:00+00:00 rain\r\n"
             b"2040-06-01T12:00:00+00:00 sun"
         )
+
+
+@pytest.mark.parametrize(("encoding", "errors"), [
+    ("ascii", "backslashreplace"),  # stderr on an ASCII terminal
+    ("ascii", "replace"),
+    ("ascii", "ignore"),
+    ("ascii", "xmlcharrefreplace"),
+    ("ascii", "namereplace"),
+    ("latin-1", "backslashreplace"),  # Only U+0085 survives.
+    ("latin-1", "ignore"),
+    ("utf-8", "backslashreplace"),
+])
+def test_only_separators_visible_in_the_encoded_log_start_lines(encoding, errors):
+    reference, buffer = BytesIO(), BytesIO()
+    clock = Mock(return_value=START)
+    with (
+        TextIOWrapper(reference, encoding=encoding, errors=errors, newline="") as plain,
+        TextIOWrapper(buffer, encoding=encoding, errors=errors, newline="") as log,
+    ):
+        stream = TimestampedStream(log, clock)
+        for parts in (["rain\u2028bow", "\x85"], ["sun\u2029"], ["light\n", "end"]):
+            plain.writelines(parts)
+            stream.writelines(iter(parts))
+            plain.flush()
+            stream.flush()
+            lines = reference.getvalue().decode(encoding).splitlines(keepends=True)
+            assert buffer.getvalue().decode(encoding) == "".join(
+                f"{START.isoformat()} {line}" for line in lines
+            )
+            assert clock.call_count == len(lines)
+
+
+def test_ignored_text_neither_starts_a_line_nor_splits_a_crlf():
+    buffer = BytesIO()
+    clock = Mock(return_value=START)
+    with TextIOWrapper(buffer, encoding="ascii", errors="ignore", newline="") as log:
+        stream = TimestampedStream(log, clock)
+        assert stream.write("\u2028") == 1
+        clock.assert_not_called()
+        clock.return_value += timedelta(seconds=5)
+        stream.writelines(["rain\r", "\x85", "\n", "sun\r\u2029\n"])
+        stream.flush()
+        assert buffer.getvalue() == (
+            b"2040-06-01T12:00:05+00:00 rain\r\n"
+            b"2040-06-01T12:00:05+00:00 sun\r\n"
+        )
+        assert clock.call_count == 2
+
+
+@pytest.mark.parametrize("newline", NEWLINES)
+@pytest.mark.parametrize(("prefix", "delayed", "during", "pause"), [
+    ("rain", "\r", "bow", "before"),
+    ("rain", "\r", "sun", "after"),
+    ("rain", "\r\nsun", "\r", "after"),  # CRLF can shrink by one character.
+    ("rain", "\r", "\n", "refuse"),
+    ("rain\n", "\r", "\n", "refuse"),
+])
+def test_overlapping_writes_follow_log_order(newline, prefix, delayed, during, pause):
+    paused, resume = Event(), Event()
+
+    def wait_for_other_writer():
+        paused.set()
+        assert resume.wait(5)
+
+    class PausingLog(StringIO):
+        def write(self, text):
+            if "\r" not in text or paused.is_set():
+                return super().write(text)
+            if pause == "refuse":
+                wait_for_other_writer()
+                raise OSError("log full")
+            if pause == "before":
+                wait_for_other_writer()
+            written = super().write(text)
+            if pause == "after":
+                wait_for_other_writer()
+            return written
+
+    plain = StringIO(newline=newline)
+    stream = TimestampedStream(PausingLog(newline=newline), clock=lambda: START)
+
+    def check_output():
+        assert stream.getvalue() == "".join(
+            f"{START.isoformat()} {line}" for line in plain.getvalue().splitlines(keepends=True)
+        )
+
+    plain.write(prefix)
+    stream.write(prefix)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(stream.write, delayed)
+        try:
+            assert paused.wait(5)
+            if pause == "after":
+                plain.write(delayed)
+            plain.write(during)
+            stream.write(during)
+            check_output()
+        finally:
+            resume.set()
+        if pause == "refuse":
+            with pytest.raises(OSError, match="log full"):
+                pending.result()
+        else:
+            assert pending.result() == len(delayed)
+            if pause == "before":
+                plain.write(delayed)
+    check_output()
+
+    # A refused CR must not change how the next real split pair is handled.
+    for target in (plain, stream):
+        target.writelines(["light\r", "\n", "end"])
+    check_output()
 
 
 @pytest.mark.parametrize("newline", NEWLINES)
