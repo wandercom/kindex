@@ -2,7 +2,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: BSL 1.1](https://img.shields.io/badge/license-BSL%201.1-green.svg)](LICENSE)
-[![v0.57.0](https://img.shields.io/badge/version-0.57.0-purple.svg)](https://github.com/wandercom/kindex/releases)
+[![v0.58.0](https://img.shields.io/badge/version-0.58.0-purple.svg)](https://github.com/wandercom/kindex/releases)
 [![PyPI](https://img.shields.io/pypi/v/kindex.svg)](https://pypi.org/project/kindex/)
 [![MCP Market](https://img.shields.io/badge/MCP%20Market-kindex-blue.svg)](https://mcpmarket.com/server/kindex)
 [![Tests](https://github.com/wandercom/kindex/actions/workflows/ci.yml/badge.svg)](https://github.com/wandercom/kindex/actions/workflows/ci.yml)
@@ -55,7 +55,7 @@ that agent:
 
 | Agent | Hooks | Instructions |
 |---|---|---|
-| Claude Code | `kin setup-hooks` | |
+| Claude Code | `kin setup-hooks`, with `--mode modern` if you use the modern adapter | |
 | Codex | `kin setup-codex-hooks` | `kin setup-agents-md --install --global` |
 | Gemini CLI | | `kin setup-gemini-md --install` |
 | Antigravity | `kin setup-antigravity-hooks` | `kin setup-antigravity-md --install` |
@@ -76,8 +76,63 @@ Setup replaces only the hooks that Kindex wrote. From an installed instruction
 block it takes out the section about `~/.profile` and nothing else. For an
 `AGENTS.md` inside a project, run `kin setup-agents-md --install` there.
 
-The hooks now get the environment the agent was started with. If Kindex needs an
-API key that only your profile sets, start the agent from a shell that has it.
+Codex doesn't run the changed hooks until you trust them again: do it when Codex
+asks at startup, or in `/hooks`. Until then a Codex session gets no context from
+Kindex's hooks. One that runs unattended never asks.
+
+The hooks now get the environment the agent was started with. What only
+`~/.profile` sets is gone from them, and from the packaged plugin's MCP server,
+mostly without an error:
+
+| Only in your profile | What the hooks do without it | Instead |
+|---|---|---|
+| `KIN_PROFILE` | Open no graph and say so, when Kindex can tell that you may mean another one. Otherwise use your default one | Save your choice, as below |
+| `KIN_AGENT_ID` | Lock and claim as `user@host` | Set `agent_id` in `~/.config/kindex/kin.yaml` |
+| An API key | No model calls that need it. Capture falls back to matching phrases: it stages fewer notes for review, or none | Start the agent from a shell that has the key |
+| Folders on `PATH` | Reviews that run on a subscription don't find `claude`, `codex`, `agy` or `tmux` | Start the agent from a shell that has them |
+
+Setup warns when `KIN_PROFILE` or `KIN_AGENT_ID` is set in the shell you run it
+from.
+
+**If Kindex says that it can't tell which graph you mean**, run the command it
+names. Until you do, hooks and the MCP server open no graph: each session starts
+without memory, and each MCP answer repeats the command.
+
+```bash
+kin config --global set default_profile work            # use this profile by default
+kin config --global set default_graph_confirmed true    # or keep the graph that belongs to no profile
+```
+
+A profile's `roots`, and `profile:` in a project's `.kin/config`, still come
+first. Kindex asks when you have more than one graph and no `default_profile`, or
+when hooks worked before on the graph of a profile that has no `roots` and is not
+your default. It doesn't ask when there is one graph, or when a rule decides.
+
+It also asks when it can't read the place that would tell: a folder it may not
+open, a link to nothing, or a database that is broken or locked. The message names
+that place. Save your choice, and Kindex no longer looks there.
+
+If a config file can't be read, no graph opens until you repair it, in a terminal
+too. That goes for your own `kin.yaml`, the project's config and what it inherits:
+a link to nothing, something that isn't a file, invalid YAML, or a value without
+settings such as `[]` or `false`. The same goes for a `profile`, `data_dir` or
+`inherits` that is there without a usable value. `profile:` with nothing after it
+still names none. An empty file, or one with only comments, is fine
+and sets nothing. With `KIN_PROFILE`, `--profile` or `--data-dir`, hooks and the MCP
+server don't need the project's file. A command in a terminal still stops at one
+that is there but broken, because it may hold the project's rules. Your own
+`kin.yaml` is always needed, unless `--config` names another file. In a repository
+that git can't read, no graph opens when the repository has one of its own.
+
+It can't always tell. With a `default_profile`, it doesn't notice another profile
+that has `roots`, or that only Codex or Cursor used. A graph on a disk that is not
+there looks like no graph, unless a link points to it. A repository with a Kindex store
+of its own uses that one. To see which graph a folder gets without the variable, run
+`env -u KIN_PROFILE kin config get data_dir` there.
+
+The same goes for `KIN_AGENT_ID`. While a lock from before the upgrade is open
+under another name, or can't be read, the MCP server asks for `agent_id` before it locks or claims.
+After that it uses `user@host`.
 
 ### Upgrading to v0.36.0
 
@@ -985,6 +1040,11 @@ Resolution order (first match wins):
 5. `default_profile`
 6. Legacy single graph — no profiles configured means nothing changes
 
+Hooks and the MCP server open no graph by rule 6 when a profile has one too, until
+you save a default (see
+[Upgrading from 0.57.0 and earlier](#upgrading-from-0570-and-earlier)). If the
+only graph there is belongs to a profile without `roots`, they use that one.
+
 ```bash
 kin profile list                 # configured profiles + file-level stats
 kin profile which                # which profile this invocation resolves to
@@ -1472,7 +1532,7 @@ Config is layered like git — global defaults, then global config, then local c
 | Global | `~/.config/kindex/kin.yaml` | User-wide defaults |
 | Local | `.kin/config` or `kin.yaml` at project root | Project-specific overrides shipped with code |
 
-Use `kin config set --global llm.enabled true` for global settings, or `kin config set llm.model claude-sonnet-4-6` for project-local. Use `--project-path /path/to/repo`, `KIN_PROJECT_PATH=/path/to/repo`, or `KIN_PROJECT=/path/to/repo` when running from outside the repo.
+Use `kin config --global set llm.enabled true` for global settings, or `kin config set llm.model claude-sonnet-4-6` for project-local. Use `--project-path /path/to/repo`, `KIN_PROJECT_PATH=/path/to/repo`, or `KIN_PROJECT=/path/to/repo` when running from outside the repo.
 
 Agent-facing behavior can be tuned at three levels:
 

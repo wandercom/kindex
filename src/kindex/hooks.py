@@ -323,6 +323,10 @@ def prime_context(
 
     # -- Active collabs (multi-agent coordination) --
     try:
+        from .locks import unnamed_agent_notice
+        notice = unnamed_agent_notice(store, config) if config else None
+        if notice:
+            lines += ["### Agent name", f"- {notice[0].upper()}{notice[1:]}", ""]
         collab_cfg = config.collab if config else None
         display = str(collab_cfg.display or "full").lower() if collab_cfg else "full"
         if collab_cfg and collab_cfg.enabled and display != "quiet":
