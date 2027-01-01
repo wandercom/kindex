@@ -81,27 +81,19 @@ class ConfigResolutionError(ValueError):
 
 
 def _config(args):
-    from .config import GraphNotChosenError, launch_profile, load_config
+    from .config import GraphNotChosenError, launch_config, load_config
 
-    def load(profile):
-        return load_config(
-            getattr(args, "config", None),
-            project_path=getattr(args, "project_path", None),
-            profile=profile,
-            data_dir=getattr(args, "data_dir", None),
-        )
-
+    where = (getattr(args, "config", None), getattr(args, "project_path", None), getattr(args, "profile", None))
+    data_dir = getattr(args, "data_dir", None)
     try:
-        cfg = load(getattr(args, "profile", None))
         # Scheduler entries cover every graph, so they have none to choose.
-        if (_is_hook_surface(args) and args.command not in ("cron", "remind")
-                and not getattr(args, "data_dir", None)):
-            only = launch_profile(cfg, getattr(args, "config", None))
-            if only:
-                cfg = load(only)
-    except GraphNotChosenError:
-        raise  # a hook surface: main() says it and exits 0
+        if _is_hook_surface(args) and args.command not in ("cron", "remind") and not data_dir:
+            cfg = launch_config(*where)
+        else:
+            cfg = load_config(*where, data_dir)
     except ValueError as e:
+        if isinstance(e, GraphNotChosenError) and _is_hook_surface(args):
+            raise  # main() says it and exits 0
         # Unknown profile, ambiguous scope, or otherwise invalid config.
         raise ConfigResolutionError(str(e)) from e
     return cfg
@@ -9306,7 +9298,10 @@ def _first_lately(args, exc: BaseException) -> bool:
     the event just recorded."""
     from .config import load_config, read_degraded_events
 
-    cfg = load_config(getattr(args, "config", None), project_path=getattr(args, "project_path", None))
+    try:
+        cfg = load_config(getattr(args, "config", None), project_path=getattr(args, "project_path", None))
+    except Exception:
+        cfg = None  # where _record_hook_failure wrote it, too
     return sum(event.get("cmd") == _ledger_command(args) and event.get("error_class") == type(exc).__name__
                for event in read_degraded_events(cfg, days=10 / (24 * 60))) <= 1
 

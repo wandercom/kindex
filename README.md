@@ -99,8 +99,8 @@ names. Until you do, hooks and the MCP server open no graph: each session starts
 without memory, and each MCP answer repeats the command.
 
 ```bash
-kin config set --global default_profile work            # use this profile by default
-kin config set --global default_graph_confirmed true    # or keep the graph that belongs to no profile
+kin config --global set default_profile work            # use this profile by default
+kin config --global set default_graph_confirmed true    # or keep the graph that belongs to no profile
 ```
 
 A profile's `roots`, and `profile:` in a project's `.kin/config`, still come
@@ -108,13 +108,19 @@ first. Kindex asks when you have more than one graph and no `default_profile`, o
 when hooks worked before on the graph of a profile that has no `roots` and is not
 your default. It doesn't ask when there is one graph, or when a rule decides.
 
+It also asks when it can't read the place that would tell: a folder it may not
+open, or a database that is broken or locked. The message names that place. Save
+your choice, and Kindex no longer looks there. If a config file can't be read, no
+graph opens until you repair it.
+
 It can't always tell. With a `default_profile`, it doesn't notice another profile
-that has `roots`, or that only Codex or Cursor used. A repository with a Kindex store
+that has `roots`, or that only Codex or Cursor used. A graph on a disk that is not
+there looks like no graph, unless a link points to it. A repository with a Kindex store
 of its own uses that one. To see which graph a folder gets without the variable, run
 `env -u KIN_PROFILE kin config get data_dir` there.
 
 The same goes for `KIN_AGENT_ID`. While a lock from before the upgrade is open
-under another name, the MCP server asks for `agent_id` before it locks or claims.
+under another name, or can't be read, the MCP server asks for `agent_id` before it locks or claims.
 After that it uses `user@host`.
 
 ### Upgrading to v0.36.0
@@ -1515,7 +1521,7 @@ Config is layered like git — global defaults, then global config, then local c
 | Global | `~/.config/kindex/kin.yaml` | User-wide defaults |
 | Local | `.kin/config` or `kin.yaml` at project root | Project-specific overrides shipped with code |
 
-Use `kin config set --global llm.enabled true` for global settings, or `kin config set llm.model claude-sonnet-4-6` for project-local. Use `--project-path /path/to/repo`, `KIN_PROJECT_PATH=/path/to/repo`, or `KIN_PROJECT=/path/to/repo` when running from outside the repo.
+Use `kin config --global set llm.enabled true` for global settings, or `kin config set llm.model claude-sonnet-4-6` for project-local. Use `--project-path /path/to/repo`, `KIN_PROJECT_PATH=/path/to/repo`, or `KIN_PROJECT=/path/to/repo` when running from outside the repo.
 
 Agent-facing behavior can be tuned at three levels:
 

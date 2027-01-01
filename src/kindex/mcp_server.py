@@ -305,15 +305,6 @@ def refuse_unknown_fields(server, name: str) -> None:
     tool.parameters = KnownArguments.model_json_schema(by_alias=True)
 
 
-def _launch_config():
-    """The server's configuration, with the graph it opens by default checked."""
-    from .config import launch_profile, load_config
-
-    config = load_config()
-    only = launch_profile(config)
-    return load_config(profile=only) if only else config
-
-
 def _get_store():
     """Lazy-init Store and Config singletons.
 
@@ -326,11 +317,11 @@ def _get_store():
     if scoped is not None:
         return scoped.store, scoped.config
     if _store is None:
-        from .config import record_degraded
+        from .config import launch_config, record_degraded
         from .store import Store
 
         try:
-            _config = _launch_config()
+            _config = launch_config()
         except Exception as e:
             record_degraded("mcp", e)
             raise MemoryUnavailableError(e) from e
@@ -764,13 +755,13 @@ def _default_agent(agent: str = "") -> str:
     """Explicit agent name, or the resolved stable agent identity."""
     if agent and agent.strip():
         return agent.strip()
-    from .config import AgentNotNamedError, resolve_agent_id
+    from .config import AgentNotNamedError, launch_config, resolve_agent_id
     from .locks import unnamed_agent_notice
     store, config = _get_store()
     notice = None if _request_scope.get() else unnamed_agent_notice(store, config)
     if notice:
         # The name may have been saved since this server read its configuration.
-        config.agent_id = _launch_config().agent_id
+        config.agent_id = launch_config().agent_id
         if not config.agent_id:
             raise MemoryUnavailableError(AgentNotNamedError(notice))
     return resolve_agent_id(config)
@@ -996,8 +987,9 @@ def _practical_config():
         return scoped.config
     if _config is not None:
         return _config
+    from .config import launch_config
     try:
-        return _launch_config()
+        return launch_config()
     except ValueError:
         raise _PracticalConfigError("Configuration is unavailable") from None
 

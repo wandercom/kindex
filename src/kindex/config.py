@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import os
 import shlex
+import stat
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
 
@@ -1261,6 +1263,37 @@ def user_secret_mask() -> SecretMaskConfig | None:
     return None
 
 
+def _is_file(path: Path) -> bool:
+    """Whether a file is there. Path.is_file also says no, in newer versions of
+    Python, when it may not look; here that is an error."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _read_settings(path: Path) -> dict:
+    """A config file's settings. One that can't be read may say which graph to use."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if isinstance(data, dict):
+            return data
+        reason = "it holds no settings"
+    except OSError as error:
+        reason = error.strerror or type(error).__name__
+    except (UnicodeDecodeError, yaml.YAMLError) as error:
+        mark = getattr(error, "problem_mark", None)
+        reason = "not valid YAML" + (f", line {mark.line + 1}" if mark else "")
+    raise _config_unreadable(path, reason)
+
+
+def _config_unreadable(path: object, reason: object) -> GraphNotChosenError:
+    from .project_store import _printable
+    return GraphNotChosenError(
+        f"can't read {_printable(path)} ({reason}), and it may say which graph you mean: "
+        "repair it, then run `kin profile which` to see the graph you get")
+
+
 def _load_config(
     config_path: str | Path | None,
     project_path: str | Path | None,
@@ -1274,7 +1307,7 @@ def _load_config(
         if not p.exists() and _bound_root is None:
             raise ValueError(f"Kindex config file not found: {config_path}")
         if p.exists():
-            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+            data = _read_settings(p)
             kin_profile = data.pop("profile", None)
             cfg = _resolve_profile(Config(**data), profile, kin_profile,
                                    profiles_base=p.parent)
@@ -1293,8 +1326,8 @@ def _load_config(
     profiles_base: Path | None = None
     for p in _effective_global_paths():
         p = _contained_resolve(p)
-        if p is not None and p.is_file():
-            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        if p is not None and _is_file(p):
+            data = _read_settings(p)
             merged = _deep_merge(merged, data)
             profiles_base = p.parent
             break  # use first global found
@@ -1309,7 +1342,7 @@ def _load_config(
     project_data_dir: str | None = None
     project_edit_policy = False
     for p in project_layers:
-        if p.is_file():
+        if _is_file(p):
             data, ignored_project_keys = _strip_project_authority(
                 _load_kin_config_with_inheritance(p))
             project_edit_policy = "edit_policy" in data
@@ -1346,7 +1379,7 @@ def _load_config(
         from .project_store import project_data_path
         local = project_root / ".kin" / "local"
         store_present = any(
-            (directory / name).exists()
+            _is_file(directory / name) or (directory / name).exists()
             for directory in (local, local / "kindex")
             for name in ("kindex.db", "conv.db")
         )
@@ -1518,30 +1551,62 @@ class AgentNotNamedError(ValueError):
 
 
 def _graph_file(data_dir: str) -> Path | None:
+    """The graph in a folder, or None when there is none. Raises OSError when
+    that can't be told."""
     directory = Path(data_dir).expanduser()
-    return next((path for name in ("kindex.db", "conv.db") if (path := directory / name).is_file()), None)
+    _refuse_dead_link(directory)
+    return next((path for name in ("kindex.db", "conv.db")
+                 if not _refuse_dead_link(path := directory / name) and _is_file(path)), None)
+
+
+def _refuse_dead_link(path: Path) -> None:
+    if os.path.islink(path):
+        path.stat()  # what it points to may be on a disk that is not there
 
 
 def _hooks_used(data_dir: str) -> bool:
-    """Whether a hook has worked on this graph, by what hooks leave in it."""
+    """Whether a hook has worked on this graph, by what hooks leave in it.
+    Raises OSError when nothing says so and something there can't be read."""
     import sqlite3
 
     database = _graph_file(data_dir)
     if database is None:
         return False
-    if (database.parent / "logs" / "dream.log").is_file():
-        return True
+    unread = None
+    try:
+        if _is_file(database.parent / "logs" / "dream.log"):
+            return True
+    except OSError as error:
+        unread = error
     try:
         conn = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True, timeout=0.25)
         try:
-            return conn.execute(
+            used = conn.execute(
                 "SELECT 1 FROM meta WHERE key IN ('reinforce.queue', 'attention.pending')"
                 " OR key GLOB 'attention.conversation.*' OR key GLOB 'agent_prime_hook.*' LIMIT 1"
             ).fetchone() is not None
         finally:
             conn.close()
-    except sqlite3.Error:
-        return False
+    except sqlite3.Error as error:
+        raise OSError(errno.EIO, str(error), str(database)) from error
+    if unread and not used:
+        raise unread
+    return used
+
+
+def launch_config(config_path: str | None = None, project_path: str | None = None,
+                  profile: str | None = None) -> Config:
+    """load_config for a hook or MCP server, with the graph it opens by default
+    checked. Raises GraphNotChosenError rather than let it open a guess."""
+    try:
+        if not config_path and _bound_root is None:
+            any(not _refuse_dead_link(path) and _is_file(path) for path in _effective_global_paths())
+        cfg = load_config(config_path, project_path, profile)
+    except OSError as error:
+        raise _config_unreadable(error.filename or "the current folder",
+                                 error.strerror or type(error).__name__) from error
+    only = launch_profile(cfg, config_path)
+    return load_config(config_path, project_path, only) if only else cfg
 
 
 def launch_profile(config: Config, config_path: str | None = None) -> str | None:
@@ -1551,7 +1616,7 @@ def launch_profile(config: Config, config_path: str | None = None) -> str | None
     could be set only there. Now the default graph would be used without a word.
     Returns the profile to use instead when one graph is all there is, or None
     to go on with ``config``. Raises GraphNotChosenError when the user may have
-    meant another graph.
+    meant another graph, also when a place that would tell can't be read.
     """
     if config.default_graph_confirmed or not config.profiles or _bound_root is not None:
         return None
@@ -1560,27 +1625,44 @@ def launch_profile(config: Config, config_path: str | None = None) -> str | None
     if (not config.active_profile and config._global_data_dir
             and not _same_path(config.data_dir, config._global_data_dir)):
         return None  # the project's own store
+    unread: list[str] = []
+
+    def look(find: Callable[[str], Any], data_dir: str) -> Any:
+        try:
+            return find(data_dir)
+        except (OSError, RuntimeError, ValueError) as error:
+            unread.append(f"{getattr(error, 'filename', None) or data_dir} "
+                          f"({getattr(error, 'strerror', None) or type(error).__name__})")
+            return None
+
+    if any(entry.roots for entry in config.profiles.values()):
+        look(lambda _: Path.cwd(), "the current folder")
+    # With a default that the user saved, only a graph that hooks worked on, and
+    # that no root explains, says that a launch used to select another one.
     others = [name for name, entry in config.profiles.items()
-              if _graph_file(entry.data_dir) and not _same_path(entry.data_dir, config.data_dir)]
-    if config.active_profile:
-        # The user saved this default. Only a graph that hooks worked on, and
-        # that no root explains, says that a launch used to select another one.
-        others = [name for name in others
-                  if not config.profiles[name].roots and _hooks_used(config.profiles[name].data_dir)]
-    elif len(others) == 1 and not config.profiles[others[0]].roots and not _graph_file(config.data_dir):
+              if not (config.active_profile and entry.roots)
+              and not _same_path(entry.data_dir, config.data_dir)
+              and look(_hooks_used if config.active_profile else _graph_file, entry.data_dir)]
+    if (not config.active_profile and len(others) == 1 and not config.profiles[others[0]].roots
+            and not look(_graph_file, config.data_dir) and not unread):
         return others[0]
-    if not others:
+    if not others and not unread:
         return None
-    command = "kin config set " + (f"--config {shlex.quote(str(config_path))}" if config_path else "--global")
+    # The option goes before "set": argparse of Python 3.10 to early 3.12 refuses it after.
+    command = "kin config " + (f"--config {shlex.quote(str(config_path))}" if config_path else "--global") + " set"
     names = ", ".join(config.profiles)
+    blind = f"can't read {', '.join(unread)}" if unread else ""
     if config.active_profile:
+        known = (f"hooks used the graph of profile {', '.join(others)} before" if others
+                 else "hooks may have used another graph before")
         raise GraphNotChosenError(
-            f"hooks used the graph of profile {', '.join(others)} before, but the saved default is "
+            f"{known}{f' ({blind})' if blind else ''}, but the saved default is "
             f"{config.active_profile}: run `{command} default_profile NAME` with the one you mean ({names})")
+    known = "there is more than one graph" if others and not unread else "there may be more than one graph"
     keep = ("" if any(_same_path(entry.data_dir, config.data_dir) for entry in config.profiles.values())
             else f", or `{command} default_graph_confirmed true` for the graph in {config.data_dir}")
     raise GraphNotChosenError(
-        f"there is more than one graph and no saved default: run `{command} default_profile NAME` "
+        f"{known}{f' ({blind})' if blind else ''} and no saved default: run `{command} default_profile NAME` "
         f"with the one you mean ({names}){keep}")
 
 
@@ -1918,7 +2000,7 @@ def _project_config_paths(project_root: Path) -> list[Path]:
     current = project_root
     for _ in range(10):
         kin_entry = current / ".kin"
-        if kin_entry.is_file():
+        if _is_file(kin_entry):
             # A legacy .kin file is read where it is: loading config is a
             # read, and upgrading here rewrote ancestors (and raced, losing
             # the file) on every hook call. `kin config` upgrades it.
@@ -1951,7 +2033,7 @@ def _project_config_paths(project_root: Path) -> list[Path]:
 def _load_kin_config_with_inheritance(path: Path) -> dict:
     """Load a .kin config, resolving inherits and merging ancestors."""
     if path.name != "config" or path.parent.name != ".kin":
-        return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        return _read_settings(path)
 
     chain = _resolve_kin_chain(path)
     return _merge_kin_chain(chain)
@@ -1961,11 +2043,11 @@ def _resolve_kin_chain(path: Path, remaining: int = 5, seen: set[str] | None = N
     seen = seen or set()
     resolved = resolve_kin_config(path)
     key = str(resolved)
-    if remaining <= 0 or key in seen or not resolved.is_file():
+    if remaining <= 0 or key in seen or not _is_file(resolved):
         return []
     seen.add(key)
 
-    data = yaml.safe_load(resolved.read_text(encoding="utf-8")) or {}
+    data = _read_settings(resolved)
     data["_source"] = key
     chain = [data]
 

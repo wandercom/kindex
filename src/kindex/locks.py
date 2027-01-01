@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from .config import resolve_agent_id
-from .store import LockHeldError, _extra_dict, active_lock
+from .store import LockHeldError, active_lock
 
 if TYPE_CHECKING:
     from .config import Config
@@ -100,24 +101,37 @@ def unnamed_agent_notice(store: Store, config: Config) -> str | None:
 
     Releases up to 0.57.0 loaded that profile before a hook or the plugin's MCP
     server. Their locks have no ``expires_at_epoch``. Later ones say nothing: an
-    agent with a name of its own may be working beside this one.
+    agent with a name of its own may be working beside this one. A lock that
+    can't be read may be such an old one.
     """
     if os.environ.get("KIN_AGENT_ID") or config.agent_id:
         return None
     own = resolve_agent_id(config)
     host = own.rpartition("@")[2]
-    rows = store.conn.execute(
-        "SELECT extra FROM nodes WHERE status = 'active' AND extra LIKE '%\"lock\"%'").fetchall()
+    unread = None
+    try:
+        rows = store.conn.execute(
+            "SELECT extra FROM nodes WHERE status = 'active' AND extra LIKE '%\"lock\"%'").fetchall()
+    except sqlite3.Error as error:
+        rows, unread = [], error
     for row in rows:
-        lock = active_lock({"extra": _extra_dict(row["extra"])}) or {}
+        try:
+            extra = json.loads(row["extra"])
+        except ValueError:
+            unread = "not valid JSON"
+            continue
+        lock = active_lock({"extra": extra}) or {}
         holder = str(lock.get("agent") or "")
         if not holder or holder == own or "expires_at_epoch" in lock:
             continue
         if "@" in holder and holder.rpartition("@")[2] != host:
             continue  # another machine's
         return (f"an open lock here is held by {holder}, and nothing names this agent: run "
-                f"`kin config set --global agent_id NAME` with {holder} if that is this agent, "
+                f"`kin config --global set agent_id NAME` with {holder} if that is this agent, "
                 f"or with {own}")
+    if unread:
+        return (f"can't read every lock in {store.db_path} ({unread}), and nothing names this agent: run "
+                f"`kin config --global set agent_id NAME` with the name you used before, or with {own}")
     return None
 
 

@@ -11,17 +11,21 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   opens none. It says which command saves the choice, at every session start and
   in every MCP answer, until you run it:
   - You have profiles, no `default_profile`, and nothing else selects a graph:
-    run `kin config set --global default_profile NAME`. To keep a default graph
+    run `kin config --global set default_profile NAME`. To keep a default graph
     that belongs to no profile, run
-    `kin config set --global default_graph_confirmed true`.
+    `kin config --global set default_graph_confirmed true`.
   - You have a `default_profile`, but hooks worked before on the graph of another
     profile without `roots`: run the same command with the one you mean.
+
+  A place that would tell but can't be read (a closed folder, a broken or locked
+  database, a broken config file) counts as a maybe: no graph opens, and the
+  message names the place.
 
   With one graph, or when a saved default, `roots`, the project's `profile:` or
   `KIN_PROFILE` decides, nothing changes.
 - An MCP server asks for `agent_id` before it locks or claims, when a lock that
-  0.57.0 or earlier made is still open under another name. Session start says so
-  too.
+  0.57.0 or earlier made is still open under another name, or can't be read.
+  Session start says so too.
 - The commands that install hooks warn when `KIN_PROFILE` or `KIN_AGENT_ID` is
   set in the shell they run from, because a hook sees them only if the agent was
   started with them.

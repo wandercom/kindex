@@ -297,7 +297,7 @@ def test_a_project_store_does_not_read_the_unchosen_graph_beside_it(user):
     assert "project's note" in prime(user)
     assert "project's note" in call_mcp(user, "search", {"query": "note", "graph": "project"})
     assert "default_graph_confirmed true" in call_mcp(user, "search", {"query": "note"})
-    user.kin("config", "set", "--global", "default_graph_confirmed", "true")
+    user.kin("config", "--global", "set", "default_graph_confirmed", "true")
     both = call_mcp(user, "search", {"query": "note"})
     assert "project's note" in both and "the old note" in both
 
@@ -318,8 +318,8 @@ def lock(user, holder, old=True):
 def test_an_open_lock_under_an_earlier_name_is_not_joined_by_a_new_one(user):
     lock(user, "agent-1")
     refused, locked = call_mcp(user, "lock_acquire", {"node_id": "another note"},
-                               save=["config", "set", "--global", "agent_id", "agent-1"])
-    assert command_in(refused) == ["config", "set", "--global", "agent_id", "NAME"] and "\n" not in refused
+                               save=["config", "--global", "set", "agent_id", "agent-1"])
+    assert command_in(refused) == ["config", "--global", "set", "agent_id", "NAME"] and "\n" not in refused
     assert "agent-1" in refused
     assert "agent-1" in locked and "Error" not in locked
 
@@ -328,7 +328,7 @@ def test_the_session_start_says_it_and_still_gives_the_context(user):
     lock(user, "agent-1")
     shown = prime(user)
     assert "another note" in shown and "agent_id NAME" in shown
-    user.kin("config", "set", "--global", "agent_id", "agent-1")
+    user.kin("config", "--global", "set", "agent_id", "agent-1")
     assert "agent_id NAME" not in prime(user)
 
 
@@ -338,3 +338,265 @@ def test_other_locks_say_nothing_about_this_agent(user, holder, old):
     lock(user, holder or user.kin("whoami").stdout.split("Agent: ")[1].strip(), old)
     assert "agent_id" not in prime(user)
     assert "Error" not in call_mcp(user, "lock_acquire", {"node_id": "another note"})
+
+
+# ── A place that can't be read says nothing, not "no" ─────────────────
+
+# Permissions don't stop root, so a launch can also be told to fail as they would.
+DENY = """
+import errno, os, sqlite3
+denied, stat, connect = os.environ["DENIED"], os.stat, sqlite3.connect
+def refuse(path, *args, **kwargs):
+    if isinstance(path, (str, os.PathLike)) and (os.fspath(path) + "/").startswith(denied + "/"):
+        raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
+    return stat(path, *args, **kwargs)
+def closed(path, *args, **kwargs):
+    if denied + "/" in str(path).replace("?", "/"):
+        raise sqlite3.OperationalError("unable to open database file")
+    return connect(path, *args, **kwargs)
+if not denied.endswith(".db"):
+    os.stat = refuse
+sqlite3.connect = closed
+"""
+
+
+@pytest.fixture(params=["permissions", "a patched error"])
+def deny(request, user, tmp_path):
+    """Close a file or folder to every later launch, this way or that."""
+    closed = []
+
+    def close(path):
+        if request.param == "permissions":
+            if os.geteuid() == 0:
+                pytest.skip("permissions don't stop root")
+            closed.append((path, path.stat().st_mode))
+            path.chmod(0)
+            return
+        (tmp_path / "patch").mkdir()
+        (tmp_path / "patch/sitecustomize.py").write_text(DENY)
+        user.env.update(DENIED=str(path), PYTHONPATH=f"{tmp_path / 'patch'}:{user.env['PYTHONPATH']}")
+    yield close
+    for path, mode in closed:
+        path.chmod(mode)
+
+
+@pytest.fixture
+def damage(user):
+    """Make the other graph unreadable for everyone, root too. Returns the place to name."""
+    held = []
+    folder = user.home / ".kindex-work"
+
+    def do(how):
+        database = folder / "kindex.db"
+        if how == "broken":
+            database.write_bytes(b"not a database, whatever it is called" * 200)
+        elif how == "emptied":
+            database.write_bytes(b"")
+        elif how == "busy":
+            held.append(sqlite3.connect(database, isolation_level=None))
+            held[0].execute("PRAGMA journal_mode=DELETE")
+            held[0].execute("BEGIN EXCLUSIVE")
+        else:
+            folder.rename(user.home / "unplugged")
+            folder.symlink_to(user.home / "a disk that is not there")
+            return folder
+        return database
+    yield do
+    for conn in held:
+        conn.close()
+
+
+def refused(user, place, before):
+    """No hook or server opens a graph, and both name the command and the place."""
+    store = user.home / ".kindex/kindex.db"
+    line = prime(user)
+    answer = call_mcp(user, "search", {"query": "note"})
+    for said in (line, answer):
+        assert "the note of" not in said and f"can't read {place} (" in said, said
+        assert command_in(said) == ["config", "--global", "set", "default_profile", "NAME"]
+        assert "\n" not in said.strip()
+    assert content(store) == before
+    return line
+
+
+@pytest.mark.parametrize("place", [".kindex-work", ".kindex-work/kindex.db", ".kindex-work/logs"])
+def test_a_denied_store_leaves_a_saved_default_in_question(user, deny, place):
+    user.configure({**TWO, "default_profile": "personal"})
+    graphs(user, "personal", "work")
+    (user.home / ".kindex-work/logs").mkdir(exist_ok=True)
+    before = content(user.home / ".kindex/kindex.db")
+    deny(user.home / place)
+    named = {".kindex-work": ".kindex-work/kindex.db", ".kindex-work/logs": ".kindex-work/logs/dream.log"}
+    line = refused(user, user.home / named.get(place, place), before)
+    user.kin(*[word.replace("NAME", "personal") for word in command_in(line)])
+    assert "the note of personal" in prime(user)
+    assert "the note of personal" in call_mcp(user, "search", {"query": "note"})
+
+
+@pytest.mark.parametrize("how", ["broken", "emptied", "busy", "dead link"])
+def test_a_store_that_cannot_answer_leaves_a_saved_default_in_question(user, damage, how):
+    user.configure({**TWO, "default_profile": "personal"})
+    graphs(user, "personal", "work")
+    before = content(user.home / ".kindex/kindex.db")
+    line = refused(user, damage(how), before)
+    user.kin(*[word.replace("NAME", "personal") for word in command_in(line)])
+    assert "the note of personal" in prime(user)
+
+
+def test_hooks_seen_in_the_log_need_no_database(user, damage):
+    """What can be read still counts."""
+    user.configure({**TWO, "default_profile": "personal"})
+    graphs(user, "personal", "work")
+    (user.home / ".kindex-work/logs").mkdir(exist_ok=True)
+    (user.home / ".kindex-work/logs/dream.log").write_text("")
+    damage("broken")
+    line = prime(user)
+    assert "hooks used the graph of profile work before" in line and "can't read" not in line
+
+
+def test_a_profile_list_that_is_read_in_part_is_not_the_whole_list(user, deny):
+    """One graph found and one unknown are not one graph."""
+    user.configure({"profiles": {**TWO["profiles"], "third": {"data_dir": "~/.kindex-third"}}})
+    graphs(user, "work", "third")
+    assert not (user.home / ".kindex/kindex.db").exists()
+    deny(user.home / ".kindex-third")
+    line = prime(user)
+    assert "there may be more than one graph" in line and ".kindex-third/kindex.db (Permission denied)" in line
+    assert "default_profile NAME" in line and "the note of" not in line
+    assert not (user.home / ".kindex/kindex.db").exists()
+
+
+def test_a_default_graph_that_is_denied_is_not_absent(user, deny):
+    user.configure({"profiles": {"work": TWO["profiles"]["work"]}})
+    graphs(user, "work", legacy="the old note")
+    deny(user.home / ".kindex")
+    line = prime(user)
+    assert ".kindex/kindex.db (Permission denied)" in line and "default_graph_confirmed true" in line
+    assert "the note of work" not in line
+    user.kin(*[word.replace("NAME", "work") for word in command_in(line)])
+    assert "the note of work" in prime(user)
+
+
+@pytest.mark.parametrize("choice", ["saved", "kept", "its roots", "roots", "project", "variable", "flag"])
+def test_an_explicit_choice_needs_no_evidence(user, deny, choice):
+    """``personal`` is chosen; what ``work`` holds doesn't matter."""
+    data = {"profiles": {name: dict(entry) for name, entry in TWO["profiles"].items()}}
+    env, flag = {}, []
+    if choice == "saved":
+        data.update(default_profile="personal", default_graph_confirmed=True)
+    elif choice == "kept":
+        data["default_graph_confirmed"] = True
+    elif choice == "its roots":  # the other profile has a rule of its own
+        data["default_profile"] = "personal"
+        data["profiles"]["work"]["roots"] = ["~/elsewhere"]
+    elif choice == "roots":
+        data["profiles"]["personal"]["roots"] = ["~/project"]
+    elif choice == "project":
+        (user.project / ".kin").mkdir()
+        (user.project / ".kin/config").write_text("profile: personal\n")
+    elif choice == "variable":
+        env = {"KIN_PROFILE": "personal"}
+    else:
+        flag = ["--profile", "personal"]
+    user.configure(data)
+    graphs(user, "personal", "work")
+    deny(user.home / ".kindex-work")
+    assert "the note of personal" in user.kin("prime", "--for", "hook", *flag, **env).stdout
+    if choice != "flag":
+        assert "the note of personal" in call_mcp(user, "search", {"query": "note"}, **env)
+
+
+def config_refused(user, place):
+    for said in (prime(user), call_mcp(user, "search", {"query": "note"})):
+        assert f"can't read {place}" in said and command_in(said) == ["profile", "which"], said
+        assert "the note of" not in said and "\n" not in said.strip()
+
+
+@pytest.mark.parametrize("fault", ["broken", "not settings", "dead link", "project"])
+def test_a_config_file_that_cannot_be_read_opens_no_graph(user, fault):
+    user.configure(TWO)
+    graphs(user, "personal", "work")
+    place = user.config
+    if fault == "dead link":
+        place.unlink()
+        place.symlink_to(user.home / "gone.yaml")
+    elif fault == "project":
+        place = user.project / ".kin/config"
+        place.parent.mkdir()
+    if fault != "dead link":
+        place.write_text("just words\n" if fault == "not settings" else "profiles: [\n")
+    config_refused(user, place)
+
+
+def test_a_denied_config_file_opens_no_graph(user, deny):
+    user.configure(TWO)
+    graphs(user, "personal", "work")
+    deny(user.config.parent)
+    config_refused(user, user.config)
+
+
+def test_roots_that_cannot_be_compared_leave_a_saved_default_in_question(user):
+    """The folder the agent runs in is gone, so no root can match it."""
+    profiles = {"personal": TWO["profiles"]["personal"], "work": {**TWO["profiles"]["work"], "roots": ["~/gone"]}}
+    user.configure({"profiles": profiles, "default_profile": "personal"})
+    graphs(user, "personal", "work")
+    shown = subprocess.run(
+        ["sh", "-c", 'mkdir "$HOME/gone" && cd "$HOME/gone" && rmdir "$HOME/gone" && kin prime --for hook'],
+        env={**user.env, "KIN_PROJECT_PATH": str(user.project)}, check=True,
+        capture_output=True, text=True, timeout=60).stdout
+    assert "can't read the current folder" in shown and "default_profile NAME" in shown
+    assert "the note of" not in shown
+
+
+@pytest.mark.parametrize("client", HOOKS)
+@pytest.mark.parametrize("fault", ["store", "config"])
+def test_no_hook_fails_or_waits_on_what_it_cannot_read(user, damage, client, fault):
+    user.configure({**TWO, "default_profile": "personal"})
+    graphs(user, "personal", "work")
+    setup, file = HOOKS[client]
+    user.kin(setup)
+    if fault == "store":
+        damage("busy")
+    else:
+        user.config.write_text("profiles: [\n")
+    before = content(user.home / ".kindex/kindex.db")
+    for session in range(2):
+        ran = run_hooks(user, client, user.home / file)  # each within a minute
+        assert ran and all(code == 0 for _, code, _ in ran)
+        said = [out for _, _, out in ran if "can't read" in out]
+        assert len(said) == (0 if client == "grok" and session else 1)
+        assert all("Traceback" not in out for _, _, out in ran)
+    assert content(user.home / ".kindex/kindex.db") == before
+
+
+def test_an_ordinary_command_names_a_broken_config_file(user):
+    user.configure(TWO)
+    user.config.write_text("profiles: [\n")
+    done = user.kin("search", "note", check=False)
+    assert done.returncode == 2 and f"can't read {user.config}" in done.stderr
+    assert "Traceback" not in done.stderr
+
+
+def test_a_lock_that_cannot_be_read_may_be_this_agents(user):
+    lock(user, "agent-1")
+    with sqlite3.connect(user.home / ".kindex/kindex.db") as conn:
+        conn.execute("UPDATE nodes SET extra = substr(extra, 1, length(extra) - 1) WHERE extra LIKE '%\"lock\"%'")
+    refused, locked = call_mcp(user, "lock_acquire", {"node_id": "another note"},
+                               save=["config", "--global", "set", "agent_id", "agent-1"])
+    assert f"can't read every lock in {user.home / '.kindex/kindex.db'}" in refused
+    assert command_in(refused) == ["config", "--global", "set", "agent_id", "NAME"] and "\n" not in refused
+    assert "agent-1" in locked and "Error" not in locked
+
+
+def test_locks_that_cannot_be_listed_are_not_none(monkeypatch):
+    from kindex.config import Config
+    from kindex.locks import unnamed_agent_notice
+
+    monkeypatch.delenv("KIN_AGENT_ID", raising=False)
+
+    def execute(_):
+        raise sqlite3.OperationalError("database is locked")
+    store = SimpleNamespace(conn=SimpleNamespace(execute=execute), db_path="/graph/kindex.db")
+    notice = unnamed_agent_notice(store, Config())
+    assert "/graph/kindex.db (database is locked)" in notice and "agent_id NAME" in notice
+    assert unnamed_agent_notice(store, Config(agent_id="agent-1")) is None
