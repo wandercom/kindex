@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 import sys
-from contextlib import nullcontext
 from datetime import datetime
 from io import StringIO, TextIOWrapper
 from threading import RLock
@@ -47,13 +46,18 @@ class TimestampedStream:
     def __init__(self, stream: TextIO, clock: Callable[[], datetime] = _now):
         self._stream = stream
         self._clock = clock
-        # Keep ordinary writes in order. A custom write() can itself wait for
-        # another writer, so don't hold a lock across such callbacks.
+        # Only hold the lock across built-in writes. Either a custom write()
+        # or the clock can wait for another writer.
         self._custom_write = getattr(type(stream), "write", None) not in (
             StringIO.write, TextIOWrapper.write,
         )
-        self._lock = nullcontext() if self._custom_write else RLock()
+        self._lock = RLock()
         self._last_char = "\n"
+        # A callback can pause on either side of storing text. Keep only the
+        # final characters of writes whose position hasn't been settled yet.
+        self._pending: dict[int, str] = {}
+        self._write_number = 0
+        self._cursor: int | None = None
 
     def _visible_text(self, text: str) -> str:
         if text.isascii():
@@ -70,47 +74,95 @@ class TimestampedStream:
             return text.encode(encoding, errors).decode(encoding, errors)
         return text
 
+    def _position(self) -> int | None:
+        try:
+            return self._stream.tell()
+        except (AttributeError, OSError):
+            return None  # A write-only sink or pipe has no cursor.
+
     def _starts_line(self, text: str) -> bool:
         previous = self._last_char
         split_crlf = previous == "\r" and text.startswith("\n")
         if isinstance(self._stream, StringIO) and (self._custom_write or split_crlf):
-            # A custom writer can pause before or after storing text. Only the
-            # character at the cursor tells us what reached the log. It also
-            # distinguishes a literal CR from one translated by newline=None.
+            # The actual character also distinguishes a literal CR from one
+            # already translated to LF by StringIO(newline=None).
             cursor = self._stream.tell()
             previous = self._stream.getvalue()[cursor - 1:cursor] or "\n"
+        elif self._pending:
+            cursor = self._position() if self._cursor is not None else None
+            if cursor is None:
+                # Without a cursor, use the order writes entered the log.
+                previous = next(reversed(self._pending.values()))
+            elif cursor != self._cursor:
+                # The callback stored its text but hasn't returned. Consume
+                # its entry now so it can't rewind a later writer's line.
+                _, previous = self._pending.popitem()
+                self._last_char = previous
+                self._cursor = cursor
         return previous in _LINE_BREAKS and not (previous == "\r" and text.startswith("\n"))
 
     def _stamp(self) -> str:
         return self._clock().isoformat(timespec="seconds") + " "
 
-    def _stamped_text(self, text: str) -> str:
-        if not text:
-            return text
+    def _begin_write(self, last: str) -> int:
+        if not self._pending:
+            self._cursor = self._position()
+        self._write_number += 1
+        self._pending[self._write_number] = last
+        return self._write_number
 
+    def _finish_write(self, number: int, accepted: bool) -> None:
+        last = self._pending.pop(number, None)
+        if not accepted or last is None:
+            return
+        self._last_char = last
+        if self._pending:
+            if self._cursor is not None:
+                self._cursor = self._position()
+            else:
+                # Earlier callbacks on a pipe can't supersede this one.
+                self._pending = {n: c for n, c in self._pending.items() if n > number}
+
+    def _write_custom(self, number: int, text: str) -> None:
+        accepted = False
+        try:
+            self._stream.write(text)
+            accepted = True
+        finally:
+            with self._lock:
+                self._finish_write(number, accepted)
+
+    def _write_visible(self, text: str) -> None:
         lines = text.splitlines(keepends=True)
-        # Only the first line can continue an earlier write. Collect the
-        # guaranteed stamps in order before checking the current line.
+        # Only the first line can continue an earlier write. Get the guaranteed
+        # stamps in order, then at most one more outside the lock.
         stamps = [self._stamp() for _ in range(1, len(lines))]
-        if self._starts_line(text):
+        while True:
+            with self._lock:
+                if not self._starts_line(text):
+                    if len(stamps) == len(lines):
+                        stamps[0] = ""  # Another writer opened the line during the clock call.
+                    else:
+                        stamps.insert(0, "")
+                if len(stamps) == len(lines):
+                    stamped = "".join(s + line for s, line in zip(stamps, lines, strict=True))
+                    if not self._custom_write:
+                        self._stream.write(stamped)
+                        self._last_char = text[-1]
+                        return
+                    number = self._begin_write(text[-1])
+                    break
             stamps.append(self._stamp())
-            # Another writer can reach the log during the last clock call.
-            if not self._starts_line(text):
-                stamps[0] = ""
-        else:
-            stamps.insert(0, "")
-
-        return "".join(stamp + line for stamp, line in zip(stamps, lines, strict=True))
+        self._write_custom(number, stamped)
 
     def write(self, text: str) -> int:
         if not text:
             return 0
-        with self._lock:
-            visible = self._visible_text(text)
-            self._stream.write(self._stamped_text(visible))
-            # Refused or entirely ignored text leaves the last line alone.
-            if visible:
-                self._last_char = visible[-1]
+        visible = self._visible_text(text)
+        if visible:
+            self._write_visible(visible)
+        else:
+            self._stream.write("")
         return len(text)
 
     def writelines(self, lines) -> None:

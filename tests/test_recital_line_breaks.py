@@ -2,8 +2,10 @@
 
 import random
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO, TextIOWrapper
+from tempfile import SpooledTemporaryFile
 from threading import Event
 from unittest.mock import Mock
 
@@ -128,9 +130,57 @@ def test_ignored_text_neither_starts_a_line_nor_splits_a_crlf():
         assert clock.call_count == 2
 
 
+class WritePause:
+    """Let the second writer run at a known point in the first write."""
+
+    def __init__(self, when):
+        self.when = when
+        self.paused = Event()
+        self.resume = Event()
+
+    def wait_for_other_writer(self):
+        self.paused.set()
+        assert self.resume.wait(5)
+
+    def log(self, log_type, **options):
+        pause = self
+
+        class PausingLog(log_type):
+            def write(self, text):
+                if "\r" not in text or pause.paused.is_set():
+                    return super().write(text)
+                if pause.when == "refuse":
+                    pause.wait_for_other_writer()
+                    raise OSError("log full")
+                if pause.when == "before":
+                    pause.wait_for_other_writer()
+                written = super().write(text)
+                if pause.when == "after":
+                    pause.wait_for_other_writer()
+                return written
+
+        return PausingLog(**options)
+
+    @contextmanager
+    def during_write(self, stream, text):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(stream.write, text)
+            try:
+                assert self.paused.wait(5)
+                yield
+            finally:
+                self.resume.set()
+            if self.when == "refuse":
+                with pytest.raises(OSError, match="log full"):
+                    pending.result()
+            else:
+                assert pending.result() == len(text)
+
+
 @pytest.mark.parametrize("newline", NEWLINES)
 @pytest.mark.parametrize(("prefix", "delayed", "during", "pause"), [
     ("", "\r", "rain", "clock"),
+    ("", "\r", "rain", "plain_clock"),
     ("", "\n", "rain\r", "clock"),
     ("rain", "bow\rsun", "\r", "clock"),
     ("rain", "\r", "bow", "before"),
@@ -140,33 +190,19 @@ def test_ignored_text_neither_starts_a_line_nor_splits_a_crlf():
     ("rain\n", "\r", "\n", "refuse"),
 ])
 def test_overlapping_writes_follow_log_order(newline, prefix, delayed, during, pause):
-    paused, resume = Event(), Event()
-
-    def wait_for_other_writer():
-        paused.set()
-        assert resume.wait(5)
+    gate = WritePause(pause)
 
     def clock():
-        if pause == "clock" and overlapping and not paused.is_set():
-            wait_for_other_writer()
+        if pause in ("clock", "plain_clock") and overlapping and not gate.paused.is_set():
+            gate.wait_for_other_writer()
         return START
 
-    class PausingLog(StringIO):
-        def write(self, text):
-            if "\r" not in text or paused.is_set():
-                return super().write(text)
-            if pause == "refuse":
-                wait_for_other_writer()
-                raise OSError("log full")
-            if pause == "before":
-                wait_for_other_writer()
-            written = super().write(text)
-            if pause == "after":
-                wait_for_other_writer()
-            return written
-
     plain = StringIO(newline=newline)
-    stream = TimestampedStream(PausingLog(newline=newline), clock)
+    if pause == "plain_clock":
+        log = StringIO(newline=newline)
+    else:
+        log = gate.log(StringIO, newline=newline)
+    stream = TimestampedStream(log, clock)
 
     def check_output():
         assert stream.getvalue() == "".join(
@@ -177,30 +213,71 @@ def test_overlapping_writes_follow_log_order(newline, prefix, delayed, during, p
     plain.write(prefix)
     stream.write(prefix)
     overlapping = True
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(stream.write, delayed)
-        try:
-            assert paused.wait(5)
-            if pause == "after":
-                plain.write(delayed)
-            plain.write(during)
-            stream.write(during)
-            check_output()
-        finally:
-            resume.set()
-        if pause == "refuse":
-            with pytest.raises(OSError, match="log full"):
-                pending.result()
-        else:
-            assert pending.result() == len(delayed)
-            if pause in ("clock", "before"):
-                plain.write(delayed)
+    with gate.during_write(stream, delayed):
+        if pause == "after":
+            plain.write(delayed)
+        plain.write(during)
+        stream.write(during)
+        check_output()
+    if pause in ("clock", "plain_clock", "before"):
+        plain.write(delayed)
     check_output()
 
     # A refused CR must not change how the next real split pair is handled.
     for target in (plain, stream):
         target.writelines(["light\r", "\n", "end"])
     check_output()
+
+
+@pytest.mark.parametrize("log_type", [TextIOWrapper, SpooledTemporaryFile])
+@pytest.mark.parametrize(("pause", "expected"), [
+    ("after", "rain\r\n2040-06-01T12:00:01+00:00 petals"),
+    ("before", "rainpet\r\n2040-06-01T12:00:02+00:00 als"),
+    ("refuse", "rainpetals"),
+])
+def test_overlapping_crlf_keeps_the_time_of_the_first_character(log_type, pause, expected):
+    gate = WritePause(pause)
+    options = {"buffer": BytesIO()} if log_type is TextIOWrapper else {"mode": "w+"}
+    with gate.log(log_type, encoding="utf-8", newline="", **options) as log:
+        clock = Mock(return_value=START)
+        stream = TimestampedStream(log, clock)
+        stream.write("rain")
+        with gate.during_write(stream, "\r\n"):
+            clock.return_value = START + timedelta(seconds=1)
+            stream.write("pet")
+        clock.return_value = START + timedelta(seconds=2)
+        stream.write("als")
+        log.seek(0)
+        assert log.read() == "2040-06-01T12:00:00+00:00 " + expected
+        assert clock.call_count == (1 if pause == "refuse" else 2)
+
+
+def test_nested_writes_to_a_pipe_keep_the_last_accepted_position():
+    class Pipe(BytesIO):
+        def seekable(self):
+            return False
+
+    class ReportingLog(TextIOWrapper):
+        def write(self, text):
+            if "lost" in text:
+                raise OSError("log full")
+            written = super().write(text)
+            if text == "\r":
+                stream.write("\npet")
+                with pytest.raises(OSError, match="log full"):
+                    stream.write("lost\n")
+            return written
+
+    buffer = Pipe()
+    times = iter((START, START + timedelta(seconds=1)))
+    with ReportingLog(buffer, encoding="utf-8", newline="") as log:
+        stream = TimestampedStream(log, clock=lambda: next(times))
+        stream.writelines(["rain", "\r", "als"])
+        stream.flush()
+        assert buffer.getvalue() == (
+            b"2040-06-01T12:00:00+00:00 rain\r\n"
+            b"2040-06-01T12:00:01+00:00 petals"
+        )
 
 
 def test_clock_that_ends_an_open_line_keeps_the_next_stamps_in_order():
