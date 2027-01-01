@@ -1,7 +1,7 @@
 """Read-only excerpts at exact byte limits, run by the CI test job's pytest step."""
 
 import json
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
 from random import Random
 
@@ -23,8 +23,8 @@ def _variable_bytes(body, literal):
     return len(json.dumps([literal, _span(body, literal)], ensure_ascii=True))
 
 
-def _check_document(path, title, description, excerpt, actions, *, smaller=None,
-                    query="none", competing=False, former=None, backfill=None):
+@contextmanager
+def _document(path, title, description, actions, query):
     project = str(path.parent.resolve())
     config = Config(data_dir=str(path), embedding={"provider": "none"}, llm={"enabled": False})
     config._project_path = path.parent
@@ -40,7 +40,7 @@ def _check_document(path, title, description, excerpt, actions, *, smaller=None,
     body = description or ""
     source_hash = sha256(body.encode()).hexdigest()
     with closing(open_query_store(config)) as reader:
-        def check(limit, literal, reason="budget"):
+        def retrieve(limit):
             # An omitted action and the literal action "none" must give the same baseline.
             first, second = [
                 prepare_query_context(
@@ -58,6 +58,20 @@ def _check_document(path, title, description, excerpt, actions, *, smaller=None,
             wire = result["text"].encode()
             assert len(wire) == result["utf8_bytes"] <= limit
             assert result["text_sha256"] == sha256(wire).hexdigest()
+            return first
+
+        yield node, retrieve
+
+
+def _check_document(path, title, description, excerpt, actions, *, smaller=None,
+                    query="none", competing=False, former=None, backfill=None):
+    body = description or ""
+    with _document(path, title, description, actions, query) as (node, retrieve):
+        def check(limit, literal, reason="budget"):
+            first = retrieve(limit)
+            result = first["retrieval"]
+            candidate, = result["candidates"]
+            wire = result["text"].encode()
             if literal is None:
                 assert first["status"] == "partial"
                 assert wire == b"" and result["included"] == []
@@ -106,6 +120,47 @@ def _check_document(path, title, description, excerpt, actions, *, smaller=None,
             check(fixed + _variable_bytes(body, former), target)
         assert len(check(fit, target)) == fit
         return whole, fit
+
+
+def _check_pair(path, body, query, actions, left, right, *, competing=False, former=None):
+    with _document(path, query, body, actions, query) as (_, retrieve):
+        full = retrieve(16384)["retrieval"]
+        envelope = json.loads(full["text"])
+        whole, = envelope["entries"]
+        assert whole["text"] == body
+        # Retain the source metadata, scope and warning for the exact two-entry cost.
+        def pair(first, second):
+            entries = [
+                {**whole, "text": literal, "span": _span(body, literal)}
+                for literal in (first, second)
+            ]
+            return json.dumps({**envelope, "entries": entries}, sort_keys=True, separators=(",", ":"))
+
+        expected = pair(left, right)
+        fit = len(expected.encode())
+        assert fit < full["utf8_bytes"]
+        exact = retrieve(fit)
+        result = exact["retrieval"]
+        assert result["text"] == expected
+        if former is not None:
+            previous = len(pair(*former).encode())
+            assert fit < previous < full["utf8_bytes"]
+            assert retrieve(previous) == exact
+        if competing:
+            assert exact["status"] == "partial"
+            assert [item["reason"] for item in result["omissions"]] == ["budget"]
+        else:
+            assert exact["status"] == "prepared" and not result["omissions"]
+        assert result["included"] == [
+            {**result["candidates"][0], "evidence_id": None,
+             "start_byte": span["start_byte"], "end_byte": span["end_byte"],
+             "span_sha256": span["sha256"]}
+            for span in (_span(body, left), _span(body, right))
+        ]
+        short = retrieve(fit - 1)
+        assert short["status"] == "partial"
+        assert [item["reason"] for item in short["retrieval"]["omissions"]] == ["budget"]
+        return [entry["text"] for entry in json.loads(short["retrieval"]["text"])["entries"]]
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -190,3 +245,52 @@ def test_costume_paragraphs(tmp_path, seed):
         head = "A\u2029\u2029" + "." * (762 + seed % 6)
         _check_document(tmp_path / "protected", "approved", head + "approved once",
                         "approved once", actions, query="approved")
+
+        # Each side already scores. The cut at 775 must not trap part of the
+        # matching word in the left entry and exclude its complete occurrence.
+        left = "alpha beta".ljust(766, ".")
+        right = "omega gamma"
+        body = "A\u2029\u2029" + left + right + "\n\n" + tail * 2
+        assert body.encode()[773:778] == b"omega"
+        short = _check_pair(tmp_path / "adjacent", body, "alpha beta omega gamma",
+                            actions, left, right)
+        assert short == [left, "ega gamma"]
+
+        # A single U+2029 or one inside an existing blank line leaves the
+        # U+2028 windows unchanged. Seven extra dots would displace beta.
+        gap = ("\n\n", "\n\u2029\n", "\n\nx\u2029")[seed % 3]
+        body = "A\u2028\u2028" + "." * 768 + "alpha\n\nbeta" + gap + tail
+        short = _check_pair(tmp_path / "unchanged", body, "alpha beta",
+                            actions, "alpha", "beta")
+        assert short == ["alpha"]
+
+        # A lone U+2029 must also leave the earlier NEL cut at 768 available
+        # ahead of the shorter match that starts just before byte 785.
+        note = "note mentions omega"
+        body = "a" * 13 + "\x85\x85" + "." * 751 + note + "\n\nend\u2029x"
+        assert body.encode().index(note.encode()) == 768
+        _check_document(tmp_path / "nel", "omega", body, note, actions,
+                        query="omega", smaller="omega")
+
+        # Escaped markup past the former cutoff costs more than the removed
+        # paragraph prefix. Try a split word, a fixed cut, and a cut inside 雪.
+        width, phrase = [
+            (766, "omega"), (768, "omega"), (767, "雪粉"),
+            (766, "omega gamma"), (764, "Straße"),
+        ][seed % 5]
+        left = "alpha".ljust(width, ".")
+        right = phrase + "." * (1536 - 7 - width - len(phrase.encode()))
+        body = "A\u2029\u2029" + left + right + "<>&<a><x>\n\n" + tail * 2
+        raw = body.encode()
+        assert raw[1536:1539] == b"<>&"
+        former = raw[:768].decode(), raw[768:1536].decode()
+        query = "alpha " + phrase.casefold()
+        if phrase == "omega gamma":
+            # The two-hit right window wins first and can use the old cut at 768.
+            short = _check_pair(tmp_path / "escaped", body, query, actions,
+                                raw[7:768].decode(), former[1], former=former)
+            assert short == [former[1]]
+        else:
+            short = _check_pair(tmp_path / "escaped", body, query, actions,
+                                left, right, competing=True, former=former)
+            assert short == [left]

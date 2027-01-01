@@ -50,7 +50,6 @@ _, _OLD_BREAK = _paragraph_breaks("")
 _EARLIER_BREAKS = (
     ("\u2029", _paragraph_breaks("\x85\u2028")),
     ("\x85", _paragraph_breaks("\u2028")),
-    ("\u2028", (_OLD_BREAK,)),
 )
 
 
@@ -393,28 +392,35 @@ def _window_score(paragraph, start, literal, query_tokens):
 def _paragraphs(text, breaks):
     cursor = 0
     byte_cursor = 0
-    protect_split_matches = False
+    preceding_break = ""
     for boundary in [*list(breaks.finditer(text)), None]:
         stop = boundary.start() if boundary else len(text)
         paragraph = text[cursor:stop]
         body = paragraph.encode("utf-8")
-        yield byte_cursor, paragraph, body, protect_split_matches
+        yield byte_cursor, paragraph, body, preceding_break
         if boundary:
-            protect_split_matches = bool(re.search(r"\r(?!\n)|[^\S \t\r\n]", boundary.group()))
-            byte_cursor += len(body) + len(boundary.group().encode("utf-8"))
+            preceding_break = boundary.group()
+            byte_cursor += len(body) + len(preceding_break.encode("utf-8"))
             cursor = boundary.end()
 
 
+def _changed_by_u2029(gap: str) -> bool:
+    # Between two older line endings U+2029 was already gap whitespace.
+    return gap.startswith("\u2029") or gap.endswith("\u2029")
+
+
 def _windows(text, query_tokens, breaks=_PARAGRAPH_BREAK):
-    for offset, paragraph, body, protect_split_matches in _paragraphs(text, breaks):
+    for offset, paragraph, body, gap in _paragraphs(text, breaks):
         # Only newly recognized breaks can require protecting a match
         # from a shifted cutoff. Keep established windows query-independent.
+        protect_split_matches = re.search(r"\r(?!\n)|[^\S \t\r\n]", gap)
+        after_new_break = breaks is _PARAGRAPH_BREAK and _changed_by_u2029(gap)
         words = _TOKENS.finditer(paragraph) if protect_split_matches else iter(())
         word = next(words, None)
         char_start = 0
         start = 0
         fixed_end = 0
-        shifted_start = False
+        protected_start = False
         while start < len(body):
             # Keep the original cutoffs independent of query matches. After
             # moving a cut, consume any short remainder before advancing again.
@@ -422,7 +428,7 @@ def _windows(text, query_tokens, breaks=_PARAGRAPH_BREAK):
                 fixed_end = _window_end(body, start)
             end = fixed_end if fixed_end - start <= _WINDOW_BYTES else _window_end(body, start)
             literal = body[start:end].decode("utf-8")
-            shifted_end = False
+            protect_next = False
             if word and end < len(body):
                 # Only move a cutoff that would split a query match. Keep
                 # original character positions even when casefold expands text.
@@ -437,31 +443,39 @@ def _windows(text, query_tokens, breaks=_PARAGRAPH_BREAK):
                     and len(word.group().encode("utf-8")) <= _WINDOW_BYTES
                 ):
                     next_end = _window_end(body, end) if end == fixed_end else fixed_end
-                    # Extending a matching window backward can push it over
-                    # budget. Keep the cutoff if the next window already matches.
                     following = body[end:next_end].decode("utf-8")
-                    if not _window_score(paragraph, cut, following, query_tokens):
+                    following_score = _window_score(paragraph, cut, following, query_tokens)
+                    if not following_score or (
+                        after_new_break and _window_score(paragraph, char_start, literal, query_tokens)
+                    ):
+                        # A matching left window would block every overlapping
+                        # cut containing the split word. Move the shared edge
+                        # and keep the original right window for tight budgets.
+                        if following_score:
+                            yield offset + end, offset + next_end, following, following_score, False
                         literal = literal[:word.start() - char_start]
                         end = start + len(literal.encode("utf-8"))
-                        shifted_end = True
+                        protect_next = after_new_break
                         # Consecutive shifts can leave the old cutoff inside
                         # this word. The next window starts at the word and
                         # the byte check above guarantees it fits in full.
                         fixed_end = max(next_end, end + len(word.group().encode("utf-8")))
             if literal.strip():
                 score = _window_score(paragraph, char_start, literal, query_tokens)
-                yield offset + start, offset + end, literal, score, shifted_start
+                yield offset + start, offset + end, literal, score, protected_start
             char_start += len(literal)
             start = end
-            shifted_start = shifted_end
+            protected_start = protect_next
 
 
-def _fallback_windows(text, tokens, breaks, protected_tails):
+def _fallback_windows(text, tokens, breaks, protected_tails, matched_ends=()):
     # A paragraph reset can move a match from a short tail into a full
     # window. Retry the former cuts only inside a single current paragraph.
     windows = _windows(text, tokens, breaks)
     window = next(windows, None)
-    for offset, paragraph, body, _ in _paragraphs(text, _PARAGRAPH_BREAK):
+    cuts = iter(matched_ends)
+    cut = next(cuts, None)
+    for offset, paragraph, body, gap in _paragraphs(text, _PARAGRAPH_BREAK):
         limit = offset + len(body)
         cursor = char_start = 0
         while window and window[0] < limit:
@@ -482,6 +496,16 @@ def _fallback_windows(text, tokens, breaks, protected_tails):
                     or _window_score(paragraph, char_start, literal[:-tail_chars], tokens)
                 ):
                     yield start, end, literal, score
+                # If a current match takes the left side, the old end can
+                # still fit on the right. Keep both options for score ordering.
+                while cut is not None and cut < end:
+                    if score and start < cut and _changed_by_u2029(gap):
+                        suffix = body[cut - offset:end - offset].decode("utf-8")
+                        position = char_start + len(literal) - len(suffix)
+                        suffix_score = _window_score(paragraph, position, suffix, tokens)
+                        if suffix_score:
+                            yield cut, end, suffix, suffix_score
+                    cut = next(cuts, None)
                 cursor = end - offset
                 char_start += len(literal)
             if window[1] > limit:
@@ -491,28 +515,45 @@ def _fallback_windows(text, tokens, breaks, protected_tails):
             break
 
 
-def _ranked_windows(content, tokens):
-    """Rank by score, then byte offset. Prefer current cuts when both tie."""
+def _ranked_window_groups(content, tokens):
+    """Rank by score, then byte offset. Try the legacy group only if nothing fits."""
+    changed = "\u2029" in content and any(
+        _changed_by_u2029(match.group()) for match in _PARAGRAPH_BREAK.finditer(content)
+    )
     patterns = []
     if re.search(rf"[^\S \t\r\n{_UNICODE_ENDINGS}]", content):
         patterns.append(_ASCII_GAP_BREAK)
     for ending, earlier in _EARLIER_BREAKS:
         if ending in content:
             patterns.extend(earlier)
+    if changed and "\u2028" in content:
+        patterns.append(_OLD_BREAK)
 
     # Different break rules often yield the same paragraph-local span.
     # Keep its first (highest priority) cut and rank it only once.
     by_span = {}
     protected_tails = {}
-    for start, end, literal, score, shifted_start in _windows(content, tokens):
+    for start, end, literal, score, protected_start in _windows(content, tokens):
         if score:
             by_span[start, end] = (-score, start, 0, end, literal)
-            if shifted_start:
+            if protected_start:
                 protected_tails[score, end] = len(literal)
+    matched_ends = sorted({end for _, end in by_span}) if changed else ()
     for priority, pattern in enumerate(patterns, 1):
-        for start, end, literal, score in _fallback_windows(content, tokens, pattern, protected_tails):
+        windows = _fallback_windows(content, tokens, pattern, protected_tails, matched_ends)
+        for start, end, literal, score in windows:
             by_span.setdefault((start, end), (-score, start, priority, end, literal))
-    return sorted(by_span.values())
+    if by_span:
+        yield sorted(by_span.values())
+    if not changed and "\u2028" in content:
+        # A pre-U+2028 cut can add padding to an already fitting pair.
+        fallback = sorted(
+            (-score, start, 0, end, literal)
+            for start, end, literal, score in _fallback_windows(content, tokens, _OLD_BREAK, protected_tails)
+            if (start, end) not in by_span
+        )
+        if fallback:
+            yield fallback
 
 
 def _envelope(scope, entries, *, handoff=False, selection=None):
@@ -592,28 +633,32 @@ def _baseline(store, request, graph, evaluation, scope):
         # windows are emitted, in document order; their serialization length is
         # independent of that final ordering.
         selected = []
-        windows = _ranked_windows(node["content"], tokens)
-        for _, start, _, end, literal in windows:
-            if any(
-                start < piece["span"]["end_byte"] and end > piece["span"]["start_byte"]
-                for piece in selected
-            ):
-                continue
-            key = (node["id"], snapshot["source_sha256"], snapshot["metadata_sha256"], start, end)
-            if key in seen:
-                continue
-            piece = entry(start, end, literal)
-            ordered = sorted(selected + [piece], key=lambda value: value["span"]["start_byte"])
-            candidate = _envelope(scope, entries + ordered)
-            if len(candidate.encode("utf-8")) <= request.retrieval_max_bytes:
-                selected = ordered
-                seen.add(key)
-                text = candidate
-                if len(selected) == 2:
-                    break
-            else:
-                _add_omission(omissions, "budget", node_id=node["id"])
-        if not windows:
+        matched = False
+        for windows in _ranked_window_groups(node["content"], tokens):
+            matched = True
+            for _, start, _, end, literal in windows:
+                if any(
+                    start < piece["span"]["end_byte"] and end > piece["span"]["start_byte"]
+                    for piece in selected
+                ):
+                    continue
+                key = (node["id"], snapshot["source_sha256"], snapshot["metadata_sha256"], start, end)
+                if key in seen:
+                    continue
+                piece = entry(start, end, literal)
+                ordered = sorted(selected + [piece], key=lambda value: value["span"]["start_byte"])
+                candidate = _envelope(scope, entries + ordered)
+                if len(candidate.encode("utf-8")) <= request.retrieval_max_bytes:
+                    selected = ordered
+                    seen.add(key)
+                    text = candidate
+                    if len(selected) == 2:
+                        break
+                else:
+                    _add_omission(omissions, "budget", node_id=node["id"])
+            if selected:
+                break
+        if not matched:
             _add_omission(omissions, "no_literal_match", node_id=node["id"])
         entries.extend(selected)
         included.extend(_summary(piece, native_rank=rank) for piece in selected)
