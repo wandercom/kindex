@@ -98,6 +98,45 @@ def test_quoted_header_after_a_sentence_stays_together(split):
     ], expected_text=before + masked + "\n")
 
 
+@pytest.mark.parametrize(("header", "first"), [
+    ("Cookie", "id=first."),
+    ("Set-Cookie", "id=first."),
+    ("Authorization", "Bearer first."),
+    ("Proxy-Authorization", "Basic first."),
+])
+def test_inline_header_is_protected_before_its_first_quote(header, first):
+    before = '23:59:59 "Rain eased."'
+    _check_stream([
+        (f"{before} {header}: {first} ", before),
+        ('; other="second!" ', None),
+        ("; last=third", None),
+    ], expected_text=f"{before} {header}: [REDACTED]")
+
+
+@pytest.mark.parametrize(("separator", "tail", "visible"), [
+    (" ", "Done.", " Done."),
+    ("\n", "Done.", ""),
+    (" ", "other=second", ""),
+])
+def test_only_inline_auth_allows_trailing_prose(separator, tail, visible):
+    _check_stream([
+        ("Report." + separator, "Report."),
+        ("Authorization: Bearer sample. ", None),
+        (tail, None),
+    ], expected_text=f"Report.{separator}Authorization: [REDACTED]{visible}")
+
+
+def test_inline_header_waits_for_a_value_after_blank_lines():
+    before = '23:59:59 "Rain eased."'
+    masked = " Cookie:\n\n  [REDACTED]\n\n"
+    _check_stream([
+        (before + " ", before),
+        ("Cookie:\n\n", None),
+        ('  item="one!" ', None),
+        ("; other=two\n\n", masked),
+    ], expected_text=before + masked)
+
+
 @pytest.mark.parametrize("separator", [" ", "\n", "\n\n"], ids=["inline", "line", "paragraph"])
 @pytest.mark.parametrize("realm", ["West. End!", "East"])
 def test_header_redaction_at_every_delta_split(separator, realm):

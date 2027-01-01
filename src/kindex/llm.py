@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 from .budget import BudgetLedger
 from .config import Config
+from .privacy import _AUTH as _INLINE_AUTH
 from .privacy import _HEADER as _CREDENTIAL_HEADER
 from .privacy import redact, redact_text
 from .privacy import redacting_print as print
@@ -363,17 +364,12 @@ _OPEN_BLOCK = re.compile(r"-----BEGIN [^-\n]*-----")
 _CLOSE_BLOCK = re.compile(r"-----END [^-\n]*-----")
 
 
-def _quoted_header(fragment: str) -> bool:
-    """A quoted header starting just after a sentence on the same line."""
-    line = fragment.partition("\n")[0]
-    return '"' in line and _CREDENTIAL_HEADER.match(line) is not None
+def _releasable(buffer: str) -> int:
+    """Return the last safe sentence or paragraph end for the next callback.
 
-
-def _releasable(buffer: str, *, at_line_start: bool = True) -> int:
-    """How much of the streamed text can be shown now: up to the last sentence
-    or paragraph end, never inside an unclosed "-----BEGIN ...-----" block (a
-    private key spans lines and is redacted only whole), and never at a bare
-    line break or colon, where a header or key would be split from its value."""
+    Keep credential headers and private-key blocks intact. A bare line
+    break or colon cannot separate a header or key from its value.
+    """
     ends = [m.end() for m in _SENTENCE_END.finditer(buffer)]
     if not ends:
         return 0
@@ -390,20 +386,32 @@ def _releasable(buffer: str, *, at_line_start: bool = True) -> int:
             break
 
     if ends and ":" in buffer:
-        # An earlier sentence can leave a quoted header at the start of a
-        # callback. Preserve ordinary inline prose after unquoted tokens.
-        start = 0 if at_line_start or _quoted_header(buffer[:ends[0]]) else 1
         # The redactor accepts blank lines after the colon. Match a stand-in
         # value while the real one is pending, without changing the output.
-        for header in _CREDENTIAL_HEADER.finditer(buffer + "x", start):
+        for header in _CREDENTIAL_HEADER.finditer(buffer + "x"):
             protect(buffer.index(":", header.start()), header.end())
 
-        # If a sentence and a quoted header arrived together, give the header
-        # its own chunk so the line-anchored redactor sees the entire value.
+        # A sentence and a header may arrive together. Start a new chunk at
+        # the header even if no quoted field has arrived yet.
         for previous, end in pairwise(ends):
-            if buffer[previous - 1] != "\n" and _quoted_header(buffer[previous:end]):
+            line = buffer[previous:end].partition("\n")[0]
+            if buffer[previous - 1] != "\n" and _CREDENTIAL_HEADER.match(line + "x"):
                 return previous
     return ends[-1] if ends else 0
+
+
+def _inline_auth_end(chunk: str) -> int:
+    """Keep prose after a single inline auth token once the whole line is known."""
+    line = chunk.partition("\n")[0].rstrip()
+    if not _CREDENTIAL_HEADER.match(line):
+        return 0
+    boundary = _SENTENCE_END.search(line)
+    if not boundary or not _INLINE_AUTH.fullmatch(line[:boundary.start()].lstrip()):
+        return 0
+    # A quote or additional field can belong to the same credential.
+    if '"' in line or "'" in line or re.search(r"[,;=]", line[boundary.end():]):
+        return 0
+    return boundary.end()
 
 
 def _read_stream(response, on_text) -> dict:
@@ -413,6 +421,15 @@ def _read_stream(response, on_text) -> dict:
     """
     buffer, final = "", None
     at_line_start = True
+
+    def show(chunk: str) -> None:
+        # A callback can start mid-line. Only separate prose from a token
+        # after buffering the line, since later fields may still arrive.
+        if not at_line_start and (end := _inline_auth_end(chunk)):
+            on_text(redact_text(chunk[:end]))
+            chunk = chunk[end:]
+        on_text(redact_text(chunk))
+
     for raw in response:
         line = raw.decode("utf-8", "replace").strip()
         if not line.startswith("data:"):
@@ -424,8 +441,8 @@ def _read_stream(response, on_text) -> dict:
         kind = event.get("type")
         if kind == "response.output_text.delta":
             buffer += event.get("delta") or ""
-            while cut := _releasable(buffer, at_line_start=at_line_start):
-                on_text(redact_text(buffer[:cut]))
+            while cut := _releasable(buffer):
+                show(buffer[:cut])
                 at_line_start = buffer[cut - 1] == "\n"
                 buffer = buffer[cut:]
         elif kind == "response.completed":
@@ -433,7 +450,7 @@ def _read_stream(response, on_text) -> dict:
         elif kind in ("response.failed", "error", "response.incomplete"):
             raise RuntimeError("OpenAI API stream ended without a response")
     if buffer:
-        on_text(redact_text(buffer))
+        show(buffer)
     if not isinstance(final, dict):
         raise RuntimeError("OpenAI API stream ended without a response")
     return final
