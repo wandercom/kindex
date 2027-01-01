@@ -81,25 +81,37 @@ class TimestampedStream:
             previous = self._stream.getvalue()[cursor - 1:cursor] or "\n"
         return previous in _LINE_BREAKS and not (previous == "\r" and text.startswith("\n"))
 
+    def _stamp(self) -> str:
+        return self._clock().isoformat(timespec="seconds") + " "
+
+    def _stamped_text(self, text: str) -> str:
+        if not text:
+            return text
+
+        lines = text.splitlines(keepends=True)
+        # Only the first line can continue an earlier write. Collect the
+        # guaranteed stamps in order before checking the current line.
+        stamps = [self._stamp() for _ in range(1, len(lines))]
+        if self._starts_line(text):
+            stamps.append(self._stamp())
+            # Another writer can reach the log during the last clock call.
+            if not self._starts_line(text):
+                stamps[0] = ""
+        else:
+            stamps.insert(0, "")
+
+        return "".join(stamp + line for stamp, line in zip(stamps, lines, strict=True))
+
     def write(self, text: str) -> int:
         if not text:
             return 0
         with self._lock:
-            self._write(self._visible_text(text))
+            visible = self._visible_text(text)
+            self._stream.write(self._stamped_text(visible))
+            # Refused or entirely ignored text leaves the last line alone.
+            if visible:
+                self._last_char = visible[-1]
         return len(text)
-
-    def _write(self, text: str) -> None:
-        at_line_start = self._starts_line(text)
-        out = []
-        for line in text.splitlines(keepends=True):
-            if at_line_start:
-                out.append(self._clock().isoformat(timespec="seconds") + " ")
-            out.append(line)
-            at_line_start = True
-        self._stream.write("".join(out))
-        # Refused or entirely ignored text leaves the last line alone.
-        if text:
-            self._last_char = text[-1]
 
     def writelines(self, lines) -> None:
         for line in lines:

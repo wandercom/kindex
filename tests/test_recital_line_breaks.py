@@ -130,6 +130,9 @@ def test_ignored_text_neither_starts_a_line_nor_splits_a_crlf():
 
 @pytest.mark.parametrize("newline", NEWLINES)
 @pytest.mark.parametrize(("prefix", "delayed", "during", "pause"), [
+    ("", "\r", "rain", "clock"),
+    ("", "\n", "rain\r", "clock"),
+    ("rain", "bow\rsun", "\r", "clock"),
     ("rain", "\r", "bow", "before"),
     ("rain", "\r", "sun", "after"),
     ("rain", "\r\nsun", "\r", "after"),  # CRLF can shrink by one character.
@@ -142,6 +145,11 @@ def test_overlapping_writes_follow_log_order(newline, prefix, delayed, during, p
     def wait_for_other_writer():
         paused.set()
         assert resume.wait(5)
+
+    def clock():
+        if pause == "clock" and overlapping and not paused.is_set():
+            wait_for_other_writer()
+        return START
 
     class PausingLog(StringIO):
         def write(self, text):
@@ -158,15 +166,17 @@ def test_overlapping_writes_follow_log_order(newline, prefix, delayed, during, p
             return written
 
     plain = StringIO(newline=newline)
-    stream = TimestampedStream(PausingLog(newline=newline), clock=lambda: START)
+    stream = TimestampedStream(PausingLog(newline=newline), clock)
 
     def check_output():
         assert stream.getvalue() == "".join(
             f"{START.isoformat()} {line}" for line in plain.getvalue().splitlines(keepends=True)
         )
 
+    overlapping = False
     plain.write(prefix)
     stream.write(prefix)
+    overlapping = True
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(stream.write, delayed)
         try:
@@ -183,7 +193,7 @@ def test_overlapping_writes_follow_log_order(newline, prefix, delayed, during, p
                 pending.result()
         else:
             assert pending.result() == len(delayed)
-            if pause == "before":
+            if pause in ("clock", "before"):
                 plain.write(delayed)
     check_output()
 
@@ -191,6 +201,27 @@ def test_overlapping_writes_follow_log_order(newline, prefix, delayed, during, p
     for target in (plain, stream):
         target.writelines(["light\r", "\n", "end"])
     check_output()
+
+
+def test_clock_that_ends_an_open_line_keeps_the_next_stamps_in_order():
+    second = START + timedelta(seconds=1)
+    third = START + timedelta(seconds=2)
+    times = iter((START, second, third))
+
+    def clock():
+        now = next(times)
+        if now == second:
+            stream.write("\r")
+        return now
+
+    out = StringIO()
+    stream = TimestampedStream(out, clock)
+    stream.writelines(["rain", "bow\u2028sun"])
+    assert out.getvalue() == (
+        f"{START.isoformat()} rain\r"
+        f"{second.isoformat()} bow\u2028"
+        f"{third.isoformat()} sun"
+    )
 
 
 @pytest.mark.parametrize("newline", NEWLINES)
