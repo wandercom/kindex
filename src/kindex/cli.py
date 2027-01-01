@@ -3788,7 +3788,8 @@ def _profile_create(args):
         print("Error: --data-dir is required for profile create", file=sys.stderr)
         sys.exit(2)
 
-    from .config import _global_write_path, _resolve_path
+    from .config import (_config_unreadable, _effective_global_paths, _global_write_path, _resolve_path,
+                         _settings_at)
 
     # An explicit --config is the write target (mirrors `kin config set`);
     # otherwise fall through to the global kin.yaml discovery.
@@ -3803,8 +3804,16 @@ def _profile_create(args):
             sys.exit(1)
 
     # Round-trip the existing yaml: load, modify, dump — unknown keys survive.
-    data = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path.exists() else {}
-    profiles = data.get("profiles") or {}
+    # What can't be read may hold profiles, so this may not be the first.
+    try:
+        found = next(filter(None, map(_settings_at, [path] if explicit else _effective_global_paths())), None)
+        data = found[1] if found else {}
+        profiles = {} if data.get("profiles") is None else data["profiles"]
+        if not isinstance(profiles, dict):
+            raise _config_unreadable(path, "`profiles` is not a mapping")
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     if name in profiles:
         print(f"Error: profile '{name}' already exists in {path}", file=sys.stderr)
         sys.exit(1)

@@ -115,7 +115,9 @@ that place. Save your choice, and Kindex no longer looks there.
 If a config file can't be read, no graph opens until you repair it, in a terminal
 too. That goes for your own `kin.yaml`, the project's config and what it inherits:
 a link to nothing, something that isn't a file, invalid YAML, or a value without
-settings such as `[]` or `false`. An empty file, or one with only comments, is fine
+settings such as `[]` or `false`. The same goes for a `profile`, `data_dir` or
+`inherits` that is there without a usable value. `profile:` with nothing after it
+still names none. An empty file, or one with only comments, is fine
 and sets nothing. With `KIN_PROFILE`, `--profile` or `--data-dir`, hooks and the MCP
 server don't need the project's file. A command in a terminal still stops at one
 that is there but broken, because it may hold the project's rules. Your own

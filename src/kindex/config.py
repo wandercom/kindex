@@ -258,6 +258,14 @@ class ProfileEntry(BaseModel):
     data_dir: str
     roots: list[str] = Field(default_factory=list)
 
+    @field_validator("data_dir", "roots")
+    @classmethod
+    def _not_blank(cls, value: str | list[str]) -> str | list[str]:
+        # A blank path would be the config file's folder, or the current one.
+        if not all(path.strip() for path in ([value] if isinstance(value, str) else value)):
+            raise ValueError("a path is blank")
+        return value
+
 
 class CollabConfig(BaseModel):
     """Multi-agent collaboration surfaces (conversations, locks, injection)."""
@@ -1323,18 +1331,33 @@ def _config_at(path: Path) -> Path | None:
     return resolved if _is_file(path) else None
 
 
-def _read_settings(path: Path) -> dict:
+def _read_settings(path: Path, named: bool = False) -> dict:
     """A config file's settings. An empty file, comments alone, `---` and null
     hold none (docs/attach.md). Any other value that is not a mapping, a falsy
-    one too, is not a config file, and may be what is left of one."""
+    one too, is not a config file, and may be what is left of one. So is a
+    `profile` or `data_dir` without a name in it, unless the graph is ``named``."""
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
         if data is None or isinstance(data, dict):
-            return data or {}
+            settings = data or {}
+            if not named and (nameless := _nameless(settings)):
+                raise _config_unreadable(path, f"`{nameless[0]}` is there but names nothing")
+            return settings
+    except GraphNotChosenError:
+        raise
     except (ValueError, OverflowError, RecursionError, yaml.YAMLError) as error:
         mark = getattr(error, "problem_mark", None)
         raise _config_unreadable(path, "not valid YAML" + (f", line {mark.line + 1}" if mark else "")) from error
     raise _config_unreadable(path, "it holds no settings", empty=not data)
+
+
+def _nameless(settings: dict) -> list[str]:
+    """The keys that should name a graph and don't. Only a missing one says
+    nothing, and `profile:` with nothing after it, which always meant none."""
+    return [key for key in ("profile", "data_dir")
+            if key in settings and not (key == "profile" and settings[key] is None)
+            and (not settings[key] or settings[key] is True or isinstance(settings[key], (list, dict, set))
+                 or not str(settings[key]).strip())]
 
 
 def _settings_at(path: Path, named: bool = False, launch: bool = False) -> tuple[Path, dict] | None:
@@ -1348,7 +1371,7 @@ def _settings_at(path: Path, named: bool = False, launch: bool = False) -> tuple
     """
     try:
         found = _config_at(path)
-        return None if found is None else (found, _read_settings(found))
+        return None if found is None else (found, _read_settings(found, named))
     except OSError as error:
         refusal = _config_unreadable(error.filename or path, error.strerror or type(error).__name__,
                                      empty=error.errno in (errno.ENOENT, errno.EINVAL))
@@ -1383,7 +1406,7 @@ def _load_config(
         if not p.exists() and _bound_root is None:
             raise ValueError(f"Kindex config file not found: {config_path}")
         if p.exists():
-            data = _read_settings(p)
+            data = _read_settings(p, named=not graph)
             kin_profile = data.pop("profile", None)
             cfg = _resolve_profile(Config(**data), profile, kin_profile,
                                    profiles_base=p.parent)
@@ -1422,8 +1445,12 @@ def _load_config(
             p = found[0]
             data, ignored_project_keys = _strip_project_authority(found[1])
             project_edit_policy = "edit_policy" in data
+            for key in _nameless(data):  # the graph is named, so they can't change it
+                data[key] = None
             if "profile" in data:
                 kin_profile = data.pop("profile")
+            if data.get("data_dir", "") is None:
+                del data["data_dir"]
             # A relative data_dir in a project config means "inside this
             # project" — anchor it to the config's root now. Config.data_path
             # resolves against process cwd, which is wrong for any invocation
@@ -2157,8 +2184,9 @@ def _resolve_kin_chain(path: Path, data: dict, named: bool, launch: bool,
         return chain
     # A nearer file's `profile:` wins over what it inherits.
     named = named or bool(data.get("profile"))
-    inherits = data.get("inherits") or []
-    if not isinstance(inherits, list) or not all(isinstance(ref, str) for ref in inherits):
+    # Only a missing key lists none: `inherits:` with nothing after it never did.
+    inherits = data.get("inherits", [])
+    if not isinstance(inherits, list) or not all(isinstance(ref, str) and ref.strip() for ref in inherits):
         if not named:
             raise _config_unreadable(path, "`inherits` is not a list of files")
         inherits = []

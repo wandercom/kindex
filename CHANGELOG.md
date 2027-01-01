@@ -36,8 +36,14 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 - Commands in a terminal stop, too, at a config file that is a link to nothing,
   not a file, or a value without settings such as `[]` or `false`. Kindex took it
   for no file, or an empty one, and used the default graph. This also goes for a
-  file that a project's config inherits, and for `inherits` itself when it is not
-  a list. The setup commands open no graph, so they go on.
+  file that a project's config inherits, for `inherits` itself when it is not a
+  list of files, and for a `profile` or `data_dir` that is there but blank or not a
+  name. `profile:` with nothing after it still names none. The setup commands open
+  no graph, so they go on.
+- A profile with a blank `data_dir` or root is an error. A blank one meant the
+  config file's folder, or whatever folder Kindex ran in.
+- `kin profile create` stops at a config file or a `profiles` value that it can't
+  read. It took a falsy one for none and wrote over it.
 - No hook that Kindex installs loads `~/.profile` any more: Claude Code, Codex,
   Antigravity, Cursor, OpenCode, Grok Build and the packaged Claude plugin all
   run `kin` directly, in the environment the agent was started with.

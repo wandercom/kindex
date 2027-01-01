@@ -217,13 +217,106 @@ def test_a_nearer_choice_needs_nothing_from_a_file_it_outranks(home, close, near
     assert launch_config().active_profile == load_config().active_profile == "work"
 
 
-def test_an_inherits_that_is_not_a_list_is_not_skipped(home):
-    configure(home, **TWO)
-    (home / "team/project/.kin").mkdir()
-    (home / "team/project/.kin/config").write_text("inherits: ../../../shared/.kin/config\n")
-    with pytest.raises(GraphNotChosenError, match="not a list of files"):
-        launch_config()
+@pytest.mark.parametrize("reader", ["project", "inherited"])
+@pytest.mark.parametrize("inherits", [
+    "../../../shared/.kin/config", "", "null", "''", "' '", "false", "0", "{}", "5", "{a: b}", "[1]", "[null]", "['']",
+    "[../../../shared/.kin/config, false]"])
+def test_an_inherits_that_is_not_a_list_is_not_skipped(home, monkeypatch, reader, inherits):
+    configure(home, **TWO, default_profile="personal", default_graph_confirmed=True)
+    place = config_file(home, reader)
+    place.parent.mkdir(parents=True, exist_ok=True)
+    place.write_text(f"inherits: {inherits}\n")
+    for load in (launch_config, load_config):
+        with pytest.raises(GraphNotChosenError, match="not a list of files") as refused:
+            load()
+        assert str(place) in str(refused.value)
     assert launch_config(profile="work").active_profile == "work"
+    monkeypatch.setenv("KIN_PROFILE", "work")
+    assert launch_config().active_profile == "work"
+
+
+@pytest.mark.parametrize("text", ["name: a\n", "inherits: []\n", "inherits: [../../../nowhere/.kin/config]\n"])
+def test_an_inherits_that_is_missing_or_lists_nothing_there_changes_nothing(home, text):
+    configure(home, **TWO, default_profile="personal", default_graph_confirmed=True)
+    (home / "team/project/.kin").mkdir()
+    (home / "team/project/.kin/config").write_text(text)
+    assert launch_config().active_profile == "personal"
+
+
+# What a falsy or misshapen value was meant to say is unknown. `profile:` with
+# nothing after it has always meant none; `data_dir:` never did.
+NO_CHOICE = [(key, value) for key in ("profile", "data_dir")
+             for value in ("''", "' '", "false", "0", "[]", "{}", "true", "[work]")] + [("data_dir", "null")]
+
+
+@pytest.mark.parametrize("key, value", NO_CHOICE)
+@pytest.mark.parametrize("reader", CONFIG_FILES)
+def test_a_graph_key_without_a_usable_value_is_not_a_missing_key(home, monkeypatch, reader, key, value):
+    place = config_file(home, reader)
+    if not reader.startswith("user"):
+        configure(home, **TWO, default_profile="personal", default_graph_confirmed=True)
+    place.parent.mkdir(parents=True, exist_ok=True)
+    place.write_text(f"{key}: {value}\n")
+    for load in (launch_config, load_config):
+        with pytest.raises(GraphNotChosenError) as refused:
+            load()
+        assert f"can't read {place} (`{key}` " in str(refused.value)
+    if reader.startswith("user"):
+        with pytest.raises(GraphNotChosenError):
+            launch_config(str(place))
+        return
+    for load in (launch_config, load_config):
+        assert load(profile="work").active_profile == "work"
+        assert load(data_dir=str(home / "there")).data_path == home / "there"
+    monkeypatch.setenv("KIN_PROFILE", "work")
+    assert launch_config().active_profile == "work"
+
+
+@pytest.mark.parametrize("reader", CONFIG_FILES)
+def test_a_profile_key_with_nothing_after_it_names_none(home, reader):
+    place = config_file(home, reader)
+    if not reader.startswith("user"):
+        configure(home, **TWO, default_profile="personal", default_graph_confirmed=True)
+    place.parent.mkdir(parents=True, exist_ok=True)
+    place.write_text("profile:\n")
+    assert launch_config().active_profile == (None if reader.startswith("user") else "personal")
+
+
+@pytest.mark.parametrize("entry", [
+    {"data_dir": ""}, {"data_dir": " "}, {"data_dir": None}, {"data_dir": False}, {"data_dir": "~/w", "roots": [""]},
+    {"data_dir": "~/w", "roots": None}, {"data_dir": "~/w", "roots": False}, {"data_dir": "~/w", "roots": ""}, None, []],
+    ids=str)
+def test_a_damaged_profile_is_not_one_without_a_graph_or_a_root(home, entry):
+    configure(home, profiles={"personal": {"data_dir": "~/.kindex"}, "work": entry}, default_profile="personal")
+    with pytest.raises(ValueError, match="work"):
+        launch_config()
+
+
+@pytest.mark.parametrize("profiles", [False, 0, "", [], ["work"]], ids=str)
+def test_a_damaged_profile_list_is_not_replaced_by_a_first_profile(home, monkeypatch, capsys, profiles):
+    from kindex.cli import main
+
+    configure(home, profiles=profiles)
+    place = home / ".config/kindex/kin.yaml"
+    before = place.read_text()
+    monkeypatch.setattr("sys.argv", ["kin", "profile", "create", "new", "--data-dir", str(home / "new")])
+    with pytest.raises(SystemExit) as done:
+        main()
+    assert done.value.code and place.read_text() == before
+    assert str(place) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("state", ["dead link", *NOT_SETTINGS])
+def test_a_first_profile_is_not_written_over_a_damaged_config_file(home, monkeypatch, close, state):
+    from kindex.cli import main
+
+    place = spoil(home / ".config/kindex/kin.yaml", state, close)
+    before = None if state == "dead link" else place.read_bytes()
+    monkeypatch.setattr("sys.argv", ["kin", "profile", "create", "new", "--data-dir", str(home / "new")])
+    with pytest.raises(SystemExit) as done:
+        main()
+    assert done.value.code
+    assert not place.exists() if state == "dead link" else place.read_bytes() == before
 
 
 def test_hooks_and_commands_say_it_and_a_named_graph_works(home, capsys, monkeypatch):
@@ -510,6 +603,25 @@ def test_a_damaged_lock_may_be_this_agents(tmp_path, extra):
     assert notice.startswith("can't read every lock in /graph/kindex.db (") and "agent_id NAME" in notice
     assert "\n" not in notice
     assert notice_for(tmp_path, extra, agent_id="agent-1") is None
+
+
+@pytest.mark.parametrize("expires_at", ["2000-01-01T00:00:00", OPEN, None, 0, "soon"], ids=str)
+@pytest.mark.parametrize("deadline", [
+    None, True, False, "", "soon", "946684800", [], {}, [1], float("nan"), float("inf"), float("-inf")], ids=repr)
+def test_a_deadline_that_is_no_number_is_not_one_that_passed(tmp_path, deadline, expires_at):
+    notice = notice_for(tmp_path, {"lock": {"agent": "agent-1", "expires_at": expires_at, "expires_at_epoch": deadline}})
+    assert notice.startswith("can't read every lock in") and "a lock without a deadline" in notice
+
+
+@pytest.mark.parametrize("expires_at", ["", 0, False, None, [], {}, True, ["2000-01-01"]], ids=repr)
+def test_an_earlier_lock_with_a_damaged_timestamp_still_names_its_holder(tmp_path, expires_at):
+    assert "held by agent-1" in notice_for(tmp_path, {"lock": {"agent": "agent-1", "expires_at": expires_at}})
+
+
+@pytest.mark.parametrize("deadline", [0, 1, 946684800.5, 32472144000, 10**400])
+def test_a_deadline_that_is_a_number_is_a_later_release(tmp_path, deadline):
+    lock = {"agent": "agent-1", "expires_at": OPEN, "expires_at_epoch": deadline}
+    assert notice_for(tmp_path, {"lock": lock}) is None
 
 
 def test_locks_in_text_that_is_not_utf8_are_not_none():

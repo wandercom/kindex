@@ -104,18 +104,18 @@ def _earlier_holder(raw: str) -> str | None:
         raise ValueError("not a mapping")
     if "lock" not in extra:
         return None
-    if not isinstance(extra["lock"], dict):
+    lock = extra["lock"]
+    if not isinstance(lock, dict):
         raise ValueError("a lock that is not a mapping")
-    lock = active_lock({"extra": extra})
-    if lock is None:
+    # Before active_lock, which compares it, or takes the lock for an expired one.
+    deadline = lock.get("expires_at_epoch", 0)
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or not abs(deadline) < float("inf"):
+        raise ValueError("a lock without a deadline")
+    if active_lock({"extra": extra}) is None:
         return None
     if not isinstance(lock.get("agent"), str) or not lock["agent"].strip():
         raise ValueError("a lock without a holder")
-    if "expires_at_epoch" not in lock:
-        return lock["agent"]
-    if isinstance(lock["expires_at_epoch"], bool) or not isinstance(lock["expires_at_epoch"], (int, float)):
-        raise ValueError("a lock without a deadline")
-    return None
+    return None if "expires_at_epoch" in lock else lock["agent"]
 
 
 def unnamed_agent_notice(store: Store, config: Config) -> str | None:
