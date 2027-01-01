@@ -2,10 +2,11 @@
 
 import json
 import random
+from io import BytesIO
 
 import pytest
 
-from kindex.llm import _read_stream, _releasable
+from kindex.llm import _OpenAIResponsesMessages, _PrivateMessages, _read_stream, _releasable
 
 
 @pytest.mark.parametrize(("text", "expected"), [
@@ -68,8 +69,9 @@ def test_split_midnight_continuation_and_blank_line():
     ])
 
 
-def test_ordinary_label_keeps_its_format_and_releases_at_the_quote():
-    line = '23:59:59 Forecast: "Rain eased."'
+@pytest.mark.parametrize("label", ["Forecast", "FortuneCookie"])
+def test_ordinary_label_keeps_its_format_and_releases_at_the_quote(label):
+    line = f'23:59:59 {label}: "Rain eased."'
     _check_stream([(line + "\n", line)])
 
 
@@ -93,6 +95,33 @@ def test_header_split_across_deltas_is_redacted_on_final_flush(label):
         ('kie: item="one?"', None),
         ("\t; other=two", None),
     ], expected_text=label + "Cookie: [REDACTED]")
+
+
+def test_quoted_command_header_waits_for_its_last_field():
+    before = '23:59:59 "Rain eased."'
+    _check_stream([
+        (before + "\nexample -H 'Coo", before),
+        ('kie: item="one." ', None),
+        ("; other=two'", None),
+    ], expected_text=before + "\nexample -H 'Cookie: [REDACTED]'")
+
+
+@pytest.mark.parametrize("prefix", ["23:59:59 ", ">"])
+def test_streamed_and_returned_answers_mask_the_same_header(monkeypatch, prefix):
+    deltas = [prefix + 'Authorization: Digest realm="East?" ', ', nonce="two"\n', '00:00:00 "Clear?"\n']
+    events = [{"type": "response.output_text.delta", "delta": delta} for delta in deltas]
+    events.append({"type": "response.completed", "response": {"output_text": "".join(deltas)}})
+    stream = BytesIO(b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events))
+    monkeypatch.setattr("kindex.llm.urllib.request.urlopen", lambda request, timeout: stream)
+    messages = _PrivateMessages(_OpenAIResponsesMessages(api_key="unused"))
+    shown = []
+    answer = messages.create(
+        model="sample", max_tokens=100, messages=[{"role": "user", "content": "Show the sample log."}],
+        on_text=shown.append,
+    )
+    expected = prefix + 'Authorization: [REDACTED]\n00:00:00 "Clear?"\n'
+    assert "".join(shown) == expected
+    assert answer.content[0].text == expected
 
 
 @pytest.mark.parametrize(("header", "first", "rest"), [
@@ -145,6 +174,7 @@ def test_inline_header_is_protected_before_its_first_quote(header, first):
 @pytest.mark.parametrize(("separator", "tail", "visible"), [
     (" ", "Done.", " Done."),
     ("\n", "Done.", ""),
+    ("\r", "Done.", ""),
     (" ", "other=second", ""),
 ])
 def test_only_inline_auth_allows_trailing_prose(separator, tail, visible):
@@ -155,9 +185,10 @@ def test_only_inline_auth_allows_trailing_prose(separator, tail, visible):
     ], expected_text=f"Report.{separator}Authorization: [REDACTED]{visible}")
 
 
-def test_inline_auth_and_following_prose_in_one_delta():
-    text = "Report. Authorization: Bearer sample. Done.\nNext."
-    masked = "Report. Authorization: [REDACTED] Done.\nNext."
+@pytest.mark.parametrize("separator", [" ", "\u00a0"])
+def test_inline_auth_and_following_prose_in_one_delta(separator):
+    text = f"Report.{separator}Authorization: Bearer sample. Done.\nNext."
+    masked = f"Report.{separator}Authorization: [REDACTED] Done.\nNext."
     _check_stream([(text + "\n", masked)], expected_text=masked + "\n")
 
 
@@ -173,8 +204,8 @@ def test_inline_header_waits_for_a_value_after_blank_lines():
 
 
 @pytest.mark.parametrize(
-    "separator", [" ", "\n", "\n\n", "\n23:59:59 "],
-    ids=["inline", "line", "paragraph", "label"],
+    "separator", [" ", "\n", "\n\n", "\n23:59:59 ", "\r", "\n>"],
+    ids=["inline", "line", "paragraph", "label", "carriage-return", "blockquote"],
 )
 @pytest.mark.parametrize("realm", ["West. End!", "East"])
 def test_header_redaction_at_every_delta_split(separator, realm):
@@ -241,6 +272,26 @@ def test_adjacent_headers_leave_the_preceding_paragraph_releasable():
         ("four", None),
         ("\n\n", masked),
     ], expected_text=paragraph + masked)
+
+
+@pytest.mark.parametrize("label", ["", "23:59:59 ", ">", "> "])
+def test_empty_header_does_not_hide_the_next_header_from_the_redactor(label):
+    before = '23:59:58 "Rain eased."'
+    after = '\n00:00:00 "Clear?"'
+    masked = f"\nCookie:[REDACTED]\n{label}Authorization:\n\n  [REDACTED]" + after
+    _check_stream([
+        (before + f"\nCookie:\n{label}Authorization:\n\n", before),
+        ('  Digest realm="East?" ', None),
+        (', opaque="sample"' + after + "\n", masked),
+    ], expected_text=before + masked + "\n")
+
+
+def test_overlapping_headers_do_not_expose_either_value():
+    _check_stream([
+        ('Cookie:\nitem="one." ; other=two Authorization:\n\n', None),
+        ('  Digest realm="East?" ', None),
+        (', opaque="sample"', None),
+    ], expected_text="Cookie:[REDACTED]\nAuthorization:\n\n  [REDACTED]")
 
 
 @pytest.mark.parametrize("seed", range(10))

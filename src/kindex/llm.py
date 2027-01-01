@@ -14,6 +14,7 @@ import time
 import urllib.error
 import urllib.request
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from types import SimpleNamespace
 
 from .budget import BudgetLedger
@@ -352,8 +353,10 @@ class _OpenAIResponsesMessages:
             cache_creation_input_tokens=0,
             cache_read_input_tokens=cached,
         )
+        # A completed stream repeats the answer, including any inline headers.
+        redact_answer = _redact_stream_text if on_text is not None else redact_text
         return SimpleNamespace(
-            content=[SimpleNamespace(text=redact_text(_extract_openai_text(data)))],
+            content=[SimpleNamespace(text=redact_answer(_extract_openai_text(data)))],
             usage=usage_obj,
         )
 
@@ -361,12 +364,28 @@ class _OpenAIResponsesMessages:
 _SENTENCE_END = re.compile(r'[.!?]"?(?=\s)|\n\s*\n')
 _OPEN_BLOCK = re.compile(r"-----BEGIN [^-\n]*-----")
 _CLOSE_BLOCK = re.compile(r"-----END [^-\n]*-----")
-# A streamed header can follow a timestamp or prose. Use the privacy
-# matcher's header grammar at the start of any whitespace-delimited word.
+# A header may follow a timestamp, a shell quote or a Markdown marker.
+# Start on the name itself, never inside a longer, hyphenated field name.
 _STREAM_HEADER = re.compile(
-    r"(?<!\S)(?=\S)" + _CREDENTIAL_HEADER.pattern.removeprefix("^"),
+    r"(?<![\w-])(?=\w)" + _CREDENTIAL_HEADER.pattern.removeprefix("^"),
     _CREDENTIAL_HEADER.flags,
 )
+_HEADER_LABEL = re.compile(r"""(?:\d{2}:\d{2}:\d{2}[ \t]+)?[>"'` \t]*""")
+
+
+def _stream_headers(text: str) -> Iterator[tuple[re.Match[str], int]]:
+    """Yield each header and the end of the text it should replace."""
+    pos = 0
+    while header := _STREAM_HEADER.search(text, pos):
+        pos = header.end()
+        prefix = header["prefix"]
+        # The privacy matcher allows whitespace across lines. If the value
+        # line contains another header, scan it too, including its continuation.
+        if "\n" in prefix or "\r" in prefix:
+            following = _STREAM_HEADER.search(text, header.end("prefix"))
+            if following and following.start() < pos:
+                pos = following.start()
+        yield header, pos
 
 
 def _releasable(buffer: str) -> int:
@@ -393,14 +412,15 @@ def _releasable(buffer: str) -> int:
     if ends and ":" in buffer:
         # The redactor accepts blank lines after the colon. Match a stand-in
         # value while the real one is pending, without changing the output.
-        for header in _STREAM_HEADER.finditer(buffer + "x"):
+        # Even when two headers overlap, do not cut inside either match.
+        for header, _ in _stream_headers(buffer + "x"):
             protect(header.start(), header.end())
     return ends[-1] if ends else 0
 
 
 def _inline_auth_end(chunk: str) -> int:
     """Keep prose after a single inline auth token once the whole line is known."""
-    line = chunk.partition("\n")[0].rstrip()
+    line = re.split(r"[\r\n]", chunk, maxsplit=1)[0].rstrip()
     if not _CREDENTIAL_HEADER.match(line):
         return 0
     boundary = _SENTENCE_END.search(line)
@@ -412,16 +432,42 @@ def _inline_auth_end(chunk: str) -> int:
     return boundary.end()
 
 
-def _mask_stream_header(header: re.Match) -> str:
+def _mask_stream_header(header: re.Match, stop: int) -> str:
     """Mask a whole header, retaining prose after a single inline token."""
+    if stop < header.end():
+        # A second header starts on the value line. Retain only the line
+        # break, indentation and a recognizable label before that header.
+        name = header["prefix"].rstrip()
+        spacing = header["prefix"][len(name):]
+        label = header.string[header.end("prefix"):stop]
+        return name + REDACTED + spacing + (label if _HEADER_LABEL.fullmatch(label) else "")
     masked = header["prefix"] + REDACTED
+    # Keep matching quotes around a header passed as one argument.
+    if header.start():
+        quote = header.string[header.start() - 1]
+        if quote in ("'", '"') and header[0].endswith(quote):
+            return masked + quote
     if end := _inline_auth_end(header[0]):
         # The preceding sentence arrived in this same chunk.
-        start = header.string.rfind("\n", 0, header.start()) + 1
-        before = header.string[start:header.start()].rstrip()
-        if before.removesuffix('"').endswith((".", "!", "?")):
+        if re.search(r'[.!?]"?[^\S\r\n]+\Z', header.string[:header.start()]):
             masked += header[0][end:]
     return masked
+
+
+def _redact_stream_text(text: str) -> str:
+    """Apply the same whole-header masking to callbacks and the completed answer."""
+    if ":" in text:
+        # Mask a multiline key before a header can consume its opening marker.
+        text = _PRIVATE_KEY.sub(REDACTED, text)
+        parts = []
+        start = 0
+        for header, stop in _stream_headers(text):
+            parts.append(text[start:header.start()])
+            parts.append(_mask_stream_header(header, stop))
+            start = stop
+        parts.append(text[start:])
+        text = "".join(parts)
+    return redact_text(text)
 
 
 def _read_stream(response, on_text) -> dict:
@@ -433,16 +479,12 @@ def _read_stream(response, on_text) -> dict:
     at_line_start = True
 
     def show(chunk: str) -> None:
-        if ":" in chunk:
-            # A header value can contain the opening marker of a key.
-            chunk = _PRIVATE_KEY.sub(REDACTED, chunk)
-            # If the preceding sentence already went to the callback, the
-            # line-based redactor would otherwise swallow the trailing prose.
-            if not at_line_start and (end := _inline_auth_end(chunk)):
-                on_text(redact_text(chunk[:end]))
-                chunk = chunk[end:]
-            chunk = _STREAM_HEADER.sub(_mask_stream_header, chunk)
-        on_text(redact_text(chunk))
+        # If the preceding sentence already went to the callback, the
+        # line-based redactor would otherwise swallow the trailing prose.
+        if not at_line_start and (end := _inline_auth_end(chunk)):
+            on_text(redact_text(chunk[:end]))
+            chunk = chunk[end:]
+        on_text(_redact_stream_text(chunk))
 
     for raw in response:
         line = raw.decode("utf-8", "replace").strip()
