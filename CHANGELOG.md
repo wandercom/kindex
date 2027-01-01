@@ -15,6 +15,163 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   when the config loads. Only the user's config may set it: a
   repository's `.kin/config` cannot hide node types from the prime.
 
+## [0.57.0] - 2026-12-31
+
+### Added
+- A note says whether it still holds wherever it is read: search, ask, context,
+  show, lists, recent, status and session start, over MCP and the command line,
+  and in tasks, watches, modes, rooms and a resumed session.
+  It has ended (with the day, the reason and what replaced it), has not begun,
+  is disputed by another current note, or describes a file that changed since.
+  The state is worked out on each read from what the note already records, so
+  there is nothing to migrate. JSON output carries it as `state`.
+- Search, ask and context name the matching notes that no longer hold, up to
+  five, apart from the results: `No longer in force (these match, but don't act
+  on them)`. A search that finds only those says so instead of "No results".
+  They take only the room that the current notes leave in a token budget. With
+  no room at all `[N ended]` still says that they exist, a few tokens over.
+- A state never names a note that the read itself withholds (another client's,
+  one the tag filter leaves out, an unverified one under `trusted_only`). It says
+  `another note, not shown here`.
+  `trusted_only` still returns verified notes alone.
+- `add` takes `expires`, the last day a note holds, over MCP as `edit` and
+  `supersede` already did. On the command line `kin add --expires` works for
+  every type of note. A dated note is saved as written: with the type and tags
+  it was given, and without extraction, guessed domains, merging by title or
+  automatic links, which could move the text away from its date.
+
+### Changed
+- `[stale-referent]` in search and context reads
+  `[check: the file it describes has changed since]`.
+- Session start shows up to ten constraints and ten directives, not three, and
+  says how many it leaves out. Context blocks say how many they leave out too.
+- The tools that change notes (`add`, `edit`, `supersede`, `invalidate`,
+  `verify`, `link`, `learn`) refuse a field they don't have, name it and list
+  the ones they take. They used to ignore it and report success.
+- `kin add --expires` refuses a date that isn't YYYY-MM-DD, an empty one too.
+
+### Fixed
+- A withdrawn note (`invalidate`) no longer reads as live. Search, ask, context,
+  status, attention and session start took a note's archive status and `expires`
+  into account but not `invalid_at` or `valid_at`, so a rule that had been lifted
+  came back as a current one, and one dated for later applied at once.
+- `invalidate` keeps its reason (`disposition_code`) with the note, where every
+  read shows it. It was only written to the activity log. A reason logged before
+  this version is read from there.
+- A withdrawn, replaced or expired task, watch, mode or room is not offered as an
+  active one. A rule lifted after the attention review chose it is not handed
+  over, up to the moment the hook prints, nor recorded as delivered.
+- An attention hook whose next review fails still says the notes it already has.
+  A note it could not print is not recorded as delivered and can be chosen again.
+- Hooks and reviews that run at once in one conversation no longer undo each
+  other's record of what was said, reserved, counted or switched off.
+- Notes that no longer hold take no place in the keyword, semantic or recent
+  window that current notes compete for. `kin codebook` and predicted notes
+  leave them out.
+- An export for the organisation or the public leaves out the reason a note was
+  withdrawn, as it already did for a replacement.
+- A stored date that no calendar can place (year 1 or 9999 with an offset) no
+  longer stops a read. The note counts as ended, or as not begun.
+- Expired notes no longer fill the search window and push live matches out.
+- The compact hook stages decisions and open questions for review along with
+  concepts. It found all three and kept only the concepts.
+- What the compact hook found is kept until it is stored. The hook marked a
+  transcript as read before it staged the notes, so one failed write lost them.
+  Now the next run stages the ones that are waiting, without extracting again.
+  The hook says how many are waiting or were refused. A note leaves the waiting
+  list as it is staged, so one that was reviewed since is not staged again, also
+  when two hooks read one transcript at once.
+- A captured title of more than one line no longer gets its note refused.
+- Many small faults in how search excerpts are cut, how dates with an offset are
+  read and ordered, how extracted text is matched to its source and how imported
+  evidence is checked.
+
+## [0.56.0] - 2026-12-29
+
+### Added
+- Grok Build (xAI's `grok` CLI) is a supported client: `kin setup-grok-mcp`,
+  `kin setup-grok-hooks` and `kin setup-grok-rules --install`. The graph context
+  arrives with the session's first tool call, because Grok Build discards hook
+  output at session start. Grok Build also runs the hooks it finds in the Claude
+  and Cursor settings; once its own are installed, Kindex's hooks for those
+  clients stay silent there. Reminders can wake it (`--wake grok`), supervision
+  health reads its receipts, and `kin attach` reports it as a sixth harness.
+- `kin attach` reports, for each agent client on the machine, whether Kindex is
+  connected and used, and `kin attach --plan` lists the steps that would connect
+  it. Neither writes anything.
+- `kin task copy` keeps what the tool that plans a task last said about it, read
+  as `planned-task/1` messages from standard input (`task_copy` over MCP). The copy shows whose task it
+  is, who has it and when that was read. Claiming, changing, releasing or
+  finishing it here is refused (`task_copy`), with or without force, because the
+  planner would never hear of it. The highest version wins, whichever arrives last.
+  Tasks that start in Kindex work as before.
+
+### Changed
+- The [function-hooks guide](docs/claude-function-hooks.md) no longer installs
+  signet-eval. It installs only Kindex's hooks, says how the two work together
+  where signet-eval is already there, and covers taking it off a machine.
+
+### Fixed
+- `kin kinbase sync`, `kinbase_explain` and `kinbase_status` ask Kinbase what
+  stands as of the newest signed snapshot it has verified. Left to its default,
+  current Kinbase answers as of the clock it recorded when the machine was set
+  up, so sync archived facts signed since. A Kinbase too old for that word is
+  asked without it, and sync leaves alone any key it answered as of an instant
+  before one of that key's facts took effect, listing it as `answered_too_early`.
+- Dream marks a pending suggestion `stale` once an endpoint has left the graph
+  (deleted, archived, moved to another graph or retitled), when that endpoint
+  must once have existed: a `node_id` endpoint, or a title the cross-component
+  producer took from a node. These could never apply, stayed in `kin suggest`,
+  and drew a "suggestions were not auto-applied" warning on every run. Other
+  titles may name a concept still to be added and stay pending. The dream
+  result reports `suggestions_retired`. A retired pair can be raised again
+  once both nodes are back.
+- A readable SQLite file without archive tables in the archive directory (a
+  graph backup left there, say) no longer makes every node fail to archive
+  with "Archive collision check failed". An unreadable file still refuses,
+  and the failure now names it.
+- A suggestion that names a superseded node by title resolves to the node
+  that superseded it. The successor keeps the same title, so both matched,
+  and the suggestion was refused as ambiguous in `kin suggest --accept` and
+  warned about on every dream run. Only a superseded node whose successor
+  answers the same name gives way; two current nodes of one title, or a node
+  that reuses a retitled node's old title, are still ambiguous.
+
+## [0.55.0] - 2026-12-26
+
+### Added
+- Read-only selected evidence manifests and shadow proposal replay. Their
+  commitments do not authorize promotion or establish delivery or use.
+- Chronological shadow evaluation for decision utility and read-only capture of
+  prospective evidence.
+- Opt-in task admission bound to current Signet receipts, with local proof and
+  read-only observation records; no new grant of authority.
+- Synthetic channel, topic, and decider fixtures and an owner-local versioned
+  draft metadata plan editor. These are not live authorization or channel changes.
+
+### Fixed
+- `kin cron` no longer repeats its two most expensive passes when they have
+  nothing to do. Graph hygiene skips an orphan whose title search found no
+  connected node until its title changes or 24 hours pass, so auto-linking an
+  orphan to a newly connected node can now lag by up to a day. The stale
+  embedding scan judges freshness in bulk instead of joining to the vector
+  table once per node.
+
+## [0.54.3] - 2026-12-14
+
+### Fixed
+- The Claude plugin's MCP launcher (`scripts/claude-plugin/kin-mcp`) is executable
+  again. Without the exec bit Claude Code failed to start the plugin's `kindex`
+  server (EACCES), agents concluded Kindex was down, fell back to the `kin` CLI,
+  and Signet's Kindex edit gate (which counts MCP calls) refused every edit.
+- `scripts/sync-version.sh` keeps each file's mode. It renamed a `mktemp` copy
+  (mode 600) over every file it versioned, which is how the launcher lost its exec
+  bit at release; `test_claude_plugin_launchers_are_executable` now guards it.
+- Cursor sessions now get the session-start prime like Claude, Codex, Antigravity
+  and OpenCode. `kin setup-cursor-hooks` adds `kin prime --for hook --adapter cursor`
+  on `sessionStart` beside the supervisor hook, and `kin prime` renders Cursor's
+  `additional_context` envelope. Reinstalling is idempotent; uninstall removes both.
+
 ## [0.54.2] - 2026-11-12
 
 ### Fixed

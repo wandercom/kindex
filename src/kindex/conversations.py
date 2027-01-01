@@ -833,11 +833,11 @@ Facts:
 def _profile_subjects(store: Store) -> dict[str, list[dict]]:
     rows = store.conn.execute(
         "SELECT id FROM nodes WHERE json_extract(extra, '$.kind') = 'conversation-fact'").fetchall()
-    from .store import node_expired
+    from .trust import holds
 
     by: dict[str, list[dict]] = {}
     for node in (store.get_node(r[0]) for r in rows):
-        if not node or node_expired(node):
+        if not node or not holds(node):
             continue
         subject = " ".join(str((node.get("extra") or {}).get("subject") or "").split())
         if subject and subject.lower() not in ("assistant", "unknown", "none", "n/a"):

@@ -30,11 +30,12 @@ import functools
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 
 from .config import Config
 from .llm import calculate_cost, get_client, response_text
-from .store import Store, node_expired
+from .store import Store
+from .trust import holds, state_of
 
 _RRF_K = 60
 
@@ -319,24 +320,61 @@ def answer_clock(store: Store, as_of=None) -> datetime | None:
 
 
 @functools.lru_cache(maxsize=4096)
-def _parse_date(raw: str) -> datetime | None:
-    from dateutil import parser
-
+def _parse_date(raw: str, *, aware: bool = False) -> datetime | None:
     try:
-        return parser.parse(raw, fuzzy=True).replace(tzinfo=None)
+        try:
+            stamp = raw.strip()
+            parsed = datetime.fromisoformat(stamp)
+            # fromisoformat can collapse offsets smaller than one second to UTC.
+            if aware and parsed.tzinfo is timezone.utc:
+                fraction = re.search(r"([+-])(?:00:00:00|000000)[.,](\d{1,6})\d*$", stamp)
+                if fraction:
+                    micros = int(fraction[1] + fraction[2].ljust(6, "0"))
+                    parsed = parsed.replace(tzinfo=timezone(timedelta(microseconds=micros)))
+        except ValueError:
+            from dateutil import parser
+
+            # dateutil reverses the sign after GMT or UTC. Strip the prefix
+            # independently of any trailing zone label.
+            raw = re.sub(
+                r"(?<![a-z])(?:GMT|UTC)([+-]\d+(?::\d{2})?)"
+                r"(?:\s*(?:\([^()]*\)|\[[^\]]*\]))?",
+                r"\1", raw, flags=re.IGNORECASE,
+            )
+            parsed = parser.parse(raw, fuzzy=True)
+        # Treat naive recordings as UTC. Annotations use the local calendar day.
+        if aware:
+            return parsed if parsed.utcoffset() is not None else parsed.replace(tzinfo=timezone.utc)
+        return parsed.replace(tzinfo=None)
     except (ValueError, OverflowError):
         return None
 
 
-def node_date(node: dict) -> datetime | None:
-    """When a node's content was recorded: its provenance time, else its creation."""
+def _recording(node: dict, *, aware: bool) -> tuple[datetime | None, str]:
     for key in ("prov_when", "created_at"):
         raw = node.get(key)
         if raw:
-            parsed = _parse_date(str(raw))
+            parsed = _parse_date(str(raw), aware=aware)
             if parsed is not None:
-                return parsed
-    return None
+                return parsed, str(raw)
+    return None, ""
+
+
+def node_date(node: dict) -> datetime | None:
+    """When a node's content was recorded: its provenance time, else its creation."""
+    return _recording(node, aware=False)[0]
+
+
+def _recording_key(node: dict) -> tuple[timedelta, str] | None:
+    recorded, raw = _recording(node, aware=True)
+    if recorded is None:
+        return None
+    # datetime truncates fractional seconds at six digits. Compare the remaining
+    # decimal places lexically, treating trailing zeroes as equal precision.
+    fraction = re.search(r"[Tt\s]\d{2}:?\d{2}:?\d{2}[.,]\d{6}(\d+)", raw)
+    # Subtraction accounts for the offset even when the UTC year would be 0 or 10000.
+    elapsed = recorded - datetime.min.replace(tzinfo=timezone.utc)
+    return elapsed, fraction[1].rstrip("0") if fraction else ""
 
 
 def node_text(node: dict) -> str:
@@ -576,7 +614,15 @@ def gather(store: Store, queries: list[str], top_k: int, stats: dict | None = No
         if window:
             deep = hybrid_search(store, q, top_k=max(top_k, WINDOW_TOP_K), **extra)
             rankings.append([n for n in deep if in_window(n, window)][:top_k])
-    return _scoped(fuse(rankings))
+    return _with_state(store, _scoped(fuse(rankings)))
+
+
+def _with_state(store: Store, nodes: list[dict]) -> list[dict]:
+    """Records on each node what a reader must know about whether it holds
+    (that it is disputed, or its file changed) for `assemble` to print."""
+    for node in nodes:
+        node["state_note"] = state_of(store, node, admits=_SCOPE.get()).mark()
+    return nodes
 
 
 def in_window(node: dict, window: tuple[datetime, datetime]) -> bool:
@@ -604,14 +650,12 @@ def fuse(rankings: list[list[dict]], key=lambda node: node["id"]) -> list[dict]:
 def every_fact(store: Store, cap_tokens: int) -> list[dict]:
     """Every current conversation fact in the graph, oldest first, when together
     they fit in `cap_tokens`; else none. A small memory can be shown whole."""
-    from .store import node_expired
-
     rows = store.conn.execute(
         "SELECT * FROM nodes WHERE json_extract(extra, '$.kind') = 'conversation-fact'").fetchall()
     facts, total = [], 0
     for row in rows:
         node = store._row_to_dict(row)
-        if node.get("status") in ("archived", "superseded") or node_expired(node) or not _visible(node):
+        if not holds(node) or not _visible(node):
             continue
         total += estimate_tokens(node.get("content") or "") + 20
         if total > cap_tokens:
@@ -627,10 +671,9 @@ def standing_directives(store: Store, digest: bool = False) -> list[dict]:
     confirmed true`), unless `digest` (ask.digest_directives) takes them all."""
     from .store import unconfirmed_digest_directive
 
-    today = date.today().isoformat()
     out = []
     for node in store.all_nodes(node_type="directive", limit=200):
-        if node.get("status") in ("archived", "superseded") or node_expired(node, today=today):
+        if not holds(node):
             continue
         if not digest and unconfirmed_digest_directive(node):
             continue
@@ -859,7 +902,7 @@ def assemble(results: list[dict], directives: list[dict], budget_tokens: int,
                 lines.append(line)
         return [header, *lines] if lines else []
 
-    directive_part = listed([node_text(d) for d in directives], DIRECTIVES_HEADER)
+    directive_part = listed([node_text(d) + d.get("state_note", "") for d in directives], DIRECTIVES_HEADER)
     profile_part: list[str] = []
     for node in profiles or []:
         name = graph_text((node.get("extra") or {}).get("entity") or node.get("title") or "", single_line=True)
@@ -878,6 +921,8 @@ def assemble(results: list[dict], directives: list[dict], budget_tokens: int,
         name = f"{label(node)}: " if label else ""
         note = evidence_note(node)
         note = f"\n({graph_text(note)})" if note else ""
+        if not label and node.get("state_note"):
+            note = f" {graph_text(node['state_note'], single_line=True)}{note}"
         if is_fact(node):
             when = (node.get("extra") or {}).get("fact_date") or "undated"
             source = (node.get("extra") or {}).get("source") if fact_sources else None
@@ -944,11 +989,12 @@ def assemble(results: list[dict], directives: list[dict], budget_tokens: int,
         return Assembly(text, estimate_tokens(text), chosen, omitted, truncated, lines)
 
     def source_key(node):
+        recorded = _recording_key(node) or (timedelta.max, "")
         if not history_coverage and not source_order:
-            return (node_date(node) or datetime.max, node.get("created_at") or "", order[node["id"]])
+            return (recorded, node.get("created_at") or "", order[node["id"]])
         extra = node.get("extra") or {}
         position = extra.get("position")
-        return (node_date(node) or datetime.max,
+        return (recorded,
                 str(extra.get("conversation_id") or node.get("prov_source") or node["id"]),
                 position if isinstance(position, int) else -1, order[node["id"]])
     chosen.sort(key=source_key)
@@ -1069,7 +1115,7 @@ def surface_latest(results: list[dict], terms: set[str], window: int = 30, earli
     best, best_when = None, None
     for i, node in enumerate(results[:window]):
         words = {_stem(w) for w in _WORD.findall((node_text(node) or "").lower())}
-        when = node_date(node)
+        when = _recording_key(node)
         if len(terms & words) >= need and when and (best_when is None or (when < best_when if earliest else when > best_when)):
             best, best_when = i, when
     if best is None or best == 0:
@@ -1167,9 +1213,8 @@ def question_profiles(store: Store, question: str, limit: int = 2) -> list[dict]
     about: those it names, and the user's own when it speaks of "I" or "my"."""
     rows = store.conn.execute(
         "SELECT id FROM nodes WHERE json_extract(extra, '$.kind') = 'entity-profile'").fetchall()
-    today = date.today().isoformat()
     profiles = [n for n in (store.get_node(r[0]) for r in rows)
-                if n and n.get("status") not in ("archived", "superseded") and not node_expired(n, today=today)]
+                if n and holds(n)]
     words = {w.lower() for w in _WORD.findall(question.lower())}
     chosen = []
     for node in profiles:
@@ -1582,7 +1627,7 @@ def bounded_conversation_sources(store: Store) -> list[dict]:
         "AND (json_extract(extra, '$.kind') IS NULL OR json_extract(extra, '$.kind') = 'chunk')"
     ).fetchall()
     nodes = _scoped([store._row_to_dict(row) for row in rows])
-    return [n for n in nodes if not node_expired(n) and not (n.get("extra") or {}).get("kinbase")]
+    return [n for n in nodes if holds(n) and not (n.get("extra") or {}).get("kinbase")]
 
 
 WITNESS_SCHEMA = {
@@ -1854,7 +1899,6 @@ def large_claim_denial_hits(store: Store, question: str) -> list[dict]:
         return []
     denial = re.compile(r"\bnever\b|\b(?:have|has|had) not\b|\bnot yet\b|"
                         r"\b(?:haven't|hasn't|hadn't)\b", re.I)
-    today = date.today().isoformat()  # expiry is real time, not the archive clock
     rows = store.conn.execute(
         "SELECT * FROM nodes WHERE status NOT IN ('archived', 'superseded') "
         "AND prov_activity = 'conversation-ingest' "
@@ -1868,7 +1912,7 @@ def large_claim_denial_hits(store: Store, question: str) -> list[dict]:
         node = store._row_to_dict(row)
         if not _visible(node):
             continue
-        if not node_expired(node, today=today) and not (node.get("extra") or {}).get("kinbase"):
+        if holds(node) and not (node.get("extra") or {}).get("kinbase"):
             groups.setdefault(str(node["extra"]["conversation_id"]), []).append(node)
     runs = []
     for nodes in groups.values():
@@ -2220,7 +2264,6 @@ def large_slack_assembly(store: Store, results: list[dict], question: str,
         if (n.get("extra") or {}).get("conversation_id") is not None))
     candidates = []
     visible = " ".join(baseline.split())
-    today = date.today().isoformat()  # expiry is real time, not the archive clock
     for conv in conversations:
         rows = store.conn.execute(
             "SELECT id FROM nodes WHERE json_extract(extra, '$.conversation_id') = ? "
@@ -2228,8 +2271,7 @@ def large_slack_assembly(store: Store, results: list[dict], question: str,
             "json_extract(extra, '$.kind') = 'chunk') "
             "ORDER BY json_extract(extra, '$.position'), id", (conv,)).fetchall()
         nodes = _scoped([n for row in rows if (n := store.get_node(row[0]))
-                 and n.get("status") not in ("archived", "superseded")
-                 and not node_expired(n, today=today)
+                 and holds(n)
                  and (window is None or in_window(n, window))])
         # Rejoin continuation chunks, but never bridge a missing/archived chunk.
         runs, raw, offsets, anchors, previous = [], "", [], [], None
@@ -2351,8 +2393,7 @@ def large_evidence_pack(store: Store, results: list[dict], queries: list[str],
         node = store.get_node(row[0])
         if node is not None and not _visible(node):
             continue
-        if (node and node.get("status") not in ("archived", "superseded")
-                and not node_expired(node, today=date.today().isoformat())
+        if (node and holds(node)
                 and (window is None or in_window(node, window))):
             pool.append(node)
     if not queries:
@@ -3363,7 +3404,6 @@ def verification_nodes(store: Store, seeds: list[dict], results: list[dict], ter
     the room. Digest edges are provenance, not precise supporting spans."""
     groups: list[list[dict]] = []
     seen = set()
-    today = date.today().isoformat()
     for node in seeds + results:
         extra = node.get("extra") or {}
         conv = extra.get("conversation_id")
@@ -3380,8 +3420,7 @@ def verification_nodes(store: Store, seeds: list[dict], results: list[dict], ter
             chunks = _scoped([n for r in rows if (n := store.get_node(r[0]))])
             if not chunks:
                 chunks = [node]  # a source-less note remains explicitly derived evidence
-        chunks = [n for n in chunks if n.get("status") not in ("archived", "superseded")
-                  and not node_expired(n, today=today)]
+        chunks = [n for n in chunks if holds(n)]
         if chunks:
             groups.append(chunks)
         if len(groups) >= 8:
@@ -3668,7 +3707,7 @@ def dialogue_source_sessions(store: Store) -> list[dict]:
     if len(rows) > 2000:
         return []
     sources = _scoped([store._row_to_dict(row) for row in rows])  # before sessions are joined
-    sources = [n for n in sources if not node_expired(n)]
+    sources = [n for n in sources if holds(n)]
     if (not sources or any((n.get("extra") or {}).get("kinbase") for n in sources)
             or sum(len(n.get("content") or "") for n in sources) > 256_000
             or not named_dialogue(sources, look=len(sources))):
@@ -3727,7 +3766,7 @@ def dialogue_session_order(store: Store, sessions: list[dict], results: list[dic
     for row in (rows if len(rows) <= 4000 else []):
         node = store._row_to_dict(row)
         session = key(node)
-        if session in index and not node_expired(node) and _visible(node):
+        if session in index and holds(node) and _visible(node):
             index[session] += "\n" + node_text(node)
     words = {k: query_terms(value) for k, value in index.items()}
     all_terms = query_terms(*queries)
@@ -3822,7 +3861,7 @@ def archive_reference(store: Store, results: list[dict], as_of=None):
         "AND json_extract(extra, '$.kind') IS NULL "
         "AND (prov_activity = 'conversation-ingest' OR json_extract(extra, '$.conversation_id') IS NOT NULL)"
     ).fetchall() if _SCOPE.get() is not None else store.conn.execute(
-        "SELECT prov_when, extra FROM nodes WHERE status NOT IN ('archived', 'superseded') "
+        "SELECT prov_when, extra, valid_at, invalid_at FROM nodes WHERE status NOT IN ('archived', 'superseded') "
         "AND json_extract(extra, '$.kind') IS NULL "
         "AND (prov_activity = 'conversation-ingest' OR json_extract(extra, '$.conversation_id') IS NOT NULL)"
     ).fetchall()
@@ -3833,7 +3872,7 @@ def archive_reference(store: Store, results: list[dict], as_of=None):
         if not re.search(r"\b(?:19|20)\d{2}\b", row["prov_when"] or ""):
             continue
         when = _parse_date(row["prov_when"])
-        if when is not None and not node_expired({"extra": json.loads(row["extra"] or "{}")}):
+        if when is not None and holds(dict(row)):
             dates.append(when)
     return max(dates).date().isoformat() if dates else as_of
 
@@ -4098,7 +4137,7 @@ def _answer(store: Store, question: str, config: Config, client, ledger, as_of, 
     balanced = cfg.history_coverage and complete and not cfg.verify
     if balanced:
         results = history_order(results)
-    directives = standing_directives(store, digest=cfg.digest_directives)
+    directives = _with_state(store, standing_directives(store, digest=cfg.digest_directives))
     refs = {n["id"]: f"r{i + 1}" for i, n in enumerate(results)}
     if cfg.verify:
         system = answer_system(intent if cfg.rules == "intent" else None, complete, options=cfg)
@@ -4285,7 +4324,7 @@ def _answer(store: Store, question: str, config: Config, client, ledger, as_of, 
                     sequence=cfg.large_topic_sequence)
             if inventory:
                 refs = {n["id"]: f"r{i + 1}" for i, n in enumerate(reread_results)}
-            wider = assemble(reread_results, standing_directives(store, digest=cfg.digest_directives), reread_budget, team,
+            wider = assemble(reread_results, _with_state(store, standing_directives(store, digest=cfg.digest_directives)), reread_budget, team,
                              note_omitted=False, label=(lambda n: refs[n["id"]]) if inventory else None,
                              profiles=question_profiles(store, question) if cfg.profiles and wants_profile(question, intent)
                              else None, terms=None, history_coverage=balanced, date_anchors=cfg.date_anchors,

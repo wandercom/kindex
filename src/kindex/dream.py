@@ -645,6 +645,10 @@ def dream_lightweight(
         )
         suggested += 1
 
+    # A suggestion whose endpoint has left the graph can never apply; retire
+    # it before auto-apply, which would otherwise warn about it every run.
+    retired = store.retire_departed_suggestions(dry_run=dry_run)
+
     # Auto-apply pending suggestions
     applied = 0
     if not dry_run:
@@ -658,6 +662,7 @@ def dream_lightweight(
     results["suggestion_cap"] = max_new_suggestions
     results["suggestion_capped"] = suggestion_capped
     results["suggestions_applied"] = applied
+    results["suggestions_retired"] = retired
 
     return results
 

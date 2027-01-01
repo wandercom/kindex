@@ -21,6 +21,8 @@ import datetime
 import json
 from typing import TYPE_CHECKING, Optional
 
+from .trust import holds, state_mark, with_state
+
 if TYPE_CHECKING:
     from .store import Store
 
@@ -208,7 +210,7 @@ def list_modes(store: Store) -> list[dict]:
     """List all modes."""
     # Get all nodes tagged with 'mode' domain
     results = store.all_nodes(tags=["mode"], limit=50)
-    return [r for r in results if r.get("title", "").startswith("mode:")]
+    return with_state(store, (r for r in results if r.get("title", "").startswith("mode:")))
 
 
 def activate_mode(store: Store, name: str, session_context: str | None = None) -> str:
@@ -220,11 +222,12 @@ def activate_mode(store: Store, name: str, session_context: str | None = None) -
     """
     mode = get_mode(store, name)
 
-    # Check defaults if not in graph
-    if not mode:
+    # Check defaults if not in graph, or the graph's own no longer holds
+    if not mode or not holds(mode):
         default = DEFAULT_MODES.get(name)
         if not default:
-            return f"Mode not found: {name}"
+            return (f"Mode {name} is not in force:{state_mark(*with_state(store, [mode]))}" if mode
+                    else f"Mode not found: {name}")
         primer = default["primer"]
         boundary = default["boundary"]
         permissions = default["permissions"]
@@ -332,7 +335,7 @@ def format_mode_list(modes: list[dict], defaults: dict | None = None) -> str:
         last = extra.get("last_activated", "never")
         if last and last != "never":
             last = last[:10]
-        lines.append(f"  {name:<15} {sessions:>3} sessions  last: {last}")
+        lines.append(f"  {name:<15} {sessions:>3} sessions  last: {last}{state_mark(m)}")
 
     # Show defaults not yet in graph
     if defaults:
@@ -366,7 +369,7 @@ def format_mode_detail(name: str, mode: dict | None = None,
         return f"Mode not found: {name}"
 
     return (
-        f"Mode: {name}\n"
+        f"Mode: {name}{state_mark(mode or {})}\n"
         f"Description: {desc}\n"
         f"Sessions: {sessions}\n"
         f"\n--- Primer ---\n{primer}\n"

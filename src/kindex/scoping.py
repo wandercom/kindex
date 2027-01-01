@@ -34,6 +34,9 @@ def extra_conversation_id(extra: dict[str, Any] | None) -> str:
         value = extra.get(key)
         if value:
             return str(value)
+        # Normalize JSON numeric zero (including -0.0), excluding false.
+        if type(value) in (int, float) and value == 0:
+            return "0"
     return ""
 
 

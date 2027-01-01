@@ -353,8 +353,11 @@ sys.exit(1)
     executable.write_text("#!" + sys.executable + "\n" + source)
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(binary_dir) + os.pathsep + os.environ.get("PATH", ""))
+    # The first turn must time out after init (the fixture then sleeps two
+    # minutes); later turns exit at once. A loaded runner can take a second
+    # just to start Python, so no turn is held to one second.
     cfg = Config(data_dir=str(tmp_path / "data"), sim={
-        "enabled": True, "backend": "claude", "agent_timeout": 1,
+        "enabled": True, "backend": "claude", "agent_timeout": 5,
         "max_conversation_reviews": 5, "max_daily_reviews": 10,
     })
     try:
@@ -362,8 +365,10 @@ sys.exit(1)
         assert first.get("status") != "ok", first
         assert (receipts / "provider.pid").exists(), "Fixture must emit init and enter the timeout path"
         assert len(rows(receipts / "calls.jsonl")) == 1
+        resumed_config = cfg.model_dump()
+        resumed_config["sim"]["agent_timeout"] = 60
         for admission in (2, 3):
-            result = native.run_review(Config(**cfg.model_dump()), "claude-init-before-flush",
+            result = native.run_review(Config(**resumed_config), "claude-init-before-flush",
                                        f"Fresh admission {admission} with explicit known identity")
             assert result.get("status") != "ok", result
             calls = rows(receipts / "calls.jsonl")

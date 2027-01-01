@@ -53,8 +53,8 @@ def prime_context(
     Returns a string suitable for CLAUDE.md injection.
     """
     from .agent_adapters import adapter_scoped_out
-    from .retrieve import detect_domain_from_path, hybrid_search
-    from .store import node_expired
+    from .retrieve import admission, detect_domain_from_path, hybrid_search
+    from .trust import holds, state_of
 
     # Section shields: a failure in one section degrades that section and
     # the rest still renders. Ledger events are DEFERRED — one failed hook
@@ -81,7 +81,14 @@ def prime_context(
             # Use the directory name as a fallback search term
             topic = os.path.basename(cwd)
 
-    # Search for relevant nodes (expired and other-client nodes never
+    admits = admission(store, adapter)
+
+    def mark(node: dict) -> str:
+        """What a reader must know about whether the note holds, if anything."""
+        text = state_of(store, node, admits=admits).mark()
+        return " " + graph_text(redact_text(text), 300, single_line=True) if text else ""
+
+    # Search for relevant nodes (ended and other-client nodes never
     # surface). Per-node filtering: one bad node is skipped, never allowed
     # to zero the section, and a failed search still primes the rest.
     # Configured types (prime.exclude_types) are filtered inside the search,
@@ -109,7 +116,7 @@ def prime_context(
     results = []
     for r in raw_results:
         try:
-            if not node_expired(r) and not adapter_scoped_out(r.get("tags"), adapter):
+            if holds(r) and not adapter_scoped_out(r.get("tags"), adapter):
                 if reattach_unknowns:
                     attach_unknowns(store, r)
                 results.append(redact(r))
@@ -153,6 +160,7 @@ def prime_context(
                     entry += f": {content}"
                 if connected:
                     entry += f" [{connected}]"
+                entry += mark(r)
                 # Imported Kinbase evidence carries its governance label and
                 # open Unknowns on the same entry, so the budget keeps or
                 # drops them together (context blocks already did this).
@@ -164,7 +172,7 @@ def prime_context(
                 continue  # one malformed node never zeroes the prime
             concept_entries.append(entry)
 
-    # -- Active operational nodes (expired ones are skipped in every section) --
+    # -- Active operational nodes (ended ones are skipped in every section) --
     # Client-scoped nodes (e.g. an Antigravity hook-protocol directive) are dropped
     # when a different client is priming, mirroring the attention-hook scoping.
     # Per-node filtering here too: a malformed operational node is skipped,
@@ -180,20 +188,20 @@ def prime_context(
         kept = []
         for n in v:
             try:
-                if not node_expired(n) and not adapter_scoped_out(n.get("tags"), adapter):
+                if holds(n) and not adapter_scoped_out(n.get("tags"), adapter):
                     kept.append(redact(n))
             except Exception:
                 continue
         ops[k] = kept
 
     if ops["constraints"]:
-        lines.append("### Active constraints")
-        for c in ops["constraints"][:3]:
+        lines.append("### Active constraints" + _in_all(ops["constraints"], STANDING_RULES_SHOWN, "constraint"))
+        for c in ops["constraints"][:STANDING_RULES_SHOWN]:
             try:
                 extra = c.get("extra")
                 extra = extra if isinstance(extra, dict) else {}
                 action = graph_text(extra.get("action", "warn"), 20, single_line=True)
-                entry = f"- [{action}] {graph_text(c['title'], 200, single_line=True)}"
+                entry = f"- [{action}] {graph_text(c['title'], 200, single_line=True)}{mark(c)}"
             except Exception:
                 continue
             lines.append(entry)
@@ -202,8 +210,8 @@ def prime_context(
     if ops["watches"]:
         import datetime as _dt
         today = _dt.date.today().isoformat()
-        lines.append("### Watches")
-        for w in ops["watches"][:5]:
+        lines.append("### Watches" + _in_all(ops["watches"], WATCHES_SHOWN, "watch"))
+        for w in ops["watches"][:WATCHES_SHOWN]:
             try:
                 extra = w.get("extra")
                 extra = extra if isinstance(extra, dict) else {}
@@ -230,8 +238,8 @@ def prime_context(
         lines.append("")
 
     if ops["directives"]:
-        lines.append("### Directives")
-        for d in ops["directives"][:2]:
+        lines.append("### Directives" + _in_all(ops["directives"], STANDING_RULES_SHOWN, "directive"))
+        for d in ops["directives"][:STANDING_RULES_SHOWN]:
             try:
                 extra = d.get("extra")
                 extra = extra if isinstance(extra, dict) else {}
@@ -239,6 +247,7 @@ def prime_context(
                 entry = f"- {graph_text(d['title'], 200, single_line=True)}"
                 if scope:
                     entry += f" [scope: {scope}]"
+                entry += mark(d)
             except Exception:
                 continue
             lines.append(entry)
@@ -277,7 +286,7 @@ def prime_context(
                     target_node = store.peek_node(target_id)
                     if (target_node is None
                             or (target_node.get("status") or "active") != "active"
-                            or node_expired(target_node)):
+                            or not holds(target_node)):
                         continue
                     if scoping:
                         domains = store.get_node_domains(target_id)
@@ -303,7 +312,7 @@ def prime_context(
         from .sessions import get_active_tag
 
         active_tag = redact(get_active_tag(store, project_path=os.getcwd()))
-        if active_tag and node_expired(active_tag):
+        if active_tag and not holds(active_tag):
             active_tag = None
         if active_tag:
             extra = active_tag.get("extra") or {}
@@ -460,13 +469,14 @@ def prime_context(
         context_tasks = nearby_tasks(store, seed_ids, max_hops=2) if seed_ids else []
 
         # Also include global tasks
-        global_tasks = list_tasks(store, status="open", scope="global", limit=5)
+        global_tasks = [t for t in list_tasks(store, status="open", scope="global", limit=None)
+                        if holds(t)][:5]
         seen_ids = {t["id"] for t in context_tasks}
         for gt in global_tasks:
             if gt["id"] not in seen_ids:
                 context_tasks.append(gt)
 
-        context_tasks = [redact(t) for t in context_tasks if not node_expired(t)]
+        context_tasks = [redact(t) for t in context_tasks if holds(t)]
 
         if context_tasks:
             lines.append("### Tasks")
@@ -508,6 +518,8 @@ def prime_context(
         lines.append("- `task_done` to complete tasks, `task_list` to see what's open")
         lines.append("- `remind_create` for time-based triggers (with `action`, `instructions`, or `wake`)")
         lines.append("- `tag_start`/`tag_update` to track session focus and progress")
+        lines.append("- Before you finish, save what a later session would need, and end what no longer holds: "
+                     "`supersede` it with the new note, or `invalidate` it with the reason")
         lines.append("**Project graph (`.kin/`)** — keep it with the code:")
         lines.append("- Look for a `.kin/` directory in the tree of the files you touch — not just your cwd root — and honor its config/index.")
         lines.extend(PROJECT_KNOWLEDGE_DIRECTIVES)
@@ -528,6 +540,18 @@ def prime_context(
         _record_section_degraded(section, err, config)
 
     return redact_text("\n".join(lines) + "\n")
+
+
+#: Standing rules (constraints, and directives) and watches the prime names
+#: before it says how many more there are.
+STANDING_RULES_SHOWN = 10
+WATCHES_SHOWN = 5
+
+
+def _in_all(nodes: list[dict], shown: int, kind: str) -> str:
+    """The end of a heading whose section does not name every note."""
+    return "" if len(nodes) <= shown else (
+        f": {shown} of {len(nodes)}, see the rest with `kin list --type {kind}`")
 
 
 #: Rows of activity the prime reads for its 24-hour summary.

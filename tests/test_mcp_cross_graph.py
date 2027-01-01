@@ -1,5 +1,6 @@
 """MCP discovery across an implicit project graph and the home graph."""
 
+import datetime
 import pytest
 import sqlite3
 import json
@@ -184,6 +185,21 @@ def test_home_search_is_read_only_and_does_not_create_missing_graph(graphs):
         reader.close()
     home.conn.execute("UPDATE nodes SET last_accessed=? WHERE id=?", (before, node_id))
     home.conn.commit()
+
+
+@pytest.mark.parametrize("earlier_in_home", [False, True])
+def test_task_list_orders_by_instant_before_auto_limit(graphs, earlier_in_home):
+    server, local, home, project = graphs
+    create_task(local, "Later departure", priority=3, domains=["loop"],
+                project_path=str(project), due="2090-05-01T08:00:00+00:00")
+    create_task(home if earlier_in_home else local, "Earlier departure",
+                priority=3, domains=["loop"], project_path=str(project),
+                due="2090-05-01T09:00:00+02:00")
+
+    output = server.task_list(limit=1)
+
+    assert "Earlier departure" in output
+    assert "Later departure" not in output
 
 
 def test_task_list_discovers_relevant_home_tasks_without_routing_mutations(graphs):
@@ -578,24 +594,17 @@ def test_context_uses_one_evaluation_instant_across_graphs(graphs, monkeypatch):
 
 
 def test_recent_context_keeps_legacy_local_day_expiry(graphs, monkeypatch):
-    import kindex.store as store_module
-
     server, local, _, _ = graphs
-    local.add_node("Local date canary")
-    observed = []
-    original = store_module.node_expired
+    today = datetime.date.today()
+    local.add_node("Local date canary", extra={"expires": today.isoformat()})
+    local.add_node("Ran out yesterday",
+                   extra={"expires": (today - datetime.timedelta(days=1)).isoformat()})
+    # The UTC instant of the read may already be tomorrow's date.
+    monkeypatch.setattr(server, "operation_now", lambda: f"{today + datetime.timedelta(days=1)}T00:00:00Z")
 
-    def expiry(node, today=None):
-        if node.get("title") == "Local date canary":
-            observed.append(today)
-        return original(node, today=today)
-
-    monkeypatch.setattr(store_module, "node_expired", expiry)
-    monkeypatch.setattr(server, "operation_now", lambda: "2026-09-28T00:00:00Z")
-
-    assert "Local date canary" in server.context(graph="project")
-    assert "Local date canary" in server.prime(graph="project")
-    assert observed == [None, None]
+    for text in (server.context(graph="project"), server.prime(graph="project")):
+        assert "Local date canary" in text
+        assert "Ran out yesterday" not in text
 
 
 def test_context_client_filter_and_outer_read_does_not_touch_access_time(graphs, monkeypatch):

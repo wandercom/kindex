@@ -24,9 +24,11 @@ written.
 from __future__ import annotations
 
 import logging
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from .config import Config
@@ -209,12 +211,62 @@ def save_calibration(store: "Store", record: CalibrationRecord) -> None:
     """
     import json
 
-    payload = json.dumps(record.to_dict(), sort_keys=True)
-    store.set_meta(f"{CALIBRATION_META_PREFIX}{record.key}", payload)
-    store.set_meta(
-        f"{CALIBRATION_META_PREFIX}history.{record.key}.{record.calibrated_at}",
-        payload,
-    )
+    from .privacy import redact_serialized, redact_text
+
+    current = f"{CALIBRATION_META_PREFIX}{record.key}"
+    base = f"{CALIBRATION_META_PREFIX}history.{record.key}.{record.calibrated_at}"
+    if redact_text(current) != current:
+        raise ValueError("Metadata keys must not contain recognizable credentials")
+    payload = redact_serialized(json.dumps(record.to_dict(), sort_keys=True))
+    expected = json.loads(payload)
+
+    # Store.set_meta commits each write. Take the SQLite writer lock with
+    # the current update so history selection and publication are atomic.
+    # A caller may already have pending writes on this connection.
+    conn = store.conn
+    # If acquisition is interrupted, cleanup must never target a caller's
+    # savepoint, even when SQLite didn't execute our statement.
+    savepoint = f"save_calibration_{uuid4().hex}"
+    try:
+        conn.execute(f"SAVEPOINT {savepoint}")
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                     (current, payload))
+        key = base
+        suffix = 0
+        while True:
+            if redact_text(key) != key:
+                raise ValueError("Metadata keys must not contain recognizable credentials")
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+            if row is None:
+                conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (key, payload))
+                break
+            # A NULL value still occupies the key.
+            previous = row[0]
+            # Reloading a record can turn an integer percentile into a float.
+            try:
+                existing = json.loads(previous) if previous is not None else None
+            except (ValueError, RecursionError):
+                # Preserve unreadable evidence and keep looking for a retry.
+                existing = None
+            if existing == expected:
+                break
+            suffix += 1
+            key = f"{base}.{suffix:06d}"
+        # Match Store.set_meta on success. RELEASE alone would leave a
+        # nested save pending until the caller commits or closes the store.
+        conn.commit()
+    except BaseException:
+        # SQLite can end the transaction itself on a fatal error.
+        if conn.in_transaction:
+            try:
+                conn.execute(f"ROLLBACK TO {savepoint}")
+            except sqlite3.OperationalError as error:
+                # Acquisition may have failed before creating the savepoint.
+                if str(error) != f"no such savepoint: {savepoint}":
+                    raise
+            else:
+                conn.execute(f"RELEASE {savepoint}")
+        raise
 
 
 def calibration_is_stale(store: "Store", record: CalibrationRecord,

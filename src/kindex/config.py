@@ -533,6 +533,7 @@ class AttentionConfig(BaseModel):
         "Read", "Grep", "Glob", "LS", "NotebookRead", "TodoWrite",
         "view_file", "list_dir", "find_by_name", "grep_search", "read_url_content",
         "mcp__kindex__*",
+        "read_file", "grep", "todo_write", "search_tool", "kindex__*",
     ])
     # For Bash, attention skips ONLY commands that are purely read-only
     # inspection. Anything else (curl, deploys, edits, arbitrary actions) fires —
@@ -1005,6 +1006,7 @@ class Config(BaseModel):
     opencode_dir: str = "~/.config/opencode"
     cursor_dir: str = "~/.cursor"
     muse_dir: str = "~/.config/muse"
+    grok_dir: str = "~/.grok"
     agents: AgentsConfig = Field(default_factory=AgentsConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     ask: AskConfig = Field(default_factory=AskConfig)
@@ -1116,6 +1118,10 @@ class Config(BaseModel):
         return _resolve_path(self.muse_dir)
 
     @property
+    def grok_path(self) -> Path:
+        return _resolve_path(self.grok_dir)
+
+    @property
     def resolved_project_dirs(self) -> list[Path]:
         return [_resolve_path(d) for d in self.project_dirs]
 
@@ -1195,7 +1201,7 @@ _PROJECT_LAYER_UNTRUSTED_KEYS = frozenset({
     "sim", "llm", "embedding", "budget", "agents", "attention",
     "profiles", "default_profile",
     "project_dirs", "claude_dir", "codex_dir", "gemini_dir", "antigravity_dir",
-    "antigravity_cli_dir", "opencode_dir", "cursor_dir", "muse_dir",
+    "antigravity_cli_dir", "opencode_dir", "cursor_dir", "muse_dir", "grok_dir",
     "user", "agent_id",
     # Known-secret masking: a clone may neither switch it off nor weaken it.
     "secret_mask",

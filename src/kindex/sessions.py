@@ -591,14 +591,18 @@ def _format_native_resume_context(
                 add_labeled("- ", segment_text(segment))
 
     if related:
-        first_node = related[0]
-        first_text = f"{first_node.get('title', first_node.get('id', ''))} ({first_node.get('type', 'concept')})"
-        if add_labeled("### Related knowledge\n- ", first_text):
+        from .retrieve import admission
+        from .trust import state_of
+
+        admits = admission(store, trusted_at=evaluation if trusted_only else None)
+
+        def related_text(node: dict) -> str:
+            return (f"{node.get('title', node.get('id', ''))} ({node.get('type', 'concept')})"
+                    f"{state_of(store, node, admits=admits).mark()}")
+
+        if add_labeled("### Related knowledge\n- ", related_text(related[0])):
             for node in related[1:10]:
-                add_labeled(
-                    "- ",
-                    f"{node.get('title', node.get('id', ''))} ({node.get('type', 'concept')})",
-                )
+                add_labeled("- ", related_text(node))
 
     if truncated:
         add_complete("*[truncated to fit Kindex budget]*")

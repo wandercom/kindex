@@ -40,6 +40,7 @@ def _guard_action_credentials(extra):
 
 from .config import Config
 from .schema import (
+    SEARCH_FENCE,
     ALL_NODE_TYPES,
     CREATE_TABLES,
     RECALL_CUES_SCHEMA,
@@ -47,6 +48,7 @@ from .schema import (
     NODE_ID_SUGGESTION_SOURCES,
     EDGE_TYPES,
     SCHEMA_VERSION,
+    CROSS_COMPONENT_SUGGESTION_SOURCE,
     STANDINGS,
     SEMANTIC_GRAPH_EXCLUDED_NODE_TYPES,
     SEMANTIC_METRICS_SCHEMA_VERSION,
@@ -296,11 +298,25 @@ def active_lock(node: dict) -> dict | None:
     expires_at = lock.get("expires_at")
     if expires_at:
         try:
-            if datetime.fromisoformat(expires_at) <= datetime.now():
+            if "expires_at_epoch" in lock:
+                expired = lock["expires_at_epoch"] <= datetime.now(timezone.utc).timestamp()
+            else:
+                # Older locks only recorded a local wall-clock deadline.
+                expired = datetime.fromisoformat(expires_at) <= datetime.now()
+            if expired:
                 return None
         except (ValueError, TypeError):
             pass  # unparseable expiry — keep the lock active rather than dropping it
     return lock
+
+
+def _extra_dict(raw: str | None) -> dict:
+    """A stored ``extra`` column as a dict; malformed values read as empty."""
+    try:
+        extra = json.loads(raw or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return extra if isinstance(extra, dict) else {}
 
 
 def node_expired(node: dict, today: str | None = None) -> bool:
@@ -1913,6 +1929,59 @@ class Store:
                 raise
             return []
 
+    def retire_departed_suggestions(self, *, dry_run: bool = False) -> int:
+        """Mark pending suggestions whose endpoint has left the graph `stale`.
+
+        A ``node_id`` endpoint was checked when its row was written, and the
+        cross-component producer names only nodes in the graph. A missing
+        endpoint of either was deleted, archived, moved to another graph or
+        retitled, so the suggestion cannot resolve again and dream warned
+        about it on every run. Any other producer's title may name a concept
+        that has yet to be added, so those rows stay pending. Returns how
+        many rows were (or, with ``dry_run``, would be) retired.
+        """
+        try:
+            rows = self.conn.execute(
+                "SELECT id, identity_kind, concept_a, concept_b, "
+                "lower(concept_a) AS title_a, lower(concept_b) AS title_b "
+                "FROM suggestions WHERE status = 'pending' AND kind = 'bridge' "
+                "AND (identity_kind = 'node_id' OR "
+                "(identity_kind = 'title' AND source = ?))",
+                (CROSS_COMPONENT_SUGGESTION_SOURCE,),
+            ).fetchall()
+        except sqlite3.Error as error:
+            if not _absent_schema(error):
+                raise
+            return 0
+        if not rows:
+            return 0
+        node_ids = {row[0] for row in self.conn.execute("SELECT id FROM nodes")}
+        # Lowered in SQL, as resolve_suggestion_node compares them.
+        names = {row[0] for row in self.conn.execute(
+            "SELECT lower(title) FROM nodes")}
+        names.update(row[0] for row in self.conn.execute(
+            """SELECT lower(CAST(alias.value AS TEXT))
+                 FROM nodes n,
+                      json_each(
+                          CASE WHEN json_valid(n.aka) THEN n.aka ELSE '[]' END
+                      ) alias"""))
+        def endpoint_left(row: sqlite3.Row) -> bool:
+            if row["identity_kind"] == "node_id":
+                return not {row["concept_a"], row["concept_b"]} <= node_ids
+            return not {row["title_a"], row["title_b"]} <= names
+
+        departed = [row["id"] for row in rows if endpoint_left(row)]
+        if departed and not dry_run:
+            self.conn.executemany(
+                "UPDATE suggestions SET status = 'stale' "
+                "WHERE id = ? AND status = 'pending'",
+                [(suggestion_id,) for suggestion_id in departed],
+            )
+            self.conn.commit()
+            self._log("retire_suggestions", "", "",
+                      details={"count": len(departed), "ids": departed[:50]})
+        return len(departed)
+
     def resolve_suggestion_node(
         self,
         value: str,
@@ -1926,11 +1995,10 @@ class Store:
                 f"Unsupported suggestion identity kind: {identity_kind!r}"
             )
 
-        rows = self.conn.execute(
-            "SELECT * FROM nodes WHERE lower(title) = lower(?) "
-            "ORDER BY id LIMIT 2",
+        rows = _current_versions(self.conn.execute(
+            "SELECT * FROM nodes WHERE lower(title) = lower(?) ORDER BY id",
             (value,),
-        ).fetchall()
+        ).fetchall())
         if len(rows) > 1:
             raise ValueError(
                 f"Suggestion endpoint title is ambiguous: {value!r}"
@@ -1945,10 +2013,10 @@ class Store:
                           CASE WHEN json_valid(n.aka) THEN n.aka ELSE '[]' END
                       ) alias
                 WHERE lower(CAST(alias.value AS TEXT)) = lower(?)
-                ORDER BY n.id
-                LIMIT 2""",
+                ORDER BY n.id""",
             (value,),
         ).fetchall()
+        alias_rows = _current_versions(alias_rows)
         if len(alias_rows) > 1:
             raise ValueError(
                 f"Suggestion endpoint alias is ambiguous: {value!r}"
@@ -1962,8 +2030,16 @@ class Store:
         *,
         status: str | None = "pending",
     ) -> bool:
-        """Return true if a suggestion exists for this pair in either order."""
-        status_clause = "status = ? AND " if status is not None else ""
+        """Return true if a suggestion exists for this pair in either order.
+
+        ``status=None`` matches any state but ``stale``: a stale row was
+        retired because an endpoint had left the graph, so once both nodes
+        are back (restored from the archive, say) the pair may be raised
+        again.
+        """
+        status_clause = (
+            "status = ? AND " if status is not None else "status != 'stale' AND "
+        )
         params: tuple[Any, ...]
         if status is None:
             params = (concept_a, concept_b, concept_b, concept_a)
@@ -2321,11 +2397,22 @@ class Store:
         rows = self.conn.execute(q, params).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
-    def recent_nodes(self, n: int = 20) -> list[dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM nodes ORDER BY updated_at DESC LIMIT ?", (n,)
-        ).fetchall()
-        return [self._row_to_dict(r) for r in rows]
+    def recent_nodes(self, n: int = 20,
+                     keep: Callable[[dict], bool] | None = None) -> list[dict]:
+        """The ``n`` nodes changed last, or the last ``n`` that ``keep`` admits."""
+        if keep is None:
+            rows = self.conn.execute(
+                "SELECT * FROM nodes ORDER BY updated_at DESC LIMIT ?", (n,)
+            ).fetchall()
+            return [self._row_to_dict(r) for r in rows]
+        kept: list[dict] = []
+        for row in self.conn.execute("SELECT * FROM nodes ORDER BY updated_at DESC"):
+            if len(kept) >= n:
+                break
+            node = self._row_to_dict(row)
+            if keep(node):
+                kept.append(node)
+        return kept
 
     def nodes_with_expiry(self, status: str = "active",
                           limit: int = 1000) -> list[dict]:
@@ -2822,7 +2909,7 @@ class Store:
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
-                "SELECT id, title FROM nodes WHERE id = ?", (node_id,)
+                "SELECT id, title, extra FROM nodes WHERE id = ?", (node_id,)
             ).fetchone()
             if row is None:
                 raise ValueError(f"Node not found: {node_id}")
@@ -2834,6 +2921,11 @@ class Store:
                     WHERE id = ?""",
                 (verified, reviewer, method, valid, invalid, updated, node_id),
             )
+            # A new interval replaces the old end, and the reason for it.
+            if "end_reason" in (extra := _extra_dict(row["extra"])):
+                del extra["end_reason"]
+                conn.execute("UPDATE nodes SET extra = ? WHERE id = ?",
+                             (_jdumps(extra), node_id))
             self._log_in_transaction(
                 conn,
                 "verify_node",
@@ -2936,7 +3028,9 @@ class Store:
         """Record an exclusive valid-time end without deleting the node.
 
         `invalidated_by` is the actor the log names; `asserted_by`, when a
-        caller claimed a different one, is recorded beside it."""
+        caller claimed a different one, is recorded beside it.
+        `disposition_code` is why, in words or a code; it stays on the node so
+        every later read can say why the note ended."""
         from .trust import normalize_rfc3339, validate_interval
 
         actor = _clean_audit_text(invalidated_by, field="invalidated_by")
@@ -2951,15 +3045,16 @@ class Store:
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
-                "SELECT id, title, valid_at FROM nodes WHERE id = ?", (node_id,)
+                "SELECT id, title, valid_at, extra FROM nodes WHERE id = ?", (node_id,)
             ).fetchone()
             if row is None:
                 raise ValueError(f"Node not found: {node_id}")
             _, invalid = validate_interval(row["valid_at"], invalid)
             updated = _utc_now()
             conn.execute(
-                "UPDATE nodes SET invalid_at = ?, updated_at = ? WHERE id = ?",
-                (invalid, updated, node_id),
+                "UPDATE nodes SET invalid_at = ?, extra = ?, updated_at = ? WHERE id = ?",
+                (invalid, _jdumps({**_extra_dict(row["extra"]), "end_reason": code}),
+                 updated, node_id),
             )
             self._log_in_transaction(
                 conn,
@@ -2982,7 +3077,7 @@ class Store:
     # ── Automatic-capture candidate state ──────────────────────────────
 
     @staticmethod
-    def _candidate_to_dict(row: sqlite3.Row | dict) -> dict:
+    def _candidate_to_dict(row: sqlite3.Row | dict, *, strict: bool = False) -> dict:
         candidate = dict(row)
         for key in ("domains", "connections", "conflict_ids", "conflict_codes"):
             value = candidate.get(key)
@@ -2990,8 +3085,17 @@ class Store:
                 try:
                     candidate[key] = json.loads(value)
                 except (json.JSONDecodeError, TypeError):
+                    if strict:
+                        raise ValueError("Malformed candidate review data") from None
                     candidate[key] = []
         return candidate
+
+    @staticmethod
+    def _candidate_payload_digest(candidate: dict) -> str:
+        """Commit exactly the canonical payload staged for review."""
+        payload = {key: candidate[key] for key in
+                   ("title", "content", "node_type", "domains", "connections")}
+        return hashlib.sha256(_canonical_dumps(payload).encode("utf-8")).hexdigest()
 
     @staticmethod
     def _canonical_connections(connections: list[dict] | None) -> list[dict]:
@@ -3059,8 +3163,15 @@ class Store:
         source_digest: str,
         now: str | None = None,
         ttl_days: int | None = None,
+        waiting_in: tuple[str, str] | None = None,
     ) -> str:
-        """Atomically stage one automatic extraction for human/agent review."""
+        """Atomically stage one automatic extraction for human/agent review.
+
+        ``waiting_in`` is a meta key and a note's id, for a caller that keeps the
+        notes it has yet to stage under ``unstaged`` there. The note leaves that
+        list in the transaction that stages it. If it has left already, another
+        caller dealt with it: nothing is staged and the answer is ``""``.
+        """
         from .trust import normalize_rfc3339, parse_rfc3339
 
         clean_title = _clean_capture_text(
@@ -3111,9 +3222,7 @@ class Store:
             "domains": clean_domains,
             "connections": clean_connections,
         }
-        payload_digest = hashlib.sha256(
-            _canonical_dumps(payload).encode("utf-8")
-        ).hexdigest()
+        payload_digest = self._candidate_payload_digest(payload)
         candidate_id = _uuid()
 
         conn = self.conn
@@ -3124,8 +3233,20 @@ class Store:
                     WHERE payload_digest = ? AND status IN ('pending', 'conflicted')""",
                 (payload_digest,),
             ).fetchone()
+            if waiting_in is not None:
+                key, waiting_id = waiting_in
+                state = json.loads(self.get_meta(key) or "{}")
+                waiting = state.get("unstaged", [])
+                state["unstaged"] = [note for note in waiting if note["id"] != waiting_id]
+                if len(state["unstaged"]) == len(waiting):
+                    conn.rollback()
+                    return ""
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    (key, redact_serialized(json.dumps(state))),
+                )
             if existing is not None:
-                conn.rollback()
+                conn.commit()
                 return existing["id"]
             conn.execute(
                 """INSERT INTO capture_candidates
@@ -3195,11 +3316,16 @@ class Store:
             ).fetchall()
         return [self._candidate_to_dict(row) for row in rows]
 
-    def get_capture_candidate(self, candidate_id: str) -> dict | None:
+    def get_capture_candidate(self, candidate_id: str, *, strict: bool = False) -> dict | None:
         row = self.conn.execute(
             "SELECT * FROM capture_candidates WHERE id = ?", (candidate_id,)
         ).fetchone()
-        return self._candidate_to_dict(row) if row is not None else None
+        return self._candidate_to_dict(row, strict=strict) if row is not None else None
+
+    @staticmethod
+    def _candidate_review_state(candidate: dict) -> dict:
+        return {key: candidate.get(key) for key in
+                ("id", "payload_digest", "status", "updated_at", "expires_at")}
 
     @staticmethod
     def _node_review_state(row: sqlite3.Row | dict) -> dict:
@@ -3281,10 +3407,7 @@ class Store:
                     contradiction_rows[edge["id"]] = dict(edge)
 
         subject = {
-            "candidate": {
-                key: candidate.get(key)
-                for key in ("id", "payload_digest", "status", "updated_at", "expires_at")
-            },
+            "candidate": self._candidate_review_state(candidate),
             "same_title_nodes": [
                 self._node_review_state(row)
                 for row in sorted(same_title, key=lambda item: item["id"])
@@ -3936,7 +4059,9 @@ class Store:
 
     def fts_search(self, query: str, limit: int = 20,
                    include_archived: bool = False,
-                   candidate_filter: Callable[[dict], bool] | None = None) -> list[dict]:
+                   candidate_filter: Callable[[dict], bool] | None = None,
+                   private_query_diagnostics: bool = False,
+                   query_diagnostics: dict | None = None) -> list[dict]:
         """Full-text search using FTS5 BM25 ranking.
 
         Archived and superseded nodes are fenced from default results;
@@ -3955,8 +4080,8 @@ class Store:
             fts_fence = "1=1"
             like_fence = "1=1"
         else:
-            fts_fence = "n.status NOT IN ('archived', 'superseded')"
-            like_fence = "status NOT IN ('archived', 'superseded')"
+            fts_fence = SEARCH_FENCE.format(prefix="n.")
+            like_fence = SEARCH_FENCE.format(prefix="")
         # Build FTS5 query: quoted phrase OR individual tokens
         phrase = " ".join(tokens)
         safe_phrase = phrase.replace('"', '""')
@@ -3981,9 +4106,14 @@ class Store:
             # broken FTS index announces itself rather than silently
             # returning plausible wrong results (R5.1/I4).
             import sys
-            print(f"Warning: FTS search degraded to LIKE fallback for "
-                  f"query {fts_query!r} (fence: {fts_fence})",
-                  file=sys.stderr)
+            if query_diagnostics is not None:
+                query_diagnostics["fts_degraded"] = True
+            if private_query_diagnostics:
+                print("Warning: FTS search degraded to LIKE fallback", file=sys.stderr)
+            else:
+                print(f"Warning: FTS search degraded to LIKE fallback for "
+                      f"query {fts_query!r} (fence: {fts_fence})",
+                      file=sys.stderr)
 
         if candidate_filter is None:
             try:
@@ -4609,44 +4739,37 @@ class Store:
         return self._row_to_dict(row) if row is not None else None
 
     def active_watches(self) -> list[dict]:
-        """Get all active watches that haven't expired."""
-        now = _now()[:10]  # YYYY-MM-DD
+        """Get all active watches that still hold."""
+        from .trust import holds
+
         rows = self.conn.execute(
             """SELECT * FROM nodes WHERE type = 'watch' AND status = 'active'
                ORDER BY weight DESC"""
         ).fetchall()
-        result = []
-        for r in rows:
-            d = self._row_to_dict(r)
-            extra = d.get("extra")
-            expires = extra.get("expires", "") if isinstance(extra, dict) else ""
-            # Include if no (valid) expiry or not yet expired — a watch
-            # with malformed extra still surfaces rather than crashing
-            # every operational pull.
-            if not isinstance(expires, str) or not expires or expires >= now:
-                result.append(d)
-        return result
+        return [watch for row in rows if holds(watch := self._row_to_dict(row))]
 
     def active_constraints(self, trigger: str | None = None) -> list[dict]:
-        """Get active constraints, optionally filtered by trigger."""
-        if trigger:
-            return self.nodes_by_trigger(trigger, node_type="constraint")
-        return self.all_nodes(node_type="constraint", status="active")
+        """Get active constraints that still hold, optionally filtered by trigger."""
+        return self._holding("constraint", trigger)
 
     def active_checkpoints(self, trigger: str | None = None) -> list[dict]:
-        """Get active checkpoints, optionally filtered by trigger."""
-        if trigger:
-            return self.nodes_by_trigger(trigger, node_type="checkpoint")
-        return self.all_nodes(node_type="checkpoint", status="active")
+        """Get active checkpoints that still hold, optionally filtered by trigger."""
+        return self._holding("checkpoint", trigger)
+
+    def _holding(self, node_type: str, trigger: str | None = None) -> list[dict]:
+        from .trust import holds
+
+        rows = (self.nodes_by_trigger(trigger, node_type=node_type) if trigger
+                else self.all_nodes(node_type=node_type, status="active"))
+        return [node for node in rows if holds(node)]
 
     def operational_summary(self, trigger: str | None = None,
                             owner: str | None = None) -> dict:
-        """Summary of all active operational nodes."""
+        """Summary of all active operational nodes that still hold."""
         constraints = self.active_constraints(trigger)
         checkpoints = self.active_checkpoints(trigger)
         watches = self.active_watches()
-        directives = [d for d in self.all_nodes(node_type="directive", status="active")
-                      if not unconfirmed_digest_directive(d)]
+        directives = [d for d in self._holding("directive") if not unconfirmed_digest_directive(d)]
 
         if owner:
             watches = [w for w in watches if (w.get("extra") or {}).get("owner") == owner]
@@ -5230,6 +5353,32 @@ def _column_definitions(schema_sql: str) -> dict[str, dict[str, str]]:
                 columns[name] = text
         definitions[table] = columns
     return definitions
+
+
+def _current_versions(rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
+    """Drop each superseded row whose successor answers the same name.
+
+    A successor keeps its predecessor's title when the change comes after
+    the first 60 characters, so after one supersede two rows answer the
+    name, and the name means the one that replaced it. A superseded row whose
+    successor took another title stays, so an unrelated node that reuses the
+    old title is still ambiguous with it.
+    """
+    ids = {row["id"] for row in rows}
+
+    def replaced_here(row: sqlite3.Row) -> bool:
+        if row["status"] != "superseded":
+            return False
+        try:
+            extra = json.loads(row["extra"] or "{}")
+        except (TypeError, ValueError):
+            return False
+        successor = extra.get("superseded_by") if isinstance(extra, dict) else None
+        # Older or imported metadata can hold a list or object here; that names
+        # no successor, and an unhashable value would raise on the lookup.
+        return isinstance(successor, str) and successor in ids
+
+    return [row for row in rows if not replaced_here(row)]
 
 
 def _absent_schema(error: sqlite3.Error) -> bool:

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .privacy import redact_text, safe_error
+from .trust import state_of
 
 if TYPE_CHECKING:
     from .config import Config
@@ -126,7 +127,7 @@ def execute_action(
             result = _run_claude(reminder, fields, config, store, timeout=timeout)
         elif mode == "codex":
             result = _run_codex(reminder, fields, store, timeout=timeout)
-        elif mode in ("antigravity", "cursor", "muse"):
+        elif mode in ("antigravity", "cursor", "muse", "grok"):
             result = _run_targeted_agent(mode, reminder, fields, store, timeout=timeout)
         elif mode == "opencode":
             result = _run_opencode(reminder, fields, store, timeout=timeout)
@@ -475,7 +476,8 @@ def _compose_agent_prompt(reminder: dict, fields: dict, store: Store) -> str:
         node = store.get_node(related_id)
         if node:
             content = (node.get("content") or "")[:500]
-            parts.append(f"\n## Related Knowledge\n**{node['title']}**: {content}")
+            parts.append(f"\n## Related Knowledge\n**{node['title']}**"
+                         f"{state_of(store, node).mark()}: {content}")
 
     return redact_text("\n".join(parts))
 
@@ -648,6 +650,7 @@ def _run_targeted_agent(client: str, reminder: dict, fields: dict, store: Store,
         "antigravity": (("agy",), ["-p"], "--conversation"),
         "cursor": (("cursor-agent", "agent"), ["-p"], "--resume"),
         "muse": (("muse",), ["exec"], "--session-id"),
+        "grok": (("grok",), ["-p"], "--resume"),
     }[client]
     cli = next(filter(None, map(_resolve_cli, executables)), None)
     if cli is None:
