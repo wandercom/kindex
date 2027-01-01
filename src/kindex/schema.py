@@ -87,6 +87,19 @@ EDGE_TYPES = (
     "spawned_from", "supersedes", "exemplifies", "context_of", "blocks",
 )
 
+
+def normalize_edge_type(value) -> str | None:
+    """The edge type that ``value`` names, or None when there is no such type.
+
+    Only spelling is forgiven ("Depends On" is ``depends_on``). An unknown name
+    is never turned into ``relates_to``: that would assert something nobody said.
+    """
+    if not isinstance(value, str):
+        return None
+    name = "_".join(value.replace("-", " ").replace("_", " ").lower().split())
+    return name if name in EDGE_TYPES else None
+
+
 # Edit policy — how mutable each node type is via Store.edit_node:
 #   editable: free-form edits (title, content, tags, intent, aka, ...)
 #   additive: history matters — only append (addendum) and expires allowed;

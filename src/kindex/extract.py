@@ -14,6 +14,7 @@ from .config import Config
 from .llm import _estimate_cost, response_text
 from .privacy import redact, redact_text
 from .privacy import redacting_print as print
+from .schema import EDGE_TYPES, normalize_edge_type
 
 
 def _get_client(config: Config, timeout: float | None = None):
@@ -81,7 +82,55 @@ Rules:
 - Bridge opportunities are cross-domain connections the user didn't explicitly make
 - Keep titles plain and boring — good for retrieval, not for display
 - Decisions must have rationale
-- Questions must be genuinely open (not rhetorical)"""
+- Questions must be genuinely open (not rhetorical)
+- A connection's "type" must be exactly one of: {edge_types}. Use relates_to when no other fits"""
+
+
+def _usable_connections(raw: Any) -> tuple[list[dict], list[str]]:
+    """The model's links that can be stored, and why each other one cannot.
+
+    A link is an extra to the notes it joins. One that storage would refuse is
+    left out here, so it can neither take a note down with it nor put a made-up
+    relation in the graph. A bad ``why`` costs only the ``why``.
+    """
+    from .store import _ANY_CONTROL_RE, _CAPTURE_WHY_LIMIT
+
+    if raw is None:
+        return [], []
+    if not isinstance(raw, list):
+        return [], ["connections is not a list"]
+    kept: list[dict] = []
+    dropped: list[str] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            dropped.append("not an object")
+            continue
+        ends = [item.get("from_title"), item.get("to_title")]
+        if not all(isinstance(end, str) and end.strip()
+                   and not _ANY_CONTROL_RE.search(" ".join(end.split())) for end in ends):
+            dropped.append("missing or unusable title")
+            continue
+        proposed = item.get("type", "relates_to")
+        edge_type = normalize_edge_type(proposed)
+        if edge_type is None:
+            dropped.append(f"unknown type {str(proposed)[:64]!r}")
+            continue
+        link = dict(item, type=edge_type)
+        why = link.pop("why", None)
+        if isinstance(why, str):
+            why = _ANY_CONTROL_RE.sub(" ", why).strip()[:_CAPTURE_WHY_LIMIT].strip()
+            if why:
+                link["why"] = why
+        kept.append(link)
+    return kept, dropped
+
+
+def _record_dropped_connections(dropped: list[str], config: Config) -> None:
+    """One ledger event per extraction, naming what the model proposed."""
+    from .config import record_degraded
+    reasons = "; ".join(dict.fromkeys(dropped))
+    record_degraded("extract-connections", ValueError(
+        f"left out {len(dropped)} extracted link(s): {reasons}"), config=config)
 
 
 def llm_extract(
@@ -102,7 +151,8 @@ def llm_extract(
         return None
 
     titles_str = ", ".join(redact(existing_titles[:100]))
-    prompt = EXTRACT_PROMPT.format(text=redact_text(text)[:4000], existing_titles=titles_str)
+    prompt = EXTRACT_PROMPT.format(text=redact_text(text)[:4000], existing_titles=titles_str,
+                                   edge_types=", ".join(EDGE_TYPES))
 
     try:
         response = client.messages.create(
@@ -127,7 +177,11 @@ def llm_extract(
         elif "```" in text_out:
             text_out = text_out.split("```")[1].split("```")[0]
 
-        return redact(json.loads(text_out))
+        extraction = redact(json.loads(text_out))
+        extraction["connections"], dropped = _usable_connections(extraction.get("connections"))
+        if dropped:
+            _record_dropped_connections(dropped, config)
+        return extraction
     except Exception as error:
         if "timeout" in type(error).__name__.lower():
             # The request was sent and may have been billed; the budget

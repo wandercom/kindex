@@ -128,6 +128,15 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 - Many small faults in how evidence is read, ranked and checked, and in how
   search excerpts are cut at blank lines.
 
+### Fixed
+- A note captured at compaction is no longer lost when the model describes one of
+  its links badly: an invented link type, a missing title, or an unusable `why`.
+  The link is left out, or only its `why` is, and the note is saved. Links left
+  out are recorded in `degraded.jsonl` with the type the model proposed.
+- `learn` and `kin add` no longer save link types that Kindex does not define when
+  the model invents them. Links already in the graph are not changed.
+- The extraction prompt now lists the allowed link types.
+
 ## [0.57.0] - 2026-12-31
 
 ### Added
