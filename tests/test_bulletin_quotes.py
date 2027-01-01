@@ -30,7 +30,7 @@ def test_last_safe_boundary_before_an_open_block():
     assert _releasable(safe + block) == len(safe)
 
 
-def _check_stream(steps):
+def _check_stream(steps, *, expected_text=None):
     """Check each callback before the next delta, then check the final flush."""
     shown = []
 
@@ -45,7 +45,9 @@ def _check_stream(steps):
         yield b'data: {"type":"response.completed","response":{}}\n'
 
     _read_stream(events(), shown.append)
-    assert "".join(shown) == "".join(delta for delta, _ in steps)
+    if expected_text is None:
+        expected_text = "".join(delta for delta, _ in steps)
+    assert "".join(shown) == expected_text
 
 
 def test_split_midnight_continuation_and_blank_line():
@@ -59,6 +61,37 @@ def test_split_midnight_continuation_and_blank_line():
         (" \n00:00:01 ", "\n \n"),
         ("Fresh update", None),
     ])
+
+
+@pytest.mark.parametrize("header", ["Authorization", "Proxy-Authorization", "Cookie", "  sEt-CoOkIe"])
+def test_quoted_header_keeps_its_whole_value_until_the_next_line(header):
+    before = '23:59:59 "Rain eased."'
+    after = '00:00:00 "Clear?"'
+    masked = f"\n{header}: [REDACTED]\r\n{after}"
+    _check_stream([
+        (f'{before}\n{header}: item="one." ', before),
+        ('; other="two!" ', None),
+        ("; last=three", None),
+        (f"\r\n{after}\n", masked),
+    ], expected_text=before + masked + "\n")
+
+
+def test_header_split_across_deltas_is_redacted_on_final_flush():
+    _check_stream([
+        ("Coo", None),
+        ('kie: item="one?"', None),
+        ("\t; other=two", None),
+    ], expected_text="Cookie: [REDACTED]")
+
+
+def test_adjacent_headers_leave_the_preceding_paragraph_releasable():
+    paragraph = "Report\n\n"
+    masked = "Cookie: [REDACTED]\nAuthorization: [REDACTED]\n\n"
+    _check_stream([
+        (paragraph + 'Cookie: item="one." ; other=two\nAuthorization: Three. ', paragraph),
+        ("four", None),
+        ("\n\n", masked),
+    ], expected_text=paragraph + masked)
 
 
 @pytest.mark.parametrize("seed", range(10))

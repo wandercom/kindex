@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 from .budget import BudgetLedger
 from .config import Config
+from .privacy import _HEADER as _CREDENTIAL_HEADER
 from .privacy import redact, redact_text
 from .privacy import redacting_print as print
 
@@ -360,25 +361,38 @@ _OPEN_BLOCK = re.compile(r"-----BEGIN [^-\n]*-----")
 _CLOSE_BLOCK = re.compile(r"-----END [^-\n]*-----")
 
 
-def _releasable(buffer: str) -> int:
+def _releasable(buffer: str, *, at_line_start: bool = True) -> int:
     """How much of the streamed text can be shown now: up to the last sentence
     or paragraph end, never inside an unclosed "-----BEGIN ...-----" block (a
     private key spans lines and is redacted only whole), and never at a bare
     line break or colon, where a header or key would be split from its value."""
     ends = [m.end() for m in _SENTENCE_END.finditer(buffer)]
+    if not ends:
+        return 0
     opened = [m.start() for m in _OPEN_BLOCK.finditer(buffer)]
     if opened:
         last_open = opened[-1]
         if not _CLOSE_BLOCK.search(buffer, last_open):
             ends = [e for e in ends if e <= last_open]
+
+    # The redactor needs a header's entire value. Work backwards so several
+    # headers can precede the pending tail without losing an earlier safe cut.
+    if ":" in buffer:
+        # A sentence cut can leave the buffer starting mid-line.
+        headers = _CREDENTIAL_HEADER.finditer(buffer, 0 if at_line_start else 1)
+        for header in reversed(list(headers)):
+            while ends and header.end("prefix") < ends[-1] < header.end():
+                ends.pop()
     return ends[-1] if ends else 0
 
 
 def _read_stream(response, on_text) -> dict:
-    """A streamed Responses API reply: each complete sentence of the answer
-    goes to `on_text` as it arrives (see `_releasable`); returns the final
-    response document."""
+    """Send complete sentences to `on_text` as they arrive (see `_releasable`).
+
+    Redact each chunk before display and return the original response document.
+    """
     buffer, final = "", None
+    at_line_start = True
     for raw in response:
         line = raw.decode("utf-8", "replace").strip()
         if not line.startswith("data:"):
@@ -390,16 +404,17 @@ def _read_stream(response, on_text) -> dict:
         kind = event.get("type")
         if kind == "response.output_text.delta":
             buffer += event.get("delta") or ""
-            cut = _releasable(buffer)
+            cut = _releasable(buffer, at_line_start=at_line_start)
             if cut:
-                on_text(buffer[:cut])
+                on_text(redact_text(buffer[:cut]))
+                at_line_start = buffer[cut - 1] == "\n"
                 buffer = buffer[cut:]
         elif kind == "response.completed":
             final = event.get("response")
         elif kind in ("response.failed", "error", "response.incomplete"):
             raise RuntimeError("OpenAI API stream ended without a response")
     if buffer:
-        on_text(buffer)
+        on_text(redact_text(buffer))
     if not isinstance(final, dict):
         raise RuntimeError("OpenAI API stream ended without a response")
     return final
