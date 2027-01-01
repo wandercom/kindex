@@ -63,6 +63,15 @@ that agent:
 | Cursor | `kin setup-cursor-hooks` | `kin setup-cursor-rules --install` |
 | Grok Build | `kin setup-grok-hooks` | `kin setup-grok-rules --install` |
 
+The Claude plugin comes with its own hooks and starts its own MCP server, and
+both loaded `~/.profile`. Setup doesn't touch them, so if you use the plugin,
+update it and restart Claude Code:
+
+```bash
+claude plugin marketplace update kindex
+claude plugin update kindex@kindex
+```
+
 Setup replaces only the hooks that Kindex wrote. From an installed instruction
 block it takes out the section about `~/.profile` and nothing else. For an
 `AGENTS.md` inside a project, run `kin setup-agents-md --install` there.

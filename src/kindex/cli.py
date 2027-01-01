@@ -7063,14 +7063,18 @@ _PROFILE_INSTRUCTION = (
 def _drop_profile_instruction(path: Path) -> bool:
     """Take the profile section out of an installed block; say whether it was there.
 
-    Only the exact text Kindex wrote goes. Everything else in the file, the
-    user's own words and the line endings included, keeps its bytes.
+    Only the exact text Kindex wrote goes, and only where Kindex wrote it: as
+    the first section under its own heading. The same words anywhere else are
+    the user's. The rest of the file, line endings included, keeps its bytes.
     """
+    import re
     raw = path.read_bytes()
     kept = raw
     for newline in (b"\n", b"\r\n"):
-        old = _PROFILE_INSTRUCTION.encode().replace(b"\n", newline)
-        kept = kept.replace(old, b"### Session lifecycle" + newline)
+        section = _PROFILE_INSTRUCTION.encode().replace(b"\n", newline)
+        kept = re.sub(rb"(?m)(^## Kindex (?:memory|\(REQUIRED[^\r\n]*)" + newline
+                      + rb"(?:(?!#)[^\n]*\n)*)" + re.escape(section),
+                      rb"\1### Session lifecycle" + newline, kept)
     if kept == raw:
         return False
     path.write_bytes(kept)

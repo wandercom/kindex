@@ -1,5 +1,7 @@
 """No agent hook Kindex installs loads the user's shell profile."""
 import json
+import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -145,22 +147,26 @@ def test_setup_replaces_an_opencode_plugin_that_did(home):
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("heading", ["## Kindex memory", "## Kindex (REQUIRED -- follow these in every session)"])
 @pytest.mark.parametrize("command, file", [
     (["setup-agents-md", "--install", "--global"], ".codex/AGENTS.md"),
     (["setup-gemini-md", "--install"], ".gemini/GEMINI.md"),
+    (["setup-antigravity-md", "--install"], ".gemini/GEMINI.md"),
     (["setup-cursor-rules", "--install"], ".cursor/rules/kindex.mdc"),
     (["setup-grok-rules", "--install"], ".grok/rules/kindex.md"),
 ])
-def test_setup_takes_the_profile_out_of_installed_instructions(tmp_path, monkeypatch, command, file, newline):
+def test_setup_takes_the_profile_out_of_installed_instructions(tmp_path, monkeypatch, command, file, heading, newline):
     monkeypatch.setenv("HOME", str(tmp_path))
     path = tmp_path / file
     monkeypatch.setattr("sys.argv", ["kin", *command])
     cli.main()
     section = ("### Startup environment\n- At the start of each session, source `~/.profile` into the shell "
                "environment before running project commands when feasible.\n\n")
-    mine = "# Mine\n\n- I source `~/.profile` myself. Don’t.\n\n"
-    after = "\n### Startup environment\n- My own section.\n"
-    installed = path.read_text(encoding="utf-8")
+    # The same words outside Kindex's own section are the user's, before the block and after it.
+    same = section + "### Session lifecycle\n- Mine.\n\n"
+    mine = "# Mine\n\n- I source `~/.profile` myself. Don’t.\n\n" + same
+    after = "\n" + same + "# Also mine\n\n" + same
+    installed = path.read_text(encoding="utf-8").replace("## Kindex memory", heading)
     assert installed.count("### Session lifecycle\n") == 1
     wanted = (mine + installed + after).replace("\n", newline).encode()
     path.write_bytes((mine + installed.replace("### Session lifecycle\n", section + "### Session lifecycle\n")
@@ -171,11 +177,40 @@ def test_setup_takes_the_profile_out_of_installed_instructions(tmp_path, monkeyp
     assert path.read_bytes() == wanted
 
 
-def test_the_packaged_plugin_finds_kin_without_the_profile(tmp_path):
-    kin = tmp_path / ".local/bin/kin"
-    kin.parent.mkdir(parents=True)
-    kin.write_text('#!/bin/sh\necho "mine $@"\n')
-    kin.chmod(0o755)
-    done = subprocess.run([ROOT / "scripts/claude-plugin/kin", "prime", "--for", "hook"],
-                          env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
-    assert done.stdout == "mine prime --for hook\n"
+def plugin_commands():
+    """Every command the packaged Claude plugin starts: its hooks and its MCP server."""
+    server = json.loads((ROOT / ".claude-plugin/plugin.json").read_text())["mcpServers"]["kindex"]
+    return [*hook_commands(json.loads((ROOT / "hooks/hooks.json").read_text())),
+            shlex.join([server["command"].replace("${CLAUDE_PLUGIN_ROOT}", str(ROOT)), *server["args"]])]
+
+
+@pytest.mark.parametrize("command, name", [
+    *((command, "kin-mcp" if command.endswith("kin-mcp") else "kin") for command in plugin_commands()),
+    (plugin_commands()[-1], "uvx"),
+])
+@pytest.mark.parametrize("where", ["bin", ".local/bin"])
+def test_the_packaged_plugin_runs_without_the_profile(home, command, name, where):
+    """`where` is on PATH or is not, as in an app started from the desktop."""
+    program = home.path / where / name
+    program.parent.mkdir(parents=True, exist_ok=True)
+    program.write_text(f'#!/bin/sh\ncat >/dev/null\necho "{name} $@" >> "$HOME/kin-ran"\n')
+    program.chmod(0o755)
+    env = {**home.env, "CLAUDE_PLUGIN_ROOT": str(ROOT)}
+    if where == "bin":
+        env["PATH"] = f"{program.parent}:{env['PATH']}"
+    subprocess.run(["sh", "-c", command], check=True, input="{}", text=True, env=env)
+    ran = calls(home)
+    assert len(ran) == 1 and ran[0].split()[0] == name
+    if name == "uvx":
+        assert re.fullmatch(r"uvx --from kindex\[mcp\]==[0-9.]+ kin-mcp", ran[0])
+    assert not (home.path / "profile-ran").exists()
+
+
+def test_the_packaged_mcp_server_prefers_an_installed_kindex_to_uvx(home):
+    for name in ("kin-mcp", "uvx"):
+        program = home.path / ".local/bin" / name
+        program.parent.mkdir(parents=True, exist_ok=True)
+        program.write_text(f'#!/bin/sh\necho "{name}" >> "$HOME/kin-ran"\n')
+        program.chmod(0o755)
+    subprocess.run([ROOT / "scripts/claude-plugin/kin-mcp"], check=True, env=home.env)
+    assert calls(home) == ["kin-mcp"]

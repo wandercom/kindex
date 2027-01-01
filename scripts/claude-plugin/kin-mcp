@@ -4,14 +4,20 @@
 # runs the release this plugin was published with (scripts/sync-version.sh keeps
 # the pin equal to pyproject's version). stdout is the MCP channel: nothing else
 # may write to it.
-if [ -f "$HOME/.profile" ]; then
-    . "$HOME/.profile" >/dev/null 2>&1
-fi
 if command -v kin-mcp >/dev/null 2>&1; then
     exec kin-mcp "$@"
 fi
-if command -v uvx >/dev/null 2>&1; then
-    exec uvx --from 'kindex[mcp]==0.57.0' kin-mcp "$@"
-fi
+# An app started from the desktop may not have these on PATH. They are where
+# pipx, uv and Homebrew put them; the user's shell profile is never loaded.
+for dir in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
+    if [ -x "$dir/kin-mcp" ]; then
+        exec "$dir/kin-mcp" "$@"
+    fi
+done
+for uvx in "$(command -v uvx)" "$HOME/.local/bin/uvx" "$HOME/.cargo/bin/uvx" /opt/homebrew/bin/uvx /usr/local/bin/uvx; do
+    if [ -x "$uvx" ]; then
+        exec "$uvx" --from 'kindex[mcp]==0.57.0' kin-mcp "$@"
+    fi
+done
 echo "kindex: install uv (https://docs.astral.sh/uv/) or kindex itself (pip install 'kindex[mcp]')" >&2
 exit 1
