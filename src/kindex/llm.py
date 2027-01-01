@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 from .budget import BudgetLedger
 from .config import Config
+from .privacy import _ASSIGNMENT
 from .privacy import _AUTH as _INLINE_AUTH
 from .privacy import _HEADER as _CREDENTIAL_HEADER
 from .privacy import _PRIVATE_KEY, REDACTED, redact, redact_text
@@ -371,6 +372,13 @@ _STREAM_HEADER = re.compile(
     _CREDENTIAL_HEADER.flags,
 )
 _HEADER_LABEL = re.compile(r"""(?:\d{2}:\d{2}:\d{2}[ \t]+)?[>"'` \t]*""")
+# A header in a mapping can have a quoted name as well as a quoted value.
+# Use the privacy policy's field names, even before a closing quote arrives.
+_FIELD_START = re.compile(
+    _ASSIGNMENT.pattern.partition("(?P<value>")[0] + r"""(?P<quote>['"]|\Z)""",
+    _ASSIGNMENT.flags,
+)
+_LINE_END = re.compile(r"[\r\n]|\Z")
 
 
 def _stream_headers(text: str) -> Iterator[tuple[re.Match[str], int]]:
@@ -386,6 +394,17 @@ def _stream_headers(text: str) -> Iterator[tuple[re.Match[str], int]]:
             stop = min(stop, following.start())
         yield header, stop
         header = following
+
+
+def _stream_fields(text: str) -> Iterator[tuple[re.Match[str], int, bool]]:
+    """Yield the prefix, end and completeness of each quoted credential."""
+    if ":" not in text and "=" not in text:
+        return
+    pos = 0
+    while prefix := _FIELD_START.search(text, pos):
+        field = _ASSIGNMENT.match(text, prefix.start())
+        pos = field.end() if field else _LINE_END.search(text, prefix.end()).start()
+        yield prefix, pos, field is not None
 
 
 def _releasable(buffer: str) -> int:
@@ -415,6 +434,8 @@ def _releasable(buffer: str) -> int:
         # Even when two headers overlap, do not cut inside either match.
         for header, _ in _stream_headers(buffer + "x"):
             protect(header.start(), header.end())
+    for prefix, stop, complete in _stream_fields(buffer):
+        protect(prefix.start(), stop if complete else stop + 1)
     return ends[-1] if ends else 0
 
 
@@ -473,6 +494,16 @@ def _redact_stream_text(text: str) -> str:
             cursor = stop
         parts.append(text[cursor:])
         text = "".join(parts)
+    # A truncated quoted value has no closing delimiter for redact_text.
+    # Mask through the line end without consuming the next bulletin.
+    parts = []
+    cursor = 0
+    for prefix, stop, complete in _stream_fields(text):
+        if not complete and prefix["quote"]:
+            parts.append(text[cursor:prefix.end()] + REDACTED)
+            cursor = stop
+    if parts:
+        text = "".join(parts) + text[cursor:]
     return redact_text(text)
 
 

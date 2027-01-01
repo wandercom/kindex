@@ -106,9 +106,41 @@ def test_quoted_command_header_waits_for_its_last_field():
     ], expected_text=before + "\nexample -H 'Cookie: [REDACTED]'")
 
 
+@pytest.mark.parametrize(("header", "separator", "first", "rest"), [
+    ("Cookie", " ", 'item="one."', "; other=two"),
+    ("Authorization", " ", 'Digest realm="West?"', ', nonce="sample"'),
+    ("Proxy-Authorization", "\n\n  ", 'Digest realm="East!"', ', nonce="other"'),
+])
+def test_quoted_header_in_a_mapping_stays_intact(header, separator, first, rest):
+    before = '23:59:59 "Rain eased."'
+    prefix = f"\n{{'{header}':{separator}'"
+    after = "'}\n00:00:00 \"Clear?\""
+    masked = prefix + "[REDACTED]" + after
+    steps = [
+        (before + prefix + first + " ", before),
+        (rest, None),
+        (after + "\n", masked),
+    ]
+    _check_stream(steps, expected_text=before + masked + "\n")
+    _check_every_split("".join(delta for delta, _ in steps), before + masked)
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("after", ["", '\r\n00:00:00 "Clear?"\n'])
+def test_unfinished_header_in_a_mapping_stops_at_the_line_end(quote, after):
+    prefix = f'23:59:59 {{"Set-Cookie": {quote}'
+    masked = prefix + "[REDACTED]"
+    _check_stream([
+        (prefix + "item=first. ", None),
+        ("other=second\\", None),
+        (after, masked + after[:-1] if after else None),
+    ], expected_text=masked + after)
+
+
 @pytest.mark.parametrize(("prefix", "masked_prefix"), [
     ("23:59:59 Authorization: ", "23:59:59 Authorization: "),
     (">Authorization: ", ">Authorization: "),
+    ("{'Authorization': '", "{'Authorization': '"),
     ('Cookie: item="one." Authorization:\n\n  ', "Cookie: [REDACTED]\n\n  "),
     ('Cookie: item="one." Set-Cookie:\n23:59:59 Authorization: ',
      "Cookie: [REDACTED]\n23:59:59 Authorization: "),
