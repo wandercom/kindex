@@ -375,16 +375,18 @@ def _window_end(body, start):
     return end
 
 
-def _window_score(paragraph, start, literal, query_tokens):
+def _window_score(paragraph, start, literal, query_tokens, *, starts_before=None):
     # One neighboring character on each side exposes split tokens. Measure
     # match bounds after folding because a character can expand.
     end = start + len(literal)
     left = paragraph[max(0, start - 1):start].casefold()
     right = paragraph[end:end + 1].casefold()
     folded = literal.casefold()
+    stop = len(left) + len(folded)
+    cutoff = stop if starts_before is None else len(left) + len(literal[:starts_before].casefold())
     complete = {
         match.group() for match in _TOKENS.finditer(left + folded + right)
-        if match.start() >= len(left) and match.end() <= len(left) + len(folded)
+        if len(left) <= match.start() < cutoff and match.end() <= stop
     }
     return len(query_tokens & complete)
 
@@ -486,14 +488,14 @@ def _fallback_windows(text, tokens, breaks, protected_tails, matched_ends=()):
                 char_start += len(body[cursor:start - offset].decode("utf-8"))
                 literal = body[start - offset:end - offset].decode("utf-8")
                 score = _window_score(paragraph, char_start, literal, tokens)
-                # Avoid padding a protected word unless the prefix also matches.
-                # Only shifted cuts guarantee a word boundary here. A fixed cut
-                # can bisect a repeated match, so score that window as a whole.
+                # A longer cut must recover a match in the extra prefix. Test
+                # the whole word even when it ends inside the shorter tail.
                 tail_chars = protected_tails.get((score, end))
                 if score and (
                     tail_chars is None
-                    or len(literal) < tail_chars
-                    or _window_score(paragraph, char_start, literal[:-tail_chars], tokens)
+                    or len(literal) <= tail_chars
+                    or _window_score(paragraph, char_start, literal, tokens,
+                                     starts_before=len(literal) - tail_chars)
                 ):
                     yield start, end, literal, score
                 # If a current match takes the left side, the old end can
@@ -540,6 +542,13 @@ def _ranked_window_groups(content, tokens):
                 protected_tails[score, end] = len(literal)
     matched_ends = sorted({end for _, end in by_span}) if changed else ()
     for priority, pattern in enumerate(patterns, 1):
+        if pattern is _OLD_BREAK:
+            # A U+2029 break elsewhere can enable pre-U+2028 cuts here.
+            # Don't let them pad an equally scoring suffix and displace a
+            # second fitting excerpt. Shorter cuts still compete as usual.
+            for neg_score, _, _, end, literal in by_span.values():
+                key = -neg_score, end
+                protected_tails[key] = min(len(literal), protected_tails.get(key, len(literal)))
         windows = _fallback_windows(content, tokens, pattern, protected_tails, matched_ends)
         for start, end, literal, score in windows:
             by_span.setdefault((start, end), (-score, start, priority, end, literal))

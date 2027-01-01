@@ -23,6 +23,22 @@ def _variable_bytes(body, literal):
     return len(json.dumps([literal, _span(body, literal)], ensure_ascii=True))
 
 
+def _check_spans(body, result, literals):
+    candidate, = result["candidates"]
+    entries = json.loads(result["text"])["entries"]
+    included = []
+    for entry, literal in zip(entries, literals, strict=True):
+        span = _span(body, literal)
+        assert entry["text"] == literal
+        assert entry["span"] == span
+        assert {**entry["source"], "native_rank": entry["native_rank"]} == candidate
+        included.append({
+            **candidate, "evidence_id": None, "start_byte": span["start_byte"],
+            "end_byte": span["end_byte"], "span_sha256": span["sha256"],
+        })
+    assert result["included"] == included
+
+
 @contextmanager
 def _document(path, title, description, actions, query):
     project = str(path.parent.resolve())
@@ -70,7 +86,6 @@ def _check_document(path, title, description, excerpt, actions, *, smaller=None,
         def check(limit, literal, reason="budget"):
             first = retrieve(limit)
             result = first["retrieval"]
-            candidate, = result["candidates"]
             wire = result["text"].encode()
             if literal is None:
                 assert first["status"] == "partial"
@@ -89,15 +104,7 @@ def _check_document(path, title, description, excerpt, actions, *, smaller=None,
                 if literal == backfill:
                     # Both earlier gap rules found the same oversized span.
                     assert result["omissions"][0]["count"] == 1
-            entry, = json.loads(wire)["entries"]
-            span = _span(body, literal)
-            assert entry["text"] == literal
-            assert entry["span"] == span
-            assert {**entry["source"], "native_rank": entry["native_rank"]} == candidate
-            assert result["included"] == [{
-                **candidate, "evidence_id": None, "start_byte": span["start_byte"],
-                "end_byte": span["end_byte"], "span_sha256": span["sha256"],
-            }]
+            _check_spans(body, result, [literal])
             return wire
 
         full = check(16384, body)
@@ -122,12 +129,15 @@ def _check_document(path, title, description, excerpt, actions, *, smaller=None,
         return whole, fit
 
 
-def _check_pair(path, body, query, actions, left, right, *, competing=False, former=None):
+def _check_pair(path, body, query, actions, left, right, *, one_byte_short,
+                competing=False, former=None):
     with _document(path, query, body, actions, query) as (_, retrieve):
         full = retrieve(16384)["retrieval"]
         envelope = json.loads(full["text"])
         whole, = envelope["entries"]
-        assert whole["text"] == body
+        _check_spans(body, full, [body])
+        assert retrieve(full["utf8_bytes"])["retrieval"] == full
+
         # Retain the source metadata, scope and warning for the exact two-entry cost.
         def pair(first, second):
             entries = [
@@ -151,16 +161,11 @@ def _check_pair(path, body, query, actions, left, right, *, competing=False, for
             assert [item["reason"] for item in result["omissions"]] == ["budget"]
         else:
             assert exact["status"] == "prepared" and not result["omissions"]
-        assert result["included"] == [
-            {**result["candidates"][0], "evidence_id": None,
-             "start_byte": span["start_byte"], "end_byte": span["end_byte"],
-             "span_sha256": span["sha256"]}
-            for span in (_span(body, left), _span(body, right))
-        ]
+        _check_spans(body, result, [left, right])
         short = retrieve(fit - 1)
         assert short["status"] == "partial"
         assert [item["reason"] for item in short["retrieval"]["omissions"]] == ["budget"]
-        return [entry["text"] for entry in json.loads(short["retrieval"]["text"])["entries"]]
+        _check_spans(body, short["retrieval"], one_byte_short)
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -252,17 +257,39 @@ def test_costume_paragraphs(tmp_path, seed):
         right = "omega gamma"
         body = "A\u2029\u2029" + left + right + "\n\n" + tail * 2
         assert body.encode()[773:778] == b"omega"
-        short = _check_pair(tmp_path / "adjacent", body, "alpha beta omega gamma",
-                            actions, left, right)
-        assert short == [left, "ega gamma"]
+        _check_pair(tmp_path / "adjacent", body, "alpha beta omega gamma",
+                    actions, left, right, one_byte_short=[left, "ega gamma"])
+
+        # Keep byte 775 as the cut for every mixed pair, in both orders.
+        # Vary where it falls inside the matching word.
+        gap = other + "\u2029" if seed % 2 else "\u2029" + other
+        prefix = "A" * (7 - len(gap.encode())) + gap
+        split = 1 + seed % 4
+        left = "alpha beta".ljust(768 - split, ".")
+        body = prefix + left + right + "\n\n" + tail * 2
+        assert body.encode()[775 - split:780 - split] == b"omega"
+        _check_pair(tmp_path / "mixed-adjacent", body, "alpha beta omega gamma",
+                    actions, left, right, one_byte_short=[left, right[split:]])
 
         # A single U+2029 or one inside an existing blank line leaves the
         # U+2028 windows unchanged. Seven extra dots would displace beta.
         gap = ("\n\n", "\n\u2029\n", "\n\nx\u2029")[seed % 3]
         body = "A\u2028\u2028" + "." * 768 + "alpha\n\nbeta" + gap + tail
-        short = _check_pair(tmp_path / "unchanged", body, "alpha beta",
-                            actions, "alpha", "beta")
-        assert short == ["alpha"]
+        _check_pair(tmp_path / "unchanged", body, "alpha beta",
+                    actions, "alpha", "beta", one_byte_short=["alpha"])
+
+        # A new blank line elsewhere must not promote that same padded cut.
+        body += "\u2029" + other + "end"
+        _check_pair(tmp_path / "distant", body, "alpha beta",
+                    actions, "alpha", "beta", one_byte_short=["alpha"])
+
+        # The old cut at 768 also scores one but recovers a whole first
+        # occurrence. The prefix expands under casefold before the split S.
+        repeated = "ß..Straße once, STRASSE twice"
+        body = "A\u2028\n" + "." * 763 + repeated + "\u2029\u2029x"
+        assert body.encode()[772:774] == b"St"
+        _check_document(tmp_path / "recovered", "strasse", body, repeated, actions,
+                        query="strasse", backfill="traße once, STRASSE twice")
 
         # A lone U+2029 must also leave the earlier NEL cut at 768 available
         # ahead of the shorter match that starts just before byte 785.
@@ -287,10 +314,8 @@ def test_costume_paragraphs(tmp_path, seed):
         query = "alpha " + phrase.casefold()
         if phrase == "omega gamma":
             # The two-hit right window wins first and can use the old cut at 768.
-            short = _check_pair(tmp_path / "escaped", body, query, actions,
-                                raw[7:768].decode(), former[1], former=former)
-            assert short == [former[1]]
+            _check_pair(tmp_path / "escaped", body, query, actions,
+                        raw[7:768].decode(), former[1], one_byte_short=[former[1]], former=former)
         else:
-            short = _check_pair(tmp_path / "escaped", body, query, actions,
-                                left, right, competing=True, former=former)
-            assert short == [left]
+            _check_pair(tmp_path / "escaped", body, query, actions,
+                        left, right, one_byte_short=[left], competing=True, former=former)
