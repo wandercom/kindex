@@ -13,6 +13,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from bisect import bisect_left, bisect_right
+from itertools import pairwise
 from types import SimpleNamespace
 
 from .budget import BudgetLedger
@@ -361,6 +363,12 @@ _OPEN_BLOCK = re.compile(r"-----BEGIN [^-\n]*-----")
 _CLOSE_BLOCK = re.compile(r"-----END [^-\n]*-----")
 
 
+def _quoted_header(fragment: str) -> bool:
+    """A quoted header starting just after a sentence on the same line."""
+    line = fragment.partition("\n")[0]
+    return '"' in line and _CREDENTIAL_HEADER.match(line) is not None
+
+
 def _releasable(buffer: str, *, at_line_start: bool = True) -> int:
     """How much of the streamed text can be shown now: up to the last sentence
     or paragraph end, never inside an unclosed "-----BEGIN ...-----" block (a
@@ -369,20 +377,32 @@ def _releasable(buffer: str, *, at_line_start: bool = True) -> int:
     ends = [m.end() for m in _SENTENCE_END.finditer(buffer)]
     if not ends:
         return 0
-    opened = [m.start() for m in _OPEN_BLOCK.finditer(buffer)]
-    if opened:
-        last_open = opened[-1]
-        if not _CLOSE_BLOCK.search(buffer, last_open):
-            ends = [e for e in ends if e <= last_open]
 
-    # The redactor needs a header's entire value. Work backwards so several
-    # headers can precede the pending tail without losing an earlier safe cut.
-    if ":" in buffer:
-        # A sentence cut can leave the buffer starting mid-line.
-        headers = _CREDENTIAL_HEADER.finditer(buffer, 0 if at_line_start else 1)
-        for header in reversed(list(headers)):
-            while ends and header.end("prefix") < ends[-1] < header.end():
-                ends.pop()
+    def protect(start: int, stop: int) -> None:
+        # Remove every interior cut so a later block cannot uncover an
+        # earlier unsafe cut. The boundaries themselves are safe.
+        del ends[bisect_right(ends, start):bisect_left(ends, stop)]
+
+    for opening in _OPEN_BLOCK.finditer(buffer):
+        close = _CLOSE_BLOCK.search(buffer, opening.end())
+        protect(opening.start(), close.end() if close else len(buffer) + 1)
+        if not close:
+            break
+
+    if ends and ":" in buffer:
+        # An earlier sentence can leave a quoted header at the start of a
+        # callback. Preserve ordinary inline prose after unquoted tokens.
+        start = 0 if at_line_start or _quoted_header(buffer[:ends[0]]) else 1
+        # The redactor accepts blank lines after the colon. Match a stand-in
+        # value while the real one is pending, without changing the output.
+        for header in _CREDENTIAL_HEADER.finditer(buffer + "x", start):
+            protect(buffer.index(":", header.start()), header.end())
+
+        # If a sentence and a quoted header arrived together, give the header
+        # its own chunk so the line-anchored redactor sees the entire value.
+        for previous, end in pairwise(ends):
+            if buffer[previous - 1] != "\n" and _quoted_header(buffer[previous:end]):
+                return previous
     return ends[-1] if ends else 0
 
 
@@ -404,8 +424,7 @@ def _read_stream(response, on_text) -> dict:
         kind = event.get("type")
         if kind == "response.output_text.delta":
             buffer += event.get("delta") or ""
-            cut = _releasable(buffer, at_line_start=at_line_start)
-            if cut:
+            while cut := _releasable(buffer, at_line_start=at_line_start):
                 on_text(redact_text(buffer[:cut]))
                 at_line_start = buffer[cut - 1] == "\n"
                 buffer = buffer[cut:]

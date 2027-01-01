@@ -84,6 +84,69 @@ def test_header_split_across_deltas_is_redacted_on_final_flush():
     ], expected_text="Cookie: [REDACTED]")
 
 
+@pytest.mark.parametrize("split", [False, True], ids=["together", "separate"])
+def test_quoted_header_after_a_sentence_stays_together(split):
+    before = '23:59:59 "Rain eased."'
+    header = 'Cookie: item="one." '
+    after = '\n00:00:00 "Clear?"'
+    masked = " Cookie: [REDACTED]" + after
+    steps = [(before + " ", before), (header, None)] if split else [(before + " " + header, before)]
+    _check_stream([
+        *steps,
+        ("; other=two", None),
+        (after + "\n", masked),
+    ], expected_text=before + masked + "\n")
+
+
+@pytest.mark.parametrize("separator", [" ", "\n", "\n\n"], ids=["inline", "line", "paragraph"])
+@pytest.mark.parametrize("realm", ["West. End!", "East"])
+def test_header_redaction_at_every_delta_split(separator, realm):
+    before = '23:59:59 "Rain eased."' + separator
+    after = '\r\n00:00:00 "Clear?"'
+    text = before + f'Authorization: Digest realm="{realm}" , opaque="sample"' + after + "\n"
+    expected = before + "Authorization: [REDACTED]" + after
+    document = {"output_text": text}
+
+    def events(split, shown):
+        for delta in (text[:split], text[split:]):
+            event = {"type": "response.output_text.delta", "delta": delta}
+            yield f"data: {json.dumps(event)}\n".encode()
+        assert "".join(shown) == expected
+        event = {"type": "response.completed", "response": document}
+        yield f"data: {json.dumps(event)}\n".encode()
+
+    for split in range(len(text) + 1):
+        shown = []
+        assert _read_stream(events(split, shown), shown.append) == document
+        assert "".join(shown) == expected + "\n"
+
+
+def test_a_header_ending_at_the_quote_can_be_masked_immediately():
+    _check_stream([
+        ('Cookie: item="one."', None),
+        ("\n", "Cookie: [REDACTED]"),
+        ("Next. ", "\nNext."),
+    ], expected_text="Cookie: [REDACTED]\nNext. ")
+
+
+def test_whitespace_before_a_header_value_does_not_separate_it_from_its_name():
+    _check_stream([
+        ("Report\n\nCookie:\n\n", "Report\n\n"),
+        ('  item="one!" ', None),
+        ("; other=two\n\n", "Cookie:\n\n  [REDACTED]\n\n"),
+    ], expected_text="Report\n\nCookie:\n\n  [REDACTED]\n\n")
+
+
+def test_open_block_cannot_move_the_cut_back_into_a_header():
+    masked = "\nCookie: [REDACTED]\n[REDACTED]\nClear."
+    _check_stream([
+        ('Report.\nCookie: item="one." ; other=two\n', "Report."),
+        ('-----BEGIN PRIVATE KEY-----\n"Inside?"\n', None),
+        ("sample\n-----END PRIVATE KEY-----\n", None),
+        ("Clear. ", masked),
+    ], expected_text="Report." + masked + " ")
+
+
 def test_adjacent_headers_leave_the_preceding_paragraph_releasable():
     paragraph = "Report\n\n"
     masked = "Cookie: [REDACTED]\nAuthorization: [REDACTED]\n\n"
