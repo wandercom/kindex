@@ -2,12 +2,17 @@
 
 import os
 import subprocess
+import sys
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
 from random import Random
 
 import pytest
 
 from kindex.adapters.git_hooks import adapter
 from kindex.config import Config
+from kindex.store import Store
 
 
 SNAPDRAGON = ("snapdragon placement 2028-02-27", "2028-02-29")
@@ -45,6 +50,15 @@ def git(repo, *args, **env):
     ).stdout.strip()
 
 
+def record_placement(repo, subject, timestamp):
+    git(
+        repo, "commit", "-q", "--allow-empty", "-m", subject,
+        GIT_AUTHOR_NAME="Test Gardener", GIT_COMMITTER_NAME="Test Gardener",
+        GIT_AUTHOR_EMAIL="garden@example.invalid", GIT_COMMITTER_EMAIL="garden@example.invalid",
+        GIT_AUTHOR_DATE=timestamp, GIT_COMMITTER_DATE=timestamp,
+    )
+
+
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
     for key in tuple(os.environ):
@@ -71,12 +85,7 @@ def test_flower_placement_since(tmp_path, repo, seed):
     for (placement, recorded), created in zip(history, counts, strict=True):
         subject = f"{placement}{separator}bed {random.randrange(100)}"
         timestamp = f"{recorded}T12:00:00+00:00"
-        git(
-            repo, "commit", "-q", "--allow-empty", "-m", subject,
-            GIT_AUTHOR_NAME="Test Gardener", GIT_COMMITTER_NAME="Test Gardener",
-            GIT_AUTHOR_EMAIL="garden@example.invalid", GIT_COMMITTER_EMAIL="garden@example.invalid",
-            GIT_AUTHOR_DATE=timestamp, GIT_COMMITTER_DATE=timestamp,
-        )
+        record_placement(repo, subject, timestamp)
         sha, authored = git(repo, "show", "-s", "--format=%H%x00%aI", "HEAD").split("\0")
         # Git versions render the same UTC offset as either Z or +00:00.
         assert authored in (timestamp, f"{recorded}T12:00:00Z")
@@ -97,3 +106,26 @@ def test_flower_placement_since(tmp_path, repo, seed):
     full = Collector(tmp_path / "full")
     assert adapter.ingest(full, repo_path=repo, limit=2, **options).created == len(expected)
     assert full == expected
+
+
+def test_date_only_since_replay_across_tip_time(tmp_path, repo, monkeypatch):
+    record_placement(repo, "snapdragon", "2024-02-29T12:00:00Z")
+    record_placement(repo, "lupin", "2024-02-28T09:21:36Z")
+    tip = git(repo, "rev-parse", "HEAD")
+    data_dir = str(tmp_path / "graph")
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
+
+    # Move Git's clock past the tip's time of day without sleeping or changing HEAD.
+    for now, expected in [("09:21:32", "1 created"), ("09:21:37", "no changes")]:
+        clock = datetime.fromisoformat(f"2024-02-28T{now}+00:00")
+        monkeypatch.setenv("GIT_TEST_DATE_NOW", str(int(clock.timestamp())))
+        result = subprocess.run(
+            [sys.executable, "-m", "kindex.cli", "ingest", "commits",
+             "--since", "2024-02-28", "--limit", "1", "--data-dir", data_dir],
+            cwd=repo, capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        assert f"commits: {expected}" in result.stdout
+
+    with closing(Store(Config(data_dir=data_dir))) as store:
+        assert [node["extra"]["sha"] for node in store.all_nodes(node_type="session")] == [tip]

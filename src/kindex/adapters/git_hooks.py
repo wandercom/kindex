@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -178,6 +179,11 @@ def ingest_recent_commits(store: "Store", repo_path: str | Path = ".",
         if isinstance(output, bytes):
             output = output.decode("utf-8")
         return output.split("\n")
+
+    # Git fills a bare date with the current time of day. Pin it to local
+    # midnight so replaying the same cutoff selects the same commits.
+    if since and re.fullmatch(r"\d{4}-\d{2}-\d{2}", since):
+        since += "T00:00:00"
 
     # Ordinary --since can stop at a backdated tip and miss newer ancestors.
     date_filter = [f"--since-as-filter={since}"] if since else []
