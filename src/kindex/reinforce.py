@@ -496,6 +496,9 @@ def _reinforce_claimed(store, config, conversation_id, trace, injected,
     injected_by_id = {n["id"]: n for n in injected}
 
     # ── ARM A: observed reinforcement ───────────────────────────────────
+    # A reply can name both a catalog ID and its injection alias. Defer
+    # deposits so a qualifying exact match wins even when it comes last.
+    observed_by_id: dict[str, ReinforceOutcome] = {}
     for item in parsed.get("observed", []) or []:
         if not isinstance(item, dict):
             continue
@@ -504,7 +507,9 @@ def _reinforce_claimed(store, config, conversation_id, trace, injected,
         node = injected_by_id.get(observed_id)
         if node is None:
             bare = injection_node_id(observed_id)
-            node = injected_by_id.get(bare) if bare else None
+            if not bare or bare in observed_by_id:
+                continue
+            node = injected_by_id.get(bare)
         if node is None:
             continue
         category = str(item.get("category") or "used")
@@ -513,11 +518,14 @@ def _reinforce_claimed(store, config, conversation_id, trace, injected,
         conf = _confidence(item)
         if conf < floor:
             continue
-        _deposit(store, config, node["id"], ctx, category, half)
-        outcomes.append(ReinforceOutcome(
+        observed_by_id[node["id"]] = ReinforceOutcome(
             node["id"], node.get("title", ""), category,
             _amount(config, category), conf,
-            str(item.get("evidence", ""))[:200], injected=True))
+            str(item.get("evidence", ""))[:200], injected=True)
+
+    for outcome in observed_by_id.values():
+        _deposit(store, config, outcome.node_id, ctx, outcome.category, half)
+        outcomes.append(outcome)
 
     # ── ARM B: counterfactual / missed injection ────────────────────────
     for item in parsed.get("missed", []) or []:

@@ -23,9 +23,13 @@ def _counts(store):
 @pytest.mark.parametrize("seed", range(10))
 def test_type_tray_outcomes(tmp_path, seed):
     rng = random.Random(seed)
-    actions = ["collision", "absent", "ordinary", "prefixed", "unknown",
+    alias_cases = ("alias_first", "exact_first", "weak_exact")
+    actions = ["collision", "ordinary", "prefixed", "unknown",
                "interrupted", "extra_read", "reopen", "other_namespace", "nested"] * 5
-    first = actions.pop(seed % 2)
+    actions.extend(["absent", "absent", *alias_cases])
+    starters = ("collision", "absent", *alias_cases)
+    first = starters[seed % len(starters)]
+    actions.remove(first)
     rng.shuffle(actions)
     actions.insert(0, first)
 
@@ -43,6 +47,8 @@ def test_type_tray_outcomes(tmp_path, seed):
             sheets = {c: "Sheet C", a: "Sheet A", b: "Sheet B"}
             if action == "absent":
                 del sheets[c]
+            elif action in alias_cases:
+                sheets = {a: "Sheet A"}
             for nid, title in sheets.items():
                 store.add_node(title, node_id=nid, queue_embedding=False)
                 expected[nid] = 0
@@ -62,8 +68,17 @@ def test_type_tray_outcomes(tmp_path, seed):
             }.get(action, (a, a))
             observation = {"id": reply_id, "category": "used",
                            "confidence": 0.9, "evidence": "Split serifs"}
+            observed = [observation]
+            if action in ("alias_first", "exact_first"):
+                # Even a stronger alias must yield to the exact catalog ID.
+                alias = {"id": f"node:{a}", "category": "user_correction",
+                         "confidence": 0.95, "evidence": "serifs"}
+                observed = [alias, observation] if action == "alias_first" else [observation, alias]
+            elif action == "weak_exact":
+                observed = [{**observation, "confidence": 0.1},
+                            {**observation, "id": f"node:{a}"}]
             reply = SimpleNamespace(
-                content=[{"text": json.dumps({"observed": [observation], "missed": []})}],
+                content=[{"text": json.dumps({"observed": observed, "missed": []})}],
                 usage=SimpleNamespace(input_tokens=20, output_tokens=10),
             )
             client = Mock()
