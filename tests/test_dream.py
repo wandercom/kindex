@@ -211,6 +211,48 @@ class TestAutoApplySuggestions:
         assert auto_apply_suggestions(store) == 0
         assert len(store.pending_suggestions(limit=10)) == 1
 
+    def test_reports_ambiguous_suggestions_once_per_run(self, store, caplog):
+        from kindex.dream import auto_apply_suggestions
+        store.add_node("Shared project conventions")
+        store.add_node("Shared project conventions")
+        for other in ("Another concept", "Second concept", "Third concept"):
+            store.add_node(other)
+            store.add_suggestion("Shared project conventions", other, reason="Linked")
+        with caplog.at_level("WARNING", logger="kindex.dream"):
+            assert auto_apply_suggestions(store) == 0
+        reports = [r for r in caplog.records if "not auto-applied" in r.getMessage()]
+        assert len(reports) == 1
+        assert reports[0].getMessage().startswith("3 suggestions")
+        assert len(store.pending_suggestions(limit=10)) == 3
+
+    def test_reports_missing_endpoints_once_per_run(self, store, caplog):
+        from kindex.dream import auto_apply_suggestions
+        for other in ("First concept", "Second concept"):
+            store.add_node(other)
+            store.add_suggestion("Concept that was never added", other, reason="Linked")
+        with caplog.at_level("WARNING", logger="kindex.dream"):
+            assert auto_apply_suggestions(store) == 0
+        reports = [r for r in caplog.records if "not auto-applied" in r.getMessage()]
+        assert len(reports) == 1
+        assert reports[0].getMessage().startswith("2 suggestions")
+        assert "no longer resolve" in reports[0].getMessage()
+        assert len(store.pending_suggestions(limit=10)) == 2
+
+    def test_applies_to_the_successor_of_a_superseded_title(self, store, caplog):
+        from kindex.dream import auto_apply_suggestions
+        old = store.add_node("Kindex architecture overview", node_type="decision")
+        new = store.supersede_node(old, "Kindex architecture overview")
+        b = store.add_node("Kindex architecture overview details")
+        store.add_suggestion(
+            "Kindex architecture overview", "Kindex architecture overview details",
+            reason="test", source="cron-auto-suggest",
+        )
+
+        with caplog.at_level("WARNING", logger="kindex.dream"):
+            assert auto_apply_suggestions(store) == 1
+        assert not [r for r in caplog.records if "not auto-applied" in r.getMessage()]
+        assert b in {e["to_id"] for e in store.edges_from(new["id"])}
+
     def test_skips_archived_nodes(self, store):
         from kindex.dream import auto_apply_suggestions
         store.add_node("Same title", status="archived")

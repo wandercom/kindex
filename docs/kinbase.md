@@ -57,8 +57,9 @@ MCP uses the executable on PATH. Python callers can use
   evaluated**. Raw mode does not resolve supersession, authority membership,
   temporal decay, or path governance.
 - **Reduced** invokes `kinbase explain KEY --repo PATH --decision
-  'Kindex read-only synchronization' --json` for every key in the verified
-  local event inventory. It retains the exact-key reduction receipt, including
+  'Kindex read-only synchronization' --as-of snapshot --json` for every key in
+  the verified local event inventory. A Kinbase that takes only a timestamp there
+  is asked again without it. It retains the exact-key reduction receipt, including
   `as_of`, reducer version, authority cursor, conflict state, and unknowns.
   Coverage is **local event keys**, not the complete Company corpus. Explain
   can refresh Kinbase's authority cache. Kindex does not invoke `project`,
@@ -103,8 +104,10 @@ events are reported without repair. Missing or unreadable source directories and
 failed explain responses abort before updating Kindex. A complete readable
 inventory deactivates previously imported documents that disappeared or became
 invalid. Reduced omissions are labelled `not-in-reduced-view`, not asserted to be
-superseded. Switching modes refreshes the same source rather than accumulating
-raw and reduced copies. All updates are committed in one SQLite transaction.
+superseded. When Kinbase answers as of an instant before one of a key's facts took
+effect, the answer cannot say what stands now. That key keeps what it had, and the
+report lists it under `answered_too_early` with the instant. Switching modes
+refreshes the same source rather than accumulating raw and reduced copies. All updates are committed in one SQLite transaction.
 
 Event identities include the canonical repository path and immutable document
 identity. Multiple revisions of a logical key and identical documents in different

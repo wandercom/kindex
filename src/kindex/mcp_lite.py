@@ -138,7 +138,7 @@ class _RepoScope:
         # These paths are not used by the allowlist. Keep even accidental
         # future consumers away from ambient host history directories.
         for field in ("claude_dir", "codex_dir", "gemini_dir", "antigravity_dir",
-                      "antigravity_cli_dir", "opencode_dir", "cursor_dir"):
+                      "antigravity_cli_dir", "opencode_dir", "cursor_dir", "grok_dir"):
             setattr(config, field, str(self.data_path / "disabled-host-history"))
         return config
 
@@ -238,6 +238,8 @@ def create_server(repo: str | Path, *, allow_kinbase_submit: bool = False,
         # supplies its own error/redaction guard and no host health writer.
         handler = inspect.unwrap(getattr(mcp_server, name))
         server.add_tool(scope.wrap(handler), name=name)
+        if name in mcp_server.NOTE_WRITE_TOOLS:
+            mcp_server.refuse_unknown_fields(server, name)
 
     @server.tool()
     def scope_info() -> dict:

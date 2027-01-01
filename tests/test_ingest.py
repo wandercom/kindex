@@ -1,12 +1,26 @@
 """Tests for ingestion — project scanning, .conv files, session learning."""
 
 import json
+import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from kindex.config import Config
 from kindex.store import Store
+
+
+def _canonical_checkout(path):
+    """Positive ingestion fixtures represent real primary checkouts.
+
+    Canonical/WIP contract: unclassified ordinary folders are no longer
+    implicitly indexable. Keep the original ingestion outcomes and supply
+    their canonical Git identity explicitly, without committing any content.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    return path
 
 
 @pytest.fixture
@@ -35,11 +49,198 @@ def store_with_projects(tmp_path):
     proj_c = projects_dir / "project-gamma"
     proj_c.mkdir(parents=True)
     (proj_c / "README.md").write_text("# Gamma\n")
+    for project in (proj_a, proj_b, proj_c):
+        _canonical_checkout(project)
 
     cfg = Config(data_dir=str(data_dir), project_dirs=[str(projects_dir)])
     s = Store(cfg)
     yield s, cfg, projects_dir
     s.close()
+
+
+@pytest.mark.parametrize("with_claude_md", [False, True])
+def test_project_adapter_counts_distinct_projects(tmp_path, with_claude_md):
+    from kindex.adapters.projects import adapter
+
+    root = tmp_path / "projects"
+    project = _canonical_checkout(root / "iris")
+    (project / "README.md").write_text("# Iris\n")
+    if with_claude_md:
+        (project / "CLAUDE.md").write_text("# Iris\nProject context.\n")
+    config = project / ".kin" / "config"
+    config.parent.mkdir()
+    config.write_text("name: iris\ndescription: Example iris\n")
+    cfg = Config(data_dir=str(tmp_path / "data"), project_dirs=[str(root)])
+    store = Store(cfg)
+    try:
+        first = adapter.ingest(store, _config=cfg)
+        assert (first.created, first.updated) == (1, 0)
+        original, = store.all_nodes(node_type="project")
+
+        repeat = adapter.ingest(store, _config=cfg)
+        assert (repeat.created, repeat.updated) == (0, 1)
+        repeated, = store.all_nodes(node_type="project")
+        assert repeated["id"] == original["id"]
+
+        config.write_text("name: iris\ndescription: Revised iris\n")
+        changed = adapter.ingest(store, _config=cfg)
+        assert (changed.created, changed.updated) == (0, 1)
+        revised, = store.all_nodes(node_type="project")
+        assert revised["id"] == original["id"]
+        assert revised["content"] == "Revised iris"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("shadow_function_list", [False, True])
+def test_project_adapter_with_active_reader(tmp_path, shadow_function_list):
+    from kindex.adapters.projects import adapter
+
+    root = tmp_path / "projects"
+    project = _canonical_checkout(root / "iris")
+    (project / "README.md").write_text("# Iris\n")
+    (project / ".kin").mkdir()
+    (project / ".kin/config").write_text("name: iris\ndescription: Example iris\n")
+    cfg = Config(data_dir=str(tmp_path / "data"), project_dirs=[str(root)])
+    store = Store(cfg)
+    observer = Store(cfg)
+    try:
+        conn = store.conn
+        if shadow_function_list:
+            conn.execute("CREATE TEMP TABLE pragma_function_list (label TEXT)")
+        schema = "SELECT type, name FROM sqlite_temp_master ORDER BY type, name"
+        before = conn.execute(schema).fetchall()
+        reader = conn.execute("SELECT name FROM sqlite_master ORDER BY name")
+        assert reader.fetchone() is not None
+        for expected in [(1, 0), (0, 1)]:
+            result = adapter.ingest(store, _config=cfg)
+            assert len(observer.all_nodes(node_type="project")) == 1
+            assert (result.created, result.updated) == expected
+            assert not result.errors
+            assert conn.execute(schema).fetchall() == before
+        assert reader.fetchall()
+    finally:
+        observer.close()
+        store.close()
+
+
+@pytest.mark.parametrize("caller_transaction", [False, True])
+def test_project_adapter_rollback_does_not_restore_triggers(
+    store_with_projects, caller_transaction
+):
+    from kindex.adapters.projects import adapter
+
+    store, cfg, root = store_with_projects
+    config = root / "project-alpha" / ".kin" / "config"
+    config.parent.mkdir()
+    config.write_text("audience: null\n")
+    conn = store.conn
+    triggers = "SELECT name FROM sqlite_temp_master WHERE type='trigger' ORDER BY name"
+    before = conn.execute(triggers).fetchall()
+    if caller_transaction:
+        conn.execute("BEGIN")
+
+    with pytest.raises(sqlite3.IntegrityError, match="nodes.audience"):
+        adapter.ingest(store, _config=cfg)
+    conn.rollback()
+    assert conn.execute(triggers).fetchall() == before
+
+    config.write_text("audience: team\n")
+    retry = adapter.ingest(store, _config=cfg)
+    assert (retry.created, retry.updated) == (0, 1)
+
+
+def test_project_adapter_preserves_uncommitted_caller_work(tmp_path):
+    from kindex.adapters.projects import adapter
+
+    root = tmp_path / "projects"
+    project = _canonical_checkout(root / "iris")
+    (project / ".kin").mkdir()
+    (project / ".kin/config").write_text("audience: null\n")
+    cfg = Config(data_dir=str(tmp_path / "data"), project_dirs=[str(root)])
+    store = Store(cfg)
+    try:
+        conn = store.conn
+        conn.execute("CREATE TEMP TABLE pending (value INTEGER)")
+        conn.execute("INSERT INTO pending VALUES (1)")
+        assert conn.in_transaction
+        with pytest.raises(sqlite3.IntegrityError, match="nodes.audience"):
+            adapter.ingest(store, _config=cfg)
+        assert conn.execute("SELECT value FROM pending").fetchone()[0] == 1
+        conn.rollback()
+        assert conn.execute("SELECT value FROM pending").fetchone() is None
+    finally:
+        store.close()
+
+
+def test_project_adapter_preserves_caller_trigger(store_with_projects):
+    from kindex.adapters.projects import adapter
+
+    store, cfg, _ = store_with_projects
+    adapter.ingest(store, _config=cfg)
+    store.conn.execute(
+        "CREATE TEMP TRIGGER project_update AFTER UPDATE ON nodes BEGIN SELECT 1; END"
+    )
+    query = "SELECT sql FROM sqlite_temp_master WHERE type='trigger' AND name='project_update'"
+    original = store.conn.execute(query).fetchone()[0]
+    assert adapter.ingest(store, _config=cfg).created == 0
+    assert store.conn.execute(query).fetchone()[0] == original
+
+
+def test_project_adapter_refuses_before_opening_store(tmp_path):
+    from kindex.adapters.projects import adapter
+
+    (tmp_path / ".kindex-no-index").touch()
+    data = tmp_path / "data"
+    cfg = Config(data_dir=str(data), project_dirs=[])
+    store = Store(cfg)
+    try:
+        with pytest.raises(ValueError, match="transient workspaces"):
+            adapter.ingest(store, _config=cfg)
+        assert not data.exists()
+    finally:
+        store.close()
+
+
+def test_concurrent_project_ingestion_counts_one_insert(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from unittest.mock import patch
+
+    from kindex.adapters.projects import adapter
+
+    root = tmp_path / "projects"
+    project = _canonical_checkout(root / "iris")
+    (project / "README.md").write_text("# Iris\n")
+    (project / ".kin").mkdir()
+    (project / ".kin/config").write_text("name: iris\ndescription: Example iris\n")
+    cfg = Config(data_dir=str(tmp_path / "data"), project_dirs=[str(root)])
+    ready = Barrier(2, timeout=15)
+
+    def ingest():
+        store = Store(cfg)
+        add_node = store.add_node
+
+        def synchronized_add(**kwargs):
+            ready.wait()  # Both scans have already observed a missing project.
+            return add_node(**kwargs)
+
+        try:
+            with patch.object(store, "add_node", synchronized_add):
+                result = adapter.ingest(store, _config=cfg)
+            return result.created, result.updated
+        finally:
+            store.close()
+
+    reader = Store(cfg)
+    try:
+        assert not reader.all_nodes(node_type="project")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(ingest) for _ in range(2)]
+            assert sorted(request.result() for request in requests) == [(0, 1), (1, 0)]
+        assert len(reader.all_nodes(node_type="project")) == 1
+    finally:
+        reader.close()
 
 
 class TestScanProjects:
@@ -128,6 +329,7 @@ class TestKinFiles:
 
         proj = projects_dir / "solo-project"
         proj.mkdir(parents=True)
+        _canonical_checkout(proj)
         kin_dir = proj / ".kin"
         kin_dir.mkdir(exist_ok=True)
         (kin_dir / "config").write_text(
@@ -152,6 +354,7 @@ class TestKinFiles:
 class TestScanSessions:
     def test_scans_jsonl_sessions(self, tmp_path):
         data_dir = tmp_path / "data"
+        project = _canonical_checkout(tmp_path / "canonical-project")
         claude_dir = tmp_path / "claude"
         projects_dir = claude_dir / "projects" / "-Users-test-Code-MyProject"
         projects_dir.mkdir(parents=True)
@@ -159,7 +362,7 @@ class TestScanSessions:
         # Create a fake session JSONL
         session_file = projects_dir / "abc123def456.jsonl"
         lines = [
-            json.dumps({"role": "user", "content": "Tell me about stigmergy"}),
+            json.dumps({"cwd": str(project), "role": "user", "content": "Tell me about stigmergy"}),
             json.dumps({"role": "assistant", "content": "Stigmergy is coordination through environmental traces. Ambient Structure Discovery uses it."}),
             json.dumps({"role": "user", "content": "How does it relate to emergence?"}),
             json.dumps({"role": "assistant", "content": "Emergence Architecture builds on stigmergic principles to create self-organizing systems."}),
@@ -179,13 +382,14 @@ class TestScanSessions:
 
     def test_idempotent_sessions(self, tmp_path):
         data_dir = tmp_path / "data"
+        project = _canonical_checkout(tmp_path / "canonical-project")
         claude_dir = tmp_path / "claude"
         projects_dir = claude_dir / "projects" / "-Users-test-Code-Proj"
         projects_dir.mkdir(parents=True)
 
         session_file = projects_dir / "session12345.jsonl"
         session_file.write_text(
-            json.dumps({"role": "assistant", "content": [{"type": "text", "text": "The Emergence Architecture pattern uses stigmergic coordination."}]})
+            json.dumps({"cwd": str(project), "role": "assistant", "content": [{"type": "text", "text": "The Emergence Architecture pattern uses stigmergic coordination."}]})
         )
 
         cfg = Config(data_dir=str(data_dir), claude_dir=str(claude_dir))
@@ -199,6 +403,7 @@ class TestScanSessions:
 
     def test_scans_codex_jsonl_sessions(self, tmp_path):
         data_dir = tmp_path / "data"
+        project = _canonical_checkout(tmp_path / "canonical-project")
         codex_dir = tmp_path / "codex"
         sessions_dir = codex_dir / "sessions" / "2026" / "05" / "03"
         sessions_dir.mkdir(parents=True)
@@ -209,7 +414,7 @@ class TestScanSessions:
                 "type": "session_meta",
                 "payload": {
                     "id": "abcdef123456",
-                    "cwd": "/Users/test/Code/MyProject",
+                    "cwd": str(project),
                     "cli_version": "0.128.0",
                     "model_provider": "openai",
                 },
@@ -251,13 +456,14 @@ class TestScanSessions:
 
     def test_codex_sessions_idempotent(self, tmp_path):
         data_dir = tmp_path / "data"
+        project = _canonical_checkout(tmp_path / "canonical-project")
         codex_dir = tmp_path / "codex"
         sessions_dir = codex_dir / "sessions" / "2026" / "05" / "03"
         sessions_dir.mkdir(parents=True)
 
         session_file = sessions_dir / "rollout-abcdef123456.jsonl"
         session_file.write_text("\n".join([
-            json.dumps({"type": "session_meta", "payload": {"id": "abcdef123456", "cwd": "/tmp/proj"}}),
+            json.dumps({"type": "session_meta", "payload": {"id": "abcdef123456", "cwd": str(project)}}),
             json.dumps({
                 "type": "response_item",
                 "payload": {

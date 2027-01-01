@@ -350,6 +350,7 @@ class LLMConfig(BaseModel):
     cache_control: bool = True
     codebook_min_weight: float = 0.5
     tier2_max_tokens: int = 4000
+    timeout: float = Field(6.0, gt=0, le=3600, allow_inf_nan=False)
 
 
 class AskConfig(BaseModel):
@@ -533,6 +534,7 @@ class AttentionConfig(BaseModel):
         "Read", "Grep", "Glob", "LS", "NotebookRead", "TodoWrite",
         "view_file", "list_dir", "find_by_name", "grep_search", "read_url_content",
         "mcp__kindex__*",
+        "read_file", "grep", "todo_write", "search_tool", "kindex__*",
     ])
     # For Bash, attention skips ONLY commands that are purely read-only
     # inspection. Anything else (curl, deploys, edits, arbitrary actions) fires —
@@ -840,7 +842,17 @@ class ReminderConfig(BaseModel):
     # [reminders] to suppress the nudge for repos that don't want it.
     remind_kindex_usage: bool = True
     check_interval: int = 300
-    default_channels: list[str] = Field(default_factory=lambda: ["system"])
+    default_channels: list[str] = Field(default_factory=lambda: ["output"])
+    output_destination: str = "/dev/null"
+    output_timeout: float = Field(default=10.0, gt=0, le=60)
+
+    @field_validator("output_destination")
+    @classmethod
+    def _valid_output_destination(cls, value: str) -> str:
+        from .notify import validate_destination
+
+        return validate_destination(value)
+
     snooze_duration: int = 900
     auto_snooze_timeout: int = 300
     # Each consecutive automatic snooze doubles the last, starting from
@@ -920,6 +932,9 @@ class CodeIngestConfig(BaseModel):
 
 class Config(BaseModel):
     _project_path: Path | None = PrivateAttr(default=None)
+    # Original selected workspace spelling for indexing policy. Physical root
+    # resolution must not erase a marked/worktree ancestor of a symlink alias.
+    _project_input_path: Path | None = PrivateAttr(default=None)
     # Per-pass session routing predicate (set by daemon.cron_run_all and
     # cli.cmd_cron); callable(jsonl_path) -> bool. Never loaded from yaml.
     # When None, ingest builds one from profiles/active_profile (see
@@ -955,6 +970,7 @@ class Config(BaseModel):
     opencode_dir: str = "~/.config/opencode"
     cursor_dir: str = "~/.cursor"
     muse_dir: str = "~/.config/muse"
+    grok_dir: str = "~/.grok"
     agents: AgentsConfig = Field(default_factory=AgentsConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     ask: AskConfig = Field(default_factory=AskConfig)
@@ -1065,6 +1081,10 @@ class Config(BaseModel):
         return _resolve_path(self.muse_dir)
 
     @property
+    def grok_path(self) -> Path:
+        return _resolve_path(self.grok_dir)
+
+    @property
     def resolved_project_dirs(self) -> list[Path]:
         return [_resolve_path(d) for d in self.project_dirs]
 
@@ -1144,7 +1164,7 @@ _PROJECT_LAYER_UNTRUSTED_KEYS = frozenset({
     "sim", "llm", "embedding", "budget", "agents", "attention",
     "profiles", "default_profile",
     "project_dirs", "claude_dir", "codex_dir", "gemini_dir", "antigravity_dir",
-    "antigravity_cli_dir", "opencode_dir", "cursor_dir", "muse_dir",
+    "antigravity_cli_dir", "opencode_dir", "cursor_dir", "muse_dir", "grok_dir",
     "user", "agent_id",
     # Known-secret masking: a clone may neither switch it off nor weaken it.
     "secret_mask",
@@ -1209,6 +1229,11 @@ def load_config(
     ``secret_mask`` (user config only; see ``secret_mask.configure``).
     """
     cfg = _load_config(config_path, project_path, profile, data_dir)
+    selected = project_path or os.environ.get("KIN_PROJECT_PATH") or os.environ.get("KIN_PROJECT")
+    # A bound configuration may not inspect paths outside its root, including
+    # a discarded ambient selector. Retain only its contained authority.
+    cfg._project_input_path = (_bound_root if _bound_root is not None else
+                               platform_io.expanduser(Path(selected or Path.cwd())).absolute())
     activate_secret_mask(cfg.secret_mask)
     return cfg
 
@@ -1390,6 +1415,8 @@ def trusted_supervisor_config(project_path: str | Path, data_dir: str) -> Config
             break
     cfg = Config(**data, data_dir=data_dir)
     cfg._project_path = Path(project_path).resolve()
+    cfg._project_input_path = (_bound_root if _bound_root is not None else
+                               platform_io.expanduser(Path(project_path)).absolute())
     return cfg
 
 
@@ -1668,8 +1695,6 @@ def _try_cap_degraded_ledger(path: Path) -> None:
     the read but before the replace goes to the old inode — the cap
     recovers it by re-reading the old inode's tail after the replace
     (R4.1: no silent loss). Never blocks."""
-    from . import platform_io
-
     try:
         if path.stat().st_size <= _DEGRADED_MAX_BYTES:
             return

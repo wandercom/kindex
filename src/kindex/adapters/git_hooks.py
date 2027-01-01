@@ -149,27 +149,55 @@ def uninstall_hooks(repo_path: str | Path) -> list[str]:
 def ingest_recent_commits(store: "Store", repo_path: str | Path = ".",
                           limit: int = 20, verbose: bool = False) -> int:
     """Ingest recent git commits from a local repository."""
+    from ..project_store import content_indexing_refusal
+    reason = content_indexing_refusal(store.config, source_paths=(repo_path,))
+    if reason:
+        raise ValueError(reason)
     repo_path = Path(repo_path).resolve()
 
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(repo_path), "log", f"--max-count={limit}",
-             "--pretty=format:%H|%s|%an|%aI"],
-            capture_output=True, text=True, timeout=10,
-        )
+    # Request UTF-8 for this Git subprocess without changing the ordinary
+    # log invocation or discarding options inherited from a parent git -c.
+    env = os.environ.copy()
+    env["GIT_CONFIG_PARAMETERS"] = (
+        env.get("GIT_CONFIG_PARAMETERS", "") + " 'i18n.logOutputEncoding=UTF-8'"
+    ).lstrip()
+
+    def read_git(*args: str, stdin: bytes | None = None) -> list[str]:
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(repo_path), *args],
+                env=env, input=stdin, capture_output=True, timeout=10,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return []
         if result.returncode != 0:
+            return []
+        # Text mode would translate literal carriage returns in subjects.
+        output = result.stdout
+        if isinstance(output, bytes):
+            output = output.decode("utf-8")
+        return output.split("\n")
+
+    lines = read_git("log", f"--max-count={limit}", "--pretty=format:%H|%s|%an|%aI")
+    revisions = [line.split("|", 4) for line in lines]
+    if any(len(parts) > 4 for parts in revisions):
+        # Both subject and author may contain pipes. Read the selected objects
+        # by ID in log order, so advancing HEAD cannot displace a commit.
+        shas = [parts[0] for parts in revisions if len(parts) >= 4]
+        lines = read_git(
+            "show", "--no-patch", "--no-walk=unsorted", "--stdin",
+            "--pretty=format:%H%x00%s%x00%an%x00%aI",
+            stdin="\n".join(shas).encode("ascii"),
+        )
+        revisions = [line.split("\0") for line in lines]
+        if [parts[0] for parts in revisions if len(parts) == 4] != shas:
             return 0
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return 0
 
     count = 0
     repo_name = repo_path.name
 
-    for line in result.stdout.strip().split("\n"):
-        if not line:
-            continue
-        parts = line.split("|", 3)
-        if len(parts) < 4:
+    for parts in revisions:
+        if len(parts) != 4:
             continue
 
         sha, subject, author, date = parts

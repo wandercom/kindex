@@ -205,6 +205,47 @@ def test_kindex_resolves_home_only_through_platform_io():
     assert offenders == []
 
 
+def test_only_the_portable_lock_modules_import_fcntl():
+    """A plain ``import fcntl`` is an ImportError on Windows. channel_plan is a
+    standalone POSIX-only script: its files are private by owner and mode."""
+    source = Path(platform_io.__file__).parent
+    users = {path.relative_to(source).as_posix() for path in source.rglob("*.py")
+             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+             if (isinstance(node, ast.Import) and any(a.name == "fcntl" for a in node.names))
+             or (isinstance(node, ast.ImportFrom) and node.module == "fcntl")}
+    assert users == {"platform_io.py", "budget.py", "channel_plan.py"}
+
+
+def test_embedding_writer_lock_works_without_fcntl(tmp_path, monkeypatch):
+    """Embedding refused to start where fcntl is missing. With a byte-range lock
+    standing in for msvcrt: one writer at a time, and the next after release."""
+    from kindex import vectors
+
+    held = {}
+
+    def locking(fd, mode, size):
+        inode = os.fstat(fd).st_ino
+        if mode == fake.LK_UNLCK:
+            del held[inode]
+        elif held.setdefault(inode, fd) != fd:
+            raise OSError(errno.EACCES, "locked")
+
+    fake = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=locking)
+    monkeypatch.setattr(platform_io, "fcntl", None)
+    monkeypatch.setattr(platform_io, "msvcrt", fake, raising=False)
+    store = types.SimpleNamespace(db_path=tmp_path / "kindex.db")
+    with vectors._embedding_writer_lock(store) as first:
+        token = vectors._EMBED_LOCK.set(None)  # as another process sees it
+        try:
+            with vectors._embedding_writer_lock(store) as second:
+                assert (first, second) == (True, False)
+        finally:
+            vectors._EMBED_LOCK.reset(token)
+    assert held == {}
+    with vectors._embedding_writer_lock(store) as third:
+        assert third is True
+
+
 def test_null_device_maps_dev_null_on_windows_only(monkeypatch):
     monkeypatch.setattr(platform_io, "WINDOWS", True)
     assert platform_io.null_device("/dev/null") == os.devnull

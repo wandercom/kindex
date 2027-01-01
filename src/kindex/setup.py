@@ -289,49 +289,35 @@ def uninstall_codex_hooks(config: "Config", dry_run: bool = False) -> list[str]:
     return [f"Removed Codex Kindex hooks from {hooks_path}"]
 
 
-def install_codex_mcp(config: "Config", dry_run: bool = False) -> list[str]:
-    """Install Kindex as a Codex MCP server in ~/.codex/config.toml.
+_TOML_MCP_BLOCK = '[mcp_servers.kindex]\ncommand = "kin-mcp"\n'
 
-    This mirrors the config produced by:
-        codex mcp add kindex -- kin-mcp
 
-    Preserves existing Codex settings. Returns list of actions taken.
-    """
-    config_path = config.codex_path / "config.toml"
+def _install_toml_mcp(config_path: Path, host: str, equivalent: str, dry_run: bool) -> list[str]:
+    """Append Kindex's server table to a host's config.toml, preserving the rest."""
     actions = []
-
     existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
 
     if "[mcp_servers.kindex]" in existing:
-        actions.append("Codex MCP server already installed")
-        return actions
-
-    block = '[mcp_servers.kindex]\ncommand = "kin-mcp"\n'
-
+        return [f"{host} MCP server already installed"]
     if dry_run:
-        actions.append(f"Would add Codex MCP server to {config_path}")
-        actions.append("Would configure: codex mcp add kindex -- kin-mcp")
-        return actions
+        return [f"Would add {host} MCP server to {config_path}",
+                f"Would configure: {equivalent}"]
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
     prefix = existing.rstrip()
-    content = f"{prefix}\n\n{block}" if prefix else block
+    content = f"{prefix}\n\n{_TOML_MCP_BLOCK}" if prefix else _TOML_MCP_BLOCK
     config_path.write_text(content, encoding="utf-8")
-    actions.append(f"Added Codex MCP server: kindex -> kin-mcp")
+    actions.append(f"Added {host} MCP server: kindex -> kin-mcp")
     actions.append(f"Wrote {config_path}")
     return actions
 
 
-def uninstall_codex_mcp(config: "Config", dry_run: bool = False) -> list[str]:
-    """Remove Kindex's Codex MCP server block from ~/.codex/config.toml."""
-    config_path = config.codex_path / "config.toml"
-    actions = []
-
+def _uninstall_toml_mcp(config_path: Path, host: str, dry_run: bool) -> list[str]:
+    """Remove only Kindex's server table from a host's config.toml."""
     if not config_path.exists():
-        return ["No Codex config.toml found"]
+        return [f"No {host} config.toml found"]
 
-    text = config_path.read_text(encoding="utf-8")
-    lines = text.splitlines()
+    lines = config_path.read_text(encoding="utf-8").splitlines()
     out: list[str] = []
     removed = False
     i = 0
@@ -347,15 +333,140 @@ def uninstall_codex_mcp(config: "Config", dry_run: bool = False) -> list[str]:
         i += 1
 
     if not removed:
-        return ["No Kindex Codex MCP server found"]
-
+        return [f"No Kindex {host} MCP server found"]
     if dry_run:
-        actions.append(f"Would remove Codex MCP server from {config_path}")
-    else:
-        config_path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
-        actions.append(f"Removed Codex MCP server from {config_path}")
+        return [f"Would remove {host} MCP server from {config_path}"]
+    config_path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+    return [f"Removed {host} MCP server from {config_path}"]
 
-    return actions
+
+def install_codex_mcp(config: "Config", dry_run: bool = False) -> list[str]:
+    """Install Kindex as a Codex MCP server in ~/.codex/config.toml.
+
+    This mirrors the config produced by:
+        codex mcp add kindex -- kin-mcp
+
+    Preserves existing Codex settings. Returns list of actions taken.
+    """
+    return _install_toml_mcp(config.codex_path / "config.toml", "Codex",
+                             "codex mcp add kindex -- kin-mcp", dry_run)
+
+
+def uninstall_codex_mcp(config: "Config", dry_run: bool = False) -> list[str]:
+    """Remove Kindex's Codex MCP server block from ~/.codex/config.toml."""
+    return _uninstall_toml_mcp(config.codex_path / "config.toml", "Codex", dry_run)
+
+
+def install_grok_mcp(config: "Config", dry_run: bool = False) -> list[str]:
+    """Install Kindex as a Grok Build MCP server in ~/.grok/config.toml."""
+    return _install_toml_mcp(config.grok_path / "config.toml", "Grok Build",
+                             "grok mcp add kindex -- kin-mcp", dry_run)
+
+
+def uninstall_grok_mcp(config: "Config", dry_run: bool = False) -> list[str]:
+    """Remove Kindex's Grok Build MCP server block from ~/.grok/config.toml."""
+    return _uninstall_toml_mcp(config.grok_path / "config.toml", "Grok Build", dry_run)
+
+
+def grok_hooks_path(config: "Config") -> Path:
+    """Kindex's own hook file; Grok Build merges every file in this directory."""
+    return config.grok_path / "hooks" / "kindex.json"
+
+
+def grok_hook_manifest(config: "Config", kin_path: str) -> dict[str, list]:
+    """Grok Build's native hooks. Timeouts are seconds.
+
+    Grok Build drops what SessionStart and UserPromptSubmit hooks print, so the
+    session's memory context goes in with its first tool call, and the prompt
+    hook only records the goal for the supervisor.
+    """
+    import math
+
+    def entry(args: list[str], seconds: int) -> list:
+        return [{"hooks": [{"type": "command", "command": _kin_hook_command(kin_path, args),
+                            "timeout": seconds}]}]
+
+    return {
+        "UserPromptSubmit": entry(["supervisor-hook", "--adapter", "grok"], 5),
+        "PreToolUse": entry(["agent-prime-hook", "--adapter", "grok", "--event", "PreToolUse"], 10),
+        "PostToolUse": entry(["attention-hook", "--adapter", "grok", "--event", "PostToolUse",
+                              "--deadline-ms", "3500"], 5),
+        "PreCompact": entry(["compact-hook", "--adapter", "grok"], max(10, math.ceil(config.llm.timeout + 4))),
+        "Stop": entry(["agent-stop-hook", "--adapter", "grok"], 5),
+    }
+
+
+def grok_runs_own_hook(config: "Config", event: str) -> bool:
+    """Whether Grok Build runs Kindex's own hook for an event.
+
+    Only the entry the installer writes counts, whichever `kin` it names and
+    whatever its timeout is: a command that mentions the hook, one behind a
+    matcher, one switched off or one whose Kindex does not start does not run it.
+    """
+    path = grok_hooks_path(config)
+    switched_off = config.grok_path / "disabled-hooks"
+    if switched_off.exists():
+        for line in switched_off.read_text(encoding="utf-8").splitlines():
+            name = line.strip().replace("_", "").lower()
+            if name.startswith(f"global/{path.stem}:{event.lower()}["):
+                return False
+    for entry in json.loads(path.read_text(encoding="utf-8"))["hooks"][event]:
+        for hook in entry["hooks"]:
+            command = hook["command"]
+            words = shlex.split(shlex.split(command)[-1].rpartition("; exec ")[2])
+            program = words[:1] if words[1:2] != ["-m"] else words[:3]
+            if not program or (Path(program[0]).name != "kin" and program[1:] != ["-m", "kindex.cli"]):
+                continue
+            named = program[0] if len(program) == 1 else shlex.join(program)
+            [expected] = grok_hook_manifest(config, named)[event]
+            expected["hooks"][0]["timeout"] = hook.get("timeout")
+            if {**entry, "hooks": [hook]} == expected and _kindex_starts(program):
+                return True
+    return False
+
+
+def _kindex_starts(program: list[str]) -> bool:
+    """Whether a `kin`, or an interpreter told to run Kindex, still has it.
+
+    The one that runs now does. Another can outlive its package, which only
+    starting it shows.
+    """
+    found = shutil.which(program[0])
+    if not found:
+        return False
+    running = sys.argv[0] if len(program) == 1 else sys.executable
+    if os.path.abspath(found) == os.path.abspath(running or ""):
+        return True
+    try:
+        return subprocess.run([found, *program[1:], "--version"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def install_grok_hooks(config: "Config", dry_run: bool = False) -> list[str]:
+    """Write Kindex's Grok Build hook file. Other files in the directory are untouched."""
+    path = grok_hooks_path(config)
+    content = json.dumps({"hooks": grok_hook_manifest(config, _find_kin_path())}, indent=2) + "\n"
+    exists = path.exists()
+    if exists and path.read_text(encoding="utf-8") == content:
+        return ["Grok Build Kindex hooks already installed"]
+    if dry_run:
+        return [f"Would write Grok Build Kindex hooks to {path}"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return [f"{'Updated' if exists else 'Installed'} Grok Build Kindex hooks in {path}"]
+
+
+def uninstall_grok_hooks(config: "Config", dry_run: bool = False) -> list[str]:
+    """Remove Kindex's Grok Build hook file."""
+    path = grok_hooks_path(config)
+    if not path.exists():
+        return ["No Kindex Grok Build hooks found"]
+    if dry_run:
+        return [f"Would remove {path}"]
+    path.unlink()
+    return [f"Removed {path}"]
 
 
 def install_gemini_mcp(config: "Config", dry_run: bool = False) -> list[str]:
@@ -461,6 +572,9 @@ def install_antigravity_mcp(config: "Config", dry_run: bool = False) -> list[str
             actions.append(f"Would add Antigravity MCP server to {settings_path}")
             continue
         settings_path.parent.mkdir(parents=True, exist_ok=True)
+        if settings_path.is_symlink() and not settings_path.exists():
+            settings_path.unlink()  # A dangling link points at nothing worth keeping.
+            actions.append(f"Replaced dangling symlink at {settings_path}")
         settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         actions.append(f"Added {label} MCP server: kindex -> kin-mcp")
         actions.append(f"Wrote {settings_path}")
@@ -905,7 +1019,13 @@ def uninstall_opencode_hooks(config: "Config", dry_run: bool = False) -> list[st
 _CURSOR_SUPERVISOR_EVENTS = ("sessionStart", "beforeSubmitPrompt", "postToolUse", "afterMCPExecution", "afterAgentResponse", "stop")
 
 
-def _is_cursor_supervisor_hook(entry: Any) -> bool:
+_CURSOR_SUPERVISOR_ARGS = ["supervisor-hook", "--adapter", "cursor"]
+# Cursor's supervisor hook only speaks when the supervisor has something to say;
+# the session-start prime is what every other client gets on sessionStart.
+_CURSOR_PRIME_ARGS = ["prime", "--for", "hook", "--adapter", "cursor"]
+
+
+def _is_cursor_kindex_hook(entry: Any, args: list[str]) -> bool:
     """Recognize only the exact Kindex command, including earlier install paths."""
     if not isinstance(entry, dict) or not isinstance(entry.get("command"), str):
         return False
@@ -916,12 +1036,16 @@ def _is_cursor_supervisor_hook(entry: Any) -> bool:
             if not parts[2].startswith(prefix):
                 return False
             parts = shlex.split(parts[2][len(prefix):])
-        if parts[-3:] != ["supervisor-hook", "--adapter", "cursor"]:
+        if parts[-len(args):] != args:
             return False
-        return (len(parts) == 4 and Path(parts[0]).name == "kin") or (
-            len(parts) == 6 and parts[1:3] == ["-m", "kindex.cli"])
+        return (len(parts) == len(args) + 1 and Path(parts[0]).name == "kin") or (
+            len(parts) == len(args) + 3 and parts[1:3] == ["-m", "kindex.cli"])
     except ValueError:
         return False
+
+
+def _is_cursor_supervisor_hook(entry: Any) -> bool:
+    return _is_cursor_kindex_hook(entry, _CURSOR_SUPERVISOR_ARGS)
 
 
 def _configure_cursor_hooks(config: "Config", *, uninstall: bool, dry_run: bool) -> list[str]:
@@ -935,17 +1059,22 @@ def _configure_cursor_hooks(config: "Config", *, uninstall: bool, dry_run: bool)
         raise ValueError("Cursor hooks must be an object; existing configuration was not changed")
     if data.get("version", 1) != 1:
         raise ValueError("Unsupported Cursor hooks version; existing configuration was not changed")
-    command = _kin_hook_command(_find_kin_path(), ["supervisor-hook", "--adapter", "cursor"])
+    kin_path = _find_kin_path()
+    command = _kin_hook_command(kin_path, _CURSOR_SUPERVISOR_ARGS)
     for event in _CURSOR_SUPERVISOR_EVENTS:
         entries = hooks.get(event, [])
         if not isinstance(entries, list):
             raise ValueError(f"Cursor {event} hooks must be an array; configuration was not changed")
-        entries = [entry for entry in entries if not _is_cursor_supervisor_hook(entry)]
+        entries = [entry for entry in entries if not _is_cursor_supervisor_hook(entry)
+                   and not (event == "sessionStart"
+                            and _is_cursor_kindex_hook(entry, _CURSOR_PRIME_ARGS))]
         if not uninstall:
             entry = {"command": command, "timeout": 20}
             if event == "stop":
                 entry["loop_limit"] = 1
             entries.append(entry)
+        if not uninstall and event == "sessionStart":
+            entries.append({"command": _kin_hook_command(kin_path, _CURSOR_PRIME_ARGS), "timeout": 20})
         if entries:
             hooks[event] = entries
         else:

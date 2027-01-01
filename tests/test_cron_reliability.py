@@ -991,7 +991,6 @@ class TestProjectDataDirAnchoring:
 
 class TestSchedulerCommandShape:
     def _install_home(self, tmp_path, monkeypatch):
-        from pathlib import Path
 
         monkeypatch.setattr(platform_io, "home", lambda: tmp_path)
         calls = []
@@ -1437,7 +1436,6 @@ class TestSchedulerLogLocation:
 
     def test_launchd_plists_log_to_base_dir(self, tmp_path, monkeypatch):
         import plistlib
-        from pathlib import Path
 
         from kindex import setup as ksetup
 

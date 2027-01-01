@@ -6,9 +6,12 @@ import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from pydantic import BaseModel, ConfigDict
+
 from . import platform_io
 from .privacy import safe_error
 from .privacy import redacting_print as print
+from .schema import CROSS_COMPONENT_SUGGESTION_SOURCE
 
 from .routing import (  # noqa: F401  (re-exported for backward compatibility)
     _encode_claude_project_dir,
@@ -53,6 +56,14 @@ def cron_run(config: "Config", store: "Store", verbose: bool = False) -> dict:
     Returns dict of results.
     """
     from .ingest import scan_kin_files, scan_projects, scan_sessions
+    from .project_store import content_indexing_refusal
+
+    # A selected worktree may use an external graph directory. Check both
+    # workspace and graph identity before any paid maintenance or ingestion.
+    if content_indexing_refusal(config) or content_indexing_refusal(store.config):
+        results = _project_housekeeping(store)
+        results["paid_maintenance_skipped"] = "worktree"
+        return results
 
     results: dict = {}
 
@@ -76,6 +87,14 @@ def cron_run(config: "Config", store: "Store", verbose: bool = False) -> dict:
         print("Scanning sessions...")
     session_count = scan_sessions(config, store, limit=50, verbose=verbose)
     results["sessions"] = session_count
+    from .session_provenance import session_deferrals
+    deferred = session_deferrals(store)
+    if deferred:
+        results["session_provenance"] = {
+            "deferred": sum(record["disposition"] == "deferred" for record in deferred),
+            "excluded": sum(record["disposition"] == "excluded" for record in deferred),
+            "details": "kin status --json",
+        }
 
     # 3. Process inbox items
     inbox_count = _process_inbox(config, store, verbose=verbose, results=results)
@@ -157,6 +176,12 @@ def cron_run(config: "Config", store: "Store", verbose: bool = False) -> dict:
         embed_drained = drain_embedding_queue(store, config, report_coverage=False)
         results["embedded"] = embed_drained.get("embedded", 0)
         results["embed_pending"] = embed_drained.get("pending", 0)
+        results["embedding_status"] = embed_drained.get("status")
+        results["embedding"] = embed_drained
+        if embed_drained.get("status") in {"failed", "persistence_error", "unavailable"}:
+            _step_failed(results, "embedding", RuntimeError(
+                f"Embedding drain failed ({embed_drained['status']}); "
+                f"{embed_drained.get('failed', 0)} failed attempts"))
     except Exception as error:
         _step_failed(results, "embedding", error)
         results["embedded"] = 0
@@ -328,7 +353,9 @@ def _project_config(base_config: "Config", root: str, directory: str) -> "Config
     reminder_nudge = cfg.reminders.remind_kindex_usage
     cfg.reminders = trusted.reminders
     cfg.reminders.remind_kindex_usage = reminder_nudge
-    cfg.data_dir = str(platform_io.expanduser(Path(directory)).resolve())
+    # data_path resolves the location; keep its original name for the indexing
+    # boundary so a registry's marked alias cannot become canonical by resolving.
+    cfg.data_dir = str(platform_io.expanduser(Path(directory)))
     cfg._project_path = Path(root).resolve()
     cfg.active_profile = None
     cfg.profile_source = "project"
@@ -450,8 +477,13 @@ def _project_maintenance(config: "Config", store: "Store", verbose: bool = False
     from .attention import drain_attention_queue
     from .reinforce import drain_reinforce_queue
     from .vectors import drain_embedding_queue
+    from .project_store import project_is_established
 
     results = _project_housekeeping(store)
+    if config._project_path is None or not project_is_established(
+            config._project_path, config.data_path):
+        results["paid_maintenance_skipped"] = "project_not_established"
+        return results
     deadline = time.monotonic() + max(0, config.embedding.drain_time_budget)
     for name, drain, fields in (
             ("reinforce", drain_reinforce_queue, {"graded": "reinforce_graded", "pending": "reinforce_pending"}),
@@ -468,9 +500,11 @@ def _project_maintenance(config: "Config", store: "Store", verbose: bool = False
             drained = drain(store, config, **kwargs)
             for source, target in fields.items():
                 results[target] = drained.get(source, 0)
+            if name == "embedding":
+                results["embedding"] = drained
             status = drained.get("status")
             if status is not None:
-                known = {"ok", "empty", "disabled", "unavailable", "failed", "error", "persistence_error"}
+                known = {"ok", "empty", "disabled", "unavailable", "failed", "error", "persistence_error", "deferred", "refused"}
                 status = status if isinstance(status, str) and status in known else "unknown"
                 results[name + "_status"] = status
             if status in {"unavailable", "failed", "error", "persistence_error"}:
@@ -718,7 +752,7 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
                     concept_a=s["concept_a"],
                     concept_b=s["concept_b"],
                     reason=s["reason"],
-                    source="cron-auto-suggest",
+                    source=CROSS_COMPONENT_SUGGESTION_SOURCE,
                 )
                 count += 1
                 if verbose:
@@ -729,13 +763,65 @@ def _suggest_links(store: "Store", verbose: bool = False) -> int:
         return 0
 
 
+# An orphan whose title matched no connected node is searched again only
+# once its title changes or this long after the miss. The search ORs every
+# title token, so one query ranks much of the corpus, and the same orphans
+# missed on every five-minute pass: most of a cron run went to repeating them.
+_HYGIENE_RETRY_SECONDS = 24 * 3600
+_HYGIENE_MISSES_META = "graph_hygiene.misses.v1"
+_HYGIENE_MISSES_VERSION = 1
+
+
+class _HygieneMiss(BaseModel):
+    """One orphan whose title search found no connected node, and when."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    title: str
+    at: float
+
+
+def _load_hygiene_misses(store: "Store") -> dict[str, _HygieneMiss]:
+    """Read the miss record; anything unreadable is dropped, so that orphan is searched again."""
+    import json
+
+    try:
+        value = json.loads(store.get_meta(_HYGIENE_MISSES_META) or "{}")
+    except Exception:
+        return {}
+    if not isinstance(value, dict) or value.get("version") != _HYGIENE_MISSES_VERSION:
+        return {}
+    items = value.get("items")
+    if not isinstance(items, dict):
+        return {}
+    misses: dict[str, _HygieneMiss] = {}
+    for node_id, record in items.items():
+        try:
+            misses[node_id] = _HygieneMiss.model_validate(record)
+        except Exception:
+            continue
+    return misses
+
+
+def _write_hygiene_misses(store: "Store", misses: dict[str, _HygieneMiss]) -> None:
+    import json
+
+    store.set_meta(_HYGIENE_MISSES_META, json.dumps({
+        "version": _HYGIENE_MISSES_VERSION,
+        "items": {node_id: miss.model_dump() for node_id, miss in sorted(misses.items())},
+    }))
+
+
 def _graph_hygiene(store: "Store", verbose: bool = False) -> dict:
     """Archive stale orphans and auto-link viable ones.
 
     Stale: orphan with weight < 0.15 and not updated in 30+ days.
     Viable: orphan whose title FTS-matches existing connected nodes.
+    An orphan that found no match is not searched again until its title
+    changes or _HYGIENE_RETRY_SECONDS have passed.
     """
     import datetime as _dt
+    import time
 
     results = {"archived": 0, "linked": 0}
 
@@ -745,10 +831,19 @@ def _graph_hygiene(store: "Store", verbose: bool = False) -> dict:
         return results
 
     if not orphans:
+        try:
+            if _load_hygiene_misses(store):
+                _write_hygiene_misses(store, {})
+        except Exception:
+            pass  # Best effort, as below.
         return results
 
     now = _dt.datetime.now()
     stale_cutoff = now - _dt.timedelta(days=30)
+    now_ts = time.time()
+    misses = _load_hygiene_misses(store)
+    # Rebuilt from this pass: nodes no longer orphaned drop out.
+    still_missing: dict[str, _HygieneMiss] = {}
 
     for orphan in orphans:
         oid = orphan["id"]
@@ -781,6 +876,13 @@ def _graph_hygiene(store: "Store", verbose: bool = False) -> dict:
         if not title or len(title) < 3:
             continue
 
+        prior = misses.get(oid)
+        if (prior is not None and prior.title == title
+                and 0 <= now_ts - prior.at < _HYGIENE_RETRY_SECONDS):
+            still_missing[oid] = prior
+            continue
+
+        linked = False
         matches = store.fts_search(title, limit=5)
         for match in matches:
             mid = match["id"]
@@ -800,9 +902,18 @@ def _graph_hygiene(store: "Store", verbose: bool = False) -> dict:
                 provenance="auto-linked by graph hygiene",
             )
             results["linked"] += 1
+            linked = True
             if verbose:
                 print(f"  Linked orphan: {title} -> {match.get('title', mid)}")
             break  # One link is enough to de-orphan
+        if not linked:
+            still_missing[oid] = _HygieneMiss(title=title, at=now_ts)
+
+    if still_missing != misses:
+        try:
+            _write_hygiene_misses(store, still_missing)
+        except Exception:
+            pass  # Best effort: without the record the next pass searches again.
 
     return results
 
@@ -969,12 +1080,16 @@ def incremental_ingest(
     This is a lightweight alternative to full scan_sessions that only
     looks at files modified since the given timestamp.
     """
+    from .ingest import _require_ingestion_target
+    _require_ingestion_target(config, store)
     new_files = find_new_sessions(config, since_iso)
     if not new_files:
         return 0
 
     from .extract import keyword_extract
     from .ingest import _extract_session_text
+    from .routing import _session_cwd
+    from .session_provenance import session_indexing_allowed
 
     # Per-profile session routing — same predicate as scan_sessions, so
     # `kin watch` cannot pull foreign-profile sessions into this store.
@@ -983,6 +1098,8 @@ def incremental_ingest(
     count = 0
     for jsonl_path in new_files:
         if session_filter is not None and not session_filter(jsonl_path):
+            continue
+        if not session_indexing_allowed(config, store, jsonl_path, source_root=config.claude_dir):
             continue
         session_id = jsonl_path.stem[:12]
         session_slug = f"session-{session_id}"

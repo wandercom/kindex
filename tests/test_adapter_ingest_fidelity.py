@@ -10,10 +10,13 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
+import runpy
 import time
+from pathlib import Path
 
 import pytest
 
@@ -27,6 +30,24 @@ def store(tmp_path):
     graph = Store(Config(data_dir=str(tmp_path / "kindex")))
     yield graph
     graph.close()
+
+
+def test_csv_limit_stops_before_parsing_an_oversized_row(store, tmp_path):
+    template = Path(__file__).resolve().parents[1] / "examples" / "adapter-template"
+    adapter = runpy.run_path(str(template / "kindex_adapter_csv.py"))["adapter"]
+    path = tmp_path / "notes.csv"
+    oversized = "x" * (csv.field_size_limit() + 1)
+    path.write_text(f"title,content\nNote,first\nNext,{oversized}\n", encoding="utf-8")
+
+    first = adapter.ingest(store, path=str(path), limit=1)
+    assert (first.created, first.skipped) == (1, 0)
+    assert store.get_node("csv-note")["content"] == "first"
+
+    repeat = adapter.ingest(store, path=str(path), limit=1)
+    assert (repeat.created, repeat.skipped) == (0, 1)
+
+    with pytest.raises(csv.Error, match="field larger than field limit"):
+        adapter.ingest(store, path=str(path), limit=2)
 
 
 def conversation(uuid: str, messages: int, name: str = "Design chat") -> dict:
@@ -210,17 +231,24 @@ def assistant_line(text: str) -> str:
 
 
 def test_watch_ingests_current_transcripts_and_skips_subagents(tmp_path):
+    import subprocess
+
     from kindex.daemon import find_new_sessions, incremental_ingest
 
+    canonical = tmp_path / "canonical-project"
+    canonical.mkdir()
+    subprocess.run(["git", "init", "-q", str(canonical)], check=True, capture_output=True)
     claude = tmp_path / "claude"
     project = claude / "projects" / "-code-myproj"
     subagents = project / "11111111-2222" / "subagents"
     subagents.mkdir(parents=True)
     body = ("Refactored the Payment Reconciliation pipeline and the Ledger Service "
             "so the Settlement Report matches.")
+    entry = json.loads(assistant_line(body))
+    entry["cwd"] = str(canonical)
     (project / "abcdef123456-session.jsonl").write_text(
-        json.dumps(["not", "a", "dict"]) + "\n" + assistant_line(body) + "\n")
-    (subagents / "agent-1.jsonl").write_text(assistant_line(body) + "\n")
+        json.dumps(["not", "a", "dict"]) + "\n" + json.dumps(entry) + "\n")
+    (subagents / "agent-1.jsonl").write_text(json.dumps(entry) + "\n")
     old = time.time() - 3600
     os.utime(subagents / "agent-1.jsonl", (old + 7200, old + 7200))
 

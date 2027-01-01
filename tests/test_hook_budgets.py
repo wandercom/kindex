@@ -61,6 +61,19 @@ def run_compact_hook(monkeypatch, tmp_path, transcript: Path, calls: list[str]):
     cmd_compact_hook(args)
 
 
+def test_compact_hook_passes_configured_llm_timeout_to_extract(monkeypatch, tmp_path):
+    isolate_global_config(monkeypatch, tmp_path)
+    import kindex.cli as cli
+    monkeypatch.setattr(cli, "_config",
+                        lambda args: Config(llm={"enabled": True, "timeout": 8.0}))
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(assistant_line(turn(0)) + "\n")
+    calls: list = []
+    run_compact_hook(monkeypatch, tmp_path, transcript, calls)
+    assert len(calls) == 1
+    assert calls[0][1] == 8.0
+
+
 def test_each_turn_is_extracted_once(monkeypatch, tmp_path):
     isolate_global_config(monkeypatch, tmp_path)
     transcript = tmp_path / "t.jsonl"
@@ -318,7 +331,7 @@ def test_requested_context_survives_a_transcript_the_stop_hook_consumed(
     monkeypatch.setattr(retrieve, "hybrid_search",
                         lambda store, topic, top_k=5: topics.append(topic) or [])
     monkeypatch.setattr(retrieve, "format_context_block",
-                        lambda store, results, query, level: "CONTEXT BLOCK")
+                        lambda store, results, query, level, ended: "CONTEXT BLOCK")
     envelope = json.dumps({"hook_event_name": "PreCompact", "session_id": "s1",
                            "transcript_path": str(transcript)})
     monkeypatch.setattr(sys, "stdin", io.StringIO(envelope))
@@ -395,7 +408,7 @@ def test_requested_context_finds_the_topic_past_a_long_stretch_of_tool_output(
     monkeypatch.setattr(retrieve, "hybrid_search",
                         lambda store, topic, top_k=5: topics.append(topic) or [])
     monkeypatch.setattr(retrieve, "format_context_block",
-                        lambda store, results, query, level: "CONTEXT BLOCK")
+                        lambda store, results, query, level, ended: "CONTEXT BLOCK")
     calls: list = []
     import kindex.extract as extract_module
     monkeypatch.setattr(extract_module, "extract",

@@ -125,7 +125,7 @@ def process_running(pid):
     return bool(state and not state.startswith("Z"))
 
 
-def test_a3_a4_timeout_retains_reservation_and_terminates_provider_children(tmp_path, monkeypatch):
+def test_a3_a4_timeout_retains_reservation_and_terminates_provider_children(tmp_path, monkeypatch, utc_calendar):
     cfg, receipts, _, marker = install_fake(tmp_path, monkeypatch, block=True)
     try:
         start = time.monotonic()
@@ -159,7 +159,7 @@ def test_a3_a4_timeout_retains_reservation_and_terminates_provider_children(tmp_
                     pass
 
 
-def test_r2_native_session_id_emitted_before_timeout_is_used_for_next_fresh_review(tmp_path, monkeypatch, isolated_health_registry):
+def test_r2_native_session_id_emitted_before_timeout_is_used_for_next_fresh_review(tmp_path, monkeypatch, isolated_health_registry, utc_calendar):
     cfg, receipts, expected_id, _ = install_fake(tmp_path, monkeypatch, first_timeout=True)
     try:
         first = native.run_review(cfg, "first-turn-timeout", "First review which deliberately times out")
@@ -199,7 +199,7 @@ def test_r2_native_session_id_emitted_before_timeout_is_used_for_next_fresh_revi
 
 @pytest.mark.parametrize("error", [sqlite3.OperationalError("synthetic health database failure"),
                                   OSError("synthetic health storage failure")])
-def test_health_registration_failure_preserves_valid_review_and_native_checkpoint(tmp_path, monkeypatch, error):
+def test_health_registration_failure_preserves_valid_review_and_native_checkpoint(tmp_path, monkeypatch, error, utc_calendar):
     """PR30: optional health storage cannot invalidate completed native work."""
     from kindex import supervisor_health
     cfg, receipts, expected_id, _ = install_fake(tmp_path, monkeypatch)
@@ -325,7 +325,7 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
                     pass
 
 
-def test_claude_missing_native_conversation_preserves_checkpoint_without_new_identity_fallback(tmp_path, monkeypatch):
+def test_claude_missing_native_conversation_preserves_checkpoint_without_new_identity_fallback(tmp_path, monkeypatch, utc_calendar):
     """Native init can precede provider persistence; failed resumes stay exact."""
     binary_dir = tmp_path / "fake-claude-bin"
     receipts = tmp_path / "fake-claude-receipts"
@@ -353,8 +353,11 @@ sys.exit(1)
     executable.write_text("#!" + sys.executable + "\n" + source)
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(binary_dir) + os.pathsep + os.environ.get("PATH", ""))
+    # The first turn must time out after init (the fixture then sleeps two
+    # minutes); later turns exit at once. A loaded runner can take a second
+    # just to start Python, so no turn is held to one second.
     cfg = Config(data_dir=str(tmp_path / "data"), sim={
-        "enabled": True, "backend": "claude", "agent_timeout": 1,
+        "enabled": True, "backend": "claude", "agent_timeout": 5,
         "max_conversation_reviews": 5, "max_daily_reviews": 10,
     })
     try:
@@ -362,8 +365,10 @@ sys.exit(1)
         assert first.get("status") != "ok", first
         assert (receipts / "provider.pid").exists(), "Fixture must emit init and enter the timeout path"
         assert len(rows(receipts / "calls.jsonl")) == 1
+        resumed_config = cfg.model_dump()
+        resumed_config["sim"]["agent_timeout"] = 60
         for admission in (2, 3):
-            result = native.run_review(Config(**cfg.model_dump()), "claude-init-before-flush",
+            result = native.run_review(Config(**resumed_config), "claude-init-before-flush",
                                        f"Fresh admission {admission} with explicit known identity")
             assert result.get("status") != "ok", result
             calls = rows(receipts / "calls.jsonl")

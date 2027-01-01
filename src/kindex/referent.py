@@ -64,11 +64,16 @@ def validate_referent(referent: dict) -> dict:
         )
     digest = str(referent.get("content_digest") or "").lower()
     pattern = _COMMIT_RE if scope == "repo" else _SHA256_RE
-    if not pattern.match(digest):
+    if not pattern.fullmatch(digest):
         kind = "7-64 hex (commit)" if scope == "repo" else "64-hex sha256"
-        raise ReferentError(
-            f"content_digest for scope '{scope}' must be {kind}"
-        )
+        message = f"content_digest for scope '{scope}' must be {kind}"
+        if digest.endswith("\n") and pattern.fullmatch(digest[:-1]):
+            message += (
+                ". Found a trailing newline. For legacy imports, verify the digest, "
+                "remove only the final newline from content_digest in a copy of "
+                "the export, then retry the import."
+            )
+        raise ReferentError(message)
     clean: dict = {"content_digest": digest, "digest_scope": scope}
     if path:
         clean["path"] = str(path)
@@ -120,9 +125,9 @@ def check_node_referent(node: dict, base_dir: Path | None = None) -> ReferentChe
     if referent.get("digest_scope") != "file" or not referent.get("path"):
         return ReferentCheck("unhashable", expected_digest=expected)
     target = _resolve_path(referent["path"], base_dir)
-    if not target.is_file():
-        return ReferentCheck("missing", expected_digest=expected)
     try:
+        if not target.is_file():
+            return ReferentCheck("missing", expected_digest=expected)
         actual = hash_file(target)
     except OSError:
         return ReferentCheck("missing", expected_digest=expected)

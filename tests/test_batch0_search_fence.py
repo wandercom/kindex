@@ -37,7 +37,7 @@ import sys
 import pytest
 
 from kindex.config import Config
-from kindex.retrieve import hybrid_search
+from kindex.retrieve import ENDED_HEADING, hybrid_search
 from kindex.store import Store
 
 
@@ -229,8 +229,10 @@ def test_r3_1_mcp_search_fences_archived(fence_store, tmp_path, monkeypatch):
 
     default_out = mcp_mod.search("quantumfence")
     assert "Fence live alpha" in default_out
-    assert "Fence archived alpha" not in default_out, (
+    live, _, ended = default_out.partition(ENDED_HEADING)
+    assert "Fence archived alpha" not in live, (
         "archived node leaked into default MCP search")
+    assert "Fence archived alpha (id=arch1): ended: archived" in ended
 
     unfenced_out = mcp_mod.search("quantumfence", include_archived=True)
     assert "Fence archived alpha" in unfenced_out
@@ -256,7 +258,9 @@ def test_r3_1_cli_search_fences_archived_with_flag_escape(tmp_path):
     r = _run_cli(tmp_path, "search", "quantumfence", data_dir=data_dir)
     assert r.returncode == 0, r.stderr
     assert "Fence live alpha" in r.stdout
-    assert "Fence archived alpha" not in r.stdout
+    live, _, ended = r.stdout.partition(ENDED_HEADING)
+    assert "Fence archived alpha" not in live
+    assert "Fence archived alpha (id=arch1): ended: archived" in ended
 
     r2 = _run_cli(tmp_path, "search", "quantumfence", "--include-archived",
                   data_dir=data_dir)
@@ -499,7 +503,7 @@ def test_r3_5_cli_note_when_fenced_candidates_would_rank(tmp_path):
         f"missing/wrong fence note in: {r.stdout!r}")
     assert "--include-archived" in r.stdout, (
         "the note must name the escape hatch")
-    assert "Quantumnote archived 0" not in r.stdout
+    assert "Quantumnote archived 0" not in r.stdout.partition(ENDED_HEADING)[0]
     included = _run_cli(
         tmp_path, "search", "quantumnote", "--include-archived", data_dir=data_dir
     )

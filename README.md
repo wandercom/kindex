@@ -1,8 +1,8 @@
 # Kindex
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![MIT License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![v0.50.0](https://img.shields.io/badge/version-0.50.0-purple.svg)](https://github.com/wandercom/kindex/releases)
+[![License: BSL 1.1](https://img.shields.io/badge/license-BSL%201.1-green.svg)](LICENSE)
+[![v0.57.0](https://img.shields.io/badge/version-0.57.0-purple.svg)](https://github.com/wandercom/kindex/releases)
 [![PyPI](https://img.shields.io/pypi/v/kindex.svg)](https://pypi.org/project/kindex/)
 [![MCP Market](https://img.shields.io/badge/MCP%20Market-kindex-blue.svg)](https://mcpmarket.com/server/kindex)
 [![Tests](https://github.com/wandercom/kindex/actions/workflows/ci.yml/badge.svg)](https://github.com/wandercom/kindex/actions/workflows/ci.yml)
@@ -12,7 +12,7 @@
 
 Kindex does one thing. It knows what you know.
 
-Claude Code, Codex, Gemini CLI, Google Antigravity, OpenCode, Cursor, and other MCP-capable agents each remember for themselves, and none of them can read the others. Kindex is the local knowledge graph they all read and write: continuity across sessions and restarts, handoffs between vendors, shared decisions and constraints, and live coordination while several of them work at once. Available as a **free MCP plugin** or standalone CLI.
+Claude Code, Codex, Gemini CLI, Google Antigravity, OpenCode, Cursor, Grok Build, and other MCP-capable agents each remember for themselves, and none of them can read the others. Kindex is the local knowledge graph they all read and write: continuity across sessions and restarts, handoffs between vendors, shared decisions and constraints, and live coordination while several of them work at once. Available as a **free MCP plugin** or standalone CLI.
 
 > **Memory plugins capture what happened. Kindex captures what it means and how it connects.** Most memory tools are session archives with search. Kindex is a weighted knowledge graph with typed nodes, provenance, and decay, that surfaces constraints and decisions and manages exactly how much context to inject based on your available token budget.
 
@@ -101,7 +101,7 @@ Extras — combine in one install (`'kindex[mcp,llm,reminders]'`) or use `'kinde
 
 | Extra | Adds |
 |-------|------|
-| `mcp` | `kin-mcp` MCP server (for Claude Code, Codex, Gemini, Antigravity, OpenCode, Cursor, etc.) |
+| `mcp` | `kin-mcp` MCP server (for Claude Code, Codex, Gemini, Antigravity, OpenCode, Cursor, Grok Build, etc.) |
 | `llm` | Anthropic-powered extraction (`kin learn`, `kin ask`) |
 | `vectors` | sqlite-vec for semantic similarity search |
 | `reminders` | Natural-language time parsing for `kin remind` |
@@ -163,11 +163,17 @@ require the launcher's `--allow-kinbase-submit`; `--no-kinbase` omits Kinbase en
 See [repository-bound MCP](docs/mcp-lite.md)
 for configuration and the isolation boundary.
 
-The MCP server exposes 50+ native tools to supported clients: `search`, `add`, `context`, `show`, `ask`, `learn`, `link`, `edit`, `supersede`, `list_nodes`, `status`, `suggest`, `candidate_*`, `verify`, `invalidate`, `stale_check`, `graph_stats`, `graph_merge`, `dream`, `changelog`, `ingest`, `tag_start`, `tag_update`, `tag_resume`, `query_context`, `task_claim`, `coord_*`, `lock_acquire`, `lock_release`, `remind_*`, `mode_*`, and more.
+The full MCP server exposes 88 tools, including `search`, `add`, `context`, `show`, `ask`, `learn`, `link`, `edit`, `supersede`, `list_nodes`, `status`, `suggest`, `candidate_*`, `verify`, `invalidate`, `stale_check`, `graph_stats`, `graph_merge`, `dream`, `changelog`, `ingest`, `tag_start`, `tag_update`, `tag_resume`, `query_context`, `context_evidence_manifest`, `task_claim`, `coord_*`, `lock_acquire`, `lock_release`, `remind_*` and `mode_*`.
 
 For explicitly scoped read-only query preparation and optional additive retained
 evidence, see [query context](docs/query-context.md). The supported pilot paths
 are `kin context-query` and full MCP `query_context`.
+
+When a reviewer already has the exact retained evidence UUIDs, use
+[`kin context-evidence` or full MCP `context_evidence_manifest`](docs/query-context.md#selected-evidence-manifest).
+This read-only check returns current source, metadata and span commitments
+without source text. Require `status == "complete"` before using the entries.
+An `incomplete` result always has an empty list, even when only one ref failed.
 
 Offline recall cues are an experimental, disabled-by-default lexical sidecar.
 Explicitly prepare a bounded batch with `kin recall-cues build --limit 100`
@@ -301,6 +307,30 @@ Or hand-edit `~/.cursor/mcp.json`:
 
 Cursor integration includes MCP, always-applied rules, and native supervisor hooks. The adapter has automated boundary coverage; authenticated Cursor model delivery and IDE activity discovery remain unverified. No Cursor account is needed to use Kindex with the other supported agents. See [supervision and independent health](docs/supervisor-health.md).
 
+### Grok Build
+
+```bash
+kin setup-grok-mcp
+kin setup-grok-hooks               # writes ~/.grok/hooks/kindex.json
+kin setup-grok-rules --install     # writes ~/.grok/rules/kindex.md
+```
+
+Or hand-edit `~/.grok/config.toml`:
+```toml
+[mcp_servers.kindex]
+command = "kin-mcp"
+```
+
+Checked against grok 1.0.122 in real headless runs. What to expect from it:
+
+- Grok Build discards what a hook prints when a session starts or a prompt is
+  sent, so the graph context arrives with the session's first tool call. A
+  session that calls no tool gets the rules file and nothing else from Kindex.
+- Grok Build also runs the hooks and loads the MCP servers it finds in the Claude
+  and Cursor settings. Once `setup-grok-hooks` has run, Kindex's hooks for those
+  clients stay silent inside Grok Build, so nothing is recorded or shown twice.
+- A hook that fails or times out never blocks Grok Build.
+
 ### Remote agents (HTTPS behind Cloudflare Access)
 
 `kindex-remote` (extra `kindex[remote]`) serves your graph over streamable HTTP
@@ -405,6 +435,9 @@ kin setup-antigravity-md --install
 
 # Cursor — writes ~/.cursor/rules/kindex.mdc with alwaysApply: true
 kin setup-cursor-rules --install
+
+# Grok Build — writes ~/.grok/rules/kindex.md
+kin setup-grok-rules --install
 ```
 
 This adds session lifecycle rules (start/orient/during/segment/end), explicit capture triggers (discoveries, decisions, tasks, key files, notable outputs), and search-before-add discipline. The difference between "the agent has a knowledge graph" and "the agent actively maintains a knowledge graph" is this block.
@@ -441,22 +474,23 @@ With the directives active, the agent will:
 ### Actionable Reminders
 
 Reminders can carry shell commands, natural-language instructions, or a headless
-agent wakeup. When due, the daemon executes them automatically — simple commands
-run directly, complex Claude tasks launch `claude -p`, Codex wakeups run
-`codex exec`, and OpenCode wakeups run `opencode run`. Wakeups can resume a
-known host session id, or `last` for the latest session when the host supports
-that. This starts/resumes a headless turn from Kindex's daemon/cron context; it
-does not interrupt an idle TUI unless the host itself exposes a same-thread
-automation/server wake path. A Stop hook guard can block Claude from exiting when
-actionable reminders are pending, but it is opt-in because Claude displays
-visible "Blocked by hook" output when a Stop hook blocks.
+agent wakeup. Codex, Claude, Antigravity, Cursor, OpenCode, Muse and Grok Build
+can start or resume a turn using their documented CLI surfaces. Explicit session IDs and the
+creation-time working directory are preserved. Codex can queue to the same
+session after a recognized active-writer conflict; queue acceptance is not
+execution confirmation. Other clients offer headless resume, not live injection.
 
-Important boundary: `remind_create` records the reminder. Something must later
-run `kin remind check`, `kin remind exec`, `kin cron`, or an installed
-`kin setup-cron` schedule for due reminders to fire. Wake reminders are a
-Kindex capability for Codex and OpenCode because those clients expose
-headless commands; they are not a reentrant scheduler for an already-idle
-interactive session.
+Notifications default to an `output` channel writing to `/dev/null`, independently
+of wakes. Set `reminders.output_destination` or `--destination` to an absolute
+file/device path, `fd:N`, or an HTTP(S) POST endpoint. Output failures never trigger
+terminal/system fallback. Existing explicit channel configurations remain valid.
+See [notification routing](docs/notification-routing.md) for supported transports,
+configuration, failure states, and migration guidance.
+
+`remind_create` stores the reminder. A later `kin remind check`, `kin remind exec`,
+`kin cron`, or installed `kin setup-cron` schedule must run it. No UI automation or
+permission bypass is used. `last` is pinned when the reminder is created, never
+resolved at firing time.
 
 Hook-time reminder injection uses a scoped reminder board. When a client supplies a chat/session id (`conversation_id`, `chat_id`, `session_id`, `CLAUDE_SESSION_ID`, `CODEX_SESSION_ID`, `OPENCODE_SESSION_ID`, `CURSOR_SESSION_ID`, etc.), Kindex injects only reminders scoped to that id plus reminders explicitly marked `--scope global`. Legacy unscoped reminders still work for manual `kin prompt-check`, daemon checks, and notifications, but they are not injected into an identified chat by default.
 
@@ -608,6 +642,10 @@ authentication, authorization, or proof of reviewer identity. Candidate source
 text is retained only as a SHA-256 digest, and accepted, rejected, or expired
 candidates are reduced to minimal receipts. Human candidate output is visibly
 delimited because its content is untrusted.
+
+Use [`kin candidate replay` or full MCP `candidate_replay`](docs/human-guide.md#replay-a-proposed-correction-without-promoting-it)
+to compare a pending proposal with one exact target and selected evidence.
+Replay records no use. Its receipt cannot approve the proposal.
 
 Verification is also explicit and records asserted local audit text:
 
@@ -785,6 +823,105 @@ Every edit logs per-field value diffs to the activity log, and `kin changelog` r
 ```
 
 Edits re-embed the node for vector search, protect reserved operational state (locks, claims, coordination messages), and refuse to modify a node another agent has locked unless you pass `--force`. The per-type class can be overridden in config with `edit_policy: {document: additive}` if your team wants stricter history.
+
+## Canonical projects and work in progress
+
+Ordinary primary Git checkouts keep their existing indexing behavior. Linked Git
+worktrees (including subdirectories) are always WIP and cannot be established.
+Factory's independent task clones use a root `.kindex-no-index` presence
+marker; they and all descendants are also always WIP. Factory creates it at run
+and author roots before the first Kindex use, retains it through archive/restore,
+and excludes it from accepted snapshots. Any present marker blocks indexing,
+regardless of content. Both lexical and resolved ancestry are checked, so
+symlink aliases cannot escape a marked tree or import one indirectly. Do not
+merge the marker into the canonical checkout.
+
+WIP preserves local tasks, queries, writes and generated `.kin` artifacts. Automatic
+project/session discovery does not promote that workspace into another graph;
+paid background embedding, attention and reinforcement queues stay pending. Merge
+accepted artifacts into the canonical checkout before indexing them there. Merely
+opening a store or recording it in the discovery registry is not a promotion.
+
+Inspect or explicitly pause an ordinary checkout; explicitly establish non-Git
+projects or bind a canonical project to a particular graph directory:
+
+```bash
+kin project status --project-path /path/to/canonical-checkout
+kin project wip --project-path /path/to/canonical-checkout
+kin project establish --project-path /path/to/canonical-checkout
+kin project establish --project-path /path/to/project --data-dir /path/to/graph
+```
+
+These commands only record a decision; they do not ingest, import, embed, open a
+DB or change the scheduler. Explicit decisions live in
+`$XDG_STATE_HOME/kindex/project-knowledge.json` (default
+`~/.local/state/kindex/project-knowledge.json`) and apply to an exact resolved root.
+Explicit establishment binds paid maintenance to the selected graph directory.
+It cannot override a linked worktree or transient marker. Paths without Git
+identity or an explicit decision default to WIP. Copied `.kin/config`, names,
+profile roots and historical discovery entries do not establish such projects.
+
+Migration is non-destructive: no nodes, vectors, queues, files or registrations
+are deleted. Ordinary main checkouts continue indexing without new approval.
+Existing linked worktrees are excluded immediately; **existing independent Factory
+clones need their transient marker backfilled from Factory's run records**. Kindex
+cannot distinguish an unmarked independent clone from a canonical checkout by Git
+structure alone. Do not classify them by folder-name guesses. Local graph access,
+reminders and housekeeping remain available; missing registered directories are
+not serviced. This change does not reclaim disk space.
+
+Automatic transcript discovery requires a known canonical/established working
+directory. A recorded cwd is authoritative; it never falls back around an
+exclusion. Without cwd, Claude's encoded directory is resolved against existing
+paths under configured project/profile roots; only one verified eligible match
+can be ingested. Ambiguous encodings, unclassified non-Git directories, entirely
+deleted/moved checkouts without surviving classification, and otherwise unknown
+origins are **deferred**, not treated as canonical. A missing child under a
+surviving canonical checkout still inherits its classification. These are
+intentional compatibility restrictions needed to avoid assuming that deleted
+worktrees were canonical; historical provenance cannot always be reconstructed.
+
+Transcripts are never modified or deleted by deferral. `kin status --json` lists
+local source paths, recorded cwd/encoded directory, and reasons; ordinary status,
+ingest CLI and cron results show the outstanding count. Restore a verified
+canonical path or explicitly establish an ordinary project, then rescan the
+unchanged transcripts (`kin ingest sessions --limit N`, using a large enough
+limit to include older files; watch's modification-time filter still applies);
+unknown records are re-evaluated and clear when
+eligible. Previously verified canonical attribution is retained for the exact
+observed transcript digest if its checkout later disappears; changed bytes need
+fresh provenance. Deferring a changed version preserves the last verified
+evidence, so restoring those exact bytes can recover eligibility. Current
+source/workspace exclusions always take precedence. Refusing a configured
+source/discovery alias is a recoverable scope deferral; it does not relabel the
+canonical transcript itself as transient. A transcript observed in a transient workspace remains
+excluded even after that workspace disappears. Accepted task artifacts must be
+merged into the canonical project, not reclassified as canonical session history.
+Attribution records live only in the selected local graph; moving a transcript
+or losing that graph can lose the recorded evidence. They contain no transcript
+body. Revocation takes effect at the
+next eligibility check, not during an already-running provider call. Re-establishing
+a canonical checkout allows its existing queue to resume, so inspect it first.
+Existing profile/global content and queues are not retroactively reclassified or
+deleted. Explicit `kin embed` indexing/enqueue/drain/reindex commands and ingest
+adapters also refuse transient source or target workspaces. Scans of canonical
+directories skip transient descendants without retiring their existing records.
+Query embeddings, search, local capture, and artifact generation (`kin index`,
+code-map export) remain available. Existing review/import workflows decide which
+merged artifacts become knowledge; this change does not infer acceptance or
+publish task-local knowledge.
+
+For content embedding implementations, the shared guard is
+`kindex.project_store.content_indexing_refusal(config, source_paths=())`. It returns
+a refusal message or `None`, checking the graph's `data_path`, the selected
+`_project_path` (including graphs stored elsewhere), and optional explicit input
+paths. Call it before content embedding or index persistence. Do not apply it to
+query embedding or local capture/export paths. Document embedding, direct vector
+upserts, reindexing and queue drains use this guard too; a cached result cannot
+bypass it. A workspace excluded during a running request may incur that request's
+cost, but its result is not published and later groups are not requested. Local
+queue entries and checkpoints remain intact for explicit review; no completion
+or establishment action promotes a worktree.
 
 ## Profiles
 
@@ -1098,7 +1235,7 @@ Code structure lives in the same graph as your decisions, watches, and constrain
 
 **Operational**: constraint (invariants), directive (soft rules), checkpoint (pre-flight), watch (attention flags)
 
-## CLI Reference (70+ commands)
+## CLI Reference (80+ commands)
 
 ### Core
 | Command | Description |
@@ -1155,6 +1292,70 @@ rejections are instead recorded in a local quarantine (`embed.quarantine.v1`),
 so `kin embed status` can distinguish a drained queue from incomplete vector
 coverage without silently discarding the operator diagnostic.
 
+Queue drains skip archived/superseded nodes and complete fresh vectors. Identity
+uses redacted document content plus provider, model, dimensions and contextual
+chunk settings; provenance is not required. Legacy vectors without that identity
+are conservatively stale. Identical complete inputs can reuse vectors within the
+same graph, including across node IDs; nothing is shared across graphs.
+
+Completed contextual requests are checkpointed locally in SQLite before the next
+request. Reuse requires the whole document generation and exact ordered group,
+so changed neighboring chunks cannot reuse obsolete contextual vectors. Partial
+checkpoints never appear in search. The previous complete generation stays until
+its replacement is validated and atomically published. Existing indexes are never
+automatically erased or rebuilt when embedding settings change, even if the new
+provider is explicitly configured. Missing legacy identity also cannot authorize
+replacement. Indexing and queue drains fail without provider calls or prompts,
+preserving vectors, metadata and pending work. Semantic search in the selected
+graph fails with an actionable fingerprint mismatch rather than silently falling
+back to keyword-only recall. A mismatched read-only secondary graph is skipped
+with a warning so compatible graph results remain available. Nonsemantic graph
+inspection remains available.
+
+Restore the matching provider/model/dimensions/strategy and chunk settings to
+reuse the existing index. Ordinary `kin embed reindex`, `enqueue` and `drain`
+never authorize erasure or migrate an incompatible index. Kindex does not provide
+a deliberate rebuild command; migration requires a separately reviewed procedure
+that preserves the existing data.
+
+`kin embed drain --time-budget 120` checks the budget between groups as well as
+nodes. One in-flight request can overrun by its existing HTTP timeout; hashing,
+chunking and local publication also consume time. `--time-budget 0` explicitly
+removes this bound. Authentication failures (HTTP 401/403) stop the pass after the
+first rejection; queued work remains for a later run after credentials/access
+are fixed. Failure results contain safe error kinds, HTTP statuses and counts;
+CLI failures exit nonzero, and cron records the failed drain. `deferred` means a
+budget or competing writer stopped progress, not completed coverage.
+
+Rollout: stop older embedding workers before starting the new version. Paid
+writers use a per-graph OS file lock (POSIX `flock`, failing closed if unavailable)
+without holding a database write transaction over HTTP. Older workers do not
+honor this lock or checkpoints. The checkpoint table is additive and stores only
+input/config hashes and vectors, not document bodies or credentials. It is local
+state, not an export or backup; retain it with its database. Finish or roll back
+caller transactions before draining. Legacy direct `upsert_embedding` still
+honors its caller's transaction; its checkpoints are durable only after commit.
+
+Inspect `kin embed plan --stale` before a broad rollout, then start with a bounded
+`kin embed drain --max-jobs 1 --time-budget 30 --json`. No automatic global
+fingerprint bump is introduced. Changed model/chunk settings or unknown legacy
+identity are refused until compatibility is restored or a separately reviewed
+migration is completed. Exactly-once charging is not guaranteed:
+a provider may charge before a timeout, or a process/storage failure can occur
+after the response but before its checkpoint commits. Durable successful groups
+and complete generations prevent replay outside those windows. These defects
+and mitigations do not establish the cause of any particular provider bill.
+
+`kin doctor` and `kin embed status --json` report eligible, fresh, missing and
+stale/incomplete embedding coverage independently of queue length. Freshness
+requires current redacted text, matching configuration, complete contiguous
+chunks and retained vector rows. Metadata-only edits and an old timestamp alone
+do not make embeddings stale. The latest retained embedding update describes
+current vector rows, not provider attempt history or a guarantee of progress;
+missing, invalid or unreadable metadata is reported as unknown or unavailable.
+Doctor reports incomplete coverage, fingerprint mismatches and quarantine as
+issues. Its embedding diagnostics never reindex, including with `--fix`.
+
 ### Operational
 | Command | Description |
 |---------|-------------|
@@ -1203,12 +1404,15 @@ coverage without silently discarding the operator diagnostic.
 | `kin setup-opencode-mcp` | Install kindex MCP server into OpenCode |
 | `kin setup-cursor-mcp` | Install kindex MCP server into Cursor |
 | `kin setup-muse-mcp` | Install kindex MCP server into Muse |
+| `kin setup-grok-mcp` | Install kindex MCP server into Grok Build |
+| `kin setup-grok-hooks` | Install context, supervisor and session hooks into Grok Build |
 | `kin setup-cron` | Install periodic maintenance + dedicated reminder-check job (launchd/crontab) |
 | `kin setup-claude-md` | Output/install recommended CLAUDE.md kindex directives |
 | `kin setup-agents-md` | Output/install recommended AGENTS.md kindex directives (Codex, OpenCode) |
 | `kin setup-gemini-md` | Output/install recommended GEMINI.md kindex directives |
 | `kin setup-antigravity-md` | Output/install Antigravity/GEMINI.md kindex directives |
 | `kin setup-cursor-rules` | Output/install recommended Cursor rule (.mdc) for kindex |
+| `kin setup-grok-rules` | Output/install recommended Grok Build rule for kindex |
 | `kin stop-guard` | Stop hook guard for actionable reminders |
 | `kin doctor` | Health check with graph enforcement (`--fix`; `--fix-task-owners` audits and repairs eligible stale Claude task owners in the current project store) |
 | `kin migrate` | Import markdown topics into SQLite |
@@ -1279,6 +1483,7 @@ llm:
   cache_control: true              # Prompt caching (90% savings on repeated prefixes)
   codebook_min_weight: 0.5         # Min node weight for codebook inclusion
   tier2_max_tokens: 4000           # Token budget for query-relevant context
+  timeout: 6.0                     # Compact-hook extraction timeout in seconds (kindex installs its hook at llm.timeout + 4s)
 
 embedding:
   provider: voyage                 # voyage, openai, gemini, or local
@@ -1322,7 +1527,9 @@ reminders:
   check_interval: 300            # 5 min base interval
   adaptive_scheduling: true      # adjust interval based on nearest reminder
   min_interval: 300              # floor for adaptive scheduling
-  default_channels: [system]     # system, slack, email, claude, terminal
+  default_channels: [output]     # explicit legacy channels remain supported
+  output_destination: /dev/null # absolute path, fd:N, or HTTP(S) POST URL
+  output_timeout: 10            # HTTP timeout in seconds
   snooze_duration: 900           # 15 min default snooze
   auto_snooze_timeout: 300       # auto-snooze after 5 min inaction
   auto_snooze_max: 86400         # repeated auto-snoozes double up to this cap
@@ -1402,7 +1609,9 @@ make clean        # remove build artifacts
 
 ## License
 
-MIT. Copyright (c) 2026 Wander. Kindex is a Wander project.
+[Business Source License 1.1](LICENSE). Copyright (c) 2026 Wander. Kindex is a Wander project.
+
+You may use Kindex in production, including at work, but not offer it to others as a hosted or managed service. Each version becomes available under the Apache License 2.0 four years after its release. Releases up to and including 0.51.0 were published under the MIT license and remain available under it; [LICENSE-MIT](LICENSE-MIT) keeps that notice for them and for code contributed under it.
 
 <!-- mcp-name: io.github.wandercom/kindex -->
 

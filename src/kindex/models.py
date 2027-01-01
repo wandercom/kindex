@@ -72,7 +72,8 @@ class TopicNode(BaseModel, extra="allow"):
         d = self.model_dump(exclude={"body", "path", "slug"}, exclude_none=True)
         if "connects_to" in d:
             d["connects_to"] = [
-                {k: v for k, v in e.items() if v} for e in d["connects_to"]
+                {k: v for k, v in e.items() if k == "weight" or v}
+                for e in d["connects_to"]
             ]
         for key, value in (self.__pydantic_extra__ or {}).items():
             d[key] = value
@@ -98,7 +99,8 @@ class SkillNode(BaseModel):
         d = self.model_dump(exclude={"body", "path", "slug"}, exclude_none=True)
         if "connects_to" in d:
             d["connects_to"] = [
-                {k: v for k, v in e.items() if v} for e in d["connects_to"]
+                {k: v for k, v in e.items() if k == "weight" or v}
+                for e in d["connects_to"]
             ]
         return d
 

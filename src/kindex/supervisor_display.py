@@ -21,7 +21,7 @@ DESKTOP_REASONS = {
 }
 AGENT_LABELS = {
     "claude": "Claude", "codex": "Codex", "opencode": "OpenCode",
-    "antigravity": "Antigravity", "cursor": "Cursor", "unknown": "Unknown agent",
+    "antigravity": "Antigravity", "cursor": "Cursor", "grok": "Grok Build", "unknown": "Unknown agent",
 }
 
 

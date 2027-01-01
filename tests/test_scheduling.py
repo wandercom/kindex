@@ -336,7 +336,6 @@ def _cron_plist(home, interval):
 def test_a_repack_inside_the_job_reloads_it_only_once_it_is_idle(tmp_path, monkeypatch):
     """The run that repacks is the job: unloading it synchronously ended the
     run before the reload, and the job stayed unloaded."""
-    from pathlib import Path
 
     from kindex import scheduling
 
@@ -362,7 +361,6 @@ def test_a_repack_inside_the_job_reloads_it_only_once_it_is_idle(tmp_path, monke
 
 
 def test_a_plist_already_at_the_interval_is_unchanged_not_unrecognized(tmp_path, monkeypatch):
-    from pathlib import Path
 
     from kindex import scheduling
 
@@ -478,7 +476,6 @@ def test_a_lock_left_by_a_dead_helper_is_taken_over(tmp_path):
 
 
 def test_setup_cron_keeps_the_repacked_interval(tmp_path, monkeypatch):
-    from pathlib import Path
 
     from kindex import scheduling
     from kindex import setup as ksetup

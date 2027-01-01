@@ -17,6 +17,8 @@ ADAPTER_ALIASES = {
     "opencode": "opencode",
     "open-code": "opencode",
     "cursor": "cursor",
+    "grok": "grok",
+    "grok-build": "grok",
     "antigravity": "antigravity",
     "ag": "antigravity",
     "plain": "plain",
@@ -28,8 +30,11 @@ def hook_project_path(payload: dict, explicit: str | None = None) -> str:
     """Resolve native workspace metadata, independent of a hook's process cwd.
 
     Antigravity runs global hook commands in its configuration directory and
-    sends the real workspace in workspacePaths. Multiple distinct worktrees
-    require an explicit project selection instead of arbitrarily taking one.
+    sends the real workspace in workspacePaths, launch directory first and each
+    --add-dir after it, so the session belongs to the first entry in a Git
+    worktree (a launcher's run directory may sit outside Git with its repository
+    added), else the first. Other hosts' multiple distinct worktrees require an
+    explicit project selection.
     """
     from pathlib import Path
     from .config import resolve_project_root
@@ -38,9 +43,13 @@ def hook_project_path(payload: dict, explicit: str | None = None) -> str:
         if not isinstance(selected, str) or not Path(selected).is_absolute():
             raise ValueError("Hook project path must be absolute")
         return str(resolve_project_root(selected))
-    paths = payload.get("workspacePaths") or payload.get("workspace_paths") or payload.get("workspace_roots")
+    ordered = payload.get("workspacePaths") or payload.get("workspace_paths")
+    paths = ordered or payload.get("workspace_roots")
     if not isinstance(paths, list) or not paths or any(not isinstance(p, str) or not Path(p).is_absolute() for p in paths):
         raise ValueError("Hook requires an explicit workspace path")
+    if ordered:
+        resolved = [resolve_project_root(path) for path in ordered]
+        return str(next((root for root in resolved if (root / ".git").exists()), resolved[0]))
     roots = {str(resolve_project_root(path)) for path in paths}
     if len(roots) != 1:
         raise ValueError("Hook has multiple workspaces; select one explicit project_path")
@@ -55,12 +64,12 @@ def normalize_adapter(adapter: str | None) -> str:
 
 # Canonical client names Kindex can scope a node to.
 ADAPTER_SCOPE_NAMES = frozenset(
-    {"claude", "codex", "gemini", "opencode", "cursor", "antigravity"}
+    {"claude", "codex", "gemini", "opencode", "cursor", "antigravity", "grok"}
 )
 
 # A BARE tag (no `client:`/`agent:` prefix) is treated as a client-scoping signal
 # only for coined client names that have no everyday or vendor meaning. Names that
-# double as topical subjects — `claude`, `codex`, `gemini`, `cursor`, and the
+# double as topical subjects — `claude`, `codex`, `gemini`, `cursor`, `grok`, and the
 # 2-char `ag` alias — are NOT inferred from a bare tag, because nodes are routinely
 # tagged with them for SUBJECT reasons (e.g. a task tagged `gemini` about the Gemini
 # API, which a Claude session may well need). Scope a node to one of those clients
@@ -139,6 +148,15 @@ def scope_adapter(adapter: str | None) -> str:
     return canonical if canonical in ADAPTER_SCOPE_NAMES else "claude"
 
 
+# Grok Build reads a hook's additionalContext only on these events. It drops the
+# output of SessionStart and UserPromptSubmit, and any context from a Stop hook
+# makes the agent start another round, so nothing is written there.
+GROK_CONTEXT_EVENTS = frozenset({"PreToolUse", "PostToolUse", "PostToolUseFailure"})
+
+# Shell tools: Claude and Codex, Antigravity, Grok Build.
+SHELL_TOOLS = frozenset({"Bash", "run_command", "run_terminal_command"})
+
+
 def _json(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
@@ -184,6 +202,9 @@ def render_hook_context(
             payload["terminationBehavior"] = ""
         return _json(payload)
 
+    if canonical == "grok" and hook_event not in GROK_CONTEXT_EVENTS:
+        return ""
+
     hook_output = {
         "hookEventName": hook_event,
         "additionalContext": context,
@@ -227,9 +248,9 @@ def extract_tool_call(payload: dict[str, Any] | None) -> tuple[str, Any]:
 
 
 def extract_shell_command(payload: dict[str, Any] | None) -> str:
-    """Return the shell command from Claude/Codex/Antigravity tool payloads."""
+    """Return the shell command from Claude/Codex/Antigravity/Grok tool payloads."""
     tool_name, tool_input = extract_tool_call(payload)
-    if tool_name not in {"Bash", "run_command"}:
+    if tool_name not in SHELL_TOOLS:
         return ""
     if isinstance(tool_input, dict):
         for key in ("command", "CommandLine", "cmd", "script"):
