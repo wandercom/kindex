@@ -12,12 +12,15 @@ cron pass) clears expired locks from storage. All mutations go through
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
-from .store import LockHeldError, active_lock
+from .config import resolve_agent_id
+from .store import LockHeldError, _extra_dict, active_lock
 
 if TYPE_CHECKING:
+    from .config import Config
     from .store import Store
 
 
@@ -89,6 +92,33 @@ def unlock_node(store: Store, node_id: str, agent: str,
 
     store.atomic_extra_update(node_id, _mutate)
     return cleared["done"]
+
+
+def unnamed_agent_notice(store: Store, config: Config) -> str | None:
+    """What to run when this host's open locks are under a name that only the
+    shell profile may have set, or None when nothing says so.
+
+    Releases up to 0.57.0 loaded that profile before a hook or the plugin's MCP
+    server. Their locks have no ``expires_at_epoch``. Later ones say nothing: an
+    agent with a name of its own may be working beside this one.
+    """
+    if os.environ.get("KIN_AGENT_ID") or config.agent_id:
+        return None
+    own = resolve_agent_id(config)
+    host = own.rpartition("@")[2]
+    rows = store.conn.execute(
+        "SELECT extra FROM nodes WHERE status = 'active' AND extra LIKE '%\"lock\"%'").fetchall()
+    for row in rows:
+        lock = active_lock({"extra": _extra_dict(row["extra"])}) or {}
+        holder = str(lock.get("agent") or "")
+        if not holder or holder == own or "expires_at_epoch" in lock:
+            continue
+        if "@" in holder and holder.rpartition("@")[2] != host:
+            continue  # another machine's
+        return (f"an open lock here is held by {holder}, and nothing names this agent: run "
+                f"`kin config set --global agent_id NAME` with {holder} if that is this agent, "
+                f"or with {own}")
+    return None
 
 
 def cleanup_expired_locks(store: Store) -> int:

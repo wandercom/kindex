@@ -81,14 +81,26 @@ class ConfigResolutionError(ValueError):
 
 
 def _config(args):
-    from .config import load_config
-    try:
-        cfg = load_config(
+    from .config import GraphNotChosenError, launch_profile, load_config
+
+    def load(profile):
+        return load_config(
             getattr(args, "config", None),
             project_path=getattr(args, "project_path", None),
-            profile=getattr(args, "profile", None),
+            profile=profile,
             data_dir=getattr(args, "data_dir", None),
         )
+
+    try:
+        cfg = load(getattr(args, "profile", None))
+        # Scheduler entries cover every graph, so they have none to choose.
+        if (_is_hook_surface(args) and args.command not in ("cron", "remind")
+                and not getattr(args, "data_dir", None)):
+            only = launch_profile(cfg, getattr(args, "config", None))
+            if only:
+                cfg = load(only)
+    except GraphNotChosenError:
+        raise  # a hook surface: main() says it and exits 0
     except ValueError as e:
         # Unknown profile, ambiguous scope, or otherwise invalid config.
         raise ConfigResolutionError(str(e)) from e
@@ -3802,6 +3814,10 @@ def _profile_create(args):
 
     roots = [r.strip() for r in (getattr(args, "roots", None) or "").split(",")
              if r.strip()]
+    if not profiles or getattr(args, "set_default", False):
+        # Before the first profile no launch could select one, so there is no
+        # earlier choice to ask about.
+        data["default_graph_confirmed"] = True
     profiles[name] = {"data_dir": profile_data_dir, "roots": roots}
     data["profiles"] = profiles
     if getattr(args, "set_default", False):
@@ -6828,13 +6844,14 @@ def cmd_tag(args):
 def _print_hook_environment_notice(args) -> None:
     """Name the Kindex selections that hooks see only if the agent inherits them.
 
-    A hook can't tell that one is missing: without it, the default graph is an
-    ordinary choice. Setup runs in the user's shell, where it is still set.
+    A hook can't always tell that one is missing (see config.launch_profile).
+    Setup runs in the user's shell, where it is still set.
     """
     if getattr(args, "uninstall", False):
         return
     for name, instead in (
-        ("KIN_PROFILE", "a profile's `roots`, or `profile:` in the project's .kin/config"),
+        ("KIN_PROFILE", "`default_profile` or a profile's `roots` in kin.yaml, "
+                        "or `profile:` in the project's .kin/config"),
         ("KIN_AGENT_ID", "`agent_id` in kin.yaml"),
     ):
         if os.environ.get(name):
@@ -7822,6 +7839,8 @@ def _config_write(key: str, value: str, config_path: str | None = None,
         data = {}
 
     _dotset(data, key, _coerce_value(value))
+    if key == "default_profile" and (config_path or global_):
+        data["default_graph_confirmed"] = True
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False), encoding="utf-8")
@@ -9246,9 +9265,11 @@ def _antigravity_repeat_invocation(adapter: str, payload) -> bool:
 
 def _degraded_hook_output(args, exc: BaseException) -> str:
     from .agent_adapters import normalize_adapter, render_hook_context
+    from .config import GraphNotChosenError
 
     command = getattr(args, "command", None)
-    remedy = getattr(exc, "remedy", "")
+    unchosen = isinstance(exc, GraphNotChosenError)
+    remedy = str(exc) if unchosen else getattr(exc, "remedy", "")
     line = (f"# kindex degraded: {type(exc).__name__} — "
             + (f"{remedy}; " if remedy else "")
             + "session starting without memory context")
@@ -9261,7 +9282,7 @@ def _degraded_hook_output(args, exc: BaseException) -> str:
     if _antigravity_repeat_invocation(adapter, getattr(args, "hook_payload", None)):
         return ""
     if command == "agent-prime-hook":
-        if adapter == "grok":
+        if adapter == "grok" and not (unchosen and _first_lately(args, exc)):
             # It runs before every tool call, so the same line would repeat all session.
             return ""
         rendered = render_hook_context(
@@ -9280,6 +9301,24 @@ def _degraded_hook_output(args, exc: BaseException) -> str:
         f"kindex degraded: {type(exc).__name__}", adapter=adapter, event=event) + "\n"
 
 
+def _first_lately(args, exc: BaseException) -> bool:
+    """Whether the ledger holds this failure of this hook once in ten minutes:
+    the event just recorded."""
+    from .config import load_config, read_degraded_events
+
+    cfg = load_config(getattr(args, "config", None), project_path=getattr(args, "project_path", None))
+    return sum(event.get("cmd") == _ledger_command(args) and event.get("error_class") == type(exc).__name__
+               for event in read_degraded_events(cfg, days=10 / (24 * 60))) <= 1
+
+
+def _ledger_command(args) -> str:
+    """The failed command. Grok Build's prime hook is told apart, because what
+    it says depends on what it said before (see _first_lately)."""
+    command = getattr(args, "command", None) or "unknown"
+    return (f"{command} --adapter grok" if command == "agent-prime-hook"
+            and getattr(args, "adapter", None) == "grok" else command)
+
+
 def _record_hook_failure(args, exc: BaseException) -> None:
     from .config import load_config, record_degraded
 
@@ -9292,7 +9331,7 @@ def _record_hook_failure(args, exc: BaseException) -> None:
         )
     except Exception:
         cfg = None
-    record_degraded(getattr(args, "command", None) or "unknown", exc,
+    record_degraded(_ledger_command(args), exc,
                     config=cfg, override_dir=getattr(args, "data_dir", None))
 
 

@@ -81,19 +81,41 @@ asks at startup, or in `/hooks`. Until then a Codex session gets no context from
 Kindex's hooks. One that runs unattended never asks.
 
 The hooks now get the environment the agent was started with. What only
-`~/.profile` sets is gone from them, mostly without an error:
+`~/.profile` sets is gone from them, and from the packaged plugin's MCP server,
+mostly without an error:
 
 | Only in your profile | What the hooks do without it | Instead |
 |---|---|---|
-| `KIN_PROFILE` | Read and write the graph that the other rules select, often your default one | Give the profile `roots`, or put `profile:` in the project's `.kin/config` |
+| `KIN_PROFILE` | Open no graph and say so, when Kindex can tell that you may mean another one. Otherwise use your default one | Save your choice, as below |
 | `KIN_AGENT_ID` | Lock and claim as `user@host` | Set `agent_id` in `~/.config/kindex/kin.yaml` |
 | An API key | No model calls that need it. Capture falls back to matching phrases: it stages fewer notes for review, or none | Start the agent from a shell that has the key |
 | Folders on `PATH` | Reviews that run on a subscription don't find `claude`, `codex`, `agy` or `tmux` | Start the agent from a shell that has them |
 
 Setup warns when `KIN_PROFILE` or `KIN_AGENT_ID` is set in the shell you run it
-from. A hook can't: with the variable gone, your default graph looks like an
-ordinary choice. To see which graph a folder gets without it, run
+from.
+
+**If Kindex says that it can't tell which graph you mean**, run the command it
+names. Until you do, hooks and the MCP server open no graph: each session starts
+without memory, and each MCP answer repeats the command.
+
+```bash
+kin config set --global default_profile work            # use this profile by default
+kin config set --global default_graph_confirmed true    # or keep the graph that belongs to no profile
+```
+
+A profile's `roots`, and `profile:` in a project's `.kin/config`, still come
+first. Kindex asks when you have more than one graph and no `default_profile`, or
+when hooks worked before on the graph of a profile that has no `roots` and is not
+your default. It doesn't ask when there is one graph, or when a rule decides.
+
+It can't always tell. With a `default_profile`, it doesn't notice another profile
+that has `roots`, or that only Codex or Cursor used. A repository with a Kindex store
+of its own uses that one. To see which graph a folder gets without the variable, run
 `env -u KIN_PROFILE kin config get data_dir` there.
+
+The same goes for `KIN_AGENT_ID`. While a lock from before the upgrade is open
+under another name, the MCP server asks for `agent_id` before it locks or claims.
+After that it uses `user@host`.
 
 ### Upgrading to v0.36.0
 
@@ -1000,6 +1022,11 @@ Resolution order (first match wins):
 4. Longest-prefix match of the current directory against profile `roots`
 5. `default_profile`
 6. Legacy single graph — no profiles configured means nothing changes
+
+Hooks and the MCP server open no graph by rule 6 when a profile has one too, until
+you save a default (see
+[Upgrading from 0.57.0 and earlier](#upgrading-from-0570-and-earlier)). If the
+only graph there is belongs to a profile without `roots`, they use that one.
 
 ```bash
 kin profile list                 # configured profiles + file-level stats

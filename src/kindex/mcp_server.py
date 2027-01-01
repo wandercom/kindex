@@ -305,6 +305,15 @@ def refuse_unknown_fields(server, name: str) -> None:
     tool.parameters = KnownArguments.model_json_schema(by_alias=True)
 
 
+def _launch_config():
+    """The server's configuration, with the graph it opens by default checked."""
+    from .config import launch_profile, load_config
+
+    config = load_config()
+    only = launch_profile(config)
+    return load_config(profile=only) if only else config
+
+
 def _get_store():
     """Lazy-init Store and Config singletons.
 
@@ -317,11 +326,11 @@ def _get_store():
     if scoped is not None:
         return scoped.store, scoped.config
     if _store is None:
-        from .config import load_config, record_degraded
+        from .config import record_degraded
         from .store import Store
 
         try:
-            _config = load_config()
+            _config = _launch_config()
         except Exception as e:
             record_degraded("mcp", e)
             raise MemoryUnavailableError(e) from e
@@ -359,7 +368,7 @@ def _global_store(store, config, *, write=False):
     home_dir = getattr(config, "_global_data_dir", None)
     if not project or not home_dir or config.active_profile:
         return None
-    from .config import Config, record_degraded
+    from .config import Config, launch_profile, record_degraded
 
     home = None
     try:
@@ -369,6 +378,7 @@ def _global_store(store, config, *, write=False):
         home_config.data_dir = home_dir
         # Profiles are anchored to the user config, not the project config.
         home_config.profiles = config.profiles
+        launch_profile(home_config)
         matching_profiles = [name for name, entry in config.profiles.items()
                              if entry.data_dir and
                              home_config.data_path.resolve() ==
@@ -754,8 +764,16 @@ def _default_agent(agent: str = "") -> str:
     """Explicit agent name, or the resolved stable agent identity."""
     if agent and agent.strip():
         return agent.strip()
-    from .config import resolve_agent_id
-    return resolve_agent_id(_get_config())
+    from .config import AgentNotNamedError, resolve_agent_id
+    from .locks import unnamed_agent_notice
+    store, config = _get_store()
+    notice = None if _request_scope.get() else unnamed_agent_notice(store, config)
+    if notice:
+        # The name may have been saved since this server read its configuration.
+        config.agent_id = _launch_config().agent_id
+        if not config.agent_id:
+            raise MemoryUnavailableError(AgentNotNamedError(notice))
+    return resolve_agent_id(config)
 
 
 def _agent_without_legacy_store(agent: str = "") -> str:
@@ -978,9 +996,8 @@ def _practical_config():
         return scoped.config
     if _config is not None:
         return _config
-    from .config import load_config
     try:
-        return load_config()
+        return _launch_config()
     except ValueError:
         raise _PracticalConfigError("Configuration is unavailable") from None
 

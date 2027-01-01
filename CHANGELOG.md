@@ -7,6 +7,21 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 ## [0.58.0] - 2027-01-01
 
 ### Added
+- After the upgrade, a hook or MCP server that can't tell which graph you meant
+  opens none. It says which command saves the choice, at every session start and
+  in every MCP answer, until you run it:
+  - You have profiles, no `default_profile`, and nothing else selects a graph:
+    run `kin config set --global default_profile NAME`. To keep a default graph
+    that belongs to no profile, run
+    `kin config set --global default_graph_confirmed true`.
+  - You have a `default_profile`, but hooks worked before on the graph of another
+    profile without `roots`: run the same command with the one you mean.
+
+  With one graph, or when a saved default, `roots`, the project's `profile:` or
+  `KIN_PROFILE` decides, nothing changes.
+- An MCP server asks for `agent_id` before it locks or claims, when a lock that
+  0.57.0 or earlier made is still open under another name. Session start says so
+  too.
 - The commands that install hooks warn when `KIN_PROFILE` or `KIN_AGENT_ID` is
   set in the shell they run from, because a hook sees them only if the agent was
   started with them.
@@ -17,11 +32,12 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   run `kin` directly, in the environment the agent was started with.
 - **Check what only your profile sets.** The hooks no longer have it, mostly
   without an error, unless the agent was started from a shell that does:
-  - `KIN_PROFILE`: the hooks read and write the graph that the other rules
-    select, often your default one. Give the profile `roots`, or put `profile:`
-    in the project's `.kin/config`.
-  - `KIN_AGENT_ID`: locks and claims made by hooks use `user@host`. Set
-    `agent_id` in `kin.yaml`.
+  - `KIN_PROFILE`: hooks and the MCP server stop and ask, as above. Kindex can't
+    tell when you have a `default_profile` and the other profile has `roots`, or
+    was used only by Codex or Cursor: the default is used. Save your choice.
+    A repository with a Kindex store of its own uses that one.
+  - `KIN_AGENT_ID`: locks and claims use `user@host`. With no lock open from
+    before the upgrade, Kindex can't tell. Set `agent_id` in `kin.yaml`.
   - API keys: the hooks make no model calls that need one. Capture falls back to
     matching phrases and stages fewer notes for review, or none.
   - Folders on `PATH`: reviews that run on a subscription don't find `claude`,

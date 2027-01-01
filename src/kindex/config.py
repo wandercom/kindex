@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import os
+import shlex
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
 
@@ -995,6 +996,9 @@ class Config(BaseModel):
     # No profiles configured => byte-identical legacy single-graph behavior.
     profiles: dict[str, ProfileEntry] = Field(default_factory=dict)
     default_profile: str | None = None
+    # The graph used when nothing else selects one is the one the user means.
+    # Saving default_profile with `kin config set` records it (see launch_profile).
+    default_graph_confirmed: bool = False
     # Stable agent identity for collab/locks (KIN_AGENT_ID env overrides).
     agent_id: str | None = None
     # Per-node-type edit class overrides: {node_type: editable|additive|managed}.
@@ -1161,7 +1165,7 @@ def _deep_merge(base: dict, override: dict) -> dict:
 # config, as trusted_supervisor_config already does for the hook lane.
 _PROJECT_LAYER_UNTRUSTED_KEYS = frozenset({
     "sim", "llm", "embedding", "budget", "agents", "attention",
-    "profiles", "default_profile",
+    "profiles", "default_profile", "default_graph_confirmed",
     "project_dirs", "claude_dir", "codex_dir", "gemini_dir", "antigravity_dir",
     "antigravity_cli_dir", "opencode_dir", "cursor_dir", "muse_dir", "grok_dir",
     "user", "agent_id",
@@ -1503,6 +1507,81 @@ def _activate_profile(cfg: Config, name: str, source: str,
     cfg.active_profile = name
     cfg.profile_source = source
     return cfg
+
+
+class GraphNotChosenError(ValueError):
+    """Nothing says which of several graphs a hook or MCP server should use."""
+
+
+class AgentNotNamedError(ValueError):
+    """Nothing says under which name this agent locks and claims."""
+
+
+def _graph_file(data_dir: str) -> Path | None:
+    directory = Path(data_dir).expanduser()
+    return next((path for name in ("kindex.db", "conv.db") if (path := directory / name).is_file()), None)
+
+
+def _hooks_used(data_dir: str) -> bool:
+    """Whether a hook has worked on this graph, by what hooks leave in it."""
+    import sqlite3
+
+    database = _graph_file(data_dir)
+    if database is None:
+        return False
+    if (database.parent / "logs" / "dream.log").is_file():
+        return True
+    try:
+        conn = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True, timeout=0.25)
+        try:
+            return conn.execute(
+                "SELECT 1 FROM meta WHERE key IN ('reinforce.queue', 'attention.pending')"
+                " OR key GLOB 'attention.conversation.*' OR key GLOB 'agent_prime_hook.*' LIMIT 1"
+            ).fetchone() is not None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def launch_profile(config: Config, config_path: str | None = None) -> str | None:
+    """Check the graph a hook or MCP server is about to open by default.
+
+    Releases up to 0.57.0 loaded the user's shell profile first, so KIN_PROFILE
+    could be set only there. Now the default graph would be used without a word.
+    Returns the profile to use instead when one graph is all there is, or None
+    to go on with ``config``. Raises GraphNotChosenError when the user may have
+    meant another graph.
+    """
+    if config.default_graph_confirmed or not config.profiles or _bound_root is not None:
+        return None
+    if config.active_profile and config.profile_source != "default":
+        return None
+    if (not config.active_profile and config._global_data_dir
+            and not _same_path(config.data_dir, config._global_data_dir)):
+        return None  # the project's own store
+    others = [name for name, entry in config.profiles.items()
+              if _graph_file(entry.data_dir) and not _same_path(entry.data_dir, config.data_dir)]
+    if config.active_profile:
+        # The user saved this default. Only a graph that hooks worked on, and
+        # that no root explains, says that a launch used to select another one.
+        others = [name for name in others
+                  if not config.profiles[name].roots and _hooks_used(config.profiles[name].data_dir)]
+    elif len(others) == 1 and not config.profiles[others[0]].roots and not _graph_file(config.data_dir):
+        return others[0]
+    if not others:
+        return None
+    command = "kin config set " + (f"--config {shlex.quote(str(config_path))}" if config_path else "--global")
+    names = ", ".join(config.profiles)
+    if config.active_profile:
+        raise GraphNotChosenError(
+            f"hooks used the graph of profile {', '.join(others)} before, but the saved default is "
+            f"{config.active_profile}: run `{command} default_profile NAME` with the one you mean ({names})")
+    keep = ("" if any(_same_path(entry.data_dir, config.data_dir) for entry in config.profiles.values())
+            else f", or `{command} default_graph_confirmed true` for the graph in {config.data_dir}")
+    raise GraphNotChosenError(
+        f"there is more than one graph and no saved default: run `{command} default_profile NAME` "
+        f"with the one you mean ({names}){keep}")
 
 
 # ── Degraded-event ledger ─────────────────────────────────────────────
