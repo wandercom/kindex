@@ -24,7 +24,7 @@ def _variable_bytes(body, literal):
 
 
 def _check_document(path, title, description, excerpt, actions, *, smaller=None,
-                    query="none", competing=False, former=None):
+                    query="none", competing=False, former=None, backfill=None):
     project = str(path.parent.resolve())
     config = Config(data_dir=str(path), embedding={"provider": "none"}, llm={"enabled": False})
     config._project_path = path.parent
@@ -69,9 +69,12 @@ def _check_document(path, title, description, excerpt, actions, *, smaller=None,
             if literal == body or (literal == excerpt and not competing):
                 assert first["status"] == "prepared"
                 assert result["omissions"] == []
-            elif competing:
+            else:
                 assert first["status"] == "partial"
                 assert [item["reason"] for item in result["omissions"]] == ["budget"]
+                if literal == backfill:
+                    # Both earlier gap rules found the same oversized span.
+                    assert result["omissions"][0]["count"] == 1
             entry, = json.loads(wire)["entries"]
             span = _span(body, literal)
             assert entry["text"] == literal
@@ -93,7 +96,11 @@ def _check_document(path, title, description, excerpt, actions, *, smaller=None,
         target = smaller or excerpt
         fixed = whole - _variable_bytes(body, body)
         fit = fixed + _variable_bytes(body, target)
-        check(fit - 1, None)
+        check(fit - 1, backfill)
+        if backfill is not None:
+            tight = fixed + _variable_bytes(body, backfill)
+            assert len(check(tight, backfill)) == tight
+            check(tight - 1, None)
         if former is not None:
             # A previously fitting tail must still yield its paragraph-local part.
             check(fixed + _variable_bytes(body, former), target)
@@ -160,3 +167,26 @@ def test_costume_paragraphs(tmp_path, seed):
         former = query + suffix if not suffix.startswith("\n\n") else None
         _check_document(tmp_path / "earlier", query, body, padded, actions,
                         smaller=query, query=query, competing=competing, former=former)
+
+        # The paragraph cut at 775 splits the first "approved" but leaves
+        # the second intact. Both windows score one, so byte 768 wins if it fits.
+        repeated = "approved once, approved twice"
+        body = "A\u2029\u2029" + "." * 761 + repeated
+        assert body.encode()[768:797] == repeated.encode()
+        whole, fit = _check_document(tmp_path / "repeated", "approved", body, repeated, actions,
+                                     query="approved", backfill="d once, approved twice")
+        # Escaping adds six bytes to the prefix and start_byte gains two digits.
+        assert whole - fit == 772
+
+        # Byte 773 is inside ß. Backing up to its UTF-8 boundary at 772
+        # still splits the first word, even though both spellings fold alike.
+        repeated = "Straße once, STRASSE twice"
+        body = "A\u2029\n" + "." * 763 + repeated
+        _check_document(tmp_path / "folded", "strasse", body, repeated, actions,
+                        query="strasse", backfill="ße once, STRASSE twice")
+
+        # With only one match the cut moves to the start of the word.
+        # The earlier cut would merely prepend dots to that protected word.
+        head = "A\u2029\u2029" + "." * (762 + seed % 6)
+        _check_document(tmp_path / "protected", "approved", head + "approved once",
+                        "approved once", actions, query="approved")
