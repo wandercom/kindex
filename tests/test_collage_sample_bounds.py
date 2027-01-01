@@ -195,15 +195,24 @@ def test_out_of_range_limit_does_not_score_corpus(tmp_path, boundary, step):
 
 def test_limit_one_does_not_sort_all_descriptions_on_disk(tmp_path):
     """A one-row sample should fit under an 8 MiB per-file limit."""
-    path = tmp_path / "notes.jsonl"
+    data_dir = str(tmp_path / "graph")
     content = _description(8000, "!")
-    with path.open("w", encoding="utf-8") as stream:
-        for i in reversed(range(1400)):
-            stream.write(json.dumps({
-                "id": f"note-{i:04d}", "type": "document", "status": "active",
-                "title": "blue seam" if i == 0 else f"pattern {i}", "content": content,
-            }) + "\n")
-    assert "1400 created" in _cli(tmp_path, "import", str(path))
+    assert len(content) == 8000
+
+    # Seed the full corpus in one transaction. A CLI import rewrites the
+    # embedding queue for every row and can time out before sampling starts.
+    with closing(Store(Config(data_dir=data_dir))) as store, store.conn as conn:
+        conn.executemany(
+            """INSERT INTO nodes (id, type, status, title, content)
+               VALUES (?, 'document', 'active', ?, ?)""",
+            ((f"note-{i:04d}", "blue seam" if i == 0 else f"pattern {i}", content)
+             for i in reversed(range(1400))),
+        )
+        assert conn.execute(
+            """SELECT COUNT(*) FROM nodes
+               WHERE type = 'document' AND status = 'active' AND content = ?""",
+            (content,),
+        ).fetchone()[0] == 1400
 
     # Apply the file limit in the child only, after the database has been written.
     capped_cli = """
@@ -216,7 +225,7 @@ os.execv(sys.executable, [sys.executable, "-m", "kindex.cli", *sys.argv[1:]])
 """
     result = subprocess.run(
         [sys.executable, "-c", capped_cli, "extract", "eval", "--engines", "keyword",
-         "--limit", "1", "--json", "--data-dir", str(tmp_path / "graph")],
+         "--limit", "1", "--json", "--data-dir", data_dir],
         cwd=tmp_path, capture_output=True, text=True, timeout=10,
     )
     assert result.returncode == 0, result.stderr
