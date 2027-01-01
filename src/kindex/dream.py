@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from .config import Config
     from .store import Store
 
-from .schema import EDIT_POLICY
+from .schema import EDIT_POLICY, current_link_status
 
 from .privacy import protect_logger
 from .privacy import redacting_print as print
@@ -329,23 +329,7 @@ def merge_nodes(store: Store, source_id: str, target_id: str) -> bool:
         )
         return False
 
-    # Move edges from source to target
-    for edge in store.edges_from(source_id, semantic_only=True):
-        if edge["to_id"] != target_id:
-            store.add_edge(
-                target_id, edge["to_id"],
-                edge_type=edge.get("type", "relates_to"),
-                weight=edge.get("weight", 0.3),
-                provenance="dream-cycle merge",
-            )
-    for edge in store.edges_to(source_id, semantic_only=True):
-        if edge["from_id"] != target_id:
-            store.add_edge(
-                edge["from_id"], target_id,
-                edge_type=edge.get("type", "relates_to"),
-                weight=edge.get("weight", 0.3),
-                provenance="dream-cycle merge",
-            )
+    store.copy_merge_edges(source_id, target_id, "dream-cycle merge")
 
     # Merge content if source has unique content
     if source_content and source_content not in target_content:
@@ -374,6 +358,9 @@ def auto_apply_suggestions(store: Store) -> int:
     Returns count of suggestions applied.
     """
     suggestions = store.pending_suggestions(limit=100)
+    # Check the graph once for this pass. Acceptance checks the specific
+    # pair again after acquiring the write lock.
+    predecessors = store.suggestion_predecessors() if suggestions else set()
     applied = 0
     unresolved: list[str] = []
 
@@ -408,7 +395,7 @@ def auto_apply_suggestions(store: Store) -> int:
                 f"{identity_kind} identity: {', '.join(missing)}"
             )
             continue
-        if node_a.get("status") != "active" or node_b.get("status") != "active":
+        if any(current_link_status(node, predecessors) != "active" for node in (node_a, node_b)):
             continue
 
         # Check title similarity for auto-apply confidence
@@ -418,27 +405,8 @@ def auto_apply_suggestions(store: Store) -> int:
         if sim < 0.7:
             continue
 
-        # Check edge doesn't already exist
-        existing_out = {
-            e["to_id"]
-            for e in store.edges_from(node_a["id"], semantic_only=True)
-        }
-        existing_in = {
-            e["from_id"]
-            for e in store.edges_to(node_a["id"], semantic_only=True)
-        }
-        if node_b["id"] in existing_out or node_b["id"] in existing_in:
-            store.update_suggestion(s["id"], "accepted")
-            applied += 1
-            continue
-
-        store.add_edge(
-            node_a["id"], node_b["id"],
-            edge_type="relates_to",
-            weight=0.4,
-            provenance="dream-cycle auto-apply",
-        )
-        store.update_suggestion(s["id"], "accepted")
+        # Recheck the exact IDs we scored, including for an existing link.
+        store.accept_suggestion(s["id"], node_a["id"], node_b["id"], auto_apply=True)
         applied += 1
 
     # These stay pending and fail again on every cycle, so report them once a run.

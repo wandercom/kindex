@@ -2524,17 +2524,31 @@ def suggest(limit: int = 10, graph: str = "auto") -> str:
                             break
                 if len(suggestions) >= _bounded(limit):
                     break
+            # Node-id endpoints read as their titles beside the ref, without
+            # touching last_accessed: listing is not use.
+            titles = {
+                name: store.peek_nodes([
+                    s[key] for source, s in suggestions
+                    if source == name and s.get("identity_kind") == "node_id"
+                    for key in ("concept_a", "concept_b")])
+                for name, store in sources.items()}
     except ValueError as exc:
         return f"Error: {exc}"
     if not suggestions:
         return "No pending suggestions."
 
+    def endpoint(source: str, s: dict, key: str) -> str:
+        if s.get("identity_kind") != "node_id":
+            return s[key]
+        ref = _display_ref(source, s[key])
+        node = titles.get(source, {}).get(s[key])
+        return f"{node['title']} ({ref})" if node else ref
+
     lines = [f"{len(suggestions)} pending suggestion(s):\n"]
     for source, s in suggestions:
-        endpoint = lambda key: (_display_ref(source, s[key])
-                                if s.get("identity_kind") == "node_id" else s[key])
         label = f"{source} #" if len(sources) > 1 or source == "global" else "#"
-        lines.append(f"  {label}{s['id']}: {endpoint('concept_a')} <-> {endpoint('concept_b')}")
+        lines.append(f"  {label}{s['id']}: {endpoint(source, s, 'concept_a')} "
+                     f"<-> {endpoint(source, s, 'concept_b')}")
         if s.get("reason"):
             lines.append(f"      Reason: {s['reason']}")
     return "\n".join(lines)
@@ -3003,22 +3017,7 @@ def graph_merge(source_id: str, target_id: str, keep: str = "target",
         return (f"Error: pre-merge DB snapshot failed ({exc}); merge refused "
                 f"(fail-closed). Free the snapshot directory and retry.")
 
-    # Move edges from source to target
-    moved = 0
-    for edge in store.edges_from(source_id, semantic_only=True):
-        if edge["to_id"] != target_id:
-            store.add_edge(target_id, edge["to_id"],
-                           edge_type=edge.get("type", "relates_to"),
-                           weight=edge.get("weight", 0.3),
-                           provenance=f"merged from {source['title']}")
-            moved += 1
-    for edge in store.edges_to(source_id, semantic_only=True):
-        if edge["from_id"] != target_id:
-            store.add_edge(edge["from_id"], target_id,
-                           edge_type=edge.get("type", "relates_to"),
-                           weight=edge.get("weight", 0.3),
-                           provenance=f"merged from {source['title']}")
-            moved += 1
+    moved = store.copy_merge_edges(source_id, target_id, f"merged from {source['title']}")
 
     # Merge content if source has content the target lacks
     source_content = source.get("content", "")

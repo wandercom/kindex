@@ -114,6 +114,12 @@ def test_schema_migration_takes_and_records_pre_state_snapshot(
         source="dream-cycle",
         identity_kind="node_id",
     )
+    # Strip later objects that depend on the post-v11 identity column.
+    store.conn.execute("DROP TRIGGER bind_cron_ids")
+    store.conn.execute("DROP TRIGGER reject_cron_pair")
+    store.conn.execute("DROP TRIGGER bind_suggestion_pairs")
+    store.conn.execute("DROP TABLE suggestion_pairs")
+    store.conn.execute("DROP INDEX idx_suggestions_title_pair")
     store.conn.execute("ALTER TABLE suggestions DROP COLUMN identity_kind")
     store.conn.execute("DROP INDEX idx_session_active_tag_project")
     store.conn.execute("DROP INDEX idx_suggestions_pair")

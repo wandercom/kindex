@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from kindex import secret_scan, vectors
+from kindex import archive, secret_scan, vectors
 from kindex.config import Config
 from kindex.secret_mask import SecretMask
 from kindex.store import Store
@@ -40,6 +40,34 @@ def _apply_count(store):
     return store.conn.execute(
         "SELECT count(*) FROM activity_log WHERE action = 'secret_mask_apply'"
     ).fetchone()[0]
+
+
+def test_scan_only_reports_genuinely_skipped_tables(store, mask):
+    assert secret_scan.scan(store, mask).skipped_tables == []
+    store.conn.execute("CREATE TABLE notes (id TEXT PRIMARY KEY) WITHOUT ROWID")
+    assert secret_scan.scan(store, mask).skipped_tables == ["notes"]
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_scan_reports_archived_supersession_ids_without_rewriting_them(store, mask, apply):
+    # IDs written before masking was configured can contain a now-known value.
+    old = store.add_node("Earlier note", node_id=f"old-{SECRET}")
+    new = store.add_node("Later note", node_id=f"new-{SECRET}")
+    store.add_edge(new, old, "supersedes")
+    assert archive.archive_nodes(store.config, store, [old]) == 1
+    _seed_node(store)  # Exercise the locked rescan on apply.
+
+    report = secret_scan.scan(store, mask, apply=apply)
+
+    assert report.applied is apply
+    assert report.skipped_tables == []
+    assert report.unmaskable["archived_supersessions.predecessor"] == 1
+    assert report.unmaskable["archived_supersessions.successor"] == 1
+    assert SECRET not in report.model_dump_json()
+    assert SECRET not in secret_scan.format_report(report)
+    pair, = store.conn.execute("SELECT predecessor, successor FROM archived_supersessions")
+    assert tuple(pair) == (old, new)
+    assert store.suggestion_predecessors() == {old}
 
 
 def test_apply_preserves_foreign_key_while_masking_same_row(store, mask):

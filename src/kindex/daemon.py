@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -10,7 +11,7 @@ from pydantic import BaseModel, ConfigDict
 
 from .privacy import safe_error
 from .privacy import redacting_print as print
-from .schema import CROSS_COMPONENT_SUGGESTION_SOURCE
+from .schema import CROSS_COMPONENT_SUGGESTION_SOURCE, current_link_status
 
 from .routing import (  # noqa: F401  (re-exported for backward compatibility)
     _encode_claude_project_dir,
@@ -194,7 +195,11 @@ def cron_run(config: "Config", store: "Store", verbose: bool = False) -> dict:
     results["orphan_count"] = len(orphans)
 
     # 6. Suggest cross-component links
-    suggestion_count = _suggest_links(store, verbose=verbose)
+    try:
+        suggestion_count = _suggest_links(store, verbose=verbose)
+    except Exception as error:
+        _step_failed(results, "suggestions", error)
+        suggestion_count = 0
     try:
         results["suggestions_pruned"] = store.prune_suggestions()
     except Exception as error:
@@ -740,30 +745,66 @@ def _process_inbox(config: "Config", store: "Store", verbose: bool = False,
 
 def _suggest_links(store: "Store", verbose: bool = False) -> int:
     """Find and store cross-component link suggestions."""
-    try:
-        from .graph import suggest_cross_component_links
+    from .graph import suggest_cross_component_links
 
-        suggestions = suggest_cross_component_links(store, max_suggestions=5)
-        count = 0
-        for s in suggestions:
-            # Any earlier suggestion of the pair, in any state, answers it:
-            # checking only the 100 newest pending rows re-inserted the same
-            # pairs every pass once other sources had written 100 more, and
-            # re-suggested pairs the user had rejected.
-            if not store.suggestion_exists(s["concept_a"], s["concept_b"], status=None):
+    if store.conn.in_transaction:
+        raise sqlite3.OperationalError("cannot run link suggestions within a transaction")
+    suggestions = suggest_cross_component_links(store, max_suggestions=5)
+    count = 0
+    for s in suggestions:
+        id_a, id_b = s.get("id_a"), s.get("id_b")
+        by_id = bool(id_a and id_b)
+        # Any earlier suggestion of the pair, in any state, answers it:
+        # checking only the 100 newest pending rows re-inserted the same
+        # pairs every pass once other sources had written 100 more, and
+        # re-suggested pairs the user had rejected. Rows written before
+        # this producer kept node ids name the pair by its titles, so a
+        # pair answered under either name is not raised again -- except a
+        # pending title row whose titles are ambiguous: it can never be
+        # accepted, so it is retired and the pair raised by id instead.
+        if by_id:
+            # The graph may have changed since ranking. Check again
+            # before retiring any pending title row for this pair.
+            nodes = store.peek_nodes([id_a, id_b])
+            predecessors = store.suggestion_predecessors((id_a, id_b))
+            if any(current_link_status(nodes.get(i, {}), predecessors) != "active"
+                   for i in (id_a, id_b)):
+                continue
+            if store.suggestion_exists(id_a, id_b, status=None, identity_kind="node_id"):
+                store.retire_unresolvable_title_suggestions(
+                    s["concept_a"], s["concept_b"],
+                    source=CROSS_COMPONENT_SUGGESTION_SOURCE)
+                continue
+            # Two nodes can share a title (titles are cut from the first
+            # 60 characters of text), and a title-keyed suggestion between
+            # them can never be accepted. Node ids always resolve.
+            try:
                 store.add_suggestion(
-                    concept_a=s["concept_a"],
-                    concept_b=s["concept_b"],
+                    concept_a=id_a,
+                    concept_b=id_b,
                     reason=s["reason"],
                     source=CROSS_COMPONENT_SUGGESTION_SOURCE,
+                    identity_kind="node_id",
+                    scanned_titles=(s["concept_a"], s["concept_b"]),
                 )
-                count += 1
-                if verbose:
-                    print(f"  Suggested: {s['concept_a']} <-> {s['concept_b']}")
+            except ValueError:
+                # Endpoints or decisions changed since the scan.
+                continue
+        else:
+            if store.suggestion_exists(s["concept_a"], s["concept_b"], status=None,
+                                       identity_kind="title"):
+                continue
+            store.add_suggestion(
+                concept_a=s["concept_a"],
+                concept_b=s["concept_b"],
+                reason=s["reason"],
+                source=CROSS_COMPONENT_SUGGESTION_SOURCE,
+            )
+        count += 1
+        if verbose:
+            print(f"  Suggested: {s['concept_a']} <-> {s['concept_b']}")
 
-        return count
-    except Exception:
-        return 0
+    return count
 
 
 # An orphan whose title matched no connected node is searched again only

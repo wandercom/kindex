@@ -2141,12 +2141,7 @@ def cmd_export(args):
         # Decide retirement against the full graph before audience projection:
         # a visible predecessor can be superseded by a hidden successor. Only
         # target IDs are used for filtering; edge serialization remains scoped.
-        superseded_ids = {
-            row["to_id"]
-            for row in store.conn.execute(
-                "SELECT DISTINCT to_id FROM edges WHERE type = 'supersedes'"
-            ).fetchall()
-        }
+        superseded_ids = store.suggestion_predecessors()
         nodes = [node for node in nodes if canonical_status(node) == "active"
                  and node["id"] not in superseded_ids]
 
@@ -3108,23 +3103,20 @@ def cmd_suggest(args):
     limit = getattr(args, "limit", 20) or 20
 
     if accept_id is not None:
-        # Accept: create the edge between the two concepts
-        suggestions = store.pending_suggestions(limit=1000)
-        suggestion = None
-        for s in suggestions:
-            if s["id"] == accept_id:
-                suggestion = s
-                break
+        from .schema import CROSS_COMPONENT_SUGGESTION_SOURCE
 
+        suggestion = store.pending_suggestion(accept_id)
         if not suggestion:
-            # Also check non-pending in case of confusion
             print(f"Suggestion {accept_id} not found or already processed.", file=sys.stderr)
             store.close()
-            return
+            raise SystemExit(1)
 
         # Endpoint identity is persisted independently of its producer. Title
         # lookups refuse ambiguity instead of creating an edge to a guess.
         identity_kind = suggestion.get("identity_kind", "title")
+        requires_existing = (
+            identity_kind == "node_id" or suggestion["source"] == CROSS_COMPONENT_SUGGESTION_SOURCE
+        )
         try:
             node_a = store.resolve_suggestion_node(
                 suggestion["concept_a"], identity_kind
@@ -3135,15 +3127,17 @@ def cmd_suggest(args):
         except ValueError as exc:
             print(f"Cannot accept: {exc}", file=sys.stderr)
             store.close()
+            if requires_existing:
+                raise SystemExit(1) from exc
             return
 
         if node_a and node_b:
-            store.add_edge(
-                node_a["id"], node_b["id"],
-                edge_type="relates_to",
-                provenance=f"suggestion: {suggestion.get('reason', '')}",
-            )
-            store.update_suggestion(accept_id, "accepted")
+            try:
+                store.accept_suggestion(accept_id, node_a["id"], node_b["id"])
+            except ValueError as exc:
+                print(f"Cannot accept: {exc}", file=sys.stderr)
+                store.close()
+                raise SystemExit(1) from exc
             print(f"Accepted: {suggestion['concept_a']} <-> {suggestion['concept_b']}")
             print(f"  Edge created: {node_a['title']} -> {node_b['title']}")
         else:
@@ -3153,13 +3147,21 @@ def cmd_suggest(args):
             if not node_b:
                 missing.append(suggestion["concept_b"])
             print(f"Cannot accept: node(s) not found: {', '.join(missing)}", file=sys.stderr)
+            if requires_existing:
+                store.close()
+                raise SystemExit(1)
             print("Create the nodes first, then accept the suggestion.", file=sys.stderr)
 
         store.close()
         return
 
     if reject_id is not None:
-        store.update_suggestion(reject_id, "rejected")
+        try:
+            store.update_suggestion(reject_id, "rejected")
+        except ValueError as exc:
+            print(f"Cannot reject: {exc}", file=sys.stderr)
+            store.close()
+            raise SystemExit(1) from exc
         print(f"Rejected suggestion {reject_id}.")
         store.close()
         return
@@ -3176,10 +3178,23 @@ def cmd_suggest(args):
         print(_dumps(suggestions, indent=2))
     else:
         print(f"# Bridge Opportunities ({len(suggestions)} pending)\n")
+        # A node-id endpoint reads as its title with the id, so two nodes
+        # that share a title can still be told apart. Listing is not use:
+        # peek_nodes leaves last_accessed alone, in one query for the page.
+        listed = store.peek_nodes([
+            s[key] for s in suggestions if s.get("identity_kind") == "node_id"
+            for key in ("concept_a", "concept_b")])
+
+        def endpoint(value, identity_kind):
+            if identity_kind != "node_id":
+                return value
+            node = listed.get(value)
+            return f"{node['title']} ({value})" if node else value
+
         for s in suggestions:
             sid = s["id"]
-            ca = s["concept_a"]
-            cb = s["concept_b"]
+            ca = endpoint(s["concept_a"], s.get("identity_kind"))
+            cb = endpoint(s["concept_b"], s.get("identity_kind"))
             reason = s.get("reason", "")
             source = s.get("source", "")
             created = (s.get("created_at") or "")[:16]

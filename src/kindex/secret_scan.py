@@ -89,6 +89,17 @@ def _scan(conn: sqlite3.Connection, mask: SecretMask, label: str,
             f"PRAGMA foreign_key_list({_quote(table)})").fetchall()}
         select = ", ".join(_quote(c) for c in columns)
         try:
+            # The v23 archive lookup has no rowid. Its entire row is the primary
+            # key, so count matching identifiers without scheduling a rewrite.
+            if table == "archived_supersessions" and all(row[5] for row in info):
+                cursor = conn.execute(f"SELECT {select} FROM {_quote(table)}")
+                unmaskable.update(
+                    f"{prefix}{table}.{column}"
+                    for row in cursor
+                    for column, value in zip(columns, row)
+                    if isinstance(value, str) and mask.counts(value)
+                )
+                continue
             cursor = conn.execute(f"SELECT rowid, {select} FROM {_quote(table)}")
         except sqlite3.OperationalError:  # e.g. WITHOUT ROWID
             # The scan's mask may no longer be active when the report is read.

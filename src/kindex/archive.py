@@ -16,6 +16,8 @@ from __future__ import annotations
 import datetime
 import json
 import sqlite3
+from collections.abc import Iterable, Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -284,6 +286,59 @@ def _archive_cutoff(min_age_days: int) -> str:
     return cutoff.isoformat(timespec="seconds")
 
 
+def _node_supersessions(nodes: Iterable[dict]) -> Iterator[tuple[str, str]]:
+    """Directed IDs that must survive removal of either end of a replacement."""
+    for node in nodes:
+        extra = node.get("extra")
+        extra = extra if isinstance(extra, dict) else {}
+        successor = extra.get("superseded_by")
+        if successor or node.get("status") == "superseded":
+            yield node["id"], successor if isinstance(successor, str) else ""
+        old = extra.get("supersedes")
+        if isinstance(old, str) and old:
+            yield old, node["id"]
+        if node.get("prov_activity") == "supersede" and node.get("prov_source"):
+            yield node["prov_source"], node["id"]
+
+
+def _record_supersessions(
+    source: sqlite3.Connection, nodes: Iterable[dict], edges: Iterable[dict],
+) -> None:
+    """Keep a lookup in the fast graph, committed with the source deletion."""
+    insert = "INSERT OR IGNORE INTO archived_supersessions (predecessor, successor) VALUES (?, ?)"
+    source.executemany(insert, _node_supersessions(nodes))
+    source.executemany(insert, (
+        (e["to_id"], e["from_id"]) for e in edges
+        if e["type"] == "supersedes" and not e.get("supersedes_reverse")
+    ))
+
+
+def index_archived_supersessions(
+    config: "Config", source: sqlite3.Connection, *, legacy_directions: bool = False,
+) -> None:
+    """Index pre-v23 archives once, without rewriting any archived evidence."""
+    from .suggestion_history import recover_edge_directions
+
+    for path in sorted((config.data_path / "archive").glob("*.db")):
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "archived_nodes" in tables:
+                nodes = db.execute("""
+                    SELECT id, status, extra, prov_activity, prov_source FROM archived_nodes
+                    WHERE status = 'superseded' OR prov_activity = 'supersede'
+                       OR extra LIKE '%supersede%'
+                """)
+                _record_supersessions(source, (_decoded(dict(row)) for row in nodes), ())
+            if "archived_edges" in tables:
+                edges = [
+                    _stored(row, "edge_row") or _legacy_edge_row(row)
+                    for row in db.execute("SELECT * FROM archived_edges WHERE type = 'supersedes'")
+                ]
+                recover_edge_directions(source, edges, legacy_directions=legacy_directions)
+                _record_supersessions(source, (), edges)
+
+
 def archive_nodes(
     config: "Config",
     store: "Store",
@@ -438,6 +493,7 @@ def archive_nodes(
                 # An overlapping retry refuses the move and preserves both
                 # copies for explicit review: equal IDs do not prove complete
                 # evidence equivalence, especially for legacy archive rows.
+                _record_supersessions(source, [node], edges)
                 source.execute(
                     "DELETE FROM edges WHERE from_id = ? OR to_id = ?",
                     (nid, nid),
@@ -709,6 +765,23 @@ def _legacy_edge_row(row: sqlite3.Row) -> dict:
     )}
 
 
+def _restore_supersession_direction(source: sqlite3.Connection, edge: dict) -> None:
+    """Apply the migration's direction even if activity has since expired.
+
+    An archived row can lack the flag or carry v22's default from a prior
+    restore. A declaration in this direction always takes precedence.
+    """
+    a, b = edge["from_id"], edge["to_id"]
+    direction = source.execute("""
+        SELECT CASE WHEN predecessor = ? THEN 0 ELSE 1 END AS is_reverse
+        FROM archived_supersessions
+        WHERE (predecessor = ? AND successor = ?) OR (predecessor = ? AND successor = ?)
+        ORDER BY is_reverse LIMIT 1
+    """, (b, b, a, a, b)).fetchone()
+    if direction is not None:
+        edge["supersedes_reverse"] = direction[0]
+
+
 def _insert(store: "Store", table: str, values: dict) -> int:
     if table == "nodes":
         validate_storage_node_type(values.get("type", "concept"))
@@ -802,6 +875,8 @@ def restore_node(
                         if redact(values) != values:
                             raise ValueError(
                                 "Archived edge requires explicit credential remediation")
+                        if values.get("type") == "supersedes":
+                            _restore_supersession_direction(source, values)
                         if _insert(store, "edges", values) != 1:
                             raise ValueError(
                                 "Archived edge collides with the fast graph; "

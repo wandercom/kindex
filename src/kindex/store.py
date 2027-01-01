@@ -11,8 +11,10 @@ import os
 import re
 import sqlite3
 import uuid
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from itertools import islice, product
 from pathlib import Path
 from typing import Any, Callable
 
@@ -42,8 +44,23 @@ from .config import Config
 from .schema import (
     SEARCH_FENCE,
     ALL_NODE_TYPES,
+    ARCHIVED_SUPERSESSIONS_SCHEMA,
+    BIND_CRON_IDS,
+    BIND_CRON_IDS_TRIGGER,
+    BIND_SUGGESTION_PAIRS,
+    BIND_SUGGESTION_TRIGGER,
     CREATE_TABLES,
     RECALL_CUES_SCHEMA,
+    RECOVER_SUGGESTION_ALIASES,
+    RECOVER_SUPERSEDES_DIRECTION,
+    REJECT_CRON_PAIR_TRIGGER,
+    RETIRE_REJECTED_DUPLICATES,
+    SUGGESTIONS_SCHEMA,
+    SUGGESTION_PAIRS_SCHEMA,
+    SUPERSEDES_INDEX,
+    SUPERSESSION_MARKERS,
+    SUPERSESSION_SOURCE_INDEX,
+    FREEZE_SUGGESTION_PAIRS,
     LEGACY_DREAM_DOMAIN_EDGE_PROVENANCE,
     NODE_ID_SUGGESTION_SOURCES,
     EDGE_TYPES,
@@ -54,7 +71,9 @@ from .schema import (
     SEMANTIC_METRICS_SCHEMA_VERSION,
     SESSION_PAUSE_REASON_DUPLICATE_MIGRATION,
     SUGGESTION_IDENTITY_KINDS,
+    current_link_status,
     edit_class_for,
+    suggestion_endpoint_status,
     validate_storage_node_type,
 )
 
@@ -62,6 +81,7 @@ logger = protect_logger(logging.getLogger(__name__))
 
 SCHEMA_RECOVERY_PATH_META = "schema_recovery_snapshot_path"
 SCHEMA_RECOVERY_REASON_META = "schema_recovery_snapshot_reason"
+_V23_DIRECTION_ORIGIN = "schema_v23_direction_origin"
 
 _SEMANTIC_NODE_PLACEHOLDERS = ",".join(
     "?" for _ in SEMANTIC_GRAPH_EXCLUDED_NODE_TYPES
@@ -661,17 +681,21 @@ class Store:
         transaction, so rows a half-created store already held are
         searchable, and a trigger an earlier build left is narrowed.
         """
-        try:
-            self._conn.executescript(
+        with self._conn as conn:
+            conn.executescript(
                 "BEGIN IMMEDIATE;\n"
                 + CREATE_TABLES
                 + "\nINSERT INTO nodes_fts(nodes_fts) VALUES('rebuild');"
-                + "\nINSERT OR REPLACE INTO meta (key, value) "
-                + f"VALUES ('schema_version', '{int(SCHEMA_VERSION)}');\nCOMMIT;"
             )
-        except BaseException:
-            self._conn.rollback()
-            raise
+            # CREATE TABLE IF NOT EXISTS cannot extend an edges table that
+            # an earlier build created before it stopped short of the stamp.
+            self._ensure_edge_directions()
+            if (self.config.data_path / "archive").is_dir():
+                from .archive import index_archived_supersessions
+
+                index_archived_supersessions(self.config, conn)
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
+                         (str(SCHEMA_VERSION),))
         self._narrow_fts_update_trigger()
 
     def _narrow_fts_update_trigger(self) -> None:
@@ -826,6 +850,15 @@ class Store:
     ) -> None:
         """Persist the apology path before applying any schema mutation."""
         try:
+            if reason.startswith("schema-v22-to-"):
+                # If the activity log expired, the prior recovery reason
+                # may be the only evidence that v22 inferred arc directions.
+                # Preserve it across retries until v23 commits its repair.
+                self._conn.execute("""
+                    INSERT OR IGNORE INTO meta (key, value)
+                    SELECT ?, value FROM meta WHERE key = ?
+                      AND value GLOB 'schema-v*-to-v*' AND value NOT GLOB 'schema-v22-to-v*'
+                """, (_V23_DIRECTION_ORIGIN, SCHEMA_RECOVERY_REASON_META))
             self._conn.executemany(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                 (
@@ -1030,6 +1063,33 @@ class Store:
 
         if current_version < 16:
             self._migrate_v16()
+
+        if current_version < 17:
+            # Minimal historical stores can lack the table v17 indexes.
+            if not self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='suggestions'"
+            ).fetchone():
+                with self._conn as conn:
+                    conn.executescript("BEGIN IMMEDIATE;\n" + SUGGESTIONS_SCHEMA)
+            self._migrate_v17()
+
+        if current_version < 18:
+            self._migrate_v18()
+
+        if current_version < 19:
+            self._migrate_v19()
+
+        if current_version < 20:
+            self._migrate_v20()
+
+        if current_version < 21:
+            self._migrate_v21()
+
+        if current_version < 22:
+            self._migrate_v22()
+
+        if current_version < 23:
+            self._migrate_v23(legacy_directions=current_version < 22)
 
     def _migrate_v8(self) -> None:
         """Atomically upgrade a version-7 store to the state-resilience schema.
@@ -1575,6 +1635,309 @@ class Store:
             c.rollback()
             raise
 
+    def _migrate_v17(self) -> None:
+        """Preserve legacy cron decisions across subsequent title edits."""
+        with self._conn as conn:
+            conn.executescript("BEGIN IMMEDIATE;\n" + SUGGESTION_PAIRS_SCHEMA)
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(suggestion_pairs)")}
+            if not self.REQUIRED_COLUMNS["suggestion_pairs"] <= columns:
+                raise RuntimeError("v17 migration verification failed: suggestion pair columns")
+            conn.execute("UPDATE meta SET value = '17' WHERE key = 'schema_version'")
+
+    def _migrate_v18(self) -> None:
+        """Keep existing evidence and prevent later edits from expanding it."""
+        with self._conn as conn:
+            conn.executescript(
+                "BEGIN IMMEDIATE; DROP TRIGGER IF EXISTS preserve_suggestion_pairs;\n"
+                + FREEZE_SUGGESTION_PAIRS
+            )
+            conn.execute("UPDATE meta SET value = '18' WHERE key = 'schema_version'")
+
+    def _migrate_v19(self) -> None:
+        """Bind existing and future legacy cron proposals to their candidate IDs."""
+        with self._conn as conn:
+            conn.executescript("BEGIN IMMEDIATE;\n" + BIND_SUGGESTION_TRIGGER)
+            conn.execute(BIND_SUGGESTION_PAIRS)
+            conn.execute("UPDATE meta SET value = '19' WHERE key = 'schema_version'")
+
+    def _migrate_v20(self) -> None:
+        """Bind unique legacy aliases once. Never infer ownership on a later rename."""
+        with self._conn as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DROP TRIGGER IF EXISTS preserve_suggestion_pairs")
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(suggestion_pairs)")}
+            if not self.REQUIRED_COLUMNS["suggestion_pairs"] <= columns:
+                raise RuntimeError("v20 migration verification failed: suggestion pair columns")
+            unbound = conn.execute(
+                "SELECT id, concept_a, concept_b FROM suggestions s "
+                "WHERE kind = 'bridge' AND identity_kind = 'title' AND source = ? "
+                "AND status != 'stale' AND NOT EXISTS "
+                "(SELECT 1 FROM suggestion_pairs p WHERE p.suggestion_id = s.id)",
+                (CROSS_COMPONENT_SUGGESTION_SOURCE,),
+            ).fetchall()
+            for row in unbound:
+                self._bind_suggestion_aliases(row["id"], row["concept_a"], row["concept_b"])
+            conn.execute("UPDATE meta SET value = '20' WHERE key = 'schema_version'")
+
+    def _migrate_v21(self) -> None:
+        """Recover alias evidence hidden by an exact title during earlier upgrades."""
+        with self._conn as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(suggestion_pairs)")}
+            if not self.REQUIRED_COLUMNS["suggestion_pairs"] <= columns:
+                raise RuntimeError("v21 migration verification failed: suggestion pair columns")
+            conn.execute(SUPERSEDES_INDEX)
+            # Some minimal historic stores predate aliases and have no proposals.
+            if conn.execute(
+                "SELECT 1 FROM suggestions WHERE source = ? AND kind = 'bridge' "
+                "AND identity_kind = 'title' AND status IN ('pending', 'rejected') LIMIT 1",
+                (CROSS_COMPONENT_SUGGESTION_SOURCE,),
+            ).fetchone():
+                conn.execute(RECOVER_SUGGESTION_ALIASES)
+                # A previous upgrade could already have let cron re-propose
+                # the rejected pair. Leave decisions and other producers alone.
+                conn.execute(
+                    """UPDATE suggestions AS s SET status = 'stale'
+                       WHERE s.source = ? AND s.kind = 'bridge'
+                         AND s.identity_kind = 'node_id' AND s.status = 'pending'
+                         AND EXISTS (
+                             SELECT 1 FROM suggestion_pairs p
+                             JOIN suggestions prior ON prior.id = p.suggestion_id
+                             WHERE prior.status = 'rejected'
+                               AND p.node_a = min(s.concept_a, s.concept_b)
+                               AND p.node_b = max(s.concept_a, s.concept_b)
+                         )""",
+                    (CROSS_COMPONENT_SUGGESTION_SOURCE,),
+                )
+            conn.execute("UPDATE meta SET value = '21' WHERE key = 'schema_version'")
+
+    def _migrate_v22(self) -> None:
+        """Preserve supersession direction and historical cron decisions."""
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            # Some early, minimal stores have neither edges nor an audit log.
+            edges = {r["name"] for r in conn.execute("PRAGMA table_info(edges)")}
+            nodes = {r["name"] for r in conn.execute("PRAGMA table_info(nodes)")}
+            activity = {r["name"] for r in conn.execute("PRAGMA table_info(activity_log)")}
+            if edges and "supersedes_reverse" not in edges:
+                conn.execute("ALTER TABLE edges ADD COLUMN supersedes_reverse INTEGER NOT NULL DEFAULT 0")
+                if {"action", "target_id", "details"} <= activity:
+                    conn.execute(RECOVER_SUPERSEDES_DIRECTION)
+            if {"prov_activity", "prov_source"} <= nodes:
+                conn.execute(SUPERSESSION_SOURCE_INDEX)
+            self._recover_cron_title_owners(activity)
+            conn.execute(BIND_CRON_IDS)
+            conn.execute(RETIRE_REJECTED_DUPLICATES.format(scope=""))
+            conn.execute(BIND_CRON_IDS_TRIGGER)
+            conn.execute(REJECT_CRON_PAIR_TRIGGER)
+            conn.execute("UPDATE meta SET value = '22' WHERE key = 'schema_version'")
+
+    def _recover_cron_title_owners(self, activity_columns: set[str]) -> None:
+        """Add surviving evidence to legacy pairs without replacing any ID."""
+        conn = self._conn
+        rows = conn.execute(
+            """SELECT id, concept_a, concept_b, created_at,
+                      lower(concept_a) AS sqlite_a, lower(concept_b) AS sqlite_b,
+                      (status = 'rejected' OR concept_a = concept_b COLLATE NOCASE OR EXISTS (
+                          SELECT 1 FROM suggestion_pairs WHERE suggestion_id = s.id
+                      )) AS allow_alias
+               FROM suggestions s
+               WHERE source = ? AND kind = 'bridge' AND identity_kind = 'title'
+                 AND status IN ('pending', 'rejected')""",
+            (CROSS_COMPONENT_SUGGESTION_SOURCE,),
+        ).fetchall()
+        if not rows:
+            return
+
+        # edit_node uses Python lower() to decide whether to keep an alias.
+        # SQLite NOCASE misses non-ASCII case changes for which there is no
+        # alias. Only collect names that still matter to one of these rows.
+        names = {s[key].lower() for s in rows for key in ("concept_a", "concept_b")}
+        current: dict[str, set[tuple[str, str]]] = {name: set() for name in names}
+        aliases: dict[str, set[tuple[str, str]]] = {name: set() for name in names}
+        for node_id, name, sql_name, is_alias in conn.execute(
+            """SELECT id, title, lower(title), 0 FROM nodes UNION ALL
+               SELECT n.id, alias.value, lower(alias.value), 1 FROM nodes n,
+                 json_each(CASE WHEN json_valid(n.aka) THEN n.aka ELSE '[]' END) alias
+               WHERE alias.type = 'text'"""
+        ):
+            if name.lower() in current:
+                names_by_kind = aliases if is_alias else current
+                names_by_kind[name.lower()].add((node_id, sql_name))
+
+        if {"id", "action", "target_id", "target_title", "timestamp", "details"} <= activity_columns:
+            proposals, supersessions = self._replay_cron_title_history(rows, current)
+        else:
+            proposals, supersessions = {}, {}
+
+        # Both events can age out while the successor still identifies
+        # an archived predecessor. Without their order, either ID could
+        # have owned the name. An ID proposal is needed to disambiguate.
+        unordered: dict[str, set[str]] = {}
+        for successor, old in conn.execute(f"""
+            SELECT successor, predecessor FROM ({SUPERSESSION_MARKERS}) AS marker
+            WHERE predecessor != '' AND NOT EXISTS (
+                SELECT 1 FROM nodes WHERE id = marker.predecessor
+            )
+        """):
+            if successor not in supersessions or supersessions[successor][2] != old:
+                unordered.setdefault(successor, set()).add(old)
+
+        # A title variant can identify an old owner, unless it belonged
+        # to a node already superseded when the proposal was made.
+        retired = {old: (event_id, stamp) for event_id, stamp, old in supersessions.values()}
+
+        def before_proposal(row: sqlite3.Row, event_id: int, stamp: str) -> bool:
+            # If the proposal's event aged out, compare SQLite UTC times.
+            # A tie without an event order is ambiguous.
+            proposed = proposals.get(row["id"])
+            return event_id < proposed if proposed is not None else stamp < row["created_at"]
+
+        def candidates(row: sqlite3.Row, key: str) -> Iterable[tuple[str, str]]:
+            name = row[key].lower()
+            # As in v21, aliases alone cannot authorize an unbound proposal.
+            matches = current[name] | aliases[name] if row["allow_alias"] else current[name]
+            for node, spelling in matches:
+                if node not in retired or not before_proposal(row, *retired[node]):
+                    yield node, spelling
+
+        for row in rows:
+            sid = row["id"]
+            left = candidates(row, "concept_a")
+            right = candidates(row, "concept_b")
+            # Only add case variants SQLite missed. Rebinding exact names
+            # here could add an already retired twin to a valid proposal.
+            self._record_legacy_pairs(sid, (
+                (first, second) for (first, a), (second, b) in product(left, right)
+                if a != row["sqlite_a"] or b != row["sqlite_b"]
+            ))
+            # Creation events can age out before a supersession. A successor
+            # created *after* the proposal cannot be its original endpoint.
+            if not supersessions and not unordered:
+                continue
+            pairs = conn.execute(
+                "SELECT node_a, node_b FROM suggestion_pairs WHERE suggestion_id = ?", (sid,),
+            ).fetchall()
+            for a, b in pairs:
+                for node, peer in ((a, b), (b, a)):
+                    if node in unordered:
+                        self._record_legacy_pairs(sid, ((old, peer) for old in unordered[node]))
+                    if node in supersessions:
+                        event_id, stamp, old = supersessions[node]
+                        if not before_proposal(row, event_id, stamp):
+                            self._record_legacy_pairs(sid, [(old, peer)])
+
+    def _record_legacy_pairs(self, sid: int, pairs: Iterable[tuple[str, str]]) -> None:
+        self._conn.executemany(
+            "INSERT OR IGNORE INTO suggestion_pairs (suggestion_id, node_a, node_b) "
+            "VALUES (?, ?, ?)",
+            ((sid, *sorted((a, b))) for a, b in pairs if a != b),
+        )
+
+    def _replay_cron_title_history(
+        self, rows: list[sqlite3.Row], current: dict[str, set[tuple[str, str]]],
+    ) -> tuple[dict[int, int], dict[str, tuple[int, str, str]]]:
+        """Record displaced owners and return the order of proposals and supersessions.
+
+        The old producer logged the two names together, without a proposal ID.
+        Creation, proposal, supersession and archival can all have the same
+        second-resolution timestamp, so replay events in insertion order.
+        """
+        by_label: dict[str, list[sqlite3.Row]] = {}
+        for row in rows:
+            by_label.setdefault(f"{row['concept_a']}->{row['concept_b']}", []).append(row)
+
+        owners: dict[str, set[str]] = {name: set() for name in current}
+        titles: dict[str, str] = {}
+        proposals: dict[int, int] = {}
+        supersessions: dict[str, tuple[int, str, str]] = {}
+
+        def forget(node_id: str) -> None:
+            if node_id in titles:
+                owners[titles.pop(node_id)].discard(node_id)
+
+        events = self._conn.execute(
+            """SELECT id, action, target_id, target_title, timestamp, details FROM activity_log
+               WHERE action IN ('add_node', 'import_node', 'restore_node', 'update_node',
+                                'edit_node', 'delete_node', 'supersede_node', 'add_suggestion')
+               ORDER BY id"""
+        )
+        for event in events:
+            event_id, action, target, title, stamp, details = event
+            if action == "add_suggestion":
+                if (target not in by_label
+                        or _extra_dict(details).get("source") != CROSS_COMPONENT_SUGGESTION_SOURCE):
+                    continue
+                for row in by_label[target]:
+                    if stamp >= row["created_at"]:
+                        proposals.setdefault(row["id"], event_id)
+                        left, right = row["concept_a"].lower(), row["concept_b"].lower()
+                        # An add_node entry does not record status. Do not
+                        # expand a binding with an inactive, unchanged twin.
+                        self._record_legacy_pairs(row["id"], (
+                            (a, b) for a, b in product(owners[left], owners[right])
+                            if (a, row["sqlite_a"]) not in current[left]
+                            or (b, row["sqlite_b"]) not in current[right]
+                        ))
+                continue
+            if action == "supersede_node":
+                old = _extra_dict(details).get("superseded")
+                if isinstance(old, str):
+                    supersessions[target] = (event_id, stamp, old)
+                    forget(old)
+            if action == "update_node":
+                # This action lists changed fields but has no title value.
+                if "title" in (_extra_dict(details).get("fields") or []):
+                    forget(target)
+                continue
+            if action == "import_node" and not title:
+                continue
+            forget(target)
+            if action != "delete_node" and title.lower() in owners:
+                titles[target] = title.lower()
+                owners[titles[target]].add(target)
+        return proposals, supersessions
+
+    def _ensure_edge_directions(self) -> None:
+        """Finish interrupted creates, including ones already stamped by v22."""
+        conn = self._conn
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(edges)")}
+        if columns and "supersedes_reverse" not in columns:
+            conn.execute("ALTER TABLE edges ADD COLUMN supersedes_reverse INTEGER NOT NULL DEFAULT 0")
+            activity = {r["name"] for r in conn.execute("PRAGMA table_info(activity_log)")}
+            if {"action", "target_id", "details"} <= activity:
+                conn.execute(RECOVER_SUPERSEDES_DIRECTION)
+
+    def _migrate_v23(self, *, legacy_directions: bool = False) -> None:
+        """Recover supersessions and displaced title owners before accepting links."""
+        from .archive import index_archived_supersessions
+        from .suggestion_history import recover_edge_directions, recover_title_history
+
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            # Rollback also restores this evidence for a retry.
+            if conn.execute("DELETE FROM meta WHERE key = ?", (_V23_DIRECTION_ORIGIN,)).rowcount:
+                legacy_directions = True
+            self._ensure_edge_directions()
+            conn.execute(ARCHIVED_SUPERSESSIONS_SCHEMA)
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(edges)")}
+            if {"id", "from_id", "to_id", "type", "updated_at"} <= columns:
+                arcs = [dict(r) for r in conn.execute(
+                    "SELECT id, from_id, to_id, updated_at, supersedes_reverse "
+                    "FROM edges WHERE type = 'supersedes'"
+                )]
+                recover_edge_directions(conn, arcs, legacy_directions=legacy_directions)
+                conn.executemany(
+                    "UPDATE edges SET supersedes_reverse = ? WHERE id = ? AND supersedes_reverse != ?",
+                    ((e["supersedes_reverse"], e["id"], e["supersedes_reverse"]) for e in arcs),
+                )
+            index_archived_supersessions(self.config, conn, legacy_directions=legacy_directions)
+            recover_title_history(conn)
+            conn.execute(RETIRE_REJECTED_DUPLICATES.format(scope=""))
+            conn.execute("UPDATE meta SET value = '23' WHERE key = 'schema_version'")
+
     # Columns each table must carry for the code that queries it to work.
     # Checked by `kin doctor`, which is the only place that catches the failure
     # class v10 repairs: a table that exists with the right name and the wrong
@@ -1589,8 +1952,10 @@ class Store:
             "id", "title", "content", "type", "weight", "status",
             "audience", "referent", "asserted_at", "true_of", "standing",
         },
-        "edges": {"from_id", "to_id", "type", "weight"},
+        "edges": {"from_id", "to_id", "type", "weight", "supersedes_reverse"},
+        "archived_supersessions": {"predecessor", "successor"},
         "capture_candidates": {"payload_digest", "status"},
+        "suggestion_pairs": {"suggestion_id", "node_a", "node_b"},
         "suggestions": {"concept_a", "concept_b", "identity_kind"},
         "node_coactivation": {
             "node_a", "node_b", "context", "strength",
@@ -1850,6 +2215,7 @@ class Store:
         source: str = "",
         *,
         identity_kind: str = "title",
+        scanned_titles: tuple[str, str] | None = None,
     ) -> int:
         """Add a bridge opportunity suggestion. Returns the suggestion ID."""
         if identity_kind not in SUGGESTION_IDENTITY_KINDS:
@@ -1861,7 +2227,7 @@ class Store:
             missing = [
                 value
                 for value in (concept_a, concept_b)
-                if self.get_node(value) is None
+                if self.peek_node(value) is None
             ]
             if missing:
                 raise ValueError(
@@ -1879,18 +2245,71 @@ class Store:
             "AND status IN ('pending', 'rejected') AND ((concept_a = ? AND concept_b = ?) "
             "OR (concept_a = ? AND concept_b = ?)) ORDER BY id LIMIT 1",
             (identity_kind, concept_a, concept_b, concept_b, concept_a)).fetchone()
-        if existing is not None:
+        cron_pair = identity_kind == "node_id" and source == CROSS_COMPONENT_SUGGESTION_SOURCE
+        if existing is not None and not (cron_pair and scanned_titles is not None):
             return existing["id"]
-        cur = self.conn.execute(
-            """INSERT INTO suggestions
-               (concept_a, concept_b, reason, source, identity_kind, kind)
-               VALUES (?, ?, ?, ?, ?, 'bridge')""",
-            (concept_a, concept_b, reason, source, identity_kind),
-        )
-        self.conn.commit()
+        # Acquire the lock before entering the connection context. A failed
+        # nested BEGIN must not roll back a transaction owned by the caller.
+        if source == CROSS_COMPONENT_SUGGESTION_SOURCE:
+            self.conn.execute("BEGIN IMMEDIATE")
+        with self.conn:
+            if cron_pair:
+                # The graph scan and existence checks predate this write.
+                titles = self._require_active_endpoints(concept_a, concept_b)
+                if scanned_titles is not None and titles != scanned_titles:
+                    raise ValueError("Suggestion titles changed since the scan.")
+                # Consider both the current names and the IDs saved before
+                # a rename. Retire only proposals that can no longer be
+                # accepted, in the same transaction as their replacement.
+                pair = tuple(sorted((concept_a, concept_b)))
+                if scanned_titles is not None:
+                    self._retire_unresolvable_title_suggestions(*titles, source=source, pair=pair)
+                previous = self.conn.execute(
+                    "SELECT 1 FROM suggestion_pairs p "
+                    "JOIN suggestions s ON s.id = p.suggestion_id "
+                    "WHERE p.node_a = ? AND p.node_b = ? AND s.status != 'stale' LIMIT 1",
+                    pair,
+                ).fetchone()
+                if (
+                    previous or self.suggestion_exists(*titles, status=None, identity_kind="title")
+                    or self.suggestion_exists(concept_a, concept_b, status=None, identity_kind="node_id")
+                ):
+                    raise ValueError("Suggestion pair already exists.")
+            cur = self.conn.execute(
+                """INSERT INTO suggestions
+                   (concept_a, concept_b, reason, source, identity_kind, kind)
+                   VALUES (?, ?, ?, ?, ?, 'bridge')""",
+                (concept_a, concept_b, reason, source, identity_kind),
+            )
+            if identity_kind == "title" and source == CROSS_COMPONENT_SUGGESTION_SOURCE:
+                self._bind_suggestion_aliases(cur.lastrowid, concept_a, concept_b)
         self._log("add_suggestion", f"{concept_a}->{concept_b}", "",
                   details={"reason": reason, "source": source})
         return cur.lastrowid
+
+    def _bind_suggestion_aliases(self, suggestion_id: int, a: str, b: str) -> None:
+        """Fill gaps left by exact title matching at insertion or upgrade."""
+        # Exact titles take precedence over aliases, even for inactive nodes.
+        # Leave those pairs entirely to the schema trigger.
+        if self.conn.execute(
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM nodes WHERE title = ? COLLATE NOCASE) "
+            "AND EXISTS (SELECT 1 FROM nodes WHERE title = ? COLLATE NOCASE)",
+            (a, b),
+        ).fetchone():
+            return
+        try:
+            first = self.resolve_suggestion_node(a, "title")
+            second = self.resolve_suggestion_node(b, "title")
+        except ValueError:
+            # An ambiguous name has no unique endpoint to bind.
+            return
+        if not first or not second or first["id"] == second["id"]:
+            return
+        if suggestion_endpoint_status(first) == suggestion_endpoint_status(second) == "active":
+            self.conn.execute(
+                "INSERT INTO suggestion_pairs (suggestion_id, node_a, node_b) VALUES (?, ?, ?)",
+                (suggestion_id, *sorted((first["id"], second["id"]))),
+            )
 
     def prune_activity(self, *, older_than_days: int = ACTIVITY_RETENTION_DAYS) -> int:
         """Delete activity entries older than the retention window; the log
@@ -1928,6 +2347,14 @@ class Store:
             if not _absent_schema(error):
                 raise
             return []
+
+    def pending_suggestion(self, suggestion_id: int) -> dict | None:
+        """Look up a proposed link by ID, independently of listing order or limit."""
+        row = self.conn.execute(
+            "SELECT * FROM suggestions WHERE id = ? AND status = 'pending' AND kind = 'bridge'",
+            (suggestion_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
 
     def retire_departed_suggestions(self, *, dry_run: bool = False) -> int:
         """Mark pending suggestions whose endpoint has left the graph `stale`.
@@ -1972,12 +2399,13 @@ class Store:
 
         departed = [row["id"] for row in rows if endpoint_left(row)]
         if departed and not dry_run:
-            self.conn.executemany(
-                "UPDATE suggestions SET status = 'stale' "
-                "WHERE id = ? AND status = 'pending'",
-                [(suggestion_id,) for suggestion_id in departed],
-            )
-            self.conn.commit()
+            self.conn.execute("BEGIN IMMEDIATE")
+            with self.conn:
+                self.conn.executemany(
+                    "UPDATE suggestions SET status = 'stale' "
+                    "WHERE id = ? AND status = 'pending'",
+                    [(suggestion_id,) for suggestion_id in departed],
+                )
             self._log("retire_suggestions", "", "",
                       details={"count": len(departed), "ids": departed[:50]})
         return len(departed)
@@ -1989,7 +2417,10 @@ class Store:
     ) -> dict | None:
         """Resolve one endpoint from the identity contract stored on its row."""
         if identity_kind == "node_id":
-            return self.get_node(value)
+            # Resolving an endpoint is not use of the node: the dream cycle
+            # re-resolves pending rows every pass, and get_node would refresh
+            # last_accessed on nodes nobody touched.
+            return self.peek_node(value)
         if identity_kind != "title":
             raise ValueError(
                 f"Unsupported suggestion identity kind: {identity_kind!r}"
@@ -2029,46 +2460,233 @@ class Store:
         concept_b: str,
         *,
         status: str | None = "pending",
+        identity_kind: str | None = None,
     ) -> bool:
         """Return true if a suggestion exists for this pair in either order.
 
         ``status=None`` matches any state but ``stale``: a stale row was
         retired because an endpoint had left the graph, so once both nodes
         are back (restored from the archive, say) the pair may be raised
-        again.
+        again. ``identity_kind`` limits the match to rows that name their
+        endpoints that way, so a title never matches a node id that happens
+        to be spelled the same.
         """
+        if identity_kind is not None and identity_kind not in SUGGESTION_IDENTITY_KINDS:
+            raise ValueError(
+                "Suggestion identity_kind must be one of: "
+                + ", ".join(SUGGESTION_IDENTITY_KINDS)
+            )
         status_clause = (
             "status = ? AND " if status is not None else "status != 'stale' AND "
         )
-        params: tuple[Any, ...]
-        if status is None:
-            params = (concept_a, concept_b, concept_b, concept_a)
-        else:
-            params = (status, concept_a, concept_b, status, concept_b, concept_a)
+        if identity_kind is not None:
+            status_clause += "identity_kind = ? AND "
+        lead: tuple[Any, ...] = tuple(
+            value for value in (status, identity_kind) if value is not None
+        )
+        params: tuple[Any, ...] = (
+            lead + (concept_a, concept_b) + lead + (concept_b, concept_a)
+        )
+        # Match SQLite lower() in the title resolver. IDs remain case-sensitive.
+        comparison = "COLLATE NOCASE" if identity_kind == "title" else ""
         row = self.conn.execute(
             f"""
             SELECT 1 FROM suggestions
              WHERE {status_clause}kind = 'bridge'
-               AND concept_a = ? AND concept_b = ?
+               AND concept_a = ? {comparison} AND concept_b = ? {comparison}
             UNION ALL
             SELECT 1 FROM suggestions
              WHERE {status_clause}kind = 'bridge'
-               AND concept_a = ? AND concept_b = ?
+               AND concept_a = ? {comparison} AND concept_b = ? {comparison}
             LIMIT 1
             """,
             params,
         ).fetchone()
         return row is not None
 
-    def update_suggestion(self, suggestion_id: int, status: str) -> None:
-        """Update suggestion status (accepted/rejected)."""
+    def retire_unresolvable_title_suggestions(
+        self, title_a: str, title_b: str, *, source: str,
+    ) -> int:
+        """Mark stale the pending title-keyed rows that can no longer be accepted.
+
+        Only pending rows of ``source`` are touched: a decision the user
+        already made (accepted or rejected) stands. Returns the count retired.
+        """
+        if self.conn.in_transaction:
+            raise sqlite3.OperationalError("cannot retire suggestions within a transaction")
+        with self.conn:
+            return self._retire_unresolvable_title_suggestions(title_a, title_b, source=source)
+
+    def _retire_unresolvable_title_suggestions(
+        self, title_a: str, title_b: str, *, source: str,
+        pair: tuple[str, str] | None = None,
+    ) -> int:
+        rows = self.conn.execute(
+            "SELECT id, concept_a, concept_b FROM suggestions "
+            "WHERE status = 'pending' AND kind = 'bridge' AND identity_kind = 'title' "
+            "AND source = ? AND ((concept_a = ? COLLATE NOCASE AND concept_b = ? COLLATE NOCASE) "
+            "OR (concept_a = ? COLLATE NOCASE AND concept_b = ? COLLATE NOCASE) "
+            "OR id IN (SELECT suggestion_id FROM suggestion_pairs WHERE node_a = ? AND node_b = ?))",
+            (source, title_a, title_b, title_b, title_a, *(pair or (None, None))),
+        ).fetchall()
+        retired = []
+        for row in rows:
+            try:
+                if source == CROSS_COMPONENT_SUGGESTION_SOURCE:
+                    # Resolving both names is insufficient if one now
+                    # belongs to a successor or both name the same node.
+                    self._check_suggestion_acceptance(row["id"])
+                else:
+                    self.resolve_suggestion_node(row["concept_a"], "title")
+                    self.resolve_suggestion_node(row["concept_b"], "title")
+            except ValueError:
+                retired.append(row["id"])
+        count = 0
+        for sid in retired:
+            # A user may answer the row between the read and this write: only
+            # a row that is still pending is retired, and only those count.
+            count += self.conn.execute(
+                "UPDATE suggestions SET status = 'stale' "
+                "WHERE id = ? AND status = 'pending'",
+                (sid,),
+            ).rowcount
+        return count
+
+    def suggestion_predecessors(self, pair: tuple[str, str] | None = None) -> set[str]:
+        """Find replaced IDs from the whole graph, or recheck just one pair.
+
+        The successor can retain a marker or provenance after the edge is
+        gone. Only a declared supersession counts, never its generated
+        reverse arc. The two weights can change independently.
+        """
+        query = f"""
+            SELECT predecessor FROM (
+                SELECT from_id AS successor, to_id AS predecessor FROM edges
+                WHERE type = 'supersedes' AND supersedes_reverse = 0
+                UNION ALL
+                SELECT successor, predecessor FROM archived_supersessions
+                UNION ALL
+                {SUPERSESSION_MARKERS}
+            )
+        """
+        if pair is not None:
+            query += " WHERE predecessor IN (?, ?)"
+        return {row[0] for row in self.conn.execute(query, pair or ())}
+
+    def _require_active_endpoints(self, from_id: str, to_id: str) -> tuple[str, str]:
+        """Check both nodes and return their titles under the caller's write lock."""
+        nodes = self.peek_nodes([from_id, to_id])
+        predecessors = self.suggestion_predecessors((from_id, to_id))
+        for node_id in (from_id, to_id):
+            if node_id not in nodes:
+                raise ValueError(f"node {node_id} not found.")
+            status = current_link_status(nodes[node_id], predecessors)
+            if status != "active":
+                raise ValueError(f"node {node_id} is {status}.")
+        return nodes[from_id]["title"], nodes[to_id]["title"]
+
+    def _check_suggestion_acceptance(
+        self, suggestion_id: int, endpoints: tuple[str, str] | None = None,
+    ) -> dict:
+        """Validate the pending row and both endpoints under the caller's write lock."""
+        suggestion = self.pending_suggestion(suggestion_id)
+        if suggestion is None:
+            raise ValueError(f"suggestion {suggestion_id} is no longer pending.")
+        kind = suggestion["identity_kind"]
+        cron = suggestion["source"] == CROSS_COMPONENT_SUGGESTION_SOURCE
+        if endpoints is not None:
+            self._require_active_endpoints(*endpoints)
+        elif kind == "title" and not cron:
+            # Other producers may propose concepts that do not yet exist.
+            # Preserve their status-only updates when no edge is requested.
+            return suggestion
+
+        a, b = suggestion["concept_a"], suggestion["concept_b"]
+        if kind == "node_id":
+            current = (a, b)
+        else:
+            first = self.resolve_suggestion_node(a, kind)
+            second = self.resolve_suggestion_node(b, kind)
+            if not first or not second:
+                raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
+            current = (first["id"], second["id"])
+
+        if endpoints is None:
+            self._require_active_endpoints(*current)
+        elif current != endpoints:
+            raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
+        if current[0] == current[1]:
+            raise ValueError(f"suggestion {suggestion_id} resolves to a self-link.")
+        if kind == "title" and cron:
+            # A reused title, an unbound historical name, or multiple v17
+            # candidates cannot authorize a new edge. Rejection still covers
+            # every recorded pair.
+            pairs = self.conn.execute(
+                "SELECT node_a, node_b FROM suggestion_pairs WHERE suggestion_id = ? LIMIT 2",
+                (suggestion_id,),
+            ).fetchall()
+            if len(pairs) != 1 or list(pairs[0]) != sorted(current):
+                raise ValueError(f"suggestion {suggestion_id} endpoints changed.")
+        if cron and self.conn.execute(
+            "SELECT 1 FROM suggestion_pairs p JOIN suggestions s ON s.id = p.suggestion_id "
+            "WHERE p.node_a = ? AND p.node_b = ? AND s.status = 'rejected' LIMIT 1",
+            sorted(current),
+        ).fetchone():
+            raise ValueError(f"suggestion {suggestion_id} pair was rejected.")
+        return suggestion
+
+    def _set_suggestion_status(self, suggestion_id: int, status: str) -> None:
         self.conn.execute(
             "UPDATE suggestions SET status = ? WHERE id = ?",
             (status, suggestion_id),
         )
-        self.conn.commit()
-        self._log("update_suggestion", str(suggestion_id), "",
-                  details={"status": status})
+        self._log_in_transaction(self.conn, "update_suggestion", str(suggestion_id),
+                                 details={"status": status})
+
+    def _has_semantic_link(self, first: str, second: str) -> bool:
+        """Check either direction without loading a hub's entire edge list."""
+        return self.conn.execute(
+            f"""SELECT 1 FROM edges e
+                  JOIN nodes source ON source.id = e.from_id
+                  JOIN nodes target ON target.id = e.to_id
+                 WHERE ((e.from_id = ? AND e.to_id = ?) OR (e.from_id = ? AND e.to_id = ?))
+                   AND {_SEMANTIC_EDGE_SQL}
+                 LIMIT 1""",
+            (first, second, second, first, *_SEMANTIC_EDGE_PARAMS),
+        ).fetchone() is not None
+
+    def accept_suggestion(
+        self, suggestion_id: int, from_id: str, to_id: str, *, auto_apply: bool = False,
+    ) -> None:
+        """Recheck the proposed pair and commit the link and decision together."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.conn as conn:
+            suggestion = self._check_suggestion_acceptance(suggestion_id, (from_id, to_id))
+            # Dream leaves an existing semantic link intact, even a one-way link.
+            if not auto_apply or not self._has_semantic_link(from_id, to_id):
+                if auto_apply:
+                    weight, provenance = 0.4, "dream-cycle auto-apply"
+                else:
+                    weight, provenance = 0.5, f"suggestion: {suggestion['reason']}"
+                self._insert_edge(from_id, to_id, "relates_to", weight, provenance, True)
+                self._log_in_transaction(conn, "add_edge", f"{from_id}->{to_id}",
+                                         details={"type": "relates_to", "weight": weight})
+            self._set_suggestion_status(suggestion_id, "accepted")
+
+    def update_suggestion(self, suggestion_id: int, status: str) -> None:
+        """Record a decision without creating a link."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.conn:
+            if status == "accepted":
+                self._check_suggestion_acceptance(suggestion_id)
+            elif status == "rejected":
+                # A replacement has its own receipt, even when both IDs
+                # returned from the archive and the pair is identical.
+                if self.pending_suggestion(suggestion_id) is None:
+                    raise ValueError(
+                        f"suggestion {suggestion_id} is no longer pending. List suggestions again."
+                    )
+            self._set_suggestion_status(suggestion_id, status)
 
     # ── Node operations ────────────────────────────────────────────────
 
@@ -2371,8 +2989,9 @@ class Store:
                   audience: str | None = None,
                   tags: list[str] | None = None,
                   exclude_types: tuple[str, ...] = (),
-                  limit: int = 500) -> list[dict]:
-        """List nodes with optional type/status/audience/tags filters."""
+                  limit: int = 500, *,
+                  keep: Callable[[dict], bool] | None = None) -> list[dict]:
+        """List nodes with optional filters, applying keep before the limit."""
         q = "SELECT * FROM nodes WHERE 1=1"
         params: list = []
         if node_type:
@@ -2393,9 +3012,11 @@ class Store:
             q += f" AND type NOT IN ({placeholders})"
             params.extend(exclude_types)
         q += " ORDER BY weight DESC, updated_at DESC, id ASC LIMIT ?"
-        params.append(limit)
-        rows = self.conn.execute(q, params).fetchall()
-        return [self._row_to_dict(r) for r in rows]
+        params.append(limit if keep is None else -1)
+        nodes = (self._row_to_dict(row) for row in self.conn.execute(q, params))
+        if keep is None:
+            return list(nodes)
+        return list(islice(filter(keep, nodes), limit if limit >= 0 else None))
 
     def recent_nodes(self, n: int = 20,
                      keep: Callable[[dict], bool] | None = None) -> list[dict]:
@@ -3840,8 +4461,28 @@ class Store:
 
     def add_edge(self, from_id: str, to_id: str, edge_type: str = "relates_to",
                  weight: float = 0.5, provenance: str = "",
-                 bidirectional: bool = True) -> None:
-        """Add an edge. Bidirectional by default (enforces graph invariant)."""
+                 bidirectional: bool = True, *, reverse_weight: float | None = None) -> None:
+        """Commit a manual link immediately, rolling back only this link on failure."""
+        conn = self.conn
+        # A connection context would roll back unrelated pending edits on
+        # either insert failure. Success retains the usual commit boundary.
+        conn.execute("SAVEPOINT kindex_add_edge")
+        try:
+            self._insert_edge(from_id, to_id, edge_type, weight, provenance, bidirectional,
+                              reverse_weight=reverse_weight)
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK TO kindex_add_edge")
+                conn.execute("RELEASE kindex_add_edge")
+            raise
+        self._log("add_edge", f"{from_id}->{to_id}", "",
+                  details={"type": edge_type, "weight": weight})
+
+    def _insert_edge(self, from_id: str, to_id: str, edge_type: str,
+                     weight: float, provenance: str, bidirectional: bool, *,
+                     reverse_weight: float | None = None) -> None:
+        """Write both directions without committing the caller's transaction."""
         provenance = redact_text(provenance)
         now = _utc_now()
         self.conn.execute(
@@ -3853,13 +4494,35 @@ class Store:
         if bidirectional:
             self.conn.execute(
                 """INSERT OR IGNORE INTO edges
-                   (from_id, to_id, type, weight, provenance, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (to_id, from_id, edge_type, weight * 0.8, provenance, now),
+                   (from_id, to_id, type, weight, provenance, updated_at, supersedes_reverse)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (to_id, from_id, edge_type, weight * 0.8 if reverse_weight is None else reverse_weight,
+                 provenance, now, edge_type == "supersedes"),
             )
-        self.conn.commit()
-        self._log("add_edge", f"{from_id}->{to_id}", "",
-                  details={"type": edge_type, "weight": weight})
+
+    def copy_merge_edges(self, source_id: str, target_id: str, provenance: str) -> int:
+        """Copy semantic relationships without turning a reciprocal into a declaration."""
+        edges = self.edges_from(source_id, semantic_only=True) + self.edges_to(
+            source_id, semantic_only=True)
+        # A reverse may have kept its original weight across a reweight of
+        # the declaration. Copy it with that declaration, in either direction.
+        reverse = {
+            (e["to_id"], e["from_id"]): e["weight"] for e in edges if e["supersedes_reverse"]
+        }
+        moved = 0
+        for edge in edges:
+            a, b = edge["from_id"], edge["to_id"]
+            if target_id in (a, b) or edge["supersedes_reverse"]:
+                continue
+            reverse_weight = reverse.get((a, b)) if edge["type"] == "supersedes" else None
+            self.add_edge(
+                target_id if a == source_id else a, target_id if b == source_id else b,
+                edge["type"], edge["weight"], provenance,
+                bidirectional=edge["type"] != "supersedes" or reverse_weight is not None,
+                reverse_weight=reverse_weight,
+            )
+            moved += 1 + int(reverse_weight is not None)
+        return moved
 
     def expand_multihop(
         self,

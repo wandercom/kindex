@@ -4,6 +4,54 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Fixed
+- Cron identifies cross-component link proposals by node ID so distinct nodes
+  with the same title can be linked. It ranks only current nodes and rechecks
+  both endpoints and prior decisions before inserting a proposal. `kin suggest`
+  and MCP `suggest` show titles beside IDs. Proposing, resolving and listing
+  links leave `last_accessed` unchanged. (#127)
+- `kin suggest --accept` and Dream recheck the pending pair under the same
+  write lock that commits both edge directions and the decision. They refuse
+  self-links, missing or inactive nodes and superseded predecessors, including
+  ones restored from the archive. A successor needs its own proposal. The CLI
+  exits nonzero for a stale cron proposal, even after retirement. Dream may
+  link same-titled pairs that meet its 0.7 similarity threshold. A concurrent
+  supersession can still stop that Dream pass with an error.
+- Cron replaces ambiguous legacy title suggestions atomically. A rejection
+  made first blocks replacement, including after renames or case changes.
+  Rejecting a retired title suggestion prompts the user to list suggestions
+  again. Schema versions 17–19 preserve candidate IDs for legacy proposals.
+  Version 20 also records uniquely resolvable aliases at upgrade and removes
+  the old rename trigger so a later title change cannot supply missing
+  identity evidence. Acceptance requires one matching pair. Rejection still
+  covers all recorded pairs. A title that changed hands before migration
+  without leaving evidence cannot identify its original owner.
+- Reweighting a `supersedes` link no longer reverses which node cron, Dream
+  and `kin suggest` consider current. Graph transfers keep the distinction
+  between a declared link and its generated reverse. Private active-only
+  imports can also identify a predecessor from the successor's provenance.
+- Schema versions 21–22 recover competing aliases, Unicode case changes and
+  title ownership recorded before archival. If a successor names an archived
+  predecessor and the order of events is unclear, cron proposes the current
+  IDs for fresh review. Rejecting a proposal retires pending cron duplicates
+  of the same pair in the same transaction. Rejecting an already retired ID
+  now fails and asks for the current list.
+- Link suggestions leave a caller's open transaction intact when they cannot
+  acquire their own write lock. Cron reports failed suggestion runs.
+- Schema version 23 keeps the IDs of superseded nodes when an archive move
+  removes the last live evidence. It also checks existing archives during
+  upgrade. Reimporting an older snapshot cannot make those IDs eligible
+  for link suggestions again.
+- `kin mask scan` checks both IDs in the archived supersession lookup.
+  It reports matches as identifiers and leaves the pair intact on `--apply`.
+- Older title proposals and rejections retain evidence of their original
+  endpoints when part of the activity log expires. A proposal that predates
+  its successor cannot authorize a link to that successor.
+- Archive restoration, graph import and duplicate merging distinguish
+  generated reverse links from independent `supersedes` declarations.
+  Failed manual links preserve unrelated edits in the caller's transaction.
+  Opening an interrupted database creation completes the edge schema.
+
 ## [0.57.0] - 2026-12-31
 
 ### Added

@@ -150,7 +150,8 @@ def export_record(node: dict, edges: list[dict], visible_ids: set[str], *, publi
     visible_edges.sort(key=lambda edge: (-edge["weight"], edge["to_id"], edge["type"]))
     record["edges"] = [
         {"to": e["to_id"], "type": e["type"], "weight": e["weight"],
-         "bidirectional": False, "provenance": "" if public else e.get("provenance", "")}
+         "bidirectional": False, "provenance": "" if public else e.get("provenance", ""),
+         **({"supersedes_reverse": True} if e.get("supersedes_reverse") else {})}
         for e in visible_edges
     ]
     if public:
@@ -513,8 +514,14 @@ def _import_edges(store, bindings, *, replace: bool) -> int:
             bidirectional = edge.get("bidirectional", True)
             if not isinstance(bidirectional, bool):
                 raise ValueError("bidirectional must be boolean")
+            reciprocal = edge.get("supersedes_reverse", False)
+            if not isinstance(reciprocal, bool) or (
+                reciprocal and (kind != "supersedes" or bidirectional)
+            ):
+                raise ValueError("supersedes_reverse must be a boolean on a one-way supersedes arc")
             key = (from_id, target["id"], redact(kind))
             fields = redact({k: edge[k] for k in ("weight", "provenance") if k in edge})
+            fields["supersedes_reverse"] = reciprocal
             previous = declared.setdefault(key, {})
             if any(k in previous and previous[k] != v for k, v in fields.items()):
                 raise ValueError("Import conflict: duplicate edge declarations disagree")
@@ -524,9 +531,19 @@ def _import_edges(store, bindings, *, replace: bool) -> int:
 
     count = 0
     for key, fields in declared.items():
+        if fields["supersedes_reverse"]:
+            # Never let a marker on its own suppress a directed supersession.
+            forward = declared.get((key[1], key[0], key[2]))
+            if not forward or forward["supersedes_reverse"]:
+                raise ValueError("supersedes_reverse requires the declared forward arc")
         existing = store.conn.execute(
-            "SELECT weight, provenance FROM edges WHERE from_id = ? AND to_id = ? AND type = ?", key,
+            "SELECT weight, provenance, supersedes_reverse FROM edges "
+            "WHERE from_id = ? AND to_id = ? AND type = ?", key,
         ).fetchone()
+        if replace and existing and fields["supersedes_reverse"] and not existing["supersedes_reverse"]:
+            # As with an implicit reverse below, replaying a generated arc
+            # cannot revoke an independent declaration in this graph.
+            continue
         values = {"weight": 0.5, "provenance": "import", **(dict(existing) if existing else {}), **fields}
         declared[key] = values
         if existing and dict(existing) == values:
@@ -534,10 +551,12 @@ def _import_edges(store, bindings, *, replace: bool) -> int:
         if existing and not replace:
             raise ValueError(f"Import conflict for edge {key}; inspect evidence before using --mode replace")
         store.conn.execute(
-            "INSERT INTO edges (from_id, to_id, type, weight, provenance, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
+            "INSERT INTO edges (from_id, to_id, type, weight, provenance, updated_at, supersedes_reverse) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(from_id, to_id, type) DO UPDATE SET "
-            "weight = excluded.weight, provenance = excluded.provenance, updated_at = excluded.updated_at",
-            (*key, values["weight"], values["provenance"], _now()),
+            "weight = excluded.weight, provenance = excluded.provenance, updated_at = excluded.updated_at, "
+            "supersedes_reverse = excluded.supersedes_reverse",
+            (*key, values["weight"], values["provenance"], _now(), values["supersedes_reverse"]),
         )
         count += 1
 
@@ -547,8 +566,10 @@ def _import_edges(store, bindings, *, replace: bool) -> int:
         source, target, kind = key
         values = declared[key]
         count += store.conn.execute(
-            "INSERT INTO edges (from_id, to_id, type, weight, provenance, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
+            "INSERT INTO edges (from_id, to_id, type, weight, provenance, updated_at, supersedes_reverse) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(from_id, to_id, type) DO NOTHING",
-            (target, source, kind, values["weight"] * 0.8, values["provenance"], _now()),
+            (target, source, kind, values["weight"] * 0.8, values["provenance"],
+             _now(), kind == "supersedes"),
         ).rowcount
     return count
