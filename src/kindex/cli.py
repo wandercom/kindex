@@ -2624,8 +2624,20 @@ def cmd_compact_hook(args):
 
 def _capture_title(text) -> str:
     """Text as a capture title: one line, as long as the store allows."""
-    from .store import _CAPTURE_TITLE_LIMIT
-    return " ".join(text.split())[:_CAPTURE_TITLE_LIMIT].strip() if isinstance(text, str) else ""
+    from .store import _ANY_CONTROL_RE, _CAPTURE_TITLE_LIMIT
+    if not isinstance(text, str):
+        return ""
+    return " ".join(_ANY_CONTROL_RE.sub(" ", text).split())[:_CAPTURE_TITLE_LIMIT].strip()
+
+
+def _capture_content(text) -> str:
+    """Text as capture content, without the terminal controls the store refuses.
+
+    Content over the store's limit is not cut: losing the end of a note silently
+    is worse than the store refusing it, which the hook reports.
+    """
+    from .store import _TERMINAL_CONTROL_RE
+    return _TERMINAL_CONTROL_RE.sub(" ", text).strip() if isinstance(text, str) else ""
 
 
 def _captured_notes(extraction: dict) -> list[dict]:
@@ -2646,8 +2658,8 @@ def _captured_notes(extraction: dict) -> list[dict]:
     def keep(title, content, node_type, item: dict) -> None:
         # Keyword fallback emits title-only concepts (useful for linking,
         # not worth staging) — never create content-empty candidates.
-        title = _capture_title(title)
-        if not title or not isinstance(content, str) or not content.strip():
+        title, content = _capture_title(title), _capture_content(content)
+        if not title or not content:
             return
         key = title.casefold()
         notes.append({

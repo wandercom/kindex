@@ -35,6 +35,20 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 - The `kin-mcp` instructions fit in 4,096 characters, where Claude Code cuts
   them off by default. Agents there now see all of them.
 
+### Fixed
+- A note captured at compaction is no longer lost when the model describes one of
+  its links badly: an invented link type, a missing title, or an unusable `why`.
+  The link is left out, or only its `why` is, and the note is saved. Links left
+  out are recorded in `degraded.jsonl` with the type the model proposed.
+- Nor is a note lost over its own details. With an invented note type it is saved
+  as the default type; with unusable `domains`, without them; and control
+  characters are taken out of its text. Content over the limit is still refused
+  and reported, not cut. An invented note type no longer stops `kin add` partway
+  either.
+- `learn` and `kin add` no longer save link types that Kindex does not define when
+  the model invents them. Links already in the graph are not changed.
+- The extraction prompt now lists the allowed link types.
+
 ## [0.58.0] - 2027-01-01
 
 ### Added
@@ -127,15 +141,6 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 - Background logs keep the time at the start of each line after a failed write.
 - Many small faults in how evidence is read, ranked and checked, and in how
   search excerpts are cut at blank lines.
-
-### Fixed
-- A note captured at compaction is no longer lost when the model describes one of
-  its links badly: an invented link type, a missing title, or an unusable `why`.
-  The link is left out, or only its `why` is, and the note is saved. Links left
-  out are recorded in `degraded.jsonl` with the type the model proposed.
-- `learn` and `kin add` no longer save link types that Kindex does not define when
-  the model invents them. Links already in the graph are not changed.
-- The extraction prompt now lists the allowed link types.
 
 ## [0.57.0] - 2026-12-31
 

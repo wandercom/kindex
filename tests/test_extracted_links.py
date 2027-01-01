@@ -142,3 +142,77 @@ def test_the_prompt_names_every_link_type(graph, model):
     prompts = model([])
     _extract(graph[1])
     assert f"exactly one of: {', '.join(EDGE_TYPES)}." in prompts[0]
+
+
+# ── The notes' own fields ─────────────────────────────────────────────
+
+BAD_FIELDS = [
+    ({"type": "pattern"}, "concept", ["demo"]),
+    ({"type": None}, "concept", ["demo"]),
+    ({"type": ["concept"]}, "concept", ["demo"]),
+    ({"type": " Constraint "}, "constraint", ["demo"]),
+    ({"domains": "caching, storage"}, "concept", ["caching", "storage"]),
+    ({"domains": None}, "concept", []),
+    ({"domains": {"a": 1}}, "concept", []),
+    ({"domains": ["ok", "", 3, None, "x" * 500, "a\x07b"]}, "concept", ["ok"]),
+]
+
+
+@pytest.fixture
+def one_note(model, monkeypatch):
+    """The model replies with one concept, changed as given."""
+    def replies(**fields):
+        import kindex.extract as extract_module
+        model([])
+        create = extract_module._get_client().messages.create
+        reply = json.loads(create(messages=[{"content": ""}]).content[0].text)
+        reply["concepts"] = [dict(reply["concepts"][0], **fields)]
+        client = SimpleNamespace(messages=SimpleNamespace(create=lambda **k: SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=json.dumps(reply))],
+            usage=SimpleNamespace(input_tokens=1, output_tokens=1))))
+        monkeypatch.setattr("kindex.extract._get_client", lambda *a, **k: client)
+    return replies
+
+
+def _capture(store, cfg):
+    from kindex.cli import _captured_notes, _stage_captured
+    notes = [dict(note, id=str(i), source_digest="0" * 64)
+             for i, note in enumerate(_captured_notes(_extract(cfg)))]
+    _stage_captured(store, cfg, "", notes)
+    return [store.get_capture_candidate(row["id"]) for row in store.list_capture_candidates(limit=10)]
+
+
+@pytest.mark.parametrize("fields, node_type, domains", BAD_FIELDS)
+def test_compact_hook_saves_a_note_with_a_bad_field(graph, one_note, fields, node_type, domains):
+    one_note(**fields)
+    [note] = _capture(*graph)
+    assert (note["node_type"], note["domains"]) == (node_type, domains)
+
+
+def test_compact_hook_takes_control_characters_out_of_a_note(graph, one_note):
+    one_note(title="Alpha\x07service", content="\x1b[31mred\x1b[0m\nline two")
+    [note] = _capture(*graph)
+    assert note["title"] == "Alpha service"
+    assert "red" in note["content"] and "\nline two" in note["content"]
+    assert "\x1b" not in note["content"]
+
+
+def test_an_item_without_a_title_does_not_cost_the_others():
+    from kindex.extract import _usable_notes
+    assert [n["title"] for n in _usable_notes(
+        [{"content": "x"}, {"title": " "}, {"title": 3}, "text", {"title": "Kept"}], "title")] == ["Kept"]
+    assert _usable_notes(None, "title") == _usable_notes("text", "title") == []
+
+
+@pytest.mark.parametrize("asked, saved", [(None, "concept"), ("skill", "skill")])
+def test_kin_add_survives_an_invented_note_type(tmp_path, one_note, monkeypatch, asked, saved):
+    from kindex import cli
+    one_note(type="pattern")
+    argv = ["kin", "add", TEXT, "--data-dir", str(tmp_path / "data")]
+    monkeypatch.setattr("sys.argv", argv + (["--type", asked] if asked else []))
+    cli.main()
+    store = Store(Config(data_dir=str(tmp_path / "data")))
+    try:
+        assert store.get_node_by_title("Alpha service")["type"] == saved
+    finally:
+        store.close()

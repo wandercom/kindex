@@ -14,7 +14,7 @@ from .config import Config
 from .llm import _estimate_cost, response_text
 from .privacy import redact, redact_text
 from .privacy import redacting_print as print
-from .schema import EDGE_TYPES, normalize_edge_type
+from .schema import ALL_NODE_TYPES, EDGE_TYPES, normalize_edge_type
 
 
 def _get_client(config: Config, timeout: float | None = None):
@@ -84,6 +84,39 @@ Rules:
 - Decisions must have rationale
 - Questions must be genuinely open (not rhetorical)
 - A connection's "type" must be exactly one of: {edge_types}. Use relates_to when no other fits"""
+
+
+def _usable_notes(raw: Any, title_key: str) -> list[dict]:
+    """The model's notes of one kind, without the fields that storage would refuse.
+
+    The note is what matters, so a bad field is treated as one the model left
+    out: a note with an invented type gets the caller's default type. Only an
+    item with no title is dropped, because nothing can be stored from it.
+    """
+    from .store import _ANY_CONTROL_RE, _AUDIT_TEXT_LIMIT
+
+    notes = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        note = {key: value for key, value in item.items() if value is not None}
+        title = note.get(title_key)
+        if not isinstance(title, str) or not title.strip():
+            continue
+        if "type" in note:
+            proposed = note.pop("type")
+            name = proposed.strip().lower() if isinstance(proposed, str) else ""
+            if name in ALL_NODE_TYPES:
+                note["type"] = name
+        domains = note.pop("domains", [])
+        if isinstance(domains, str):
+            domains = domains.split(",")
+        note["domains"] = [
+            domain.strip() for domain in (domains if isinstance(domains, list) else [])
+            if isinstance(domain, str) and 0 < len(domain.strip()) <= _AUDIT_TEXT_LIMIT
+            and not _ANY_CONTROL_RE.search(domain.strip())]
+        notes.append(note)
+    return notes
 
 
 def _usable_connections(raw: Any) -> tuple[list[dict], list[str]]:
@@ -178,6 +211,9 @@ def llm_extract(
             text_out = text_out.split("```")[1].split("```")[0]
 
         extraction = redact(json.loads(text_out))
+        for kind, title_key in (("concepts", "title"), ("decisions", "title"),
+                                ("questions", "question")):
+            extraction[kind] = _usable_notes(extraction.get(kind), title_key)
         extraction["connections"], dropped = _usable_connections(extraction.get("connections"))
         if dropped:
             _record_dropped_connections(dropped, config)
