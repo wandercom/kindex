@@ -20,11 +20,15 @@ import itertools
 import os
 import sys
 from datetime import datetime
+from io import StringIO
 from typing import Callable, TextIO
 
 ENV_VAR = "KIN_LOG_TIMESTAMPS"
 
 _FALSEY = frozenset({"", "0", "false", "no", "off"})
+
+# Single-character boundaries recognized by str.splitlines().
+_LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 
 
 def enabled(environ: "os._Environ[str] | dict[str, str] | None" = None) -> bool:
@@ -42,36 +46,50 @@ class TimestampedStream:
     def __init__(self, stream: TextIO, clock: Callable[[], datetime] = _now):
         self._stream = stream
         self._clock = clock
-        # Where each write leaves the line, numbered in the order the writes
-        # reached the log: True at the start of a line. The newest entry is
-        # the line's position now, and a write the log refuses takes its own
-        # entry out again.
-        self._line_starts = {0: True}
+        # Keep the last character of each write in log order so a refused
+        # write can remove its own entry. Start as if a newline preceded us.
+        self._last_chars = {0: "\n"}
         self._write_numbers = itertools.count(1)
+        self._translates_cr: bool | None = None
+
+    def _starts_line(self, previous: str, text: str) -> bool:
+        if previous != "\r" or not text.startswith("\n"):
+            return previous in _LINE_BREAKS
+
+        # A split CRLF normally continues the same break. StringIO(newline=None)
+        # already translated the CR to LF, so the next LF starts a blank line.
+        # Check once, at the first split pair, without reading from log files.
+        if self._translates_cr is None:
+            self._translates_cr = (
+                isinstance(self._stream, StringIO)
+                and self._stream.getvalue().endswith("\n", 0, self._stream.tell())
+            )
+        return self._translates_cr
 
     def write(self, text: str) -> int:
         if not text:
             return 0
         # One call, so a writer in another thread can't drop the entry between
         # finding it and reading it.
-        _, at_line_start = max(self._line_starts.items())
+        _, previous = max(self._last_chars.items())
+        at_line_start = self._starts_line(previous, text)
         out = []
         for line in text.splitlines(keepends=True):
             if at_line_start:
                 out.append(self._clock().isoformat(timespec="seconds") + " ")
             out.append(line)
-            at_line_start = line.endswith("\n")
+            at_line_start = True
         number = next(self._write_numbers)
-        self._line_starts[number] = at_line_start
+        self._last_chars[number] = text[-1]
         try:
             self._stream.write("".join(out))
         except Exception:
-            self._line_starts.pop(number, None)
+            self._last_chars.pop(number, None)
             raise
         # Text is in the log now, so no older write can move the line back.
-        for older in list(self._line_starts):
+        for older in list(self._last_chars):
             if older < number:
-                self._line_starts.pop(older, None)
+                self._last_chars.pop(older, None)
         return len(text)
 
     def writelines(self, lines) -> None:
