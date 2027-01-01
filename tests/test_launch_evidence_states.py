@@ -172,8 +172,7 @@ def test_a_config_file_in_an_unknown_state_selects_nothing(home, close, monkeypa
     monkeypatch.setenv("KIN_PROFILE", "work")
     assert launch_config().active_profile == "work"
     monkeypatch.delenv("KIN_PROFILE")
-    if state in ("dead link", "dead folder link", "link loop", "folder in its place", "false", "zero", "empty list",
-                 "empty text"):
+    if state in ("dead link", "dead folder link", "folder in its place", "false", "zero", "empty list", "empty text"):
         # There is nothing in it that a command would leave out.
         assert load_config(profile="work").active_profile == "work"
         assert load_config(data_dir=str(home / "there")).data_path == home / "there"

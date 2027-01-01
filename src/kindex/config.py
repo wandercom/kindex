@@ -1351,7 +1351,7 @@ def _settings_at(path: Path, named: bool = False, launch: bool = False) -> tuple
         return None if found is None else (found, _read_settings(found))
     except OSError as error:
         refusal = _config_unreadable(error.filename or path, error.strerror or type(error).__name__,
-                                     empty=error.errno in (errno.ENOENT, errno.ELOOP, errno.EINVAL))
+                                     empty=error.errno in (errno.ENOENT, errno.EINVAL))
     except GraphNotChosenError as error:
         refusal = error
     if named and (launch or refusal.empty):
