@@ -5,6 +5,7 @@ Written against the pre-feature base; no rebuild implementation helpers are used
 import io
 from contextlib import closing
 import json
+import shutil
 import sqlite3
 import sys
 from pathlib import Path
@@ -179,6 +180,61 @@ def test_approved_rebuild_recomputes_and_keeps_recovery_backup(graph, monkeypatc
     assert graph["config"].read_bytes() == config_bytes
     assert_graph_preserved(graph)
     assert_backup_preserved(graph, output, before)
+
+
+def test_backup_restores_the_graph_by_the_printed_steps(graph, monkeypatch, capsys):
+    """Follow the restore hint on the real files: graph, index and calibration
+    come back, and the original configuration searches them again."""
+    from kindex.grounding import load_calibration
+    from kindex.snapshots import RESTORE_HINT
+
+    graph["target"] = graph["configure"](model="text-embedding-3-small", dimensions=3)
+    calibrations = seed_calibrations(graph)
+    with closing(Store(graph["original"], manage_project_storage=False)) as store:
+        queued = store.add_node("gamma", content="gamma waits for its vector", queue_embedding=True)
+        live = store.db_path.resolve()
+        nodes = [tuple(row) for row in store.conn.execute("SELECT * FROM nodes ORDER BY 1")]
+        edges = [tuple(row) for row in store.conn.execute("SELECT * FROM edges ORDER BY 1")]
+        queue = store.get_meta(vectors.EMBED_QUEUE_META)
+        assert queued in queue
+    before = state(graph["original"])
+    graph["provider"].value = 0.7
+    code, output = invoke(graph, monkeypatch, capsys, "rebuild", "--yes")
+    assert code == 0, output
+    assert RESTORE_HINT in output
+    backup = Path(next(line for line in output.splitlines()
+                       if line.startswith("Backup: ")).removeprefix("Backup: "))
+
+    # Edit after the backup on a connection that is never checkpointed, as a
+    # killed client leaves it: a stale -wal beside the live file.
+    later = sqlite3.connect(live)
+    later.execute("PRAGMA wal_autocheckpoint=0")
+    later.execute("INSERT INTO meta(key, value) VALUES ('after-the-backup', 'x')")
+    later.commit()
+    left_behind = {path.name: path.read_bytes() for path in live.parent.glob(live.name + "-*")}
+    later.close()
+    for name, data in left_behind.items():
+        (live.parent / name).write_bytes(data)
+    assert left_behind[live.name + "-wal"]
+
+    for suffix in ("-wal", "-shm"):
+        sidecar = live.with_name(live.name + suffix)
+        sidecar.rename(graph["root"] / sidecar.name)
+    shutil.copyfile(backup, live)
+
+    graph["provider"].calls.clear()
+    graph["provider"].value = 0.1
+    assert state(graph["original"]) == before
+    with closing(Store(graph["original"], manage_project_storage=False)) as store:
+        assert [tuple(row) for row in store.conn.execute("SELECT * FROM nodes ORDER BY 1")] == nodes
+        assert [tuple(row) for row in store.conn.execute("SELECT * FROM edges ORDER BY 1")] == edges
+        assert store.get_meta("after-the-backup") is None
+        assert store.get_meta(vectors.EMBED_QUEUE_META) == queue
+        assert calibration_metadata(store.conn) == calibrations
+        assert load_calibration(store, "openai", "text-embedding-3-small") is not None
+        assert {hit["id"] for hit in vectors.vector_search(store, "durable evidence")} == graph["ids"]
+        assert store.fts_search("durable")
+    assert len(graph["provider"].calls) == 1  # The query alone: nothing was embedded again.
 
 
 @pytest.mark.parametrize("failure", ["missing_key", "authentication", "backup"])
