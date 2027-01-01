@@ -1564,7 +1564,7 @@ def _find_kin_path() -> str:
         return executable
     # Fallback to python -m
     import sys
-    return f"{sys.executable} -m kindex.cli"
+    return f"{shlex.quote(sys.executable)} -m kindex.cli"
 
 
 # ── .kin structured merge driver (project-level) ─────────────────────────

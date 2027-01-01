@@ -2,7 +2,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: BSL 1.1](https://img.shields.io/badge/license-BSL%201.1-green.svg)](LICENSE)
-[![v0.57.0](https://img.shields.io/badge/version-0.57.0-purple.svg)](https://github.com/wandercom/kindex/releases)
+[![v0.58.0](https://img.shields.io/badge/version-0.58.0-purple.svg)](https://github.com/wandercom/kindex/releases)
 [![PyPI](https://img.shields.io/pypi/v/kindex.svg)](https://pypi.org/project/kindex/)
 [![MCP Market](https://img.shields.io/badge/MCP%20Market-kindex-blue.svg)](https://mcpmarket.com/server/kindex)
 [![Tests](https://github.com/wandercom/kindex/actions/workflows/ci.yml/badge.svg)](https://github.com/wandercom/kindex/actions/workflows/ci.yml)
@@ -55,7 +55,7 @@ that agent:
 
 | Agent | Hooks | Instructions |
 |---|---|---|
-| Claude Code | `kin setup-hooks` | |
+| Claude Code | `kin setup-hooks`, with `--mode modern` if you use the modern adapter | |
 | Codex | `kin setup-codex-hooks` | `kin setup-agents-md --install --global` |
 | Gemini CLI | | `kin setup-gemini-md --install` |
 | Antigravity | `kin setup-antigravity-hooks` | `kin setup-antigravity-md --install` |
@@ -76,8 +76,24 @@ Setup replaces only the hooks that Kindex wrote. From an installed instruction
 block it takes out the section about `~/.profile` and nothing else. For an
 `AGENTS.md` inside a project, run `kin setup-agents-md --install` there.
 
-The hooks now get the environment the agent was started with. If Kindex needs an
-API key that only your profile sets, start the agent from a shell that has it.
+Codex doesn't run the changed hooks until you trust them again: do it when Codex
+asks at startup, or in `/hooks`. Until then a Codex session gets no context from
+Kindex's hooks. One that runs unattended never asks.
+
+The hooks now get the environment the agent was started with. What only
+`~/.profile` sets is gone from them, mostly without an error:
+
+| Only in your profile | What the hooks do without it | Instead |
+|---|---|---|
+| `KIN_PROFILE` | Read and write the graph that the other rules select, often your default one | Give the profile `roots`, or put `profile:` in the project's `.kin/config` |
+| `KIN_AGENT_ID` | Lock and claim as `user@host` | Set `agent_id` in `~/.config/kindex/kin.yaml` |
+| An API key | No model calls that need it. Capture falls back to matching phrases: it stages fewer notes for review, or none | Start the agent from a shell that has the key |
+| Folders on `PATH` | Reviews that run on a subscription don't find `claude`, `codex`, `agy` or `tmux` | Start the agent from a shell that has them |
+
+Setup warns when `KIN_PROFILE` or `KIN_AGENT_ID` is set in the shell you run it
+from. A hook can't: with the variable gone, your default graph looks like an
+ordinary choice. To see which graph a folder gets without it, run
+`env -u KIN_PROFILE kin profile which` there.
 
 ### Upgrading to v0.36.0
 

@@ -121,6 +121,32 @@ class TestSetupHooks:
         assert "hooks" in data
 
 
+@pytest.mark.parametrize("command", [
+    "setup-hooks", "setup-codex-hooks", "setup-antigravity-hooks",
+    "setup-opencode-hooks", "setup-cursor-hooks", "setup-grok-hooks",
+])
+def test_hook_setup_names_what_only_the_shell_selects(command, tmp_path, monkeypatch, capsys):
+    """A hook without KIN_PROFILE uses the default graph and can't tell why."""
+    from kindex.cli import main
+
+    config = Path.home() / ".config" / "kindex" / "kin.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f"profiles:\n  work:\n    data_dir: {tmp_path / 'work'}\n")
+
+    def output(*args):
+        monkeypatch.setattr("sys.argv", ["kin", command, *args])
+        main()
+        return capsys.readouterr().out
+
+    assert "Warning:" not in output()
+    monkeypatch.setenv("KIN_PROFILE", "work")
+    monkeypatch.setenv("KIN_AGENT_ID", "agent-1")
+    warned = output()
+    assert "Warning: KIN_PROFILE is set in this shell" in warned
+    assert "Warning: KIN_AGENT_ID is set in this shell" in warned
+    assert "Warning:" not in output("--uninstall")
+
+
 class TestSetupCodex:
     def test_setup_codex_mcp_installs(self, tmp_path):
         """Should install Kindex MCP server into Codex config.toml."""

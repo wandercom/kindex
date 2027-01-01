@@ -4,16 +4,34 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.58.0] - 2027-01-01
+
+### Added
+- The commands that install hooks warn when `KIN_PROFILE` or `KIN_AGENT_ID` is
+  set in the shell they run from, because a hook sees them only if the agent was
+  started with them.
+
 ### Changed
 - No hook that Kindex installs loads `~/.profile` any more: Claude Code, Codex,
   Antigravity, Cursor, OpenCode, Grok Build and the packaged Claude plugin all
-  run `kin` directly, in the environment the agent was started with. An API key
-  that only your profile sets is not there unless the agent was started from a
-  shell that has it.
+  run `kin` directly, in the environment the agent was started with.
+- **Check what only your profile sets.** The hooks no longer have it, mostly
+  without an error, unless the agent was started from a shell that does:
+  - `KIN_PROFILE`: the hooks read and write the graph that the other rules
+    select, often your default one. Give the profile `roots`, or put `profile:`
+    in the project's `.kin/config`.
+  - `KIN_AGENT_ID`: locks and claims made by hooks use `user@host`. Set
+    `agent_id` in `kin.yaml`.
+  - API keys: the hooks make no model calls that need one. Capture falls back to
+    matching phrases and stages fewer notes for review, or none.
+  - Folders on `PATH`: reviews that run on a subscription don't find `claude`,
+    `codex`, `agy` or `tmux` there.
 - **Run setup again for each agent you use, before you start it:** the hooks
   already installed keep loading the profile until you do. The README lists the
   commands under "Upgrading from 0.57.0 and earlier". Setup replaces only the
   hooks that Kindex wrote.
+- **Trust the Codex hooks again** after setup, when Codex asks at startup or in
+  `/hooks`. Codex does not run changed hooks until you do.
 - The packaged Claude plugin's MCP server no longer loads `~/.profile` either. It
   looks for an installed `kin-mcp`, then for `uvx`, on `PATH` and where pipx, uv
   and Homebrew put them. Update the plugin and restart Claude Code to get it.
@@ -22,6 +40,28 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   `~/.profile`. Running the same setup command again with `--install` takes that
   section out of Kindex's own block and leaves the rest of the file as it is,
   the same words elsewhere included.
+- The modern Claude adapter captures every completed turn. It skipped a turn that
+  ended while another was being captured, and lost one whose supervisor call
+  failed. Turns that overlap can therefore mean more calls to your model
+  provider. Run `kin setup-hooks --mode modern` again to get it.
+- `kin mask` says `No stored occurrences of known secret values in scanned
+  tables.` when it could not read every table, and names the ones it skipped. A
+  script that looks for the old sentence may miss it.
+
+### Fixed
+- The Stop hook starts Dream when `kin` is not on the agent's `PATH`, as in an
+  agent started from the desktop. It also works when Python is in a folder with
+  a space in its name.
+- A commit whose subject or author holds a `|` is imported with the right title
+  and author. Commits already imported stay as they are.
+- A lock lasts its full time when the clock changes or a reader is in another
+  time zone.
+- `kindex-remote --host` works with a loopback address other than `127.0.0.1`.
+- An OpenAI stream that ends without its response is reported as an error, not
+  taken as an empty answer.
+- Background logs keep the time at the start of each line after a failed write.
+- Many small faults in how evidence is read, ranked and checked, and in how
+  search excerpts are cut at blank lines.
 
 ## [0.57.0] - 2026-12-31
 

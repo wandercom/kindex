@@ -16,7 +16,7 @@ for dir in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
 done
 for uvx in "$(command -v uvx)" "$HOME/.local/bin/uvx" "$HOME/.cargo/bin/uvx" /opt/homebrew/bin/uvx /usr/local/bin/uvx; do
     if [ -x "$uvx" ]; then
-        exec "$uvx" --from 'kindex[mcp]==0.57.0' kin-mcp "$@"
+        exec "$uvx" --from 'kindex[mcp]==0.58.0' kin-mcp "$@"
     fi
 done
 echo "kindex: install uv (https://docs.astral.sh/uv/) or kindex itself (pip install 'kindex[mcp]')" >&2

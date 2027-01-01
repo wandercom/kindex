@@ -6825,6 +6825,23 @@ def cmd_tag(args):
 
 # ── setup ─────────────────────────────────────────────────────────────
 
+def _print_hook_environment_notice(args) -> None:
+    """Name the Kindex selections that hooks see only if the agent inherits them.
+
+    A hook can't tell that one is missing: without it, the default graph is an
+    ordinary choice. Setup runs in the user's shell, where it is still set.
+    """
+    if getattr(args, "uninstall", False):
+        return
+    for name, instead in (
+        ("KIN_PROFILE", "a profile's `roots`, or `profile:` in the project's .kin/config"),
+        ("KIN_AGENT_ID", "`agent_id` in kin.yaml"),
+    ):
+        if os.environ.get(name):
+            print(f"  Warning: {name} is set in this shell. Hooks use it only when the agent is "
+                  f"started with it. To have it always, use {instead}.")
+
+
 def cmd_setup_hooks(args):
     """Select/install one Claude adapter, preserving unrelated hook handlers."""
     from .claude_install import install
@@ -6833,6 +6850,7 @@ def cmd_setup_hooks(args):
                           uninstall=getattr(args, "uninstall", False),
                           retire_commands=getattr(args, "retire_command", None)):
         print(action)
+    _print_hook_environment_notice(args)
 
 
 def cmd_hook_rpc(args):
@@ -6950,6 +6968,7 @@ def cmd_setup_codex_hooks(args):
 
     for a in actions:
         print(f"  {a}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_codex_mcp(args):
@@ -7185,6 +7204,7 @@ def cmd_setup_antigravity_hooks(args):
 
     for a in actions:
         print(f"  {a}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_antigravity_md(args):
@@ -7238,6 +7258,7 @@ def cmd_setup_opencode_hooks(args):
 
     for a in actions:
         print(f"  {a}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_cursor_mcp(args):
@@ -7262,6 +7283,7 @@ def cmd_setup_cursor_hooks(args):
     operation = uninstall_cursor_hooks if getattr(args, "uninstall", False) else install_cursor_hooks
     for action in operation(_config(args), dry_run=getattr(args, "dry_run", False)):
         print(f"  {action}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_cursor_rules(args):
@@ -7300,6 +7322,7 @@ def cmd_setup_grok_hooks(args):
     operation = uninstall_grok_hooks if getattr(args, "uninstall", False) else install_grok_hooks
     for action in operation(_config(args), dry_run=getattr(args, "dry_run", False)):
         print(f"  {action}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_grok_rules(args):

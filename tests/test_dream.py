@@ -476,6 +476,38 @@ class TestDreamCycle:
         assert len(calls) == 2
 
 
+    def test_detach_dream_runs_without_kin_on_path(self, tmp_path, monkeypatch):
+        """An agent started from the desktop often has no `kin` on its PATH."""
+        import shlex
+        import subprocess
+        import sys
+
+        from kindex.dream import detach_dream
+
+        # A folder with a space: the fallback names the interpreter by its path.
+        python = tmp_path / "my env" / "python"
+        python.parent.mkdir()
+        python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        python.chmod(0o755)
+        started = []
+        popen = subprocess.Popen
+
+        def record(cmd, **kwargs):
+            started.append(popen(cmd, **kwargs))
+            return started[-1]
+
+        monkeypatch.setattr(sys, "executable", str(python))
+        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+        monkeypatch.setattr("kindex.dream.subprocess.Popen", record)
+
+        cfg = Config(data_dir=str(tmp_path / "data"))
+        result = detach_dream(cfg, mode="lightweight")
+
+        assert result["detached"] is True
+        assert started[0].wait(timeout=60) == 0
+        assert "Dream (lightweight) complete" in (tmp_path / "data/logs/dream.log").read_text()
+
+
 class TestDreamIdempotent:
     """CD004: Running dream N times produces same result as running once."""
 
