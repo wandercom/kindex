@@ -5,6 +5,7 @@ trusted host scoping conventions, not authenticated actors or action authority.
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 from contextlib import contextmanager
 import datetime
 import hashlib
@@ -470,7 +471,34 @@ def _windows(text, query_tokens, breaks=_PARAGRAPH_BREAK):
             protected_start = protect_next
 
 
-def _fallback_windows(text, tokens, breaks, protected_tails, matched_ends=()):
+def _fallback_offset(window, protected, paragraph, position, tokens) -> int | None:
+    """Return a ranking offset, or None when a shorter suffix always suffices."""
+    start, end, literal, score = window
+    if not protected:
+        return start
+    # Ranked windows sort by negative score, then start byte. Only look at
+    # equally scoring windows that start inside this cut and cover its end.
+    first = bisect_left(protected, (-score, start + 1))
+    last = bisect_left(protected, (-score, end))
+    for _, other_start, other_end, other_literal in protected[first:last]:
+        if other_end < end:
+            continue
+        if other_end > end:
+            # Only the literal and offsets vary in width for the same source.
+            # Canonical JSON escapes non-ASCII characters and markup.
+            cost = len(evidence._json([start, end, literal]))
+            if cost <= len(evidence._json([other_start, other_end, other_literal])):
+                continue
+        # A recovered word can start in the extra prefix and end past it.
+        prefix = literal.encode("utf-8")[:other_start - start].decode("utf-8")
+        if not _window_score(paragraph, position, literal, tokens, starts_before=len(prefix)):
+            # A shorter suffix always replaces pure padding. With different
+            # ends, keep this cut in case the cheaper one overlaps a winner.
+            return None if end == other_end else other_start
+    return start
+
+
+def _fallback_windows(text, tokens, breaks, protected, matched_ends=()):
     # A paragraph reset can move a match from a short tail into a full
     # window. Retry the former cuts only inside a single current paragraph.
     windows = _windows(text, tokens, breaks)
@@ -488,16 +516,11 @@ def _fallback_windows(text, tokens, breaks, protected_tails, matched_ends=()):
                 char_start += len(body[cursor:start - offset].decode("utf-8"))
                 literal = body[start - offset:end - offset].decode("utf-8")
                 score = _window_score(paragraph, char_start, literal, tokens)
-                # A longer cut must recover a match in the extra prefix. Test
-                # the whole word even when it ends inside the shorter tail.
-                tail_chars = protected_tails.get((score, end))
-                if score and (
-                    tail_chars is None
-                    or len(literal) <= tail_chars
-                    or _window_score(paragraph, char_start, literal, tokens,
-                                     starts_before=len(literal) - tail_chars)
-                ):
-                    yield start, end, literal, score
+                if score:
+                    candidate = start, end, literal, score
+                    rank_at = _fallback_offset(candidate, protected, paragraph, char_start, tokens)
+                    if rank_at is not None:
+                        yield start, end, literal, score, rank_at
                 # If a current match takes the left side, the old end can
                 # still fit on the right. Keep both options for score ordering.
                 while cut is not None and cut < end:
@@ -506,7 +529,7 @@ def _fallback_windows(text, tokens, breaks, protected_tails, matched_ends=()):
                         position = char_start + len(literal) - len(suffix)
                         suffix_score = _window_score(paragraph, position, suffix, tokens)
                         if suffix_score:
-                            yield cut, end, suffix, suffix_score
+                            yield cut, end, suffix, suffix_score, cut
                     cut = next(cuts, None)
                 cursor = end - offset
                 char_start += len(literal)
@@ -518,7 +541,7 @@ def _fallback_windows(text, tokens, breaks, protected_tails, matched_ends=()):
 
 
 def _ranked_window_groups(content, tokens):
-    """Rank by score, then byte offset. Try the legacy group only if nothing fits."""
+    """Rank by score and byte offset, deferring cuts that only add padding."""
     changed = "\u2029" in content and any(
         _changed_by_u2029(match.group()) for match in _PARAGRAPH_BREAK.finditer(content)
     )
@@ -534,31 +557,31 @@ def _ranked_window_groups(content, tokens):
     # Different break rules often yield the same paragraph-local span.
     # Keep its first (highest priority) cut and rank it only once.
     by_span = {}
-    protected_tails = {}
+    protected = []
     for start, end, literal, score, protected_start in _windows(content, tokens):
         if score:
-            by_span[start, end] = (-score, start, 0, end, literal)
+            by_span[start, end] = ((-score, start, 0), start, end, literal)
             if protected_start:
-                protected_tails[score, end] = len(literal)
+                protected.append((-score, start, end, literal))
+    protected.sort()
     matched_ends = sorted({end for _, end in by_span}) if changed else ()
     for priority, pattern in enumerate(patterns, 1):
         if pattern is _OLD_BREAK:
             # A U+2029 break elsewhere can enable pre-U+2028 cuts here.
-            # Don't let them pad an equally scoring suffix and displace a
-            # second fitting excerpt. Shorter cuts still compete as usual.
-            for neg_score, _, _, end, literal in by_span.values():
-                key = -neg_score, end
-                protected_tails[key] = min(len(literal), protected_tails.get(key, len(literal)))
-        windows = _fallback_windows(content, tokens, pattern, protected_tails, matched_ends)
-        for start, end, literal, score in windows:
-            by_span.setdefault((start, end), (-score, start, priority, end, literal))
+            # Protect equally scoring windows from extra padding that could
+            # displace a second fitting excerpt. Cheaper cuts still compete.
+            protected = sorted((rank[0], start, end, literal)
+                               for rank, start, end, literal in by_span.values())
+        windows = _fallback_windows(content, tokens, pattern, protected, matched_ends)
+        for start, end, literal, score, rank_at in windows:
+            by_span.setdefault((start, end), ((-score, rank_at, priority), start, end, literal))
     if by_span:
         yield sorted(by_span.values())
     if not changed and "\u2028" in content:
         # A pre-U+2028 cut can add padding to an already fitting pair.
         fallback = sorted(
-            (-score, start, 0, end, literal)
-            for start, end, literal, score in _fallback_windows(content, tokens, _OLD_BREAK, protected_tails)
+            ((-score, start, 0), start, end, literal)
+            for start, end, literal, score, _ in _fallback_windows(content, tokens, _OLD_BREAK, protected)
             if (start, end) not in by_span
         )
         if fallback:
@@ -645,7 +668,7 @@ def _baseline(store, request, graph, evaluation, scope):
         matched = False
         for windows in _ranked_window_groups(node["content"], tokens):
             matched = True
-            for _, start, _, end, literal in windows:
+            for _, start, end, literal in windows:
                 if any(
                     start < piece["span"]["end_byte"] and end > piece["span"]["start_byte"]
                     for piece in selected

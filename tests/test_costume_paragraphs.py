@@ -283,6 +283,35 @@ def test_costume_paragraphs(tmp_path, seed):
         _check_pair(tmp_path / "distant", body, "alpha beta",
                     actions, "alpha", "beta", one_byte_short=["alpha"])
 
+        # Both cuts are 768 raw bytes. Escaping the seven bytes before
+        # alpha costs extra, displacing beta if an unrelated U+2029
+        # break promotes the earlier cut.
+        prefix = "A\u2028\u2028" + "." * 761
+        middle = "alpha".ljust(761, ".")
+        suffix = "\n\nbeta\n\n" + tail * 2 + "\u2029" + other + "end"
+        padding = ("é.....", "<......", "..雪..", "\t......", "🌿...")[seed % 5]
+        left = middle + "." * 7
+        body = prefix + padding + left + suffix
+        assert body.encode()[768:780] == (padding + "alpha").encode()
+        _check_pair(tmp_path / "distant-wide", body, "alpha beta",
+                    actions, left, "beta", one_byte_short=[left])
+
+        # Move the escaped text past the earlier end. Now byte 768 wins.
+        earlier = "." * 7 + middle
+        body = prefix + earlier + padding + suffix
+        assert body.encode()[768:1536] == earlier.encode()
+        _check_pair(tmp_path / "distant-cheaper", body, "alpha beta",
+                    actions, earlier, "beta", one_byte_short=[earlier])
+
+        # The higher-scoring right cut starts at 1536. The cheaper alpha
+        # window overlaps it, so the earlier, costlier one is still needed.
+        earlier = "é....." + middle
+        right = ".....gamma beta"
+        body = prefix + earlier + right + "\n\n" + tail * 2 + "\u2029" + other + "end"
+        assert body.encode()[1536:1551] == right.encode()
+        _check_pair(tmp_path / "distant-overlap", body, "alpha gamma beta",
+                    actions, earlier, right, one_byte_short=[right])
+
         # The old cut at 768 also scores one but recovers a whole first
         # occurrence. The prefix expands under casefold before the split S.
         repeated = "ß..Straße once, STRASSE twice"
