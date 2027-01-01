@@ -81,17 +81,21 @@ class ConfigResolutionError(ValueError):
 
 
 def _config(args):
+    from functools import partial
+
     from .config import GraphNotChosenError, launch_config, load_config
 
     where = (getattr(args, "config", None), getattr(args, "project_path", None), getattr(args, "profile", None))
     data_dir = getattr(args, "data_dir", None)
     try:
         # Scheduler entries cover every graph, so they have none to choose.
-        launch = _is_hook_surface(args) and args.command not in ("cron", "remind")
-        if launch and not data_dir:
-            cfg = launch_config(*where)
+        if str(getattr(args, "command", "")).startswith("setup-"):
+            load = partial(load_config, graph=False)
+        elif _is_hook_surface(args) and args.command not in ("cron", "remind"):
+            load = launch_config
         else:
-            cfg = load_config(*where, data_dir, launch=launch)
+            load = load_config
+        cfg = load(*where, data_dir)
     except ValueError as e:
         if isinstance(e, GraphNotChosenError) and _is_hook_surface(args):
             raise  # main() says it and exits 0

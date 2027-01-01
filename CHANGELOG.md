@@ -37,7 +37,7 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   not a file, or a value without settings such as `[]` or `false`. Kindex took it
   for no file, or an empty one, and used the default graph. This also goes for a
   file that a project's config inherits, and for `inherits` itself when it is not
-  a list.
+  a list. The setup commands open no graph, so they go on.
 - No hook that Kindex installs loads `~/.profile` any more: Claude Code, Codex,
   Antigravity, Cursor, OpenCode, Grok Build and the packaged Claude plugin all
   run `kin` directly, in the environment the agent was started with.

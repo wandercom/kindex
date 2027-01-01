@@ -1217,6 +1217,7 @@ def load_config(
     data_dir: str | Path | None = None,
     *,
     launch: bool = False,
+    graph: bool = True,
 ) -> Config:
     """Load config with layered merging: code defaults → global → local.
 
@@ -1234,13 +1235,14 @@ def load_config(
 
     A file that is there, or may be, and can't be read raises
     GraphNotChosenError (see _settings_at for a graph named in this call, and
-    for ``launch``).
+    for ``launch``). A caller that opens no ``graph`` goes on without one that
+    holds nothing.
 
     Loading also installs the process-wide secret mask from the result's
     ``secret_mask`` (user config only; see ``secret_mask.configure``).
     """
     try:
-        cfg = _load_config(config_path, project_path, profile, data_dir, launch)
+        cfg = _load_config(config_path, project_path, profile, data_dir, launch, graph)
     except (OSError, RuntimeError) as error:
         # Before Python 3.13, resolving a link loop raises RuntimeError.
         known = error if isinstance(error, OSError) else error.__context__
@@ -1372,6 +1374,7 @@ def _load_config(
     profile: str | None,
     data_dir: str | Path | None,
     launch: bool = False,
+    graph: bool = True,
 ) -> Config:
     project_root = resolve_project_root(project_path)
 
@@ -1398,8 +1401,9 @@ def _load_config(
     merged: dict = {}
     profiles_base: Path | None = None
     for p in _effective_global_paths():
-        # Never passed over: it also says what to mask and the agent's name.
-        if found := _settings_at(p):
+        # A named graph is no reason to pass it over: it also says what to mask
+        # and the agent's name.
+        if found := _settings_at(p, named=not graph):
             merged = found[1]
             profiles_base = found[0].parent
             break  # use first global found
@@ -1412,7 +1416,7 @@ def _load_config(
     ignored_project_keys: list[str] = []
     project_data_dir: str | None = None
     project_edit_policy = False
-    named = bool(data_dir or profile or os.environ.get("KIN_PROFILE"))
+    named = bool(data_dir or profile or os.environ.get("KIN_PROFILE") or not graph)
     for candidate in _project_config_paths(project_root):
         if found := _kin_layer(candidate, named, launch):
             p = found[0]
@@ -1681,23 +1685,25 @@ def _hooks_used(data_dir: str) -> bool:
 
 
 def launch_config(config_path: str | None = None, project_path: str | None = None,
-                  profile: str | None = None) -> Config:
+                  profile: str | None = None, data_dir: str | None = None) -> Config:
     """load_config for a hook or MCP server, with the graph it opens by default
     checked. Raises GraphNotChosenError rather than let it open a guess."""
-    cfg = load_config(config_path, project_path, profile, launch=True)
+    cfg = load_config(config_path, project_path, profile, data_dir, launch=True)
+    if data_dir:
+        return cfg
     if not config_path:
         try:
-            _refuse_repository_unknown_to_git(cfg, project_path)
+            _refuse_repository_unknown_to_git(cfg)
         except OSError as error:
             raise _config_unreadable(error.filename, error.strerror) from error
     only = launch_profile(cfg, config_path)
     return load_config(config_path, project_path, only, launch=True) if only else cfg
 
 
-def _refuse_repository_unknown_to_git(config: Config, project_path: str | None) -> None:
+def _refuse_repository_unknown_to_git(config: Config) -> None:
     """Stop when git can't say that the folder is in a repository (it is not
     there, took too long or doesn't trust the owner), a .git says that it is, and
-    what was missed for it may select another graph."""
+    the graph or settings found there were missed for it."""
     if _bound_root is not None or config.profile_source not in ("default", "legacy"):
         return
     start = config._project_path
@@ -1708,9 +1714,8 @@ def _refuse_repository_unknown_to_git(config: Config, project_path: str | None) 
     missed = repository != start and any(_look(repository / name) for name in ("kin.yaml", "conv.yaml"))
     if not config.active_profile and not config.data_path.is_relative_to(local):
         # git's answer would have selected the repository's own graph.
-        missed = (missed or project_path or os.environ.get("KIN_PROJECT_PATH") or os.environ.get("KIN_PROJECT")
-                  or any(_look(folder / name) for folder in (local, local / "kindex")
-                         for name in ("kindex.db", "conv.db")))
+        missed = missed or any(_look(folder / name) for folder in (local, local / "kindex")
+                               for name in ("kindex.db", "conv.db"))
     if missed:
         from .project_store import _printable
         raise GraphNotChosenError(

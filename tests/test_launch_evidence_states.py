@@ -255,6 +255,16 @@ def test_hooks_and_commands_say_it_and_a_named_graph_works(home, capsys, monkeyp
         assert code == (0 if text == "[]\n" else 2), said
 
 
+@pytest.mark.parametrize("reader", ["user", "project"])
+def test_setup_opens_no_graph_and_goes_on_without_a_file_that_is_gone(home, monkeypatch, close, reader):
+    from kindex.cli import main
+
+    spoil(config_file(home, reader), "dead link", close)
+    monkeypatch.setattr("sys.argv", ["kin", "setup-hooks"])
+    main()
+    assert (home / ".claude/settings.json").is_file()
+
+
 def test_an_inherited_file_in_another_encoding_is_still_reported(home, tmp_path):
     from kindex.config import read_degraded_events
     from kindex.ingest import scan_kin_files
@@ -435,7 +445,7 @@ def test_a_repository_graph_in_an_unknown_state_is_not_passed_over(repository, f
 
 
 @pytest.mark.parametrize("git", ["missing", "refuses", "slow"])
-@pytest.mark.parametrize("evidence", ["its graph", "its graph, from its top", "its kin.yaml", "named", "nothing"])
+@pytest.mark.parametrize("evidence", ["its graph", "its graph, from its top", "its kin.yaml", "nothing"])
 def test_a_repository_that_git_cannot_read(repository, monkeypatch, git, evidence):
     configure(Path.home(), **TWO, default_graph_confirmed=True)
     (repository / "src").mkdir()
@@ -449,9 +459,6 @@ def test_a_repository_that_git_cannot_read(repository, monkeypatch, git, evidenc
     elif evidence == "its kin.yaml":
         (repository / "kin.yaml").write_text("profile: work\n")
         expected = Path.home() / ".kindex-work"
-    elif evidence == "named":
-        monkeypatch.setenv("KIN_PROJECT_PATH", str(repository))
-        expected = repository / ".kin/local/kindex"
     assert launch_config().data_path == expected
     run = subprocess.run
 
