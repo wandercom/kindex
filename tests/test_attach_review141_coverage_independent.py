@@ -115,6 +115,7 @@ COVERING = {
         _bash("source ~/.profile >/dev/null 2>&1 || true; exec kin prime --for hook"),
         _bash("source ~/.profile >/dev/null 2>&1 || true; exec /opt/bin/kin prime"),
         _bash("cat | kin prime --for hook"),
+        "/bin/bash -c 'cat | kin prime --for hook'",
         _bash("cat | python3 -m kindex.cli prime"),
     ],
     "UserPromptSubmit": [
