@@ -93,7 +93,7 @@ The hooks now get the environment the agent was started with. What only
 Setup warns when `KIN_PROFILE` or `KIN_AGENT_ID` is set in the shell you run it
 from. A hook can't: with the variable gone, your default graph looks like an
 ordinary choice. To see which graph a folder gets without it, run
-`env -u KIN_PROFILE kin profile which` there.
+`env -u KIN_PROFILE kin config get data_dir` there.
 
 ### Upgrading to v0.36.0
 

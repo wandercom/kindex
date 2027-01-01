@@ -806,7 +806,12 @@ def detach_dream(config: Config, mode: str = "lightweight", *, force: bool = Fal
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / "dream.log"
 
-    cmd = [*_kin_command_parts(_find_kin_path()), "dream", f"--{mode}"]
+    # The child resolves its own config: name the graph this call selected, or
+    # one chosen by flag would leave the child merging notes in the default.
+    graph = ["--profile", config.active_profile] if config.active_profile else []
+    if not graph or not config._stamp_on_open:  # no profile, or --data-dir over it
+        graph += ["--data-dir", str(config.data_path)]
+    cmd = [*_kin_command_parts(_find_kin_path()), "dream", f"--{mode}", *graph]
 
     with open(log_file, "a", encoding="utf-8") as log_fd:
         proc = subprocess.Popen(

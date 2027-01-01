@@ -40,22 +40,23 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   `~/.profile`. Running the same setup command again with `--install` takes that
   section out of Kindex's own block and leaves the rest of the file as it is,
   the same words elsewhere included.
-- The modern Claude adapter captures every completed turn. It skipped a turn that
-  ended while another was being captured, and lost one whose supervisor call
-  failed. Turns that overlap can therefore mean more calls to your model
+- The modern Claude adapter no longer skips a turn that ends while another is
+  being captured, nor one whose supervisor call fails. Turns that overlap can therefore mean more calls to your model
   provider. Run `kin setup-hooks --mode modern` again to get it.
 - `kin mask` says `No stored occurrences of known secret values in scanned
   tables.` when it could not read every table, and names the ones it skipped. A
   script that looks for the old sentence may miss it.
 
 ### Fixed
-- The Stop hook starts Dream when `kin` is not on the agent's `PATH`, as in an
-  agent started from the desktop. It also works when Python is in a folder with
-  a space in its name.
+- The Stop hook that setup installs starts Dream when `kin` is not on the agent's
+  `PATH`, as in an agent started from the desktop. It also works when Python is
+  in a folder with a space in its name.
+- `kin dream --detach` with `--profile` or `--data-dir` works on that graph. It
+  used the default one.
 - A commit whose subject or author holds a `|` is imported with the right title
   and author. Commits already imported stay as they are.
-- A lock lasts its full time when the clock changes or a reader is in another
-  time zone.
+- A lock lasts its full time over a daylight saving change, and for a reader in
+  another time zone.
 - `kindex-remote --host` works with a loopback address other than `127.0.0.1`.
 - An OpenAI stream that ends without its response is reported as an error, not
   taken as an empty answer.
