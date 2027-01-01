@@ -106,9 +106,15 @@ def test_quoted_command_header_waits_for_its_last_field():
     ], expected_text=before + "\nexample -H 'Cookie: [REDACTED]'")
 
 
-@pytest.mark.parametrize("prefix", ["23:59:59 ", ">"])
-def test_streamed_and_returned_answers_mask_the_same_header(monkeypatch, prefix):
-    deltas = [prefix + 'Authorization: Digest realm="East?" ', ', nonce="two"\n', '00:00:00 "Clear?"\n']
+@pytest.mark.parametrize(("prefix", "masked_prefix"), [
+    ("23:59:59 Authorization: ", "23:59:59 Authorization: "),
+    (">Authorization: ", ">Authorization: "),
+    ('Cookie: item="one." Authorization:\n\n  ', "Cookie: [REDACTED]\n\n  "),
+    ('Cookie: item="one." Set-Cookie:\n23:59:59 Authorization: ',
+     "Cookie: [REDACTED]\n23:59:59 Authorization: "),
+])
+def test_streamed_and_returned_answers_mask_the_same_header(monkeypatch, prefix, masked_prefix):
+    deltas = [prefix + 'Digest realm="East?" ', ', nonce="two"\n', '00:00:00 "Clear?"\n']
     events = [{"type": "response.output_text.delta", "delta": delta} for delta in deltas]
     events.append({"type": "response.completed", "response": {"output_text": "".join(deltas)}})
     stream = BytesIO(b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events))
@@ -119,9 +125,10 @@ def test_streamed_and_returned_answers_mask_the_same_header(monkeypatch, prefix)
         model="sample", max_tokens=100, messages=[{"role": "user", "content": "Show the sample log."}],
         on_text=shown.append,
     )
-    expected = prefix + 'Authorization: [REDACTED]\n00:00:00 "Clear?"\n'
+    expected = masked_prefix + '[REDACTED]\n00:00:00 "Clear?"\n'
     assert "".join(shown) == expected
     assert answer.content[0].text == expected
+    _check_every_split("".join(deltas), expected[:-1])
 
 
 @pytest.mark.parametrize(("header", "first", "rest"), [
@@ -192,6 +199,20 @@ def test_inline_auth_and_following_prose_in_one_delta(separator):
     _check_stream([(text + "\n", masked)], expected_text=masked + "\n")
 
 
+def test_second_header_after_an_inline_token_is_not_trailing_prose():
+    before = '23:59:59 "Rain eased."'
+    headers = "Authorization: Bearer first. Proxy-Authorization: Negotiate second"
+    after = '\n00:00:00 "Clear?"'
+    masked = " Authorization: [REDACTED]" + after
+    text = before + " " + headers + after + "\n"
+    _check_every_split(text, before + masked)
+    _check_stream([(text, before + masked)], expected_text=before + masked + "\n")
+    _check_stream([
+        (before + " ", before),
+        (headers + after + "\n", masked),
+    ], expected_text=before + masked + "\n")
+
+
 def test_inline_header_waits_for_a_value_after_blank_lines():
     before = '23:59:59 "Rain eased."'
     masked = " Cookie:\n\n  [REDACTED]\n\n"
@@ -213,6 +234,11 @@ def test_header_redaction_at_every_delta_split(separator, realm):
     after = '\r\n00:00:00 "Clear?"'
     text = before + f'Authorization: Digest realm="{realm}" , opaque="sample"' + after + "\n"
     expected = before + "Authorization: [REDACTED]" + after
+    _check_every_split(text, expected)
+
+
+def _check_every_split(text, expected):
+    """Every two-delta split releases the same text and flushes only the final newline."""
     document = {"output_text": text}
 
     def events(split, shown):
@@ -292,6 +318,20 @@ def test_overlapping_headers_do_not_expose_either_value():
         ('  Digest realm="East?" ', None),
         (', opaque="sample"', None),
     ], expected_text="Cookie:[REDACTED]\nAuthorization:\n\n  [REDACTED]")
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r\n", "\n\n"])
+def test_second_header_on_the_same_line_protects_its_continuation(separator):
+    before = '23:59:59 "Rain eased."'
+    after = '\n00:00:00 "Clear?"'
+    masked = "\nCookie: [REDACTED]" + separator + "  [REDACTED]" + after
+    steps = [
+        (before + '\nCookie: item="one." ; other=two Authorization:' + separator, before),
+        ('  Digest realm="East?" ', None),
+        (', opaque="sample"' + after + "\n", masked),
+    ]
+    _check_stream(steps, expected_text=before + masked + "\n")
+    _check_every_split("".join(delta for delta, _ in steps), before + masked)
 
 
 @pytest.mark.parametrize("seed", range(10))

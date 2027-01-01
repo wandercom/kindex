@@ -375,17 +375,17 @@ _HEADER_LABEL = re.compile(r"""(?:\d{2}:\d{2}:\d{2}[ \t]+)?[>"'` \t]*""")
 
 def _stream_headers(text: str) -> Iterator[tuple[re.Match[str], int]]:
     """Yield each header and the end of the text it should replace."""
-    pos = 0
-    while header := _STREAM_HEADER.search(text, pos):
-        pos = header.end()
-        prefix = header["prefix"]
-        # The privacy matcher allows whitespace across lines. If the value
-        # line contains another header, scan it too, including its continuation.
-        if "\n" in prefix or "\r" in prefix:
-            following = _STREAM_HEADER.search(text, header.end("prefix"))
-            if following and following.start() < pos:
-                pos = following.start()
-        yield header, pos
+    header = _STREAM_HEADER.search(text)
+    while header:
+        # A value consumes the rest of its line, which can include another
+        # header whose value starts on a later line. Search from the start
+        # of this value so we also protect that continuation.
+        following = _STREAM_HEADER.search(text, header.end("prefix"))
+        stop = header.end()
+        if following and ("\n" in header["prefix"] or "\r" in header["prefix"]):
+            stop = min(stop, following.start())
+        yield header, stop
+        header = following
 
 
 def _releasable(buffer: str) -> int:
@@ -426,25 +426,28 @@ def _inline_auth_end(chunk: str) -> int:
     boundary = _SENTENCE_END.search(line)
     if not boundary or not _INLINE_AUTH.fullmatch(line[:boundary.start()].lstrip()):
         return 0
-    # A quote or additional field can belong to the same credential.
-    if '"' in line or "'" in line or re.search(r"[,;=]", line[boundary.end():]):
+    # Quoted fields and additional headers are not trailing prose.
+    tail = line[boundary.end():]
+    if '"' in line or "'" in line or re.search(r"[,;=]", tail) or _STREAM_HEADER.search(tail):
         return 0
     return boundary.end()
 
 
-def _mask_stream_header(header: re.Match, stop: int) -> str:
-    """Mask a whole header, retaining prose after a single inline token."""
+def _mask_stream_header(header: re.Match[str], start: int, stop: int) -> str:
+    """Mask the part of this header not covered by an earlier one."""
+    prefix = header.string[start:header.end("prefix")]
     if stop < header.end():
         # A second header starts on the value line. Retain only the line
         # break, indentation and a recognizable label before that header.
-        name = header["prefix"].rstrip()
-        spacing = header["prefix"][len(name):]
+        name = prefix.rstrip()
+        spacing = prefix[len(name):]
         label = header.string[header.end("prefix"):stop]
-        return name + REDACTED + spacing + (label if _HEADER_LABEL.fullmatch(label) else "")
-    masked = header["prefix"] + REDACTED
+        masked = name + REDACTED if name else ""
+        return masked + spacing + (label if _HEADER_LABEL.fullmatch(label) else "")
+    masked = prefix + REDACTED
     # Keep matching quotes around a header passed as one argument.
-    if header.start():
-        quote = header.string[header.start() - 1]
+    if start:
+        quote = header.string[start - 1]
         if quote in ("'", '"') and header[0].endswith(quote):
             return masked + quote
     if end := _inline_auth_end(header[0]):
@@ -460,12 +463,15 @@ def _redact_stream_text(text: str) -> str:
         # Mask a multiline key before a header can consume its opening marker.
         text = _PRIVATE_KEY.sub(REDACTED, text)
         parts = []
-        start = 0
+        cursor = 0
         for header, stop in _stream_headers(text):
-            parts.append(text[start:header.start()])
-            parts.append(_mask_stream_header(header, stop))
-            start = stop
-        parts.append(text[start:])
+            if stop <= cursor:
+                continue
+            start = max(cursor, header.start())
+            parts.append(text[cursor:start])
+            parts.append(_mask_stream_header(header, start, stop))
+            cursor = stop
+        parts.append(text[cursor:])
         text = "".join(parts)
     return redact_text(text)
 
