@@ -18,7 +18,7 @@ Research basis (Papers 35-40):
 from __future__ import annotations
 
 import datetime
-import json
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Optional
 
 from .trust import holds, state_mark, with_state
@@ -297,30 +297,78 @@ def export_mode(store: Store, name: str) -> dict | None:
     }
 
 
+class _IgnoredModeUpdate(Exception):
+    """A trigger ignored one of the two writes. Keep the old mode intact."""
+
+
+class _ModeUpdateTransaction:
+    """Run Store's metadata and content writes under the import's writer lock."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, sql, parameters=()):
+        # atomic_extra_update normally opens its own transaction. A savepoint
+        # also lets it roll back a failed import without losing caller writes.
+        if sql == "BEGIN IMMEDIATE":
+            return self.conn.execute("SAVEPOINT mode_update")
+        cursor = self.conn.execute(sql, parameters)
+        if cursor.rowcount == 0:
+            raise _IgnoredModeUpdate
+        return cursor
+
+    def commit(self) -> None:
+        """Leave the savepoint open until both Store writes have succeeded."""
+
+    def rollback(self) -> None:
+        if self.conn.in_transaction:
+            self.conn.execute("ROLLBACK TO mode_update")
+            self.conn.execute("RELEASE mode_update")
+
+
 def import_mode(store: Store, artifact: dict) -> str:
     """Import a mode from a portable artifact."""
     name = artifact.get("name", "")
     if not name:
         raise ValueError("Artifact missing 'name' field")
 
-    existing = get_mode(store, name)
-    if existing:
-        # Update existing
-        extra = existing.get("extra") or {}
-        extra["primer"] = artifact.get("primer", extra.get("primer", ""))
-        extra["boundary"] = artifact.get("boundary", extra.get("boundary", ""))
-        extra["permissions"] = artifact.get("permissions", extra.get("permissions", ""))
-        store.update_node(existing["id"], extra=extra,
-                         content=artifact.get("description", existing.get("content", "")))
-        return existing["id"]
+    # Reserve the writer before lookup so concurrent imports cannot both
+    # observe a missing mode. Only manage rollback for our own transaction.
+    conn = store.conn
+    pending = conn.in_transaction
+    with nullcontext() if pending else conn:
+        if not pending:
+            conn.execute("BEGIN IMMEDIATE")
+        existing = get_mode(store, name)
+        if not existing:
+            return create_mode(
+                store, name.removeprefix("mode:"),
+                primer=artifact.get("primer", ""),
+                boundary=artifact.get("boundary", ""),
+                permissions=artifact.get("permissions", ""),
+                description=artifact.get("description", ""),
+            )
 
-    return create_mode(
-        store, name,
-        primer=artifact.get("primer", ""),
-        boundary=artifact.get("boundary", ""),
-        permissions=artifact.get("permissions", ""),
-        description=artifact.get("description", ""),
-    )
+        mode_id = existing["id"]
+
+        def apply_fields(extra: dict) -> None:
+            for field in ("primer", "boundary", "permissions"):
+                extra[field] = artifact.get(field, extra.get(field, ""))
+            if "description" in artifact:
+                store.update_node(mode_id, _log_activity=False, content=artifact["description"])
+
+        store._conn = _ModeUpdateTransaction(conn)
+        try:
+            store.atomic_extra_update(mode_id, apply_fields)
+            conn.execute("RELEASE mode_update")
+        except _IgnoredModeUpdate:
+            return mode_id
+        finally:
+            store._conn = conn
+
+    fields = ["extra", "content"] if "description" in artifact else ["extra"]
+    store._log("update_node", mode_id, details={"fields": fields})
+    return mode_id
 
 
 def format_mode_list(modes: list[dict], defaults: dict | None = None) -> str:
