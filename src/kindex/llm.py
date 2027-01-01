@@ -355,7 +355,7 @@ class _OpenAIResponsesMessages:
         )
 
 
-_SENTENCE_END = re.compile(r"[.!?](?=\s)|\n\s*\n")
+_SENTENCE_END = re.compile(r'[.!?]"?(?=\s)|\n\s*\n')
 _OPEN_BLOCK = re.compile(r"-----BEGIN [^-\n]*-----")
 _CLOSE_BLOCK = re.compile(r"-----END [^-\n]*-----")
 

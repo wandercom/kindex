@@ -1,0 +1,87 @@
+"""Sentence boundaries in streamed, time-labelled bulletins."""
+
+import json
+import random
+
+import pytest
+
+from kindex.llm import _read_stream, _releasable
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ('23:59:59 "Rain eased."\n', (22, '23:59:59 "Rain eased."', "\n")),
+    ("23:59:59 Rain eased.\n", (20, "23:59:59 Rain eased.", "\n")),
+])
+def test_release_through_sentence_only(text, expected):
+    n = _releasable(text)
+    assert (n, text[:n], text[n:]) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "", "\n", "Forecast:\n", '"Rain eased"\n', '"Rain eased.', '"Rain eased."', '"Rain eased."more',
+])
+def test_no_premature_release(text):
+    assert _releasable(text) == 0
+
+
+def test_last_safe_boundary_before_an_open_block():
+    safe = 'First. "Wind rose!"'
+    block = '\n-----BEGIN EXAMPLE-----\n"Still inside?"\n\n'
+    assert _releasable(safe + block) == len(safe)
+
+
+def _check_stream(steps):
+    """Check each callback before the next delta, then check the final flush."""
+    shown = []
+
+    def events():
+        expected = []
+        for delta, release in steps:
+            event = {"type": "response.output_text.delta", "delta": delta}
+            yield f"data: {json.dumps(event)}\n".encode()
+            if release:
+                expected.append(release)
+            assert shown == expected
+        yield b'data: {"type":"response.completed","response":{}}\n'
+
+    _read_stream(events(), shown.append)
+    assert "".join(shown) == "".join(delta for delta, _ in steps)
+
+
+def test_split_midnight_continuation_and_blank_line():
+    _check_stream([
+        ('23:59:59 "Rain eased.', None),
+        ('"', None),
+        ("\n00:0", '23:59:59 "Rain eased."'),
+        ('0:00 "Clear?', None),
+        ('"\n', '\n00:00:00 "Clear?"'),
+        ("", None),
+        (" \n00:00:01 ", "\n \n"),
+        ("Fresh update", None),
+    ])
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_bulletin_splits_and_flushes(seed):
+    rng = random.Random(seed)
+    steps = []
+    pending = ""
+    for second in range(50):
+        sentence = rng.choice(['"Rain eased."', '"Wind rose!"', '"Clear?"', "Fog lifted."])
+        line = f"00:00:{second:02d} {sentence}"
+        split = rng.randint(0, len(line))
+        steps.append((line[:split], None))
+        separator = rng.choice(["\n", "\t", " ", "\n\n", ""])
+        if not separator:
+            # End the stream without confirming the last sentence with whitespace.
+            steps.append((line[split:], None))
+            _check_stream(steps)
+            steps = []
+            pending = ""
+        elif separator == "\n\n":
+            steps.append((line[split:] + separator, pending + line + separator))
+            pending = ""
+        else:
+            steps.append((line[split:] + separator, pending + line))
+            pending = separator
+    _check_stream(steps)
