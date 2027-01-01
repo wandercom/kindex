@@ -133,8 +133,9 @@ def test_ignored_text_neither_starts_a_line_nor_splits_a_crlf():
 class WritePause:
     """Let the second writer run at a known point in the first write."""
 
-    def __init__(self, when):
+    def __init__(self, when, trigger="\r"):
         self.when = when
+        self.trigger = trigger
         self.paused = Event()
         self.resume = Event()
 
@@ -147,7 +148,7 @@ class WritePause:
 
         class PausingLog(log_type):
             def write(self, text):
-                if "\r" not in text or pause.paused.is_set():
+                if pause.trigger not in text or pause.paused.is_set():
                     return super().write(text)
                 if pause.when == "refuse":
                     pause.wait_for_other_writer()
@@ -184,6 +185,7 @@ class WritePause:
     ("", "\n", "rain\r", "clock"),
     ("rain", "bow\rsun", "\r", "clock"),
     ("rain", "\r", "bow", "before"),
+    ("rain\u2028", "\n\r", "petals\r", "before"),
     ("rain", "\r", "sun", "after"),
     ("rain", "\r\nsun", "\r", "after"),  # CRLF can shrink by one character.
     ("rain", "\r", "\n", "refuse"),
@@ -250,6 +252,116 @@ def test_overlapping_crlf_keeps_the_time_of_the_first_character(log_type, pause,
         log.seek(0)
         assert log.read() == "2040-06-01T12:00:00+00:00 " + expected
         assert clock.call_count == (1 if pause == "refuse" else 2)
+
+
+@pytest.mark.parametrize("log_type", [StringIO, TextIOWrapper, SpooledTemporaryFile])
+@pytest.mark.parametrize("newline", NEWLINES)
+@pytest.mark.parametrize("separator", BREAKS)
+@pytest.mark.parametrize("ending", BREAKS)
+def test_paused_suffix_cannot_stamp_the_middle_of_a_word(log_type, newline, separator, ending):
+    gate = WritePause("before", trigger="als")
+    options = {}
+    if log_type is TextIOWrapper:
+        options = {"buffer": BytesIO(), "encoding": "utf-8"}
+    elif log_type is SpooledTemporaryFile:
+        options = {"mode": "w+", "encoding": "utf-8"}
+
+    with gate.log(log_type, newline=newline, **options) as log:
+        times = (START + timedelta(seconds=i) for i in range(4))
+        stream = TimestampedStream(log, clock=lambda: next(times))
+        stream.write("rain" + separator)
+        with gate.during_write(stream, "als" + ending):
+            assert stream.write("pet") == 3
+        stream.write("drift")
+
+        expected = [
+            "2040-06-01T12:00:00+00:00 rain" + separator,
+            "2040-06-01T12:00:02+00:00 petals" + ending,
+            "2040-06-01T12:00:03+00:00 drift",
+        ]
+        if log_type is TextIOWrapper:
+            # A universal-newline read would hide a CRLF changed to LF.
+            with TextIOWrapper(BytesIO(), encoding="utf-8", newline=newline) as reference:
+                reference.writelines(expected)
+                reference.flush()
+                log.flush()
+                assert log.buffer.getvalue() == reference.buffer.getvalue()
+        plain = StringIO(newline=newline)
+        plain.writelines(expected)
+        log.seek(0)
+        assert log.read() == plain.getvalue()
+
+
+def test_paused_suffix_preserves_later_stamps_and_does_not_replay_the_callback():
+    gate = WritePause("before")
+    calls = []
+
+    class RecordingLog(StringIO):
+        def write(self, text):
+            calls.append(text)
+            return super().write(text)
+
+    with gate.log(RecordingLog, newline="") as log:
+        clock = Mock(return_value=START)
+        stream = TimestampedStream(log, clock)
+        stream.write("rain\u2028")
+        with gate.during_write(stream, "als\r\n\r\nsnow"):
+            stream.write("pet")
+            assert log.getvalue() == f"{START.isoformat()} rain\u2028{START.isoformat()} pet"
+        stream.write("fall")
+        assert log.getvalue() == (
+            f"{START.isoformat()} rain\u2028{START.isoformat()} petals\r\n"
+            f"{START.isoformat()} \r\n{START.isoformat()} snowfall"
+        )
+        assert len(calls) == 4
+
+
+def test_paused_continuation_starts_a_line_if_another_writer_ends_it():
+    gate = WritePause("before")
+    out = gate.log(StringIO, newline=None)
+    clock = Mock(return_value=START)
+    stream = TimestampedStream(out, clock)
+    stream.write("ra")
+    with gate.during_write(stream, "petals\r\n"):
+        stream.write("in\u2028")
+        clock.return_value += timedelta(seconds=1)
+    assert out.getvalue() == (
+        "2040-06-01T12:00:00+00:00 rain\u2028"
+        "2040-06-01T12:00:01+00:00 petals\n"
+    )
+    assert clock.call_count == 2
+
+
+def test_paused_write_leaves_a_suffix_reformatted_by_the_log_intact():
+    class FormattingLog(StringIO):
+        def write(self, text):
+            if text.endswith("als\r\n"):
+                super().write("als drift\r\n")
+                return len(text)
+            return super().write(text)
+
+    gate = WritePause("before")
+    out = gate.log(FormattingLog, newline=None)
+    stream = TimestampedStream(out, clock=lambda: START)
+    stream.write("rain\u2028")
+    with gate.during_write(stream, "als\r\n"):
+        stream.write("pet")
+    assert out.getvalue() == f"{START.isoformat()} rain\u2028{START.isoformat()} petals drift\n"
+
+
+def test_paused_suffix_keeps_the_newline_stored_by_the_log():
+    class UnixLog(StringIO):
+        def write(self, text):
+            super().write(text.replace("\r\n", "\n"))
+            return len(text)
+
+    gate = WritePause("before")
+    out = gate.log(UnixLog, newline="")
+    stream = TimestampedStream(out, clock=lambda: START)
+    stream.write("rain\u2028")
+    with gate.during_write(stream, "als\r\n"):
+        stream.write("pet")
+    assert out.getvalue() == f"{START.isoformat()} rain\u2028{START.isoformat()} petals\n"
 
 
 def test_nested_writes_to_a_pipe_keep_the_last_accepted_position():

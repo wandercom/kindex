@@ -19,7 +19,8 @@ from __future__ import annotations
 import os
 import sys
 from datetime import datetime
-from io import StringIO, TextIOWrapper
+from io import BytesIO, StringIO, TextIOWrapper
+from tempfile import SpooledTemporaryFile
 from threading import RLock
 from typing import Callable, TextIO
 
@@ -80,15 +81,19 @@ class TimestampedStream:
         except (AttributeError, OSError):
             return None  # A write-only sink or pipe has no cursor.
 
-    def _starts_line(self, text: str) -> bool:
-        previous = self._last_char
+    def _needs_stamp(self, previous: str, text: str, cursor: int | None = None) -> bool:
         split_crlf = previous == "\r" and text.startswith("\n")
         if isinstance(self._stream, StringIO) and (self._custom_write or split_crlf):
             # The actual character also distinguishes a literal CR from one
             # already translated to LF by StringIO(newline=None).
-            cursor = self._stream.tell()
+            if cursor is None:
+                cursor = self._stream.tell()
             previous = self._stream.getvalue()[cursor - 1:cursor] or "\n"
-        elif self._pending:
+        return previous in _LINE_BREAKS and not (previous == "\r" and text.startswith("\n"))
+
+    def _starts_line(self, text: str) -> bool:
+        previous = self._last_char
+        if self._pending:
             cursor = self._position() if self._cursor is not None else None
             if cursor is None:
                 # Without a cursor, use the order writes entered the log.
@@ -99,7 +104,7 @@ class TimestampedStream:
                 _, previous = self._pending.popitem()
                 self._last_char = previous
                 self._cursor = cursor
-        return previous in _LINE_BREAKS and not (previous == "\r" and text.startswith("\n"))
+        return self._needs_stamp(previous, text)
 
     def _stamp(self) -> str:
         return self._clock().isoformat(timespec="seconds") + " "
@@ -111,10 +116,12 @@ class TimestampedStream:
         self._pending[self._write_number] = last
         return self._write_number
 
-    def _finish_write(self, number: int, accepted: bool) -> None:
+    def _finish_write(self, number: int, accepted: bool, text: str, prefix: str) -> int | None:
+        """Record an accepted write and return the position of any missing stamp."""
         last = self._pending.pop(number, None)
         if not accepted or last is None:
-            return
+            return None
+        previous = self._last_char
         self._last_char = last
         if self._pending:
             if self._cursor is not None:
@@ -122,15 +129,64 @@ class TimestampedStream:
             else:
                 # Earlier callbacks on a pipe can't supersede this one.
                 self._pending = {n: c for n, c in self._pending.items() if n > number}
+        elif self._cursor is not None and number < self._write_number:
+            # A later writer could have reached the buffer first. Its end
+            # is the actual start of this write. Only the first stamp can change.
+            needed = self._needs_stamp(previous, text[len(prefix)], self._cursor)
+            if prefix and not needed:
+                self._replace_prefix(self._cursor, text, old=prefix)
+            elif needed and not prefix:
+                return self._cursor
+        return None
 
-    def _write_custom(self, number: int, text: str) -> None:
+    def _replace_prefix(self, start: int, sent: str, *, old: str = "", new: str = "") -> None:
+        # Only edit a verified suffix of a rewindable buffer. Never truncate
+        # a regular log file or invoke a custom write callback a second time.
+        log = self._stream
+        if isinstance(log, StringIO):
+            storage = StringIO
+        elif isinstance(log, TextIOWrapper) and isinstance(log.buffer, BytesIO):
+            storage = TextIOWrapper
+        elif isinstance(log, SpooledTemporaryFile) and "a" not in log.mode:
+            storage = SpooledTemporaryFile
+        else:
+            return
+        if not log.readable() or not log.seekable():
+            return
+        end = storage.tell(log)
+        try:
+            if storage.seek(log, 0, os.SEEK_END) != end:
+                return
+            storage.seek(log, start)
+            tail = storage.read(log, len(sent) + 1)
+            if tail != sent:
+                if tail != sent.replace("\r\n", "\n").replace("\r", "\n"):
+                    return
+                # StringIO stores the translated characters. A text file may
+                # instead have translated a literal CR or CRLF only on read.
+                if storage is StringIO or log.newlines in (None, "\n"):
+                    sent = tail
+        finally:
+            storage.seek(log, end)
+        storage.seek(log, start)
+        storage.write(log, new + sent[len(old):])
+        if old:
+            storage.truncate(log)
+
+    def _write_custom(self, number: int, text: str, prefix: str) -> None:
         accepted = False
         try:
             self._stream.write(text)
             accepted = True
         finally:
             with self._lock:
-                self._finish_write(number, accepted)
+                missing = self._finish_write(number, accepted, text, prefix)
+        if missing is not None:
+            # The clock can itself write to the log. Verify the tail afterwards.
+            stamp = self._stamp()
+            with self._lock:
+                if not self._pending:
+                    self._replace_prefix(missing, text, new=stamp)
 
     def _write_visible(self, text: str) -> None:
         lines = text.splitlines(keepends=True)
@@ -153,7 +209,7 @@ class TimestampedStream:
                     number = self._begin_write(text[-1])
                     break
             stamps.append(self._stamp())
-        self._write_custom(number, stamped)
+        self._write_custom(number, stamped, stamps[0])
 
     def write(self, text: str) -> int:
         if not text:
