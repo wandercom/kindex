@@ -87,10 +87,11 @@ def _config(args):
     data_dir = getattr(args, "data_dir", None)
     try:
         # Scheduler entries cover every graph, so they have none to choose.
-        if _is_hook_surface(args) and args.command not in ("cron", "remind") and not data_dir:
+        launch = _is_hook_surface(args) and args.command not in ("cron", "remind")
+        if launch and not data_dir:
             cfg = launch_config(*where)
         else:
-            cfg = load_config(*where, data_dir)
+            cfg = load_config(*where, data_dir, launch=launch)
     except ValueError as e:
         if isinstance(e, GraphNotChosenError) and _is_hook_surface(args):
             raise  # main() says it and exits 0
@@ -7801,7 +7802,6 @@ def _config_write(key: str, value: str, config_path: str | None = None,
         from .config import (
             _contained_resolve,
             _maybe_upgrade_kin_file,
-            _project_config_paths,
             resolve_project_root,
         )
         # Auto-upgrade old .kin file before searching local paths
@@ -7811,14 +7811,10 @@ def _config_write(key: str, value: str, config_path: str | None = None,
         # Only this project's own files. The read path also inherits from
         # ancestor directories; writing to the first ancestor found silently
         # reconfigured every sibling repository under it.
-        # Compared as the read path resolves them (a kin.yaml may be a
-        # symlink to another name).
-        own = {resolved for candidate in (root / ".kin" / "config", root / "kin.yaml",
-                                          root / "conv.yaml")
-               if (resolved := _contained_resolve(candidate)) is not None}
-        for p in _project_config_paths(root):
-            if p in own and p.exists():
-                path = p
+        for candidate in (root / ".kin" / "config", root / "kin.yaml", root / "conv.yaml"):
+            resolved = _contained_resolve(candidate)
+            if resolved is not None and resolved.exists():
+                path = resolved
                 break
         if path is None:
             path = root / ".kin" / "config"

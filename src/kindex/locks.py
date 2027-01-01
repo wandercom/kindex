@@ -95,6 +95,29 @@ def unlock_node(store: Store, node_id: str, agent: str,
     return cleared["done"]
 
 
+def _earlier_holder(raw: str) -> str | None:
+    """Who holds the open lock that 0.57.0 or earlier wrote in an ``extra`` column,
+    or None when there is none. Raises ValueError when that can't be told:
+    ``active_lock`` takes a damaged lock for none."""
+    extra = json.loads(raw)
+    if not isinstance(extra, dict):
+        raise ValueError("not a mapping")
+    if "lock" not in extra:
+        return None
+    if not isinstance(extra["lock"], dict):
+        raise ValueError("a lock that is not a mapping")
+    lock = active_lock({"extra": extra})
+    if lock is None:
+        return None
+    if not isinstance(lock.get("agent"), str) or not lock["agent"].strip():
+        raise ValueError("a lock without a holder")
+    if "expires_at_epoch" not in lock:
+        return lock["agent"]
+    if isinstance(lock["expires_at_epoch"], bool) or not isinstance(lock["expires_at_epoch"], (int, float)):
+        raise ValueError("a lock without a deadline")
+    return None
+
+
 def unnamed_agent_notice(store: Store, config: Config) -> str | None:
     """What to run when this host's open locks are under a name that only the
     shell profile may have set, or None when nothing says so.
@@ -111,18 +134,17 @@ def unnamed_agent_notice(store: Store, config: Config) -> str | None:
     unread = None
     try:
         rows = store.conn.execute(
-            "SELECT extra FROM nodes WHERE status = 'active' AND extra LIKE '%\"lock\"%'").fetchall()
+            "SELECT extra FROM nodes WHERE status = 'active' AND (extra LIKE '%\"lock\"%'"
+            " OR typeof(extra) = 'blob' OR (extra != '' AND NOT json_valid(extra)))").fetchall()
     except sqlite3.Error as error:
         rows, unread = [], error
     for row in rows:
         try:
-            extra = json.loads(row["extra"])
-        except ValueError:
-            unread = "not valid JSON"
+            holder = _earlier_holder(row["extra"])
+        except (ValueError, RecursionError) as error:
+            unread = "not valid JSON" if isinstance(error, json.JSONDecodeError) else error
             continue
-        lock = active_lock({"extra": extra}) or {}
-        holder = str(lock.get("agent") or "")
-        if not holder or holder == own or "expires_at_epoch" in lock:
+        if not holder or holder == own:
             continue
         if "@" in holder and holder.rpartition("@")[2] != host:
             continue  # another machine's

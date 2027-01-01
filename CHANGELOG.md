@@ -17,9 +17,11 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   - You have a `default_profile`, but hooks worked before on the graph of another
     profile without `roots`: run the same command with the one you mean.
 
-  A place that would tell but can't be read (a closed folder, a broken or locked
-  database, a broken config file) counts as a maybe: no graph opens, and the
-  message names the place.
+  A place that would tell but can't be read (a closed folder, a link to nothing, a
+  broken or locked database, a broken config file, a repository that git can't
+  read) counts as a maybe: no graph opens, and the message names the place. Only a
+  place where nothing is counts as no. An empty or comment-only config file still
+  sets nothing.
 
   With one graph, or when a saved default, `roots`, the project's `profile:` or
   `KIN_PROFILE` decides, nothing changes.
@@ -31,6 +33,11 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   started with them.
 
 ### Changed
+- Commands in a terminal stop, too, at a config file that is a link to nothing,
+  not a file, or a value without settings such as `[]` or `false`. Kindex took it
+  for no file, or an empty one, and used the default graph. This also goes for a
+  file that a project's config inherits, and for `inherits` itself when it is not
+  a list.
 - No hook that Kindex installs loads `~/.profile` any more: Claude Code, Codex,
   Antigravity, Cursor, OpenCode, Grok Build and the packaged Claude plugin all
   run `kin` directly, in the environment the agent was started with.

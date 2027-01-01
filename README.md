@@ -109,9 +109,18 @@ when hooks worked before on the graph of a profile that has no `roots` and is no
 your default. It doesn't ask when there is one graph, or when a rule decides.
 
 It also asks when it can't read the place that would tell: a folder it may not
-open, or a database that is broken or locked. The message names that place. Save
-your choice, and Kindex no longer looks there. If a config file can't be read, no
-graph opens until you repair it.
+open, a link to nothing, or a database that is broken or locked. The message names
+that place. Save your choice, and Kindex no longer looks there.
+
+If a config file can't be read, no graph opens until you repair it, in a terminal
+too. That goes for your own `kin.yaml`, the project's config and what it inherits:
+a link to nothing, something that isn't a file, invalid YAML, or a value without
+settings such as `[]` or `false`. An empty file, or one with only comments, is fine
+and sets nothing. With `KIN_PROFILE`, `--profile` or `--data-dir`, hooks and the MCP
+server don't need the project's file. A command in a terminal still stops at one
+that is there but broken, because it may hold the project's rules. Your own
+`kin.yaml` is always needed, unless `--config` names another file. In a repository
+that git can't read, no graph opens when the repository has one of its own.
 
 It can't always tell. With a `default_profile`, it doesn't notice another profile
 that has `roots`, or that only Codex or Cursor used. A graph on a disk that is not
