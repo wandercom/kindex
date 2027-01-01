@@ -46,6 +46,30 @@ uvx --from 'kindex[mcp]' kin-mcp --help
 git clone https://github.com/wandercom/kindex && cd kindex && make install
 ```
 
+### Upgrading from 0.57.0 and earlier
+
+Up to 0.57.0, Kindex's hooks and instructions had agents load `~/.profile`, with
+every secret it holds. They no longer do, but what is already installed stays as
+it was until you run setup again. Do it for each agent you use, before you start
+that agent:
+
+| Agent | Hooks | Instructions |
+|---|---|---|
+| Claude Code | `kin setup-hooks` | |
+| Codex | `kin setup-codex-hooks` | `kin setup-agents-md --install --global` |
+| Gemini CLI | | `kin setup-gemini-md --install` |
+| Antigravity | `kin setup-antigravity-hooks` | `kin setup-antigravity-md --install` |
+| OpenCode | `kin setup-opencode-hooks` | `kin setup-agents-md --install --global` |
+| Cursor | `kin setup-cursor-hooks` | `kin setup-cursor-rules --install` |
+| Grok Build | `kin setup-grok-hooks` | `kin setup-grok-rules --install` |
+
+Setup replaces only the hooks that Kindex wrote. From an installed instruction
+block it takes out the section about `~/.profile` and nothing else. For an
+`AGENTS.md` inside a project, run `kin setup-agents-md --install` there.
+
+The hooks now get the environment the agent was started with. If Kindex needs an
+API key that only your profile sets, start the agent from a shell that has it.
+
 ### Upgrading to v0.36.0
 
 > [!WARNING]
@@ -135,8 +159,9 @@ What the plugin runs:
 - **Hooks** (`hooks/hooks.json`, through `scripts/claude-plugin/kin`): session
   start, prompt submit, pre-tool-use, pre-compact and stop call your installed
   `kin` to prime context, check prompts against the graph and capture the
-  session. Without an installed `kin` they do nothing. They source
-  `~/.profile` first so a `kin` installed by pipx, uv or Homebrew is found.
+  session. Without an installed `kin` they do nothing. They look for it on
+  `PATH`, then where pipx, uv and Homebrew put it, and never load your shell
+  profile.
 - **Skills**: `kindex-prime`, `kindex-capture`, `kindex-learn`.
 
 Everything stays on your machine: the graph is a local SQLite database

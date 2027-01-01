@@ -7049,6 +7049,35 @@ def cmd_setup_claude_md(args):
         print(block)
 
 
+# The section that 0.57.0 and earlier put in every instruction block, with the
+# line that follows it. It sent agents to the user's shell profile.
+_PROFILE_INSTRUCTION = (
+    "### Startup environment\n"
+    "- At the start of each session, source `~/.profile` into the shell environment "
+    "before running project commands when feasible.\n"
+    "\n"
+    "### Session lifecycle\n"
+)
+
+
+def _drop_profile_instruction(path: Path) -> bool:
+    """Take the profile section out of an installed block; say whether it was there.
+
+    Only the exact text Kindex wrote goes. Everything else in the file, the
+    user's own words and the line endings included, keeps its bytes.
+    """
+    raw = path.read_bytes()
+    kept = raw
+    for newline in (b"\n", b"\r\n"):
+        old = _PROFILE_INSTRUCTION.encode().replace(b"\n", newline)
+        kept = kept.replace(old, b"### Session lifecycle" + newline)
+    if kept == raw:
+        return False
+    path.write_bytes(kept)
+    print(f"Removed the instruction to load ~/.profile from {path}")
+    return True
+
+
 def cmd_setup_agents_md(args):
     """Output recommended AGENTS.md block for Codex/kindex integration.
 
@@ -7064,7 +7093,8 @@ def cmd_setup_agents_md(args):
         if agents_md.exists():
             existing = agents_md.read_text(encoding="utf-8")
             if any(marker in existing for marker in _KINDEX_BLOCK_MARKERS):
-                print(f"Kindex directives already present in {agents_md}")
+                if not _drop_profile_instruction(agents_md):
+                    print(f"Kindex directives already present in {agents_md}")
                 return
             with open(agents_md, "a", encoding="utf-8", newline="\n") as f:
                 f.write("\n" + block)
@@ -7107,7 +7137,8 @@ def cmd_setup_gemini_md(args):
         if gemini_md.exists():
             existing = gemini_md.read_text(encoding="utf-8")
             if any(marker in existing for marker in _KINDEX_BLOCK_MARKERS):
-                print(f"Kindex directives already present in {gemini_md}")
+                if not _drop_profile_instruction(gemini_md):
+                    print(f"Kindex directives already present in {gemini_md}")
                 return
             with open(gemini_md, "a", encoding="utf-8", newline="\n") as f:
                 f.write("\n" + block)
@@ -7241,7 +7272,8 @@ def cmd_setup_cursor_rules(args):
         cfg = _config(args)
         rule_path = cfg.cursor_path / "rules" / "kindex.mdc"
         if rule_path.exists():
-            print(f"Kindex Cursor rule already present at {rule_path}")
+            if not _drop_profile_instruction(rule_path):
+                print(f"Kindex Cursor rule already present at {rule_path}")
             return
         rule_path.parent.mkdir(parents=True, exist_ok=True)
         rule_path.write_text(block, encoding="utf-8", newline="\n")
@@ -7277,7 +7309,8 @@ def cmd_setup_grok_rules(args):
     if getattr(args, "install", False):
         rule_path = _config(args).grok_path / "rules" / "kindex.md"
         if rule_path.exists():
-            print(f"Kindex Grok Build rule already present at {rule_path}")
+            if not _drop_profile_instruction(rule_path):
+                print(f"Kindex Grok Build rule already present at {rule_path}")
             return
         rule_path.parent.mkdir(parents=True, exist_ok=True)
         rule_path.write_text(block, encoding="utf-8", newline="\n")

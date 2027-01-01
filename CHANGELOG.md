@@ -5,13 +5,19 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 ## [Unreleased]
 
 ### Changed
-- Kindex's Grok Build hooks run `kin` directly and no longer load `~/.profile`.
-  Run `kin setup-grok-hooks` again to replace the installed ones. Until then the
-  old ones keep working.
+- No hook that Kindex installs loads `~/.profile` any more: Claude Code, Codex,
+  Antigravity, Cursor, OpenCode, Grok Build and the packaged Claude plugin all
+  run `kin` directly, in the environment the agent was started with. An API key
+  that only your profile sets is not there unless the agent was started from a
+  shell that has it.
+- **Run setup again for each agent you use, before you start it:** the hooks
+  already installed keep loading the profile until you do. The README lists the
+  commands under "Upgrading from 0.57.0 and earlier". Setup replaces only the
+  hooks that Kindex wrote.
 - The instructions that Kindex writes for agents (`AGENTS.md`, `GEMINI.md`, the
   Cursor rule and the Grok Build rule) no longer tell them to source
-  `~/.profile`. Setup leaves an installed block alone, so delete its `Startup
-  environment` section by hand.
+  `~/.profile`. Running the same setup command again with `--install` takes that
+  section out of an installed block and leaves the rest of the file as it is.
 
 ## [0.57.0] - 2026-12-31
 

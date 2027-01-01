@@ -5,6 +5,13 @@
 if command -v kin >/dev/null 2>&1; then
     exec kin "$@"
 fi
+# An app started from the desktop may not have these on PATH. They are where
+# pipx, uv and Homebrew put kin; the user's shell profile is never loaded.
+for kin in "$HOME/.local/bin/kin" /opt/homebrew/bin/kin /usr/local/bin/kin; do
+    if [ -x "$kin" ]; then
+        exec "$kin" "$@"
+    fi
+done
 
 # Probe with a regular builtin before the compound redirection below.
 # Some cat implementations silently accept a closed input descriptor.

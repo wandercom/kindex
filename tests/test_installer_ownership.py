@@ -34,7 +34,7 @@ def commands(directory, event):
 
 
 def test_a_foreign_handler_sharing_an_entry_survives(codex):
-    from kindex.setup import _kin_hook_command, install_codex_hooks
+    from kindex.setup import _kin_shell_command, install_codex_hooks
     directory, cfg = codex
     old = "/usr/local/bin/kin prime --for hook"
     write(directory, {"SessionStart": [{"matcher": "*", "hooks": [
@@ -45,7 +45,7 @@ def test_a_foreign_handler_sharing_an_entry_survives(codex):
     present = commands(directory, "SessionStart")
     assert "my-linter --init" in present
     assert old not in present
-    assert _kin_hook_command("/usr/local/bin/kin",
+    assert _kin_shell_command("/usr/local/bin/kin",
                              ["prime", "--for", "hook", "--adapter", "codex"]) in present
     backups = list(directory.glob("hooks.kindex-backup-*.json"))
     assert len(backups) == 1 and old in backups[0].read_text()

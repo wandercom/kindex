@@ -218,7 +218,6 @@ class TestSetupCodex:
         assert "attention-hook" in prompt_hooks[0]["hooks"][0]["command"]
         assert "--deadline-ms 3500" in prompt_hooks[0]["hooks"][0]["command"]
         assert "--adapter" in prompt_hooks[0]["hooks"][0]["command"]
-        assert "source ~/.profile" in prompt_hooks[0]["hooks"][0]["command"]
         post_hooks = data["hooks"]["PostToolUse"]
         assert len(post_hooks) == 1
         assert "attention-hook" in post_hooks[0]["hooks"][0]["command"]
@@ -230,7 +229,6 @@ class TestSetupCodex:
         session_cmd = session_hooks[0]["hooks"][0]["command"]
         assert "prime" in session_cmd and "--for hook" in session_cmd
         assert "--adapter codex" in session_cmd
-        assert "source ~/.profile" in session_cmd
 
     def test_setup_opencode_hooks_installs_plugin(self, tmp_path):
         """Installs an auto-loaded OpenCode plugin that primes from the repo."""
@@ -522,7 +520,6 @@ class TestSetupAntigravity:
         assert "supervisor-hook" in str(block["PreInvocation"])
         assert "attention-hook" in str(block["PreToolUse"])
         assert "agent-stop-hook" in str(block["Stop"])
-        assert "source ~/.profile" in str(block)
 
     def test_uninstall_antigravity_hooks_preserves_other_hooks(self, tmp_path):
         from kindex.setup import uninstall_antigravity_hooks
