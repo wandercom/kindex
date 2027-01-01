@@ -30,6 +30,11 @@ def test_last_safe_boundary_before_an_open_block():
     assert _releasable(safe + block) == len(safe)
 
 
+def test_last_sentence_after_a_complete_inline_header_is_releasable():
+    text = '23:59:59 "Rain eased." Cookie: item="one." ; other=two\n00:00:00 "Clear?"'
+    assert _releasable(text + "\n") == len(text)
+
+
 def _check_stream(steps, *, expected_text=None):
     """Check each callback before the next delta, then check the final flush."""
     shown = []
@@ -63,6 +68,11 @@ def test_split_midnight_continuation_and_blank_line():
     ])
 
 
+def test_ordinary_label_keeps_its_format_and_releases_at_the_quote():
+    line = '23:59:59 Forecast: "Rain eased."'
+    _check_stream([(line + "\n", line)])
+
+
 @pytest.mark.parametrize("header", ["Authorization", "Proxy-Authorization", "Cookie", "  sEt-CoOkIe"])
 def test_quoted_header_keeps_its_whole_value_until_the_next_line(header):
     before = '23:59:59 "Rain eased."'
@@ -76,12 +86,31 @@ def test_quoted_header_keeps_its_whole_value_until_the_next_line(header):
     ], expected_text=before + masked + "\n")
 
 
-def test_header_split_across_deltas_is_redacted_on_final_flush():
+@pytest.mark.parametrize("label", ["", "23:59:59 "])
+def test_header_split_across_deltas_is_redacted_on_final_flush(label):
     _check_stream([
-        ("Coo", None),
+        (label + "Coo", None),
         ('kie: item="one?"', None),
         ("\t; other=two", None),
-    ], expected_text="Cookie: [REDACTED]")
+    ], expected_text=label + "Cookie: [REDACTED]")
+
+
+@pytest.mark.parametrize(("header", "first", "rest"), [
+    ("Cookie", 'item="one."', "; other=two"),
+    ("Set-Cookie", 'item="one!"', "; Path=/sample"),
+    ("Authorization", 'Digest realm="East?"', ', opaque="two"'),
+    ("Proxy-Authorization", 'Digest realm="West."', ', nonce="three"'),
+])
+def test_time_label_before_a_header_preserves_only_the_label_and_name(header, first, rest):
+    before = '23:59:58 "Rain eased."'
+    label = f"\n23:59:59 {header}: "
+    after = '\r\n00:00:00 "Clear?"'
+    masked = label + "[REDACTED]" + after
+    _check_stream([
+        (before + label + first + " ", before),
+        (rest, None),
+        (after + "\n", masked),
+    ], expected_text=before + masked + "\n")
 
 
 @pytest.mark.parametrize("split", [False, True], ids=["together", "separate"])
@@ -126,6 +155,12 @@ def test_only_inline_auth_allows_trailing_prose(separator, tail, visible):
     ], expected_text=f"Report.{separator}Authorization: [REDACTED]{visible}")
 
 
+def test_inline_auth_and_following_prose_in_one_delta():
+    text = "Report. Authorization: Bearer sample. Done.\nNext."
+    masked = "Report. Authorization: [REDACTED] Done.\nNext."
+    _check_stream([(text + "\n", masked)], expected_text=masked + "\n")
+
+
 def test_inline_header_waits_for_a_value_after_blank_lines():
     before = '23:59:59 "Rain eased."'
     masked = " Cookie:\n\n  [REDACTED]\n\n"
@@ -137,7 +172,10 @@ def test_inline_header_waits_for_a_value_after_blank_lines():
     ], expected_text=before + masked)
 
 
-@pytest.mark.parametrize("separator", [" ", "\n", "\n\n"], ids=["inline", "line", "paragraph"])
+@pytest.mark.parametrize(
+    "separator", [" ", "\n", "\n\n", "\n23:59:59 "],
+    ids=["inline", "line", "paragraph", "label"],
+)
 @pytest.mark.parametrize("realm", ["West. End!", "East"])
 def test_header_redaction_at_every_delta_split(separator, realm):
     before = '23:59:59 "Rain eased."' + separator
@@ -184,6 +222,15 @@ def test_open_block_cannot_move_the_cut_back_into_a_header():
         ("sample\n-----END PRIVATE KEY-----\n", None),
         ("Clear. ", masked),
     ], expected_text="Report." + masked + " ")
+
+
+def test_header_masking_keeps_a_private_key_block_intact():
+    masked = '23:59:59 Authorization: [REDACTED]\n00:00:00 "Clear?"'
+    _check_stream([
+        ("23:59:59 Authorization: -----BEGIN PRIVATE KEY-----\n", None),
+        ('"Sample!"\n\n', None),
+        ('-----END PRIVATE KEY-----\n00:00:00 "Clear?"\n', masked),
+    ], expected_text=masked + "\n")
 
 
 def test_adjacent_headers_leave_the_preceding_paragraph_releasable():

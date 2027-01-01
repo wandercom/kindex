@@ -14,14 +14,13 @@ import time
 import urllib.error
 import urllib.request
 from bisect import bisect_left, bisect_right
-from itertools import pairwise
 from types import SimpleNamespace
 
 from .budget import BudgetLedger
 from .config import Config
 from .privacy import _AUTH as _INLINE_AUTH
 from .privacy import _HEADER as _CREDENTIAL_HEADER
-from .privacy import redact, redact_text
+from .privacy import _PRIVATE_KEY, REDACTED, redact, redact_text
 from .privacy import redacting_print as print
 
 
@@ -362,6 +361,12 @@ class _OpenAIResponsesMessages:
 _SENTENCE_END = re.compile(r'[.!?]"?(?=\s)|\n\s*\n')
 _OPEN_BLOCK = re.compile(r"-----BEGIN [^-\n]*-----")
 _CLOSE_BLOCK = re.compile(r"-----END [^-\n]*-----")
+# A streamed header can follow a timestamp or prose. Use the privacy
+# matcher's header grammar at the start of any whitespace-delimited word.
+_STREAM_HEADER = re.compile(
+    r"(?<!\S)(?=\S)" + _CREDENTIAL_HEADER.pattern.removeprefix("^"),
+    _CREDENTIAL_HEADER.flags,
+)
 
 
 def _releasable(buffer: str) -> int:
@@ -388,15 +393,8 @@ def _releasable(buffer: str) -> int:
     if ends and ":" in buffer:
         # The redactor accepts blank lines after the colon. Match a stand-in
         # value while the real one is pending, without changing the output.
-        for header in _CREDENTIAL_HEADER.finditer(buffer + "x"):
-            protect(buffer.index(":", header.start()), header.end())
-
-        # A sentence and a header may arrive together. Start a new chunk at
-        # the header even if no quoted field has arrived yet.
-        for previous, end in pairwise(ends):
-            line = buffer[previous:end].partition("\n")[0]
-            if buffer[previous - 1] != "\n" and _CREDENTIAL_HEADER.match(line + "x"):
-                return previous
+        for header in _STREAM_HEADER.finditer(buffer + "x"):
+            protect(header.start(), header.end())
     return ends[-1] if ends else 0
 
 
@@ -414,6 +412,18 @@ def _inline_auth_end(chunk: str) -> int:
     return boundary.end()
 
 
+def _mask_stream_header(header: re.Match) -> str:
+    """Mask a whole header, retaining prose after a single inline token."""
+    masked = header["prefix"] + REDACTED
+    if end := _inline_auth_end(header[0]):
+        # The preceding sentence arrived in this same chunk.
+        start = header.string.rfind("\n", 0, header.start()) + 1
+        before = header.string[start:header.start()].rstrip()
+        if before.removesuffix('"').endswith((".", "!", "?")):
+            masked += header[0][end:]
+    return masked
+
+
 def _read_stream(response, on_text) -> dict:
     """Send complete sentences to `on_text` as they arrive (see `_releasable`).
 
@@ -423,11 +433,15 @@ def _read_stream(response, on_text) -> dict:
     at_line_start = True
 
     def show(chunk: str) -> None:
-        # A callback can start mid-line. Only separate prose from a token
-        # after buffering the line, since later fields may still arrive.
-        if not at_line_start and (end := _inline_auth_end(chunk)):
-            on_text(redact_text(chunk[:end]))
-            chunk = chunk[end:]
+        if ":" in chunk:
+            # A header value can contain the opening marker of a key.
+            chunk = _PRIVATE_KEY.sub(REDACTED, chunk)
+            # If the preceding sentence already went to the callback, the
+            # line-based redactor would otherwise swallow the trailing prose.
+            if not at_line_start and (end := _inline_auth_end(chunk)):
+                on_text(redact_text(chunk[:end]))
+                chunk = chunk[end:]
+            chunk = _STREAM_HEADER.sub(_mask_stream_header, chunk)
         on_text(redact_text(chunk))
 
     for raw in response:
@@ -441,7 +455,7 @@ def _read_stream(response, on_text) -> dict:
         kind = event.get("type")
         if kind == "response.output_text.delta":
             buffer += event.get("delta") or ""
-            while cut := _releasable(buffer):
+            if cut := _releasable(buffer):
                 show(buffer[:cut])
                 at_line_start = buffer[cut - 1] == "\n"
                 buffer = buffer[cut:]
