@@ -373,7 +373,9 @@ _STREAM_HEADER = re.compile(
     _CREDENTIAL_HEADER.flags,
 )
 _HEADER_LABEL = re.compile(r"""(?:\d{2}:\d{2}:\d{2}[ \t]+)?[>"'` \t]*""")
-_QUOTED_LABEL = re.compile(r"""(["'])[\w-]+:\1""")
+# A prompt can include a space before its closing quote and punctuation
+# or Markdown after it. An adjacent value still belongs to the assignment.
+_QUOTED_LABEL = re.compile(r"""(["'])[\w-]+:[ \t]*\1(?=[^\w\s"']*(?:\s|\Z))""")
 _QUOTED_ARGUMENT = re.compile(r"""(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*')(?=\s|\Z)""")
 # A header in a mapping can have a quoted name as well as a quoted value.
 # Use the privacy policy's field names, even before a closing quote arrives.
@@ -385,7 +387,7 @@ _LINE_END = re.compile(r"[\r\n]|\Z")
 
 
 def _quoted_label(match: re.Match[str]) -> bool:
-    # In '"Password:" prompt', the quote closes the label. In a mapping
+    # In '"Password: " prompt', the quote closes the label. In a mapping
     # such as '"Password": "value"', the colon is outside the quoted name.
     return match.start() > 0 and bool(_QUOTED_LABEL.match(match.string, match.start() - 1))
 
@@ -452,6 +454,13 @@ def _releasable(buffer: str) -> int:
         # value while the real one is pending, without changing the output.
         # Even when two headers overlap, do not cut inside either match.
         for header, stop in _stream_headers(buffer + "x"):
+            # Once the line is complete, spaces after safe inline prose
+            # belong to the next callback, just as for an ordinary sentence.
+            if (
+                stop < len(buffer) and buffer[stop] in "\r\n"
+                and buffer[stop - 1].isspace() and _inline_credential(header, stop)
+            ):
+                stop = header.start() + len(header[0].rstrip())
             protect(header.start(), stop)
     for prefix, stop, complete in _stream_fields(buffer):
         protect(prefix.start(), stop if complete else stop + 1)
@@ -481,6 +490,9 @@ def _inline_credential(header: re.Match[str], stop: int) -> bool:
         end = auth.end()
     elif field and _PLACEHOLDER.fullmatch(field["value"].strip("\"'")):
         end = field.end()
+        # A quoted placeholder can end a sentence, e.g. Cookie: "$DEMO".
+        if end < stop and text[end] in ".!?":
+            end += 1
     else:
         return False
     tail = text[end:stop]
@@ -539,7 +551,7 @@ def _redacted_parts(text: str) -> Iterator[str]:
     # a complete assignment. Keep the two quotations in separate calls
     # to the privacy filter, including when the display filters them again.
     cursor = 0
-    if ':"' in text or ":'" in text:
+    if _QUOTED_LABEL.search(text):
         for field in _ASSIGNMENT.finditer(text):
             if _quoted_label(field):
                 stop = field.end("prefix") + 1
@@ -560,11 +572,14 @@ def _read_stream(response, on_text) -> dict:
     buffer, final = "", None
     previous = ""
 
-    def show(chunk: str) -> None:
-        # Keep the preceding punctuation for the line-anchored redactor.
+    def inline_context(chunk: str) -> str:
+        # Both the boundary check and the redactor need to know whether
+        # a previous sentence on this line was already displayed.
+        return previous if previous and previous != "\n" and _CREDENTIAL_HEADER.match(chunk) else ""
+
+    def show(chunk: str, context: str) -> None:
         # A second redaction by the display must not treat an inline name
         # at the start of this chunk as a standalone header either.
-        context = previous if previous and previous != "\n" and _CREDENTIAL_HEADER.match(chunk) else ""
         for cleaned in _redacted_parts(context + chunk):
             if context:
                 cleaned = cleaned[1:]
@@ -590,8 +605,10 @@ def _read_stream(response, on_text) -> dict:
         kind = event.get("type")
         if kind == "response.output_text.delta":
             buffer += event.get("delta") or ""
-            if cut := _releasable(buffer):
-                show(buffer[:cut])
+            context = inline_context(buffer)
+            cut = _releasable(context + buffer) - len(context)
+            if cut > 0:
+                show(buffer[:cut], context)
                 previous = buffer[cut - 1]
                 buffer = buffer[cut:]
         elif kind == "response.completed":
@@ -599,7 +616,7 @@ def _read_stream(response, on_text) -> dict:
         elif kind in ("response.failed", "error", "response.incomplete"):
             raise RuntimeError("OpenAI API stream ended without a response")
     if buffer:
-        show(buffer)
+        show(buffer, inline_context(buffer))
     if not isinstance(final, dict):
         raise RuntimeError("OpenAI API stream ended without a response")
     return final

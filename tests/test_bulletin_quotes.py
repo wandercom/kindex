@@ -106,9 +106,25 @@ def test_quoted_prompt_label_keeps_both_midnight_updates(monkeypatch):
     assert _answer(monkeypatch, [text]) == (text, text)
 
 
+@pytest.mark.parametrize(("text", "cut"), [
+    ('23:59:59 The "Password: " prompt appeared. 00:00:00 Login resumed.\n', 66),
+    ('23:59:59 The `"Password: "` prompt appeared. 00:00:00 Login resumed.\n', 68),
+    ('06:09:10 Use Cookie: "$DEMO" before retrying. 06:09:11 "Ready."  \n', 63),
+    ('Use Authorization: $DEMO here. 06:09:11 "Ready!"  \n', 48),
+    ('06:09:10 Use Cookie: "$DEMO". 06:09:11 "Ready."\n', 47),
+    ('Report. Cookie: "$DEMO"! 06:09:11 "Ready?" \t\r\n', 42),
+])
+def test_safe_inline_text_preserves_the_next_update_at_every_split(monkeypatch, text, cut):
+    assert _releasable(text) == cut
+    _check_every_split(text, text[:cut], remainder=text[cut:])
+    for split in range(len(text) + 1):
+        assert _answer(monkeypatch, [text[:split], text[split:]]) == (text, text)
+
+
 @pytest.mark.parametrize("label", ["Password", "Authorization", "Cookie"])
-def test_quoted_prompt_label_cannot_pair_with_the_next_bulletin(monkeypatch, label):
-    text = f'23:59:59 The "{label}:" prompt appeared. 00:00:00 "Login resumed."\n'
+@pytest.mark.parametrize("spacing", ["", " ", "\t"])
+def test_quoted_prompt_label_cannot_pair_with_the_next_bulletin(monkeypatch, label, spacing):
+    text = f'23:59:59 The "{label}:{spacing}" prompt appeared. 00:00:00 "Login resumed."\n'
     _check_every_split(text, text[:-1])
     assert _answer(monkeypatch, [text]) == (text, text)
 
@@ -178,6 +194,22 @@ def test_only_the_quoted_argument_is_masked_for_a_multipart_header():
 def test_inline_placeholder_does_not_expose_later_cookie_fields():
     text = 'Send Cookie: $FEED_TOKEN ; other="two." ; last=three\n00:00:00 "Clear?"\n'
     _check_every_split(text, 'Send Cookie: [REDACTED]\n00:00:00 "Clear?"')
+
+
+def test_punctuation_after_a_placeholder_does_not_end_a_multipart_header():
+    _check_stream([
+        ('Send Cookie: "$DEMO".  ', None),
+        ('; other="two."  ', None),
+        ('; last=three\n00:00:00 "Clear?"\n', 'Send Cookie: [REDACTED]\n00:00:00 "Clear?"'),
+    ], expected_text='Send Cookie: [REDACTED]\n00:00:00 "Clear?"\n')
+
+
+def test_adjacent_quoted_value_is_not_a_prompt_label(monkeypatch):
+    text = 'Use "Password: "sample value"" in the example. 00:00:00 "Ready."\n'
+    _, expected = _answer(monkeypatch, [text], stream=False)
+    assert "sample value" not in expected
+    _check_every_split(text, expected[:-1])
+    assert _answer(monkeypatch, list(text)) == (expected, expected)
 
 
 @pytest.mark.parametrize(("header", "separator", "first", "rest"), [
@@ -333,8 +365,8 @@ def test_header_redaction_at_every_delta_split(separator, realm):
     _check_every_split(text, expected)
 
 
-def _check_every_split(text, expected):
-    """Every two-delta split releases the same text and flushes only the final newline."""
+def _check_every_split(text, expected, *, remainder="\n"):
+    """Every two-delta split releases the same text and flushes only the trailing whitespace."""
     document = {"output_text": text}
 
     def events(split, shown):
@@ -348,7 +380,7 @@ def _check_every_split(text, expected):
     for split in range(len(text) + 1):
         shown = []
         assert _read_stream(events(split, shown), shown.append) == document
-        assert "".join(shown) == expected + "\n"
+        assert "".join(shown) == expected + remainder
 
 
 def test_a_header_ending_at_the_quote_can_be_masked_immediately():
