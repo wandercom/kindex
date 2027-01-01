@@ -75,6 +75,69 @@ def test_ordinary_label_keeps_its_format_and_releases_at_the_quote(label):
     _check_stream([(line + "\n", line)])
 
 
+def _answer(monkeypatch, deltas, *, stream=True):
+    """Run the wrapped messages adapter with an in-memory provider response."""
+    document = {"output_text": "".join(deltas)}
+    if stream:
+        events = [{"type": "response.output_text.delta", "delta": delta} for delta in deltas]
+        events.append({"type": "response.completed", "response": document})
+        body = b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)
+    else:
+        body = json.dumps(document).encode()
+
+    def urlopen(request, timeout):
+        assert json.loads(request.data).get("stream", False) is stream
+        return BytesIO(body)
+
+    monkeypatch.setattr("kindex.llm.urllib.request.urlopen", urlopen)
+    messages = _PrivateMessages(_OpenAIResponsesMessages(api_key="unused"))
+    shown = []
+    answer = messages.create(
+        model="sample", max_tokens=100, messages=[{"role": "user", "content": "Show the sample log."}],
+        on_text=shown.append if stream else None,
+    )
+    return "".join(shown), answer.content[0].text
+
+
+def test_quoted_prompt_label_keeps_both_midnight_updates(monkeypatch):
+    text = '23:59:59 The "Password:" prompt appeared. 00:00:00 Login resumed.\n'
+    assert _releasable(text) == 65
+    _check_every_split(text, text[:-1])
+    assert _answer(monkeypatch, [text]) == (text, text)
+
+
+@pytest.mark.parametrize("label", ["Password", "Authorization", "Cookie"])
+def test_quoted_prompt_label_cannot_pair_with_the_next_bulletin(monkeypatch, label):
+    text = f'23:59:59 The "{label}:" prompt appeared. 00:00:00 "Login resumed."\n'
+    _check_every_split(text, text[:-1])
+    assert _answer(monkeypatch, [text]) == (text, text)
+
+
+@pytest.mark.parametrize(("text", "visible"), [
+    ("curl -H 'Authorization: Bearer tok-123' https://status.example.invalid/feed\n",
+     "' https://status.example.invalid/feed"),
+    ("curl -H 'Cookie: sid=abc' -H 'Accept: application/json'\n", "' -H 'Accept: application/json'"),
+    ('curl -H "Proxy-Authorization: Basic tok-123" --verbose\n', '" --verbose'),
+    ("curl -H 'Set-Cookie: sid=abc' --verbose\n", "' --verbose"),
+    ("Send Authorization: $FEED_TOKEN before retrying.\n", "$FEED_TOKEN before retrying."),
+    ("curl -H 'Authorization: Bearer $FEED_TOKEN' --verbose\n", "$FEED_TOKEN' --verbose"),
+    ('Update. Cookie: "$FEED_TOKEN" before retrying.\n', '"$FEED_TOKEN" before retrying.'),
+    ("Report. Authorization: Bearer sample. Done.\n", "[REDACTED] [REDACTED] Done."),
+    ('Update. Authorization: Bearer tok-123. "Harbor clear."\n', '"Harbor clear."'),
+    ("Update. Authorization: Bearer tok-123. It's clear.\n", "It's clear."),
+    ("Update. Proxy-Authorization: Basic tok-123. Yes, it's clear.\n", "Yes, it's clear."),
+])
+def test_inline_headers_preserve_the_same_text_as_nonstreaming(monkeypatch, text, visible):
+    _, expected = _answer(monkeypatch, [text], stream=False)
+    assert visible in expected and "tok-123" not in expected and "sid=abc" not in expected
+
+    # In particular, a preceding sentence may already have reached the display.
+    for deltas in ([text], list(text)):
+        assert _answer(monkeypatch, deltas) == (expected, expected)
+    following = '00:00:00 "Clear?"'
+    _check_every_split(text + following + "\n", expected + following)
+
+
 @pytest.mark.parametrize("header", ["Authorization", "Proxy-Authorization", "Cookie", "  sEt-CoOkIe"])
 def test_quoted_header_keeps_its_whole_value_until_the_next_line(header):
     before = '23:59:59 "Rain eased."'
@@ -104,6 +167,17 @@ def test_quoted_command_header_waits_for_its_last_field():
         ('kie: item="one." ', None),
         ("; other=two'", None),
     ], expected_text=before + "\nexample -H 'Cookie: [REDACTED]'")
+
+
+def test_only_the_quoted_argument_is_masked_for_a_multipart_header():
+    text = 'example -H \'Cookie: item="one." ; other=two\' -H \'Accept: text/plain\'\n"Clear?"\n'
+    expected = 'example -H \'Cookie: [REDACTED]\' -H \'Accept: text/plain\'\n"Clear?"'
+    _check_every_split(text, expected)
+
+
+def test_inline_placeholder_does_not_expose_later_cookie_fields():
+    text = 'Send Cookie: $FEED_TOKEN ; other="two." ; last=three\n00:00:00 "Clear?"\n'
+    _check_every_split(text, 'Send Cookie: [REDACTED]\n00:00:00 "Clear?"')
 
 
 @pytest.mark.parametrize(("header", "separator", "first", "rest"), [
@@ -147,19 +221,8 @@ def test_unfinished_header_in_a_mapping_stops_at_the_line_end(quote, after):
 ])
 def test_streamed_and_returned_answers_mask_the_same_header(monkeypatch, prefix, masked_prefix):
     deltas = [prefix + 'Digest realm="East?" ', ', nonce="two"\n', '00:00:00 "Clear?"\n']
-    events = [{"type": "response.output_text.delta", "delta": delta} for delta in deltas]
-    events.append({"type": "response.completed", "response": {"output_text": "".join(deltas)}})
-    stream = BytesIO(b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events))
-    monkeypatch.setattr("kindex.llm.urllib.request.urlopen", lambda request, timeout: stream)
-    messages = _PrivateMessages(_OpenAIResponsesMessages(api_key="unused"))
-    shown = []
-    answer = messages.create(
-        model="sample", max_tokens=100, messages=[{"role": "user", "content": "Show the sample log."}],
-        on_text=shown.append,
-    )
     expected = masked_prefix + '[REDACTED]\n00:00:00 "Clear?"\n'
-    assert "".join(shown) == expected
-    assert answer.content[0].text == expected
+    assert _answer(monkeypatch, deltas) == (expected, expected)
     _check_every_split("".join(deltas), expected[:-1])
 
 
@@ -211,7 +274,8 @@ def test_inline_header_is_protected_before_its_first_quote(header, first):
 
 
 @pytest.mark.parametrize(("separator", "tail", "visible"), [
-    (" ", "Done.", " Done."),
+    # The inline privacy rules mask the scheme and token separately.
+    (" ", "Done.", " [REDACTED] Done."),
     ("\n", "Done.", ""),
     ("\r", "Done.", ""),
     (" ", "other=second", ""),
@@ -227,7 +291,7 @@ def test_only_inline_auth_allows_trailing_prose(separator, tail, visible):
 @pytest.mark.parametrize("separator", [" ", "\u00a0"])
 def test_inline_auth_and_following_prose_in_one_delta(separator):
     text = f"Report.{separator}Authorization: Bearer sample. Done.\nNext."
-    masked = f"Report.{separator}Authorization: [REDACTED] Done.\nNext."
+    masked = f"Report.{separator}Authorization: [REDACTED] [REDACTED] Done.\nNext."
     _check_stream([(text + "\n", masked)], expected_text=masked + "\n")
 
 

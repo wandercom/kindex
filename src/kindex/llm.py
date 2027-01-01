@@ -22,7 +22,7 @@ from .config import Config
 from .privacy import _ASSIGNMENT
 from .privacy import _AUTH as _INLINE_AUTH
 from .privacy import _HEADER as _CREDENTIAL_HEADER
-from .privacy import _PRIVATE_KEY, REDACTED, redact, redact_text
+from .privacy import _PLACEHOLDER, _PRIVATE_KEY, REDACTED, redact, redact_text
 from .privacy import redacting_print as print
 
 
@@ -61,13 +61,14 @@ class _PrivateMessages:
         response = self._messages.create(**kwargs)
         blocks = getattr(response, "content", None)
         if isinstance(blocks, list):
+            redact_answer = _redact_stream_text if on_text is not None else redact_text
             cleaned = []
             for block in blocks:
                 if isinstance(block, dict):
                     cleaned.append(redact(block))
                 elif isinstance(getattr(block, "text", None), str):
                     projected = copy.copy(block)
-                    projected.text = redact_text(block.text)
+                    projected.text = redact_answer(block.text)
                     cleaned.append(projected)
                 else:
                     cleaned.append(block)
@@ -372,6 +373,8 @@ _STREAM_HEADER = re.compile(
     _CREDENTIAL_HEADER.flags,
 )
 _HEADER_LABEL = re.compile(r"""(?:\d{2}:\d{2}:\d{2}[ \t]+)?[>"'` \t]*""")
+_QUOTED_LABEL = re.compile(r"""(["'])[\w-]+:\1""")
+_QUOTED_ARGUMENT = re.compile(r"""(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*')(?=\s|\Z)""")
 # A header in a mapping can have a quoted name as well as a quoted value.
 # Use the privacy policy's field names, even before a closing quote arrives.
 _FIELD_START = re.compile(
@@ -381,18 +384,31 @@ _FIELD_START = re.compile(
 _LINE_END = re.compile(r"[\r\n]|\Z")
 
 
+def _quoted_label(match: re.Match[str]) -> bool:
+    # In '"Password:" prompt', the quote closes the label. In a mapping
+    # such as '"Password": "value"', the colon is outside the quoted name.
+    return match.start() > 0 and bool(_QUOTED_LABEL.match(match.string, match.start() - 1))
+
+
 def _stream_headers(text: str) -> Iterator[tuple[re.Match[str], int]]:
     """Yield each header and the end of the text it should replace."""
     header = _STREAM_HEADER.search(text)
     while header:
-        # A value consumes the rest of its line, which can include another
-        # header whose value starts on a later line. Search from the start
-        # of this value so we also protect that continuation.
-        following = _STREAM_HEADER.search(text, header.end("prefix"))
-        stop = header.end()
-        if following and ("\n" in header["prefix"] or "\r" in header["prefix"]):
-            stop = min(stop, following.start())
-        yield header, stop
+        argument = _QUOTED_ARGUMENT.match(text, header.start() - 1) if header.start() else None
+        if argument:
+            # Only the value inside this argument belongs to the header.
+            # Leave its closing quote and subsequent arguments in the text.
+            stop = argument.end() - 1
+            following = _STREAM_HEADER.search(text, argument.end())
+        else:
+            # An unquoted line can include another header whose value
+            # starts on a later line. Protect that continuation too.
+            stop = header.end()
+            following = _STREAM_HEADER.search(text, header.end("prefix"))
+            if following and ("\n" in header["prefix"] or "\r" in header["prefix"]):
+                stop = min(stop, following.start())
+        if not _quoted_label(header):
+            yield header, stop
         header = following
 
 
@@ -402,6 +418,9 @@ def _stream_fields(text: str) -> Iterator[tuple[re.Match[str], int, bool]]:
         return
     pos = 0
     while prefix := _FIELD_START.search(text, pos):
+        if _quoted_label(prefix):
+            pos = prefix.end()
+            continue
         field = _ASSIGNMENT.match(text, prefix.start())
         pos = field.end() if field else _LINE_END.search(text, prefix.end()).start()
         yield prefix, pos, field is not None
@@ -432,32 +451,50 @@ def _releasable(buffer: str) -> int:
         # The redactor accepts blank lines after the colon. Match a stand-in
         # value while the real one is pending, without changing the output.
         # Even when two headers overlap, do not cut inside either match.
-        for header, _ in _stream_headers(buffer + "x"):
-            protect(header.start(), header.end())
+        for header, stop in _stream_headers(buffer + "x"):
+            protect(header.start(), stop)
     for prefix, stop, complete in _stream_fields(buffer):
         protect(prefix.start(), stop if complete else stop + 1)
     return ends[-1] if ends else 0
 
 
-def _inline_auth_end(chunk: str) -> int:
-    """Keep prose after a single inline auth token once the whole line is known."""
-    line = re.split(r"[\r\n]", chunk, maxsplit=1)[0].rstrip()
-    if not _CREDENTIAL_HEADER.match(line):
-        return 0
-    boundary = _SENTENCE_END.search(line)
-    if not boundary or not _INLINE_AUTH.fullmatch(line[:boundary.start()].lstrip()):
-        return 0
-    # Quoted fields and additional headers are not trailing prose.
-    tail = line[boundary.end():]
-    if '"' in line or "'" in line or re.search(r"[,;=]", tail) or _STREAM_HEADER.search(tail):
-        return 0
-    return boundary.end()
+def _inline_credential(header: re.Match[str], stop: int) -> bool:
+    """Can the ordinary privacy rules handle this inline value in context?"""
+    text, start = header.string, header.start()
+    line_start = max(text.rfind("\n", 0, start), text.rfind("\r", 0, start)) + 1
+    if not text[line_start:start].strip() or "\n" in header["prefix"] or "\r" in header["prefix"]:
+        return False
+    field = _ASSIGNMENT.match(text, start, stop)
+    auth = _INLINE_AUTH.match(text, start, stop)
+    if stop < header.end():
+        # A quoted command argument can contain a multi-part cookie or
+        # Digest header. A partial assignment would expose the rest of it.
+        if auth:
+            return auth.end() == stop
+        if not field:
+            return False
+        # With a scheme such as Bearer, the assignment covers the scheme
+        # and the rest of the argument may be an environment variable.
+        rest = text[field.end():stop].strip()
+        return not rest or _PLACEHOLDER.fullmatch(rest) is not None
+    if auth:
+        end = auth.end()
+    elif field and _PLACEHOLDER.fullmatch(field["value"].strip("\"'")):
+        end = field.end()
+    else:
+        return False
+    tail = text[end:stop]
+    # Quotes, apostrophes and commas are all ordinary sentence characters.
+    # Additional parameters or another header still require whole-line masking.
+    if tail and not tail[0].isspace():
+        return False
+    return not re.search(r"[;=]", tail) and not _STREAM_HEADER.search(tail)
 
 
 def _mask_stream_header(header: re.Match[str], start: int, stop: int) -> str:
     """Mask the part of this header not covered by an earlier one."""
     prefix = header.string[start:header.end("prefix")]
-    if stop < header.end():
+    if stop < header.end() and ("\n" in prefix or "\r" in prefix):
         # A second header starts on the value line. Retain only the line
         # break, indentation and a recognizable label before that header.
         name = prefix.rstrip()
@@ -465,21 +502,11 @@ def _mask_stream_header(header: re.Match[str], start: int, stop: int) -> str:
         label = header.string[header.end("prefix"):stop]
         masked = name + REDACTED if name else ""
         return masked + spacing + (label if _HEADER_LABEL.fullmatch(label) else "")
-    masked = prefix + REDACTED
-    # Keep matching quotes around a header passed as one argument.
-    if start:
-        quote = header.string[start - 1]
-        if quote in ("'", '"') and header[0].endswith(quote):
-            return masked + quote
-    if end := _inline_auth_end(header[0]):
-        # The preceding sentence arrived in this same chunk.
-        if re.search(r'[.!?]"?[^\S\r\n]+\Z', header.string[:header.start()]):
-            masked += header[0][end:]
-    return masked
+    return prefix + REDACTED
 
 
-def _redact_stream_text(text: str) -> str:
-    """Apply the same whole-header masking to callbacks and the completed answer."""
+def _redacted_parts(text: str) -> Iterator[str]:
+    """Redact whole credentials before splitting text for a display callback."""
     if ":" in text:
         # Mask a multiline key before a header can consume its opening marker.
         text = _PRIVATE_KEY.sub(REDACTED, text)
@@ -488,12 +515,15 @@ def _redact_stream_text(text: str) -> str:
         for header, stop in _stream_headers(text):
             if stop <= cursor:
                 continue
+            if header.start() >= cursor and _inline_credential(header, stop):
+                continue
             start = max(cursor, header.start())
             parts.append(text[cursor:start])
             parts.append(_mask_stream_header(header, start, stop))
             cursor = stop
         parts.append(text[cursor:])
         text = "".join(parts)
+
     # A truncated quoted value has no closing delimiter for redact_text.
     # Mask through the line end without consuming the next bulletin.
     parts = []
@@ -504,7 +534,22 @@ def _redact_stream_text(text: str) -> str:
             cursor = stop
     if parts:
         text = "".join(parts) + text[cursor:]
-    return redact_text(text)
+
+    # A later quotation can make a label such as "Password:" look like
+    # a complete assignment. Keep the two quotations in separate calls
+    # to the privacy filter, including when the display filters them again.
+    cursor = 0
+    if ':"' in text or ":'" in text:
+        for field in _ASSIGNMENT.finditer(text):
+            if _quoted_label(field):
+                stop = field.end("prefix") + 1
+                yield redact_text(text[cursor:stop])
+                cursor = stop
+    yield redact_text(text[cursor:])
+
+
+def _redact_stream_text(text: str) -> str:
+    return "".join(_redacted_parts(text))
 
 
 def _read_stream(response, on_text) -> dict:
@@ -513,15 +558,26 @@ def _read_stream(response, on_text) -> dict:
     Redact each chunk before display and return the original response document.
     """
     buffer, final = "", None
-    at_line_start = True
+    previous = ""
 
     def show(chunk: str) -> None:
-        # If the preceding sentence already went to the callback, the
-        # line-based redactor would otherwise swallow the trailing prose.
-        if not at_line_start and (end := _inline_auth_end(chunk)):
-            on_text(redact_text(chunk[:end]))
-            chunk = chunk[end:]
-        on_text(_redact_stream_text(chunk))
+        # Keep the preceding punctuation for the line-anchored redactor.
+        # A second redaction by the display must not treat an inline name
+        # at the start of this chunk as a standalone header either.
+        context = previous if previous and previous != "\n" and _CREDENTIAL_HEADER.match(chunk) else ""
+        for cleaned in _redacted_parts(context + chunk):
+            if context:
+                cleaned = cleaned[1:]
+                context = ""
+                header = _CREDENTIAL_HEADER.match(cleaned)
+                if header and cleaned[header.end("prefix"):header.end()] != REDACTED:
+                    # The value is already safe. Keep a masked token with
+                    # its name, or keep an operational placeholder intact.
+                    value = header.end("prefix")
+                    cut = value + len(REDACTED) if cleaned.startswith(REDACTED, value) else cleaned.index(":")
+                    on_text(cleaned[:cut])
+                    cleaned = cleaned[cut:]
+            on_text(cleaned)
 
     for raw in response:
         line = raw.decode("utf-8", "replace").strip()
@@ -536,7 +592,7 @@ def _read_stream(response, on_text) -> dict:
             buffer += event.get("delta") or ""
             if cut := _releasable(buffer):
                 show(buffer[:cut])
-                at_line_start = buffer[cut - 1] == "\n"
+                previous = buffer[cut - 1]
                 buffer = buffer[cut:]
         elif kind == "response.completed":
             final = event.get("response")
