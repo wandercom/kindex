@@ -10,7 +10,10 @@ from __future__ import annotations
 import datetime
 import re
 import sqlite3
+from copy import copy
 from typing import TYPE_CHECKING
+
+from .trust import holds, state_mark, state_of, with_state
 
 if TYPE_CHECKING:
     from .store import Store
@@ -243,8 +246,8 @@ def list_conversations(
     rows = _conversation_rows(
         store, status=status, project_path=project_path, task_id=task_id)
     if status == "active":
-        rows = [row for row in rows if _is_live(row)]
-    return rows[:limit]
+        rows = [row for row in rows if _is_live(row) and holds(row)]
+    return with_state(store, rows[:limit])
 
 
 def _conversation_rows(
@@ -277,12 +280,33 @@ def _conversation_rows(
     return [store._row_to_dict(row) for row in store.conn.execute(q, params).fetchall()]
 
 
+def _join_deadline(value: str | None) -> datetime.datetime | None:
+    """Parse explicit offsets for admission without changing shared expiry rules."""
+    if not value:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
 def join_conversation(store: Store, conversation: str, agent: str) -> dict:
     """Join a live conversation as a member. Idempotent; returns the member entry."""
     agent = (agent or "").strip()
     if not agent:
         raise ValueError("Agent is required to join a conversation")
-    node = get_conversation(store, conversation)
+    try:
+        node = get_conversation(store, conversation)
+    except TypeError:
+        # Name lookup compares local wall time with the stored deadline.
+        # Diagnose an expired offset without admitting anyone on a failed lookup.
+        named = _named(store, _slug(conversation))
+        if len(named) != 1:
+            raise
+        deadline = _join_deadline(named[0]["extra"].get("expires_at"))
+        if deadline and deadline.tzinfo and deadline <= _now_dt().astimezone(deadline.tzinfo):
+            raise ValueError(f"Conversation expired: {conversation}") from None
+        raise
     if not node:
         raise ValueError(f"Conversation not found: {conversation}")
 
@@ -292,13 +316,18 @@ def join_conversation(store: Store, conversation: str, agent: str) -> dict:
         if extra.get("coord_status") != "active":
             raise ValueError(f"Conversation is not active: {conversation}")
         members = _members_of(extra)
-        for member in members:
-            if member.get("agent") == agent:
-                joined["member"] = member
-                extra["members"] = members
-                return
-        entry = _member_entry(agent)
-        members.append(entry)
+        existing = next((m for m in members if m.get("agent") == agent), None)
+        entry = existing if existing is not None else _member_entry(agent)
+        # The room can expire while scanning members or preparing the entry.
+        deadline = _join_deadline(extra.get("expires_at"))
+        if deadline is not None:
+            now = _now_dt()
+            if deadline.tzinfo is not None:
+                now = now.astimezone(deadline.tzinfo)
+            if deadline <= now:
+                raise ValueError(f"Conversation expired: {conversation}")
+        if existing is None:
+            members.append(entry)
         extra["members"] = members
         joined["member"] = entry
 
@@ -335,7 +364,7 @@ def post_message(
     if snapshot.get("coord_status") != "active":
         raise ValueError(f"Conversation is not active: {conversation}")
     if _is_expired(snapshot.get("expires_at")):
-        end_conversation(store, node["id"], summary="Expired before post")
+        _archive_conversation(store, node, summary="Expired before post", expired_only=True)
         raise ValueError(f"Conversation expired: {conversation}")
 
     posted: dict = {}
@@ -431,6 +460,7 @@ def read_messages(
         "status": extra.get("coord_status", "active"),
         "task_id": extra.get("task_id", ""),
         "expires_at": extra.get("expires_at", ""),
+        "state": state_of(store, node).text(),
         "messages": returned,
         "total": total,
         "remaining": total - len(returned),
@@ -705,26 +735,80 @@ def end_conversation(store: Store, conversation: str, *, summary: str = "",
     if (node.get("extra") or {}).get("coord_status") == "ended":
         return node
 
-    ended: dict = {}
+    _archive_conversation(store, node, summary=summary, actor=actor)
+    return store.peek_node(node["id"])
+
+
+class _SkipExpiry(Exception):
+    """Roll back atomic_extra_update without touching updated_at."""
+
+
+class _ArchiveTransaction:
+    """Let update_node execute inside the enclosing atomic_extra_update."""
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.execute = connection.execute
+
+    def commit(self) -> None:
+        """Only the outer transaction commits, after message cleanup."""
+
+
+def _archive_conversation(store: Store, node: dict, *, summary: str,
+                          expired_only: bool = False,
+                          actor: str | None = None) -> bool:
+    """Return whether this writer archived an active conversation."""
+    ended = False
+    content = summary or node.get("content") or "Ended coordination conversation."
 
     def _mutate(extra: dict) -> None:
-        if extra.get("coord_status") == "ended":
-            return
-        if actor is not None and _is_live({"extra": extra}):
-            _require_participant(extra, actor, "end")
+        nonlocal ended
+        if expired_only:
+            # A post or another sweeper may have won since selection.
+            if (extra.get("coord_status") != "active"
+                    or not _is_expired(extra.get("expires_at"))):
+                raise _SkipExpiry
+            current = store.peek_node(node["id"])
+            if not current or current["type"] != "coordination":
+                raise _SkipExpiry
+            if current["status"] == "active":
+                # Use a private view so the original Store retains ownership
+                # of the transaction and logs only after a successful commit.
+                archive = copy(store)
+                archive._conn = _ArchiveTransaction(store.conn)
+                archive.update_node(node["id"], _log_activity=False,
+                                    status="archived", content=content)
+                ended = True
+            elif current["status"] != "archived":
+                raise _SkipExpiry
+            # Generic archival leaves messages behind. Finish cleanup without
+            # replacing its summary or counting a second archive.
+        else:
+            if extra.get("coord_status") == "ended":
+                return
+            if actor is not None and _is_live({"extra": extra}):
+                _require_participant(extra, actor, "end")
+            ended = True
         extra["coord_status"] = "ended"
         extra["ended_at"] = _now()
         if actor:
             extra["ended_by"] = actor.strip()
         extra["message_count"] = len(extra.get("messages") or [])
         extra["messages"] = []
-        ended["now"] = True
 
-    store.atomic_extra_update(node["id"], _mutate)
-    if ended:
-        content = summary or node.get("content") or "Ended coordination conversation."
+    try:
+        store.atomic_extra_update(node["id"], _mutate)
+    except _SkipExpiry:
+        return False
+    except KeyError:
+        # Another writer may have deleted the room after selection.
+        if expired_only and store.peek_node(node["id"]) is None:
+            return False
+        raise
+    if ended and expired_only:
+        store._log("update_node", node["id"], "", details={"fields": ["status", "content"]})
+    elif ended:
         store.update_node(node["id"], status="archived", content=content)
-    return store.peek_node(node["id"])
+    return ended
 
 
 def cleanup_expired_conversations(store: Store) -> int:
@@ -733,8 +817,10 @@ def cleanup_expired_conversations(store: Store) -> int:
     for node in _conversation_rows(store, status="active"):
         extra = node.get("extra") or {}
         if _is_expired(extra.get("expires_at")):
-            end_conversation(store, node["id"], summary="Expired coordination conversation.")
-            count += 1
+            if _archive_conversation(
+                store, node, summary="Expired coordination conversation.", expired_only=True
+            ):
+                count += 1
     return count
 
 
@@ -750,6 +836,7 @@ def format_conversations(conversations: list[dict]) -> str:
             f"  [{extra.get('coord_status', '?')}] {extra.get('name', conv['title'])}"
             f"{task} messages:{len(messages)} expires:{extra.get('expires_at', '')}"
             f" {conv['id'][:12]}"
+            f"{state_mark(conv) if extra.get('coord_status') != 'ended' else ''}"
         )
     return "\n".join(lines)
 
@@ -758,14 +845,15 @@ def format_messages(payload: dict, *, since_flag: str = "since_id=") -> str:
     """Render a read. ``since_flag`` is how the caller names the since id
     ("since_id=" for the MCP tool, "--since-id " for the CLI)."""
     messages = payload.get("messages") or []
+    mark = state_mark(payload) if payload.get("status") != "ended" else ""
     if not messages:
         earlier = int(payload.get("already_read") or 0)
         if earlier:
             return (f"No new messages ({earlier} already read; "
-                    f"pass {since_flag}0 to read them again).")
-        return "No messages."
+                    f"pass {since_flag}0 to read them again).{mark}")
+        return f"No messages.{mark}"
     lines = [
-        f"Conversation: {payload.get('name')} ({payload.get('status')})",
+        f"Conversation: {payload.get('name')} ({payload.get('status')}){mark}",
         f"Expires: {payload.get('expires_at', '')}",
     ]
     for msg in messages:

@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import statistics
 import subprocess
@@ -74,14 +75,25 @@ def conversation_files(locomo: Path, index: int, out: Path) -> tuple[list[dict],
     conv = item["conversation"]
     out.mkdir(parents=True)
     written = []
-    n = 1
-    while f"session_{n}" in conv:
+    numbers = [match[1] for key in conv if (match := re.fullmatch(r"session_([1-9][0-9]*)", key))]
+    # Canonical decimal strings sort numerically by length, then by digits.
+    numbers.sort(key=lambda digits: (len(digits), digits))
+    # Ingestion sorts filenames lexicographically. Use padded positions if
+    # padded IDs would exceed the common 255-byte filename limit.
+    width = max(3, len(numbers[-1])) if numbers else 3
+    use_positions = width + len("session_.json") > 255
+    if use_positions:
+        width = max(3, len(str(len(numbers))))
+    for position, n in enumerate(numbers, 1):
         record = {"id": f"session_{n}", "date": conv.get(f"session_{n}_date_time"),
                   "messages": [{"role": "user", "name": turn["speaker"], "content": turn["text"]}
                                for turn in conv[f"session_{n}"]]}
-        (out / f"session_{n:03d}.json").write_text(json.dumps(record))
+        # Ingestion stores no chunks when every message is blank.
+        if not any(str(message["content"] or "").strip() for message in record["messages"]):
+            continue
+        suffix = str(position) if use_positions else n
+        (out / f"session_{suffix.zfill(width)}.json").write_text(json.dumps(record))
         written.append(record)
-        n += 1
     questions = [qa["question"] for qa in item["qa"] if qa.get("category") != 5]
     digest = hashlib.sha256(json.dumps(written, sort_keys=True).encode()).hexdigest()
     return questions, digest
@@ -184,6 +196,8 @@ def main() -> None:
         root = Path(tmp)
         questions, workload = conversation_files(a.locomo, a.conversation, root / "conversations")
         questions = questions[: a.questions]
+        if not questions:
+            raise SystemExit("no questions to benchmark after excluding category 5 and applying --questions")
         (root / "questions.json").write_text(json.dumps(questions))
         report["workload"] = {"locomo_conversation": a.conversation, "sha256": workload,
                               "sessions": len(list((root / "conversations").iterdir())),
@@ -208,7 +222,8 @@ def main() -> None:
         env["XDG_CONFIG_HOME"] = str(root / "home" / ".config")
 
         store = root / "store"
-        seconds, done = kin(new, ["ingest", "conversations", "--directory", str(root / "conversations"),
+        seconds, done = kin(new, ["ingest", "conversations", "--limit", "0",
+                                  "--directory", str(root / "conversations"),
                                   "--data-dir", str(store), "--config", str(config)], env)
         if done.returncode:
             raise SystemExit(f"ingest failed: {done.stderr[-2000:]}")
@@ -261,7 +276,7 @@ def main() -> None:
                                            "first_text_seconds": summary(firsts[name], 2) if firsts[name] else None,
                                            "answered": len(times[name]), "failed": failed[name],
                                            "model": tokens,
-                                           "per_question": {k: round(v / len(questions)) for k, v in tokens.items()}}
+                                           "per_question": {k: v / len(questions) for k, v in tokens.items()}}
     text = json.dumps(report, indent=2)
     print(text)
     if a.out:

@@ -2,7 +2,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: BSL 1.1](https://img.shields.io/badge/license-BSL%201.1-green.svg)](LICENSE)
-[![v0.54.2](https://img.shields.io/badge/version-0.54.2-purple.svg)](https://github.com/wandercom/kindex/releases)
+[![v0.57.0](https://img.shields.io/badge/version-0.57.0-purple.svg)](https://github.com/wandercom/kindex/releases)
 [![PyPI](https://img.shields.io/pypi/v/kindex.svg)](https://pypi.org/project/kindex/)
 [![MCP Market](https://img.shields.io/badge/MCP%20Market-kindex-blue.svg)](https://mcpmarket.com/server/kindex)
 [![Tests](https://github.com/wandercom/kindex/actions/workflows/ci.yml/badge.svg)](https://github.com/wandercom/kindex/actions/workflows/ci.yml)
@@ -12,7 +12,7 @@
 
 Kindex does one thing. It knows what you know.
 
-Claude Code, Codex, Gemini CLI, Google Antigravity, OpenCode, Cursor, and other MCP-capable agents each remember for themselves, and none of them can read the others. Kindex is the local knowledge graph they all read and write: continuity across sessions and restarts, handoffs between vendors, shared decisions and constraints, and live coordination while several of them work at once. Available as a **free MCP plugin** or standalone CLI.
+Claude Code, Codex, Gemini CLI, Google Antigravity, OpenCode, Cursor, Grok Build, and other MCP-capable agents each remember for themselves, and none of them can read the others. Kindex is the local knowledge graph they all read and write: continuity across sessions and restarts, handoffs between vendors, shared decisions and constraints, and live coordination while several of them work at once. Available as a **free MCP plugin** or standalone CLI.
 
 > **Memory plugins capture what happened. Kindex captures what it means and how it connects.** Most memory tools are session archives with search. Kindex is a weighted knowledge graph with typed nodes, provenance, and decay, that surfaces constraints and decisions and manages exactly how much context to inject based on your available token budget.
 
@@ -101,7 +101,7 @@ Extras — combine in one install (`'kindex[mcp,llm,reminders]'`) or use `'kinde
 
 | Extra | Adds |
 |-------|------|
-| `mcp` | `kin-mcp` MCP server (for Claude Code, Codex, Gemini, Antigravity, OpenCode, Cursor, etc.) |
+| `mcp` | `kin-mcp` MCP server (for Claude Code, Codex, Gemini, Antigravity, OpenCode, Cursor, Grok Build, etc.) |
 | `llm` | Anthropic-powered extraction (`kin learn`, `kin ask`) |
 | `vectors` | sqlite-vec for semantic similarity search |
 | `reminders` | Natural-language time parsing for `kin remind` |
@@ -163,11 +163,17 @@ require the launcher's `--allow-kinbase-submit`; `--no-kinbase` omits Kinbase en
 See [repository-bound MCP](docs/mcp-lite.md)
 for configuration and the isolation boundary.
 
-The MCP server exposes 50+ native tools to supported clients: `search`, `add`, `context`, `show`, `ask`, `learn`, `link`, `edit`, `supersede`, `list_nodes`, `status`, `suggest`, `candidate_*`, `verify`, `invalidate`, `stale_check`, `graph_stats`, `graph_merge`, `dream`, `changelog`, `ingest`, `tag_start`, `tag_update`, `tag_resume`, `query_context`, `task_claim`, `coord_*`, `lock_acquire`, `lock_release`, `remind_*`, `mode_*`, and more.
+The full MCP server exposes 88 tools, including `search`, `add`, `context`, `show`, `ask`, `learn`, `link`, `edit`, `supersede`, `list_nodes`, `status`, `suggest`, `candidate_*`, `verify`, `invalidate`, `stale_check`, `graph_stats`, `graph_merge`, `dream`, `changelog`, `ingest`, `tag_start`, `tag_update`, `tag_resume`, `query_context`, `context_evidence_manifest`, `task_claim`, `coord_*`, `lock_acquire`, `lock_release`, `remind_*` and `mode_*`.
 
 For explicitly scoped read-only query preparation and optional additive retained
 evidence, see [query context](docs/query-context.md). The supported pilot paths
 are `kin context-query` and full MCP `query_context`.
+
+When a reviewer already has the exact retained evidence UUIDs, use
+[`kin context-evidence` or full MCP `context_evidence_manifest`](docs/query-context.md#selected-evidence-manifest).
+This read-only check returns current source, metadata and span commitments
+without source text. Require `status == "complete"` before using the entries.
+An `incomplete` result always has an empty list, even when only one ref failed.
 
 Offline recall cues are an experimental, disabled-by-default lexical sidecar.
 Explicitly prepare a bounded batch with `kin recall-cues build --limit 100`
@@ -301,6 +307,30 @@ Or hand-edit `~/.cursor/mcp.json`:
 
 Cursor integration includes MCP, always-applied rules, and native supervisor hooks. The adapter has automated boundary coverage; authenticated Cursor model delivery and IDE activity discovery remain unverified. No Cursor account is needed to use Kindex with the other supported agents. See [supervision and independent health](docs/supervisor-health.md).
 
+### Grok Build
+
+```bash
+kin setup-grok-mcp
+kin setup-grok-hooks               # writes ~/.grok/hooks/kindex.json
+kin setup-grok-rules --install     # writes ~/.grok/rules/kindex.md
+```
+
+Or hand-edit `~/.grok/config.toml`:
+```toml
+[mcp_servers.kindex]
+command = "kin-mcp"
+```
+
+Checked against grok 1.0.122 in real headless runs. What to expect from it:
+
+- Grok Build discards what a hook prints when a session starts or a prompt is
+  sent, so the graph context arrives with the session's first tool call. A
+  session that calls no tool gets the rules file and nothing else from Kindex.
+- Grok Build also runs the hooks and loads the MCP servers it finds in the Claude
+  and Cursor settings. Once `setup-grok-hooks` has run, Kindex's hooks for those
+  clients stay silent inside Grok Build, so nothing is recorded or shown twice.
+- A hook that fails or times out never blocks Grok Build.
+
 ### Remote agents (HTTPS behind Cloudflare Access)
 
 `kindex-remote` (extra `kindex[remote]`) serves your graph over streamable HTTP
@@ -405,6 +435,9 @@ kin setup-antigravity-md --install
 
 # Cursor — writes ~/.cursor/rules/kindex.mdc with alwaysApply: true
 kin setup-cursor-rules --install
+
+# Grok Build — writes ~/.grok/rules/kindex.md
+kin setup-grok-rules --install
 ```
 
 This adds session lifecycle rules (start/orient/during/segment/end), explicit capture triggers (discoveries, decisions, tasks, key files, notable outputs), and search-before-add discipline. The difference between "the agent has a knowledge graph" and "the agent actively maintains a knowledge graph" is this block.
@@ -441,8 +474,8 @@ With the directives active, the agent will:
 ### Actionable Reminders
 
 Reminders can carry shell commands, natural-language instructions, or a headless
-agent wakeup. Codex, Claude, Antigravity, Cursor, OpenCode and Muse can start or
-resume a turn using their documented CLI surfaces. Explicit session IDs and the
+agent wakeup. Codex, Claude, Antigravity, Cursor, OpenCode, Muse and Grok Build
+can start or resume a turn using their documented CLI surfaces. Explicit session IDs and the
 creation-time working directory are preserved. Codex can queue to the same
 session after a recognized active-writer conflict; queue acceptance is not
 execution confirmation. Other clients offer headless resume, not live injection.
@@ -609,6 +642,10 @@ authentication, authorization, or proof of reviewer identity. Candidate source
 text is retained only as a SHA-256 digest, and accepted, rejected, or expired
 candidates are reduced to minimal receipts. Human candidate output is visibly
 delimited because its content is untrusted.
+
+Use [`kin candidate replay` or full MCP `candidate_replay`](docs/human-guide.md#replay-a-proposed-correction-without-promoting-it)
+to compare a pending proposal with one exact target and selected evidence.
+Replay records no use. Its receipt cannot approve the proposal.
 
 Verification is also explicit and records asserted local audit text:
 
@@ -1198,7 +1235,7 @@ Code structure lives in the same graph as your decisions, watches, and constrain
 
 **Operational**: constraint (invariants), directive (soft rules), checkpoint (pre-flight), watch (attention flags)
 
-## CLI Reference (70+ commands)
+## CLI Reference (80+ commands)
 
 ### Core
 | Command | Description |
@@ -1460,12 +1497,15 @@ restore command.
 | `kin setup-opencode-mcp` | Install kindex MCP server into OpenCode |
 | `kin setup-cursor-mcp` | Install kindex MCP server into Cursor |
 | `kin setup-muse-mcp` | Install kindex MCP server into Muse |
+| `kin setup-grok-mcp` | Install kindex MCP server into Grok Build |
+| `kin setup-grok-hooks` | Install context, supervisor and session hooks into Grok Build |
 | `kin setup-cron` | Install periodic maintenance + dedicated reminder-check job (launchd/crontab) |
 | `kin setup-claude-md` | Output/install recommended CLAUDE.md kindex directives |
 | `kin setup-agents-md` | Output/install recommended AGENTS.md kindex directives (Codex, OpenCode) |
 | `kin setup-gemini-md` | Output/install recommended GEMINI.md kindex directives |
 | `kin setup-antigravity-md` | Output/install Antigravity/GEMINI.md kindex directives |
 | `kin setup-cursor-rules` | Output/install recommended Cursor rule (.mdc) for kindex |
+| `kin setup-grok-rules` | Output/install recommended Grok Build rule for kindex |
 | `kin stop-guard` | Stop hook guard for actionable reminders |
 | `kin doctor` | Health check with graph enforcement (`--fix`; `--fix-task-owners` audits and repairs eligible stale Claude task owners in the current project store) |
 | `kin migrate` | Import markdown topics into SQLite |

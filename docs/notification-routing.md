@@ -75,6 +75,7 @@ Supported `--wake` values and their headless operations:
 | Cursor | `cursor-agent -p` | `--resume ID` |
 | OpenCode | `opencode run` | `--session ID` |
 | Muse | `muse exec` | `--session-id ID` |
+| Grok Build | `grok -p` | `--resume ID` |
 
 The installed Antigravity, Cursor and Muse CLI must advertise the session flag
 in its help before Kindex submits a prompt. Missing or unsupported CLIs fail

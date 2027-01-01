@@ -4,6 +4,17 @@ from __future__ import annotations
 
 SCHEMA_VERSION = 16
 
+# Legacy imports can carry the successor marker without a status change.
+# Match canonical_status before ranking. SQLite returns false as numeric
+# zero and containers as text, so distinguish empty containers from IDs.
+SEARCH_FENCE = """{prefix}status NOT IN ('archived', 'superseded')
+    AND CASE
+        WHEN json_valid({prefix}extra) IS NOT 1 THEN 1
+        WHEN json_type({prefix}extra, '$.superseded_by') IN ('array', 'object')
+            THEN NOT EXISTS (SELECT 1 FROM json_each({prefix}extra, '$.superseded_by'))
+        ELSE coalesce(json_extract({prefix}extra, '$.superseded_by'), '') IN ('', 0)
+    END"""
+
 STANDINGS = ("unruled", "present", "prevalent", "exemplary", "enforced", "ratified", "authoritative")
 
 # Audience scopes for tenancy model
@@ -67,6 +78,8 @@ NODE_ID_SUGGESTION_SOURCES = frozenset({
     "dream-cycle-domain",
 })
 SUGGESTION_IDENTITY_KINDS = ("title", "node_id")
+# Cross-component link suggestions name the titles of two nodes in the graph.
+CROSS_COMPONENT_SUGGESTION_SOURCE = "cron-auto-suggest"
 
 # Edge types — bidirectional by convention
 EDGE_TYPES = (
@@ -239,7 +252,7 @@ CREATE TABLE IF NOT EXISTS suggestions (
     identity_kind TEXT NOT NULL DEFAULT 'title'
         CHECK (identity_kind IN ('title', 'node_id')),
     kind TEXT NOT NULL DEFAULT 'bridge',
-    status TEXT NOT NULL DEFAULT 'pending',  -- pending/accepted/rejected
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending/accepted/rejected/stale
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

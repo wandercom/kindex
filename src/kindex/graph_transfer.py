@@ -24,7 +24,8 @@ VERIFICATION_FIELDS = ("verified_at", "verified_by", "prov_method")
 # Deliberately exclude locks, actors, tasks, reminders and executable actions.
 LIFECYCLE_KEYS = (
     "expires", "expired_at", "referent_stale", "superseded_by", "supersedes",
-    "supersede_reason", "imported_verification", "imported_referent", "kinbase",
+    "supersede_reason", "end_reason", "imported_verification", "imported_referent",
+    "kinbase",
 )
 
 
@@ -172,7 +173,8 @@ def export_record(node: dict, edges: list[dict], visible_ids: set[str], *, publi
             record["prov_source"] = PureWindowsPath(source).name
         for key in ("intent", "prov_why", "prov_activity"):
             record.pop(key, None)
-        record["extra"].pop("supersede_reason", None)
+        for key in ("supersede_reason", "end_reason"):
+            record["extra"].pop(key, None)
         verification = record["extra"].get("imported_verification")
         if isinstance(verification, dict):
             record["extra"]["imported_verification"] = {
@@ -270,7 +272,7 @@ def _fields(item: dict) -> dict:
             fields["type"] = "concept"
     if "expires" in extra:
         _validate_expires(extra["expires"])
-    for key in ("expired_at", "supersedes", "superseded_by", "supersede_reason"):
+    for key in ("expired_at", "supersedes", "superseded_by", "supersede_reason", "end_reason"):
         if key in extra and not isinstance(extra[key], str):
             raise ValueError(f"{key} must be text")
     for key in ("referent_stale", "imported_verification", "imported_referent"):
@@ -374,9 +376,25 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
     bindings, changed = [], []
     store.conn.execute("BEGIN IMMEDIATE")
     try:
-        for item in items:
-            fields = _fields(item)
+        # An explicit ID may split its marker and declaration across records.
+        # Resolve these before SQLite fills in a default type on first insert.
+        prepared = [(item, _fields(item)) for item in items]
+        retired_ids = {item["id"] for item, fields in prepared
+                       if "id" in item and fields.get("extra", {}).get("superseded_by")}
+        declared_types = {item["id"]: fields["type"] for item, fields in prepared
+                          if item.get("id") in retired_ids and "type" in fields}
+        # A split declaration and marker describe one snapshot. Keep its
+        # supplied clock in either order so replay sees the original evidence.
+        declared_updates = {item["id"]: fields["updated_at"] for item, fields in prepared
+                            if item.get("id") in retired_ids and "updated_at" in fields}
+        pending_reactivations = set()
+        for item, fields in prepared:
             node_id = item.get("id")
+            successor = fields.get("extra", {}).get("superseded_by")
+            if successor or node_id in retired_ids:
+                # The marker determines status. A stale snapshot status must
+                # neither trigger reactivation checks nor overwrite retirement.
+                fields.pop("status", None)
             title = fields.get("title", "")
             if not node_id and not title.strip():
                 raise ValueError("Graph record requires an ID or title")
@@ -384,17 +402,36 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
             if isinstance(source, dict) and not node_id:
                 raise ValueError("Kinbase evidence requires an explicit source node ID")
             existing = _resolve(store, node_id) if node_id else _resolve(store, title, by_title=True)
+            if not existing and node_id in declared_types:
+                fields.setdefault("type", declared_types[node_id])
+            if not existing and node_id in declared_updates:
+                fields.setdefault("updated_at", declared_updates[node_id])
             validate_storage_node_type(fields.get("type", (existing or {}).get("type", "concept")))
             node_id = existing["id"] if existing else node_id or _uuid()
+            # Legacy titles can bind to nodes created earlier in this file.
+            # Only the actual resolved ID can discharge a replay check.
+            if successor:
+                retired_ids.add(node_id)
             bindings.append((node_id, item.get("edges", [])))
             if existing:
+                old_extra = existing.get("extra") or {}
+                if (old_extra.get("superseded_by") and existing["status"] != "active"
+                        and fields.get("status") == "active"):
+                    # Never apply the active status. Require a matching marker
+                    # in this snapshot before committing the transaction.
+                    fields.pop("status")
+                    pending_reactivations.add(node_id)
                 _protect(existing, fields)
                 incoming_extra = fields.pop("extra", {})
-                old_extra = existing.get("extra") or {}
                 if not replace and any(k in old_extra and old_extra[k] != v for k, v in incoming_extra.items()):
                     raise ValueError(f"Import conflict for {node_id}: lifecycle metadata")
                 if incoming_extra:
                     fields["extra"] = {**old_extra, **incoming_extra}
+                # A partial update retains the marker even on legacy rows
+                # whose stored status still says active.
+                if old_extra.get("superseded_by"):
+                    successor = old_extra["superseded_by"]
+                    fields.pop("status", None)
                 if not replace:
                     # Weight is this graph's own attention state, and it decays
                     # here: a merge keeps it rather than calling every node
@@ -403,13 +440,21 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
                 fields = {k: v for k, v in fields.items() if v != existing.get(k)}
                 if not replace and any(existing.get(k) not in (None, "", [], {}) for k in fields if k != "extra"):
                     raise ValueError(f"Import conflict for {node_id}; inspect evidence before using --mode replace")
+
+            # An omitted updated_at leaves the source clock untouched. Stamping
+            # partial records with import time would conflict on dated replay.
+            # Apply the derived status after merge checks so adding a marker
+            # to an active node is an additive update.
+            if successor and (not existing or existing["status"] != "superseded"):
+                fields["status"] = "superseded"
+
+            if existing:
                 if not fields:
                     counts["skipped"] += 1
                     continue
                 store._check_lock(existing, actor=None, force=False, remedy="release the lock before importing")
                 # Even replacement cannot inherit the old claim's local verification.
                 fields.update({k: None for k in VERIFICATION_FIELDS})
-                fields.setdefault("updated_at", _now())
                 counts["updated"] += 1
             else:
                 fields.setdefault("title", "")
@@ -430,6 +475,8 @@ def import_records(store, items: list[dict], *, replace: bool = False, dry_run: 
             store._log_in_transaction(store.conn, "import_node", node_id, fields.get("title", ""))
             changed.append(node_id)
 
+        if pending_reactivations - retired_ids:
+            raise ValueError("Import cannot reactivate inactive knowledge")
         counts["edges"] = _import_edges(store, bindings, replace=replace)
         if counts["edges"]:
             store._log_in_transaction(store.conn, "import_edges", details={"count": counts["edges"]})

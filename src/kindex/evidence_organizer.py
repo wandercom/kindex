@@ -102,8 +102,12 @@ def _timestamp(value):
         return None
     if type(value) is not str or not _TIME.fullmatch(value):
         _fail()
+    # Python 3.10's fromisoformat accepts only three or six fractional digits.
+    comparison, _, fraction = value[:-1].partition(".")
+    if fraction:
+        comparison += "." + fraction.ljust(6, "0")
     try:
-        return datetime.fromisoformat(value[:-1] + "+00:00")
+        return datetime.fromisoformat(comparison + "+00:00")
     except ValueError:
         _fail()
 
@@ -209,6 +213,11 @@ def _payload(query, records):
             "records": [_position_record(record) for record in records]}
 
 
+def _folded_words(text):
+    """Match words before casefolding can introduce combining marks inside them."""
+    return {word.casefold() for word in _WORDS.findall(text)}
+
+
 def organize(request):
     """Pack connected whole-source correction groups under one exact cap."""
     _object(request, ("query", "records", "protected_ids", "budget_bytes", "order"))
@@ -229,7 +238,7 @@ def organize(request):
     positions = {node_id: position for position, node_id in enumerate(ids)}
     links = [(record["id"], link["to"], link["relation"]) for record in records for link in record["links"]]
     groups = _components(ids, links)
-    words = set(_WORDS.findall(request["query"].casefold()))
+    query_words = _folded_words(request["query"])
 
     def priority(group):
         matched = [positions[node_id] for node_id in group if node_id in protected]
@@ -238,7 +247,7 @@ def organize(request):
         if request["order"] == "native":
             return (1, min(positions[node_id] for node_id in group))
         ranks = [(_KINDS.index(by_id[node_id]["kind"]),
-                  -len(words & set(_WORDS.findall(by_id[node_id]["text"].casefold()))),
+                  -len(query_words & _folded_words(by_id[node_id]["text"])),
                   positions[node_id]) for node_id in group]
         return (1, *min(ranks))
 

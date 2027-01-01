@@ -186,7 +186,7 @@ Important boundary:
   `verify`, `invalidate`.
 - Session state: `tag_start`, `tag_update`, `tag_resume`.
 - Durable work: `task_add`, `task_list`, `task_done`, `task_claim`,
-  `task_release`.
+  `task_release`, `task_copy`.
 - Coordination: `coord_start`, `coord_join`, `coord_post`, `coord_read`,
   `coord_attach`, `coord_inject`, `coord_end`.
 - Locks and watches: `lock_acquire`, `lock_release`, `watch_add`,

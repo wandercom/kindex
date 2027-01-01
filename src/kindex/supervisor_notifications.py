@@ -3,6 +3,7 @@
 Transport acceptance never proves a banner was visible or a person read it.
 """
 from datetime import datetime, timezone
+from itertools import groupby
 import json
 import math
 import shlex
@@ -28,7 +29,7 @@ REASONS = {
     "dismissed_advice": "Repeated explicit dismissals warrant review of relevance; delivery alone does not demonstrate value.",
     "observation_unavailable": "Native session observation failed or recent activity could not be scoped; Kindex use and hook health are unverified for this evidence.",
 }
-AGENTS = {"claude", "codex", "opencode", "antigravity", "cursor", "unknown"}
+AGENTS = {"claude", "codex", "opencode", "antigravity", "cursor", "grok", "unknown"}
 SCRIPT = '''on run argv
     display notification (item 1 of argv) with title "Kindex needs attention" subtitle (item 2 of argv)
 end run'''
@@ -45,7 +46,7 @@ class _PersistentModel(BaseModel):
 class AlertScope(_PersistentModel):
     project_path: str | None
     session_id: str | None
-    agent: Literal["claude", "codex", "opencode", "antigravity", "cursor", "unknown"]
+    agent: Literal["claude", "codex", "opencode", "antigravity", "cursor", "grok", "unknown"]
 
 
 class NativeSources(_PersistentModel):
@@ -270,6 +271,17 @@ def submit_desktop(alert, cfg):
 
 def _alert(conn, row):
     record = _record(AlertRecord, row)
+    transports = {}
+    for name in TRANSPORTS:
+        receipt = conn.execute(
+            "SELECT * FROM health_alert_transports WHERE alert_id=? AND name=?", (record.id, name)
+        ).fetchone()
+        if receipt is not None:
+            transports[name] = _record(TransportRecord, receipt)
+    return _format_alert(record, transports)
+
+
+def _format_alert(record: AlertRecord, transports: dict[str, TransportRecord]):
     value = record.payload.model_dump(mode="json", exclude_unset=True)
     value.update({"id": record.id, "issue_id": record.issue_id,
                   "created_at": _iso(record.created_at), "updated_at": _iso(record.updated_at),
@@ -278,32 +290,93 @@ def _alert(conn, row):
                            "acknowledged" if record.acknowledged_at is not None else "unread",
                   "transports": {}})
     for name in TRANSPORTS:
-        row = conn.execute("SELECT * FROM health_alert_transports WHERE alert_id=? AND name=?", (record.id, name)).fetchone()
-        transport = _record(TransportRecord, row) if row else None
+        transport = transports.get(name)
         value["transports"][name] = {"attempted_at": _iso(transport.attempted_at) if transport else None,
                                      "accepted_at": _iso(transport.accepted_at) if transport else None,
                                      "error": transport.error if transport else None}
     return value
 
 
+def _joined_record(model, row):
+    # A snapshot can predate the claim_token migration. Let the model apply
+    # defaults for absent columns and reject missing required fields.
+    fields = model.model_fields
+    return _record(model, {key: row[key] for key in row.keys() if key in fields})
+
+
 def inbox_snapshot(conn):
-    rows = conn.execute("SELECT * FROM health_alerts ORDER BY created_at DESC,id LIMIT 1000").fetchall()
-    unread = conn.execute("SELECT count(*) FROM health_alerts WHERE acknowledged_at IS NULL AND resolved_at IS NULL").fetchone()[0]
-    return {"alerts": [_alert(conn, row) for row in rows], "unread_count": unread}
+    # Limit occurrences before joining their receipts. One statement keeps the
+    # global count, evidence and receipts in the same SQLite snapshot.
+    rows = conn.execute(
+        """WITH page AS (
+               SELECT *, (acknowledged_at IS NULL AND resolved_at IS NULL) AS unread
+               FROM health_alerts
+               ORDER BY unread DESC, created_at DESC, id
+               LIMIT 1000
+           )
+           SELECT page.*, t.*,
+                  (SELECT count(*) FROM health_alerts
+                   WHERE acknowledged_at IS NULL AND resolved_at IS NULL) AS unread_count
+           FROM page LEFT JOIN health_alert_transports AS t
+             ON t.alert_id = page.id AND t.name IN (?, ?)
+           ORDER BY page.unread DESC, page.created_at DESC, page.id""",
+        TRANSPORTS,
+    ).fetchall()
+    unread = rows[0]["unread_count"] if rows else 0
+    alerts = []
+    for _, matches in groupby(rows, key=lambda row: row["id"]):
+        occurrence = list(matches)
+        record = _joined_record(AlertRecord, occurrence[0])
+        transports = {row["name"]: _joined_record(TransportRecord, row)
+                      for row in occurrence if row["name"] is not None}
+        alerts.append(_format_alert(record, transports))
+    return {"alerts": alerts, "unread_count": unread}
 
 
 def transport_snapshot(conn, cfg):
     result = {}
+    lease_now = time.time()
     for name in TRANSPORTS:
-        row = conn.execute("SELECT * FROM health_alert_transports WHERE name=? AND attempted_at IS NOT NULL ORDER BY attempted_at DESC LIMIT 1", (name,)).fetchone()
+        # Live ownership comes first. Among unread alerts, show the newest
+        # expired claim or failure before any unrelated successful submission.
+        row = conn.execute(
+            """SELECT t.* FROM health_alert_transports AS t
+               LEFT JOIN health_alerts AS a ON a.id = t.alert_id
+               WHERE name=? AND attempted_at IS NOT NULL
+               ORDER BY CASE WHEN claim_until > ? THEN 0
+                             WHEN (claim_until IS NOT NULL OR t.error <> '')
+                                  AND a.id IS NOT NULL
+                                  AND a.acknowledged_at IS NULL AND a.resolved_at IS NULL THEN 1
+                             ELSE 2 END,
+                        attempted_at DESC,
+                        (a.acknowledged_at IS NOT NULL OR a.resolved_at IS NOT NULL),
+                        (a.id IS NOT NULL AND claim_until IS NOT NULL) DESC,
+                        CASE WHEN claim_until IS NULL AND
+                                  (accepted_at IS NOT NULL OR error <> '') THEN 0
+                             ELSE 1 END,
+                        claim_until DESC, alert_id LIMIT 1""",
+            (name, lease_now),
+        ).fetchone()
         record = _record(TransportRecord, row) if row else None
         enabled = cfg["enabled"] and cfg[name + "_enabled"]
+        if not enabled:
+            state = "disabled"
+        elif record is None:
+            state = "not_attempted"
+        elif record.claim_until is not None:
+            # A retry retains the previous outcome until the worker finishes.
+            state = "attempting" if record.claim_until > lease_now else "expired"
+        elif record.error:
+            state = "failed"
+        elif record.accepted_at is not None:
+            state = "submitted"
+        else:
+            state = "expired"
         result[name] = {"enabled": enabled,
                         "attempted_at": _iso(record.attempted_at) if record else None,
                         "accepted_at": _iso(record.accepted_at) if record else None,
                         "error": record.error if record else None,
-                        "state": "disabled" if not enabled else "not_attempted" if not record else
-                                 "failed" if record.error else "submitted" if record.accepted_at else "attempting"}
+                        "state": state}
     return result
 
 

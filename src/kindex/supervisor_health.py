@@ -127,9 +127,9 @@ def _scope(scope):
     if not isinstance(project, str) or not Path(project).is_absolute():
         raise ValueError("Health requires an absolute project_path")
     agent = scope.get("agent", "")
-    aliases = {"claude-code": "claude", "claude_code": "claude", "google-antigravity": "antigravity", "cursor-agent": "cursor"}
+    aliases = {"claude-code": "claude", "claude_code": "claude", "google-antigravity": "antigravity", "cursor-agent": "cursor", "grok-build": "grok"}
     agent = aliases.get(agent, agent)
-    if agent not in {"claude", "codex", "opencode", "antigravity", "cursor", "unknown"}:
+    if agent not in {"claude", "codex", "opencode", "antigravity", "cursor", "grok", "unknown"}:
         agent = "unknown"
     sid = scope.get("session_id", "")
     if not isinstance(sid, str) or not sid or len(sid) > 256 or any(ord(c) < 32 for c in sid):
@@ -566,7 +566,7 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--id", help="Stable local alert ID to acknowledge")
     parser.add_argument("--project", help="Absolute project path for explicit feedback")
-    parser.add_argument("--agent", choices=("claude", "codex", "opencode", "antigravity", "cursor"))
+    parser.add_argument("--agent", choices=("claude", "codex", "opencode", "antigravity", "cursor", "grok"))
     parser.add_argument("--session", help="Explicit host session ID for feedback")
     parser.add_argument("--verdict", choices=("useful", "dismissed", "acted_on"))
     args = parser.parse_args(argv)

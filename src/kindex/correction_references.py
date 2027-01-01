@@ -115,6 +115,18 @@ def _time(value):
     except ValueError: _fail()
 
 
+def _incoming_time(value):
+    # fromisoformat can carry excess offset minutes into the hour.
+    _str(value, 64)
+    if not re.search(r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\Z", value):
+        _fail()
+    try:
+        return _time(value)
+    except OverflowError:
+        # Applying the offset can move an otherwise valid date outside years 1–9999.
+        _fail()
+
+
 def _interval(start, end):
     try: validate_interval(start, end)
     except (ValueError, TypeError): _fail()
@@ -865,7 +877,10 @@ class _Resolver:
                     if old is None: path_states[key] = [state, identities]
                     else:
                         old[1].update(identities)
-                        if state == "unresolved": old[0] = state
+                        # A future-only successor contributes a fallback tier.
+                        # Keep effective corrections unless the claim is unresolved.
+                        if state == "unresolved" or (state == "resolved_chain" and old[0] != "unresolved"):
+                            old[0] = state
                     bodies.extend(selected)
                     if not bad: finals.extend(end)
                     unresolved = unresolved or bad
@@ -1029,7 +1044,7 @@ def _optional(resolver, groups, request, omissions, *, incoming_later=False):
             # only the newly navigated later source must be nonhistorical.
             seed = resolver.probe(node_id)
             if seed is None: continue
-            try: earlier = _time(seed["node"].get("prov_when"))
+            try: earlier = _incoming_time(seed["node"].get("prov_when"))
             except ReferenceError: continue
             rows = resolver.store.conn.execute("SELECT DISTINCT from_id,type FROM edges WHERE to_id=? AND type IN ('relates_to','context_of') ORDER BY type,from_id LIMIT ?", (node_id, remaining_rows + 1)).fetchall()
             # Refuse the opt-in rather than silently ranking a partial tail.
@@ -1041,7 +1056,7 @@ def _optional(resolver, groups, request, omissions, *, incoming_later=False):
                 if target in base_set or target in seen_targets: continue
                 info = resolver.probe(target, current=True)
                 if info is None: continue
-                try: later = _time(info["node"].get("prov_when"))
+                try: later = _incoming_time(info["node"].get("prov_when"))
                 except ReferenceError: continue
                 if not earlier < later <= resolver.at: continue
                 seen_targets.add(target)
@@ -1243,7 +1258,10 @@ def _evidence_shape(payload):
         if type(source["applicability"]) is not str or source["applicability"] not in statuses or type(source["body"]) is not str: _fail()
         metadata, ref = source["metadata"], source["reference"]
         _obj(metadata, (*_META, "extra"))
+        if type(metadata["title"]) is not str: _fail()
         if type(metadata["extra"]) is not dict or set(metadata["extra"])-set(_EXTRA): _fail()
+        extra = metadata["extra"]
+        if "referent_stale" in extra and type(extra["referent_stale"]) is not bool: _fail()
         if type(metadata["domains"]) is not list or any(type(tag) is not str for tag in metadata["domains"]): _fail()
         raw = source["body"].encode("utf-8")
         if _h(raw) != ref["body_sha256"] or _frame("metadata", metadata) != ref["metadata_sha256"] or ref["node_id"] in ids: _fail()

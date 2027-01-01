@@ -24,13 +24,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypedDict
+from typing import TYPE_CHECKING, Any, Callable, Protocol, TypedDict
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -1761,18 +1760,30 @@ def _drain_embedding_queue(store: Store, config: Config | None = None, *,
                                   None if not report_coverage else False)}
 
 
+def _load_sqlite_vec(store: Store) -> None:
+    """Load sqlite-vec into the store's connection unless it is loaded already."""
+    import sqlite3
+
+    try:
+        store.conn.execute("SELECT vec_version()").fetchone()
+        return
+    except sqlite3.OperationalError:
+        pass
+    import sqlite_vec
+    store.conn.enable_load_extension(True)
+    try:
+        sqlite_vec.load(store.conn)
+    finally:
+        store.conn.enable_load_extension(False)
+
+
 def _node_embedding_fresh(store: Store, node: dict, fingerprint: str) -> bool:
     text = _embedding_text_for_node(node)
     if not text:
         return True
     text_hash = _hash_text(text)
     try:
-        import sqlite_vec
-        store.conn.enable_load_extension(True)
-        try:
-            sqlite_vec.load(store.conn)
-        finally:
-            store.conn.enable_load_extension(False)
+        _load_sqlite_vec(store)
         rows = store.conn.execute(
             """SELECT m.text_hash, m.fingerprint, m.chunk_index, m.chunk_count,
                       v.node_id AS stored_vector
@@ -1851,6 +1862,7 @@ def select_reindex_nodes(
     fingerprint = embedding_fingerprint(store.config)
     ids = [row[0] for row in store.conn.execute(
         q.replace("SELECT *", "SELECT id", 1), params)]
+    stored = _stored_vector_ids(store)
     nodes: list[dict] = []
     page = 500
     for first in range(0, len(ids), page):
@@ -1858,17 +1870,60 @@ def select_reindex_nodes(
         placeholders = ",".join("?" for _ in chunk)
         by_id = {row["id"]: row for row in store.conn.execute(
             f"SELECT * FROM nodes WHERE id IN ({placeholders})", chunk)}
-        for node_id in chunk:
-            row = by_id.get(node_id)
-            if row is None:
-                continue
-            node = store._row_to_dict(row)
-            if _node_embedding_fresh(store, node, fingerprint):
+        page_nodes = [store._row_to_dict(by_id[node_id]) for node_id in chunk if node_id in by_id]
+        fresh = _fresh_node_ids(store, page_nodes, fingerprint, stored)
+        for node in page_nodes:
+            if node["id"] in fresh:
                 continue
             nodes.append(node)
             if limit and len(nodes) >= limit:
                 return nodes
     return nodes
+
+
+def _stored_vector_ids(store: Store) -> set[str]:
+    """Every vector id in the vec0 table, read in one scan (empty if none)."""
+    try:
+        _load_sqlite_vec(store)
+        return {row[0] for row in store.conn.execute("SELECT node_id FROM node_vectors")}
+    except Exception:
+        return set()
+
+
+def _fresh_node_ids(store: Store, nodes: list[dict], fingerprint: str,
+                    stored: set[str]) -> set[str]:
+    """Ids of the nodes _node_embedding_fresh would call fresh, judged in bulk.
+
+    _node_embedding_fresh joins node_vector_meta to the vec0 table, and
+    SQLite scans the virtual table for that join once per node: milliseconds
+    each, so a pass over every active node took tens of seconds. Here the
+    metadata is read in one query and vector presence comes from ``stored``.
+    """
+    if not nodes:
+        return set()
+    placeholders = ",".join("?" for _ in nodes)
+    meta: dict[str, list[dict]] = {}
+    try:
+        for row in store.conn.execute(
+            f"""SELECT node_id, vector_id, text_hash, fingerprint, chunk_index, chunk_count
+                FROM node_vector_meta WHERE node_id IN ({placeholders})""",
+            [node["id"] for node in nodes],
+        ):
+            meta.setdefault(row["node_id"], []).append({
+                "text_hash": row["text_hash"],
+                "fingerprint": row["fingerprint"],
+                "chunk_index": row["chunk_index"],
+                "chunk_count": row["chunk_count"],
+                "stored_vector": row["vector_id"] if row["vector_id"] in stored else None,
+            })
+    except Exception:
+        meta = {}
+    fresh = set()
+    for node in nodes:
+        text = _embedding_text_for_node(node)
+        if not text or _embedding_rows_fresh(meta.get(node["id"], []), _hash_text(text), fingerprint):
+            fresh.add(node["id"])
+    return fresh
 
 
 def estimate_reindex_cost(nodes: list[dict], config: Config | None = None) -> dict:
@@ -1941,11 +1996,7 @@ def validate_embedding_rebuild_target(store: Store) -> None:
         sqlite_vec.load(connection)
         connection.enable_load_extension(False)
         connection.execute(f"CREATE VIRTUAL TABLE probe USING vec0(embedding float[{dimensions}])")
-    store.conn.enable_load_extension(True)
-    try:
-        sqlite_vec.load(store.conn)
-    finally:
-        store.conn.enable_load_extension(False)
+    _load_sqlite_vec(store)
 
 
 def plan_embedding_rebuild(store: Store) -> tuple[list[dict], dict]:
@@ -2159,12 +2210,14 @@ def _vector_row_node(store: Store, vector_id: str) -> tuple[str, int | None]:
 
 
 def vector_search(store: Store, query: str, top_k: int = 10,
-                  min_similarity: float | None = None) -> list[dict]:
+                  min_similarity: float | None = None,
+                  keep: Callable[[dict], bool] | None = None) -> list[dict]:
     """Return nearest distinct live nodes, scanning at most 4096 chunks.
 
     The supplied similarity floor applies to each node's nearest chunk. A
     bounded scan can return fewer than top_k nodes if duplicate or stale chunks
     consume the ceiling; it does not establish completeness beyond that scan.
+    A node that ``keep`` turns down takes no place in top_k.
     """
     if top_k <= 0:
         return []
@@ -2244,6 +2297,8 @@ def vector_search(store: Store, query: str, top_k: int = 10,
             for node_id, match in sorted(best.items(), key=lambda item: item[1]["distance"]):
                 node = nodes.get(node_id)
                 if node is None or node.get("status") in {"superseded", "archived"}:
+                    continue
+                if keep is not None and not keep(node):
                     continue
                 node = dict(node)
                 node["vec_distance"] = match["distance"]
