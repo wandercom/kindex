@@ -499,9 +499,13 @@ def _reinforce_claimed(store, config, conversation_id, trace, injected,
     for item in parsed.get("observed", []) or []:
         if not isinstance(item, dict):
             continue
-        bare = injection_node_id(str(item.get("id") or ""))
-        node = injected_by_id.get(bare) if bare else None
-        if not node:
+        # The grader sees graph IDs, which can themselves start with "node:".
+        observed_id = str(item.get("id") or "")
+        node = injected_by_id.get(observed_id)
+        if node is None:
+            bare = injection_node_id(observed_id)
+            node = injected_by_id.get(bare) if bare else None
+        if node is None:
             continue
         category = str(item.get("category") or "used")
         if category not in _CATEGORY_RULES:
