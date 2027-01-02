@@ -310,19 +310,28 @@ def build_sample(store: "Store", *, limit: int = 200,
     minified bundles would measure the wrong thing. Ordered by id so the sample
     is stable across runs; an eval whose sample moves cannot detect regressions.
     """
-    rows = store.conn.execute(
+    # SQLite LENGTH stops at NUL. Count those strings in Python inside the
+    # predicate so LIMIT can still bound the sort of full descriptions.
+    conn = store.conn
+    # Re-registering a function can fail while another cursor is active.
+    functions = conn.execute("PRAGMA function_list")
+    functions.row_factory = None  # Read metadata as tuples even if the caller uses dicts.
+    if not any(row[0] == "kindex_eval_length" for row in functions):
+        conn.create_function("kindex_eval_length", 1, len, deterministic=True)
+    rows = conn.execute(
         """SELECT id, title, content FROM nodes
            WHERE status = 'active'
              AND type IN ('concept', 'decision', 'question', 'document')
-             AND LENGTH(content) BETWEEN ? AND ?
              AND id NOT LIKE 'code-sym-%'
              AND id NOT LIKE 'code-mod-%'
              AND id NOT LIKE 'file-%'
+             AND CASE WHEN INSTR(content, CHAR(0)) > 0 THEN kindex_eval_length(content)
+                      ELSE LENGTH(content) END BETWEEN ? AND ?
            ORDER BY id
            LIMIT ?""",
         (min_content_chars, max_content_chars, limit),
-    ).fetchall()
-    return [dict(r) for r in rows]
+    )
+    return [dict(row) for row in rows]
 
 
 def score_engine(engine_name: str, sample: list[dict], *,
