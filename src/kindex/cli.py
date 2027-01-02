@@ -941,6 +941,7 @@ def cmd_learn(args):
             print("No inbox directory.", file=sys.stderr)
             return
 
+        from .privacy import redact_text
         from .vault import parse_frontmatter
         count = 0
         for f in sorted(inbox_dir.glob("*.md")):
@@ -976,10 +977,11 @@ def cmd_learn(args):
                     start = content.strip()[:60].strip() + ("..." if len(content.strip()) > 60 else "")
                     title, number = start, 1
                     # Items can begin alike, and a title should name one note.
-                    while (there := store.get_node_by_title(title)) and there.get("content") != content:
+                    while store.get_node_by_title(title):
                         number += 1
                         title = f"{start} ({number})"
-                    if not there:
+                    if not store.conn.execute("SELECT 1 FROM nodes WHERE content = ?",
+                                              (redact_text(content),)).fetchone():
                         store.add_node(title=title, content=content, prov_source=str(f.name))
                         print(f"  Kept whole: {title}")
                         kept += 1

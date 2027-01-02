@@ -612,3 +612,35 @@ def test_inbox_items_that_begin_alike_get_their_own_titles(tmp_path, raw_reply, 
         store.close()
     assert sorted(n["content"].strip() for n in nodes) == sorted(set(bodies))
     assert len({n["title"] for n in nodes}) == 3
+
+
+def test_a_padded_title_is_not_taken_for_a_node_id(graph, model, monkeypatch):
+    store, _ = graph
+    other = store.add_node("Something else", "Unrelated.")
+    beta = store.add_node("Beta cache", "Described by hand.")
+    model([dict(LINK, from_title=f" {other} ", type="blocks")])
+    _learn(graph, monkeypatch)
+    assert not [e for e in store.edges_to(beta) if e["from_id"] == other]
+
+
+def test_an_inbox_item_seen_before_is_not_added_again_after_a_rename(tmp_path, raw_reply, monkeypatch):
+    from kindex import cli
+    raw_reply(dict(NOTHING, decisions=[{"title": "Keep the old queue"}]))
+    config = Config(data_dir=str(tmp_path / "data"))
+    config.inbox_dir.mkdir(parents=True)
+    start = "The same opening words for every item in this inbox, well past sixty characters, then "
+    # A secret is stored redacted, and must still be recognised.
+    second = start + "two, api_key=sk-ant-api03-" + "a1B2" * 12
+    monkeypatch.setattr("sys.argv", ["kin", "learn", "--from-inbox", "--data-dir", config.data_dir])
+    for name, body in (("0", start + "one"), ("1", second)):
+        (config.inbox_dir / f"{name}.md").write_text(body)
+    cli.main()
+    store = Store(config)
+    try:
+        [first] = [n for n in store.all_nodes(limit=10) if n["content"].strip().endswith("one")]
+        store.update_node(first["id"], title="Renamed")
+        (config.inbox_dir / "2.md").write_text(second)
+        cli.main()
+        assert len(store.all_nodes(limit=10)) == 2
+    finally:
+        store.close()
