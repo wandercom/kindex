@@ -58,7 +58,8 @@ it afresh without losing the thread:
    stand, what clearing may stop and how to start it again, and longer references.
 2. Kindex saves them as a paused session tag with linked nodes, recognized secrets
    redacted, together with Claude Code's own list of scheduled prompts and
-   background work.
+   background work. They are kept like any other Kindex note, so an embedding
+   provider that you have set up gets their redacted text too.
 3. The notes are read back whole, and the conversation is cleared. If a step before
    this fails, or the conversation went on meanwhile, nothing is cleared. For a few
    milliseconds after that last look something can still slip in, such as the word
