@@ -75,9 +75,9 @@ def legacy_manifest(config, kin_path: str) -> dict:
 
     Claude timeouts are seconds, as Codex hook timeouts are.
     """
-    from .setup import _kin_hook_command, _kin_stop_hook_command
+    from .setup import _kin_shell_command, _kin_stop_hook_command
     def command(args, seconds, stop=False):
-        build = _kin_stop_hook_command if stop else _kin_hook_command
+        build = _kin_stop_hook_command if stop else _kin_shell_command
         return {"type": "command", "command": build(kin_path, args), "timeout": seconds}
     # The hook must outlive the extraction request (llm.timeout) plus margin,
     # floor 10s.
@@ -102,7 +102,8 @@ def legacy_manifest(config, kin_path: str) -> dict:
 
 
 def _known_commands(config, kin_path):
-    from .setup import _kin_hook_command, _kin_stop_hook_command
+    from .setup import (_kin_shell_command, _kin_stop_hook_command,
+                        _profile_hook_command, _profile_stop_hook_command)
     commands = {h["command"] for entries in legacy_manifest(config, kin_path).values()
                 for entry in entries for h in entry["hooks"]}
     # Exact historical forms. Unknown wrappers remain visible for manual review;
@@ -118,8 +119,9 @@ def _known_commands(config, kin_path):
     for args in historical:
         for binary in dict.fromkeys(["kin", kin_path, *historical_binaries]):
             commands.add(f"{binary} {args}")
-            commands.add(_kin_hook_command(binary, shlex.split(args)))
-            commands.add(_kin_stop_hook_command(binary, shlex.split(args)))
+            for build in (_kin_shell_command, _kin_stop_hook_command,
+                          _profile_hook_command, _profile_stop_hook_command):
+                commands.add(build(binary, shlex.split(args)))
     commands.update(command.replace("\n", "\\n") for command in list(commands))
     return commands
 

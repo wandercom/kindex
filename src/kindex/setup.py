@@ -56,29 +56,48 @@ def _kin_shell_command(kin_path: str, args: list[str]) -> str:
     return " ".join(_shell_word(part) for part in [*_kin_command_parts(kin_path), *args])
 
 
-def _kin_hook_command(kin_path: str, args: list[str]) -> str:
-    """Build a hook command that loads shell exports before running kin."""
-    command = _kin_shell_command(kin_path, args)
-    script = f"source ~/.profile >/dev/null 2>&1 || true; exec {command}"
-    return f"/bin/bash -lc {shlex.quote(script)}"
+_STOP_ACTIVE_CHECK = (
+    "import json,sys; "
+    "raw=sys.stdin.read(); "
+    "\ntry:\n data=json.loads(raw or '{}') if raw.strip() else {}\n"
+    "except Exception:\n data={}\n"
+    "sys.exit(0 if data.get('stop_hook_active') else 1)"
+)
 
 
 def _kin_stop_hook_command(kin_path: str, args: list[str]) -> str:
-    """Build a Claude Stop hook command that avoids stop-hook recursion."""
-    command = _kin_shell_command(kin_path, args)
-    active_check = (
-        "import json,sys; "
-        "raw=sys.stdin.read(); "
-        "\ntry:\n data=json.loads(raw or '{}') if raw.strip() else {}\n"
-        "except Exception:\n data={}\n"
-        "sys.exit(0 if data.get('stop_hook_active') else 1)"
-    )
+    """Build a Claude Stop hook command that avoids stop-hook recursion.
+
+    The shell is not a login shell: no hook may load the user's shell profile
+    into an agent's run.
+    """
     script = (
         "payload=$(cat); "
-        f"if printf '%s' \"$payload\" | python3 -c {shlex.quote(active_check)}; "
+        f"if printf '%s' \"$payload\" | python3 -c {shlex.quote(_STOP_ACTIVE_CHECK)}; "
         "then exit 0; fi; "
-        "source ~/.profile >/dev/null 2>&1 || true; "
-        f"printf '%s' \"$payload\" | {command}"
+        f"printf '%s' \"$payload\" | {_kin_shell_command(kin_path, args)}"
+    )
+    return f"/bin/bash -c {shlex.quote(script)}"
+
+
+# What 0.57.0 and earlier wrote around every hook command. Kept only to
+# recognize an installed hook and replace it; nothing installs it now.
+_PROFILE_PREFIX = "source ~/.profile >/dev/null 2>&1 || true; "
+
+
+def _profile_hook_command(kin_path: str, args: list[str]) -> str:
+    """The hook command 0.57.0 and earlier installed."""
+    script = f"{_PROFILE_PREFIX}exec {_kin_shell_command(kin_path, args)}"
+    return f"/bin/bash -lc {shlex.quote(script)}"
+
+
+def _profile_stop_hook_command(kin_path: str, args: list[str]) -> str:
+    """The Claude Stop hook command 0.57.0 and earlier installed."""
+    script = (
+        "payload=$(cat); "
+        f"if printf '%s' \"$payload\" | python3 -c {shlex.quote(_STOP_ACTIVE_CHECK)}; "
+        f"then exit 0; fi; {_PROFILE_PREFIX}"
+        f"printf '%s' \"$payload\" | {_kin_shell_command(kin_path, args)}"
     )
     return f"/bin/bash -lc {shlex.quote(script)}"
 
@@ -142,7 +161,8 @@ def _codex_owned_commands(kin_path: str, recorded: CodexHookRecord | None = None
     for args in _CODEX_HOOK_ARGS:
         for binary in dict.fromkeys(["kin", kin_path, "/opt/homebrew/bin/kin", "/usr/local/bin/kin"]):
             commands.add(f"{binary} {args}")
-            commands.add(_kin_hook_command(binary, shlex.split(args)))
+            commands.add(_kin_shell_command(binary, shlex.split(args)))
+            commands.add(_profile_hook_command(binary, shlex.split(args)))
     return commands
 
 
@@ -155,7 +175,7 @@ def _codex_hook_manifest(kin_path: str) -> dict[str, dict]:
             "matcher": "*",
             "hooks": [{
                 "type": "command",
-                "command": _kin_hook_command(kin_path, ["prime", "--for", "hook", "--adapter", "codex"]),
+                "command": _kin_shell_command(kin_path, ["prime", "--for", "hook", "--adapter", "codex"]),
                 # Seconds, as every Codex hook timeout is: 5000 held a
                 # session start for over an hour on a stuck prime.
                 "timeout": 10,
@@ -165,7 +185,7 @@ def _codex_hook_manifest(kin_path: str) -> dict[str, dict]:
         "UserPromptSubmit": {
             "hooks": [{
                 "type": "command",
-                "command": _kin_hook_command(
+                "command": _kin_shell_command(
                     kin_path,
                     ["attention-hook", "--adapter", "codex", "--event", "UserPromptSubmit",
                      "--deadline-ms", "3500"],
@@ -177,7 +197,7 @@ def _codex_hook_manifest(kin_path: str) -> dict[str, dict]:
         "PostToolUse": {
             "hooks": [{
                 "type": "command",
-                "command": _kin_hook_command(
+                "command": _kin_shell_command(
                     kin_path,
                     ["attention-hook", "--adapter", "codex", "--event", "PostToolUse",
                      "--deadline-ms", "3500"],
@@ -379,11 +399,14 @@ def grok_hook_manifest(config: "Config", kin_path: str) -> dict[str, list]:
     Grok Build drops what SessionStart and UserPromptSubmit hooks print, so the
     session's memory context goes in with its first tool call, and the prompt
     hook only records the goal for the supervisor.
+
+    The commands run `kin` by its full path, without a login shell: no hook may
+    load the user's shell profile into an agent's run.
     """
     import math
 
     def entry(args: list[str], seconds: int) -> list:
-        return [{"hooks": [{"type": "command", "command": _kin_hook_command(kin_path, args),
+        return [{"hooks": [{"type": "command", "command": _kin_shell_command(kin_path, args),
                             "timeout": seconds}]}]
 
     return {
@@ -402,6 +425,7 @@ def grok_runs_own_hook(config: "Config", event: str) -> bool:
     Only the entry the installer writes counts, whichever `kin` it names and
     whatever its timeout is: a command that mentions the hook, one behind a
     matcher, one switched off or one whose Kindex does not start does not run it.
+    Installs from 0.57.0 and earlier wrapped the command in a login shell.
     """
     path = grok_hooks_path(config)
     switched_off = config.grok_path / "disabled-hooks"
@@ -413,32 +437,42 @@ def grok_runs_own_hook(config: "Config", event: str) -> bool:
     for entry in json.loads(path.read_text(encoding="utf-8"))["hooks"][event]:
         for hook in entry["hooks"]:
             command = hook["command"]
-            words = shlex.split(shlex.split(command)[-1].rpartition("; exec ")[2])
+            words = shlex.split(command)
+            wrapped = words[:2] == ["/bin/bash", "-lc"]
+            if wrapped:
+                words = shlex.split(words[-1].rpartition("; exec ")[2])
             program = words[:1] if words[1:2] != ["-m"] else words[:3]
             if not program or (Path(program[0]).name != "kin" and program[1:] != ["-m", "kindex.cli"]):
                 continue
             named = program[0] if len(program) == 1 else shlex.join(program)
             [expected] = grok_hook_manifest(config, named)[event]
             expected["hooks"][0]["timeout"] = hook.get("timeout")
-            if {**entry, "hooks": [hook]} == expected and _kindex_starts(program):
+            if wrapped:
+                args = shlex.split(expected["hooks"][0]["command"])[len(program):]
+                expected["hooks"][0]["command"] = _profile_hook_command(named, args)
+            if {**entry, "hooks": [hook]} == expected and _kindex_starts(program, profile=wrapped):
                 return True
     return False
 
 
-def _kindex_starts(program: list[str]) -> bool:
+def _kindex_starts(program: list[str], *, profile: bool) -> bool:
     """Whether a `kin`, or an interpreter told to run Kindex, still has it.
 
     The one that runs now does. Another can outlive its package, which only
-    starting it shows.
+    starting it shows. This check can run inside an old copied hook, which has
+    loaded the shell profile; a hook that does not load it must start without
+    what only the profile may have added.
     """
+    env = dict(os.environ)
+    inherited = profile or env.pop("PYTHONPATH", None) is None
     found = shutil.which(program[0])
     if not found:
         return False
     running = sys.argv[0] if len(program) == 1 else sys.executable
-    if os.path.abspath(found) == os.path.abspath(running or ""):
+    if inherited and os.path.abspath(found) == os.path.abspath(running or ""):
         return True
     try:
-        return subprocess.run([found, *program[1:], "--version"], stdin=subprocess.DEVNULL,
+        return subprocess.run([found, *program[1:], "--version"], env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
@@ -614,7 +648,7 @@ def _antigravity_hook_config(kin_path: str) -> dict[str, Any]:
         "PreInvocation": [
             {
                 "type": "command",
-                "command": _kin_hook_command(
+                "command": _kin_shell_command(
                     kin_path,
                     ["agent-prime-hook", "--adapter", "antigravity", "--client", "antigravity"],
                 ),
@@ -622,7 +656,7 @@ def _antigravity_hook_config(kin_path: str) -> dict[str, Any]:
             },
             {
                 "type": "command",
-                "command": _kin_hook_command(
+                "command": _kin_shell_command(
                     kin_path,
                     ["supervisor-hook", "--adapter", "antigravity"],
                 ),
@@ -634,7 +668,7 @@ def _antigravity_hook_config(kin_path: str) -> dict[str, Any]:
                 "matcher": "*",
                 "hooks": [{
                     "type": "command",
-                    "command": _kin_hook_command(
+                    "command": _kin_shell_command(
                         kin_path,
                         [
                             "attention-hook",
@@ -653,7 +687,7 @@ def _antigravity_hook_config(kin_path: str) -> dict[str, Any]:
         "Stop": [
             {
                 "type": "command",
-                "command": _kin_hook_command(
+                "command": _kin_shell_command(
                     kin_path,
                     ["agent-stop-hook", "--adapter", "antigravity"],
                 ),
@@ -841,6 +875,9 @@ _OPENCODE_PLUGIN_JS = r'''// Kindex OpenCode plugin — installed by `kin setup-
 // repo's .kin/), mirroring the Claude/Codex SessionStart hooks.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+// The kin this was installed from. It runs directly, without a login shell:
+// the user's shell profile is never loaded into an agent's run.
+const KIN = ["kin"];
 export const KindexPlugin = async ({ directory, $, client }) => {
   const primeContexts = new Map();
   const turnChecks = new Map();
@@ -849,7 +886,7 @@ export const KindexPlugin = async ({ directory, $, client }) => {
   const windows = new Map();
   const goals = new Map();
   const supervisor = (sid) => new Promise((resolve) => {
-    const child = spawn("bash", ["-lc", "source ~/.profile >/dev/null 2>&1 || true; exec kin supervisor-hook --adapter opencode --json"],
+    const child = spawn(KIN[0], [...KIN.slice(1), "supervisor-hook", "--adapter", "opencode", "--json"],
       {cwd: directory, stdio: ["pipe", "pipe", "pipe"]});
     let out = "";
     const timer = setTimeout(() => {child.kill(); resolve("Kindex supervisor unavailable: hook timeout; no fresh lookback completed.");}, 20000);
@@ -867,7 +904,7 @@ export const KindexPlugin = async ({ directory, $, client }) => {
   });
   const runKin = async (args) => {
     try {
-      const res = await $`bash -lc ${"source ~/.profile >/dev/null 2>&1 || true; exec kin " + args}`
+      const res = await $`${[...KIN, ...args.split(" ")]}`
         .cwd(directory)
         .quiet()
         .nothrow();
@@ -994,13 +1031,15 @@ def install_opencode_hooks(config: "Config", dry_run: bool = False) -> list[str]
     because the MCP server's cwd is not the project's).
     """
     plugin_path = config.opencode_path / "plugin" / "kindex.js"
-    if plugin_path.exists() and plugin_path.read_text(encoding="utf-8") == _OPENCODE_PLUGIN_JS:
+    content = _OPENCODE_PLUGIN_JS.replace(
+        'const KIN = ["kin"];', f"const KIN = {json.dumps(_kin_command_parts(_find_kin_path()))};")
+    if plugin_path.exists() and plugin_path.read_text(encoding="utf-8") == content:
         return ["OpenCode plugin already installed"]
     verb = "Updated" if plugin_path.exists() else "Added"
     if dry_run:
         return [f"Would write Kindex OpenCode plugin to {plugin_path}"]
     plugin_path.parent.mkdir(parents=True, exist_ok=True)
-    plugin_path.write_text(_OPENCODE_PLUGIN_JS, encoding="utf-8")
+    plugin_path.write_text(content, encoding="utf-8")
     return [f"{verb} Kindex OpenCode plugin (kin prime on session start)",
             f"Wrote {plugin_path}"]
 
@@ -1032,7 +1071,7 @@ def _is_cursor_kindex_hook(entry: Any, args: list[str]) -> bool:
     try:
         parts = shlex.split(entry["command"])
         if len(parts) == 3 and Path(parts[0]).name == "bash" and parts[1] == "-lc":
-            prefix = "source ~/.profile >/dev/null 2>&1 || true; exec "
+            prefix = f"{_PROFILE_PREFIX}exec "
             if not parts[2].startswith(prefix):
                 return False
             parts = shlex.split(parts[2][len(prefix):])
@@ -1060,7 +1099,7 @@ def _configure_cursor_hooks(config: "Config", *, uninstall: bool, dry_run: bool)
     if data.get("version", 1) != 1:
         raise ValueError("Unsupported Cursor hooks version; existing configuration was not changed")
     kin_path = _find_kin_path()
-    command = _kin_hook_command(kin_path, _CURSOR_SUPERVISOR_ARGS)
+    command = _kin_shell_command(kin_path, _CURSOR_SUPERVISOR_ARGS)
     for event in _CURSOR_SUPERVISOR_EVENTS:
         entries = hooks.get(event, [])
         if not isinstance(entries, list):
@@ -1074,7 +1113,7 @@ def _configure_cursor_hooks(config: "Config", *, uninstall: bool, dry_run: bool)
                 entry["loop_limit"] = 1
             entries.append(entry)
         if not uninstall and event == "sessionStart":
-            entries.append({"command": _kin_hook_command(kin_path, _CURSOR_PRIME_ARGS), "timeout": 20})
+            entries.append({"command": _kin_shell_command(kin_path, _CURSOR_PRIME_ARGS), "timeout": 20})
         if entries:
             hooks[event] = entries
         else:
@@ -1538,7 +1577,7 @@ def _find_kin_path() -> str:
         return executable
     # Fallback to python -m
     import sys
-    return f"{sys.executable} -m kindex.cli"
+    return f"{shlex.quote(sys.executable)} -m kindex.cli"
 
 
 # ── .kin structured merge driver (project-level) ─────────────────────────

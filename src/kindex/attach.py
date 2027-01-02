@@ -537,7 +537,7 @@ def _invokes(command: str, subcommand: str, *, wrapper: bool = True) -> bool:
                 return True
             if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", program) and words[1:4] == ["-m", "kindex.cli", subcommand]:
                 return True
-            if wrapper and program == "bash" and words[1] == "-lc" and len(words) >= 3:
+            if wrapper and program == "bash" and words[1] in ("-c", "-lc") and len(words) >= 3:
                 if _invokes(words[2], subcommand, wrapper=False):
                     return True
         words = []

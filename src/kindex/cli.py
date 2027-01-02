@@ -82,15 +82,24 @@ class ConfigResolutionError(ValueError):
 
 
 def _config(args):
-    from .config import load_config
+    from functools import partial
+
+    from .config import GraphNotChosenError, launch_config, load_config
+
+    where = (getattr(args, "config", None), getattr(args, "project_path", None), getattr(args, "profile", None))
+    data_dir = getattr(args, "data_dir", None)
     try:
-        cfg = load_config(
-            getattr(args, "config", None),
-            project_path=getattr(args, "project_path", None),
-            profile=getattr(args, "profile", None),
-            data_dir=getattr(args, "data_dir", None),
-        )
+        # Scheduler entries cover every graph, so they have none to choose.
+        if str(getattr(args, "command", "")).startswith("setup-"):
+            load = partial(load_config, graph=False)
+        elif _is_hook_surface(args) and args.command not in ("cron", "remind"):
+            load = launch_config
+        else:
+            load = load_config
+        cfg = load(*where, data_dir)
     except ValueError as e:
+        if isinstance(e, GraphNotChosenError) and _is_hook_surface(args):
+            raise  # main() says it and exits 0
         # Unknown profile, ambiguous scope, or otherwise invalid config.
         raise ConfigResolutionError(str(e)) from e
     return cfg
@@ -3780,7 +3789,8 @@ def _profile_create(args):
         print("Error: --data-dir is required for profile create", file=sys.stderr)
         sys.exit(2)
 
-    from .config import _global_write_path, _resolve_path
+    from .config import (_config_unreadable, _effective_global_paths, _global_write_path, _resolve_path,
+                         _settings_at)
 
     # An explicit --config is the write target (mirrors `kin config set`);
     # otherwise fall through to the global kin.yaml discovery.
@@ -3795,14 +3805,26 @@ def _profile_create(args):
             sys.exit(1)
 
     # Round-trip the existing yaml: load, modify, dump — unknown keys survive.
-    data = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path.exists() else {}
-    profiles = data.get("profiles") or {}
+    # What can't be read may hold profiles, so this may not be the first.
+    try:
+        found = next(filter(None, map(_settings_at, [path] if explicit else _effective_global_paths())), None)
+        data = found[1] if found else {}
+        profiles = {} if data.get("profiles") is None else data["profiles"]
+        if not isinstance(profiles, dict):
+            raise _config_unreadable(path, "`profiles` is not a mapping")
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     if name in profiles:
         print(f"Error: profile '{name}' already exists in {path}", file=sys.stderr)
         sys.exit(1)
 
     roots = [r.strip() for r in (getattr(args, "roots", None) or "").split(",")
              if r.strip()]
+    if not profiles or getattr(args, "set_default", False):
+        # Before the first profile no launch could select one, so there is no
+        # earlier choice to ask about.
+        data["default_graph_confirmed"] = True
     profiles[name] = {"data_dir": profile_data_dir, "roots": roots}
     data["profiles"] = profiles
     if getattr(args, "set_default", False):
@@ -6826,6 +6848,24 @@ def cmd_tag(args):
 
 # ── setup ─────────────────────────────────────────────────────────────
 
+def _print_hook_environment_notice(args) -> None:
+    """Name the Kindex selections that hooks see only if the agent inherits them.
+
+    A hook can't always tell that one is missing (see config.launch_profile).
+    Setup runs in the user's shell, where it is still set.
+    """
+    if getattr(args, "uninstall", False):
+        return
+    for name, instead in (
+        ("KIN_PROFILE", "`default_profile` or a profile's `roots` in kin.yaml, "
+                        "or `profile:` in the project's .kin/config"),
+        ("KIN_AGENT_ID", "`agent_id` in kin.yaml"),
+    ):
+        if os.environ.get(name):
+            print(f"  Warning: {name} is set in this shell. Hooks use it only when the agent is "
+                  f"started with it. To have it always, use {instead}.")
+
+
 def cmd_setup_hooks(args):
     """Select/install one Claude adapter, preserving unrelated hook handlers."""
     from .claude_install import install
@@ -6834,6 +6874,7 @@ def cmd_setup_hooks(args):
                           uninstall=getattr(args, "uninstall", False),
                           retire_commands=getattr(args, "retire_command", None)):
         print(action)
+    _print_hook_environment_notice(args)
 
 
 def cmd_hook_rpc(args):
@@ -6951,6 +6992,7 @@ def cmd_setup_codex_hooks(args):
 
     for a in actions:
         print(f"  {a}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_codex_mcp(args):
@@ -7049,6 +7091,39 @@ def cmd_setup_claude_md(args):
         print(block)
 
 
+# The section that 0.57.0 and earlier put in every instruction block, with the
+# line that follows it. It sent agents to the user's shell profile.
+_PROFILE_INSTRUCTION = (
+    "### Startup environment\n"
+    "- At the start of each session, source `~/.profile` into the shell environment "
+    "before running project commands when feasible.\n"
+    "\n"
+    "### Session lifecycle\n"
+)
+
+
+def _drop_profile_instruction(path: Path) -> bool:
+    """Take the profile section out of an installed block; say whether it was there.
+
+    Only the exact text Kindex wrote goes, and only where Kindex wrote it: as
+    the first section under its own heading. The same words anywhere else are
+    the user's. The rest of the file, line endings included, keeps its bytes.
+    """
+    import re
+    raw = path.read_bytes()
+    kept = raw
+    for newline in (b"\n", b"\r\n"):
+        section = _PROFILE_INSTRUCTION.encode().replace(b"\n", newline)
+        kept = re.sub(rb"(?m)(^## Kindex (?:memory|\(REQUIRED[^\r\n]*)" + newline
+                      + rb"(?:(?!#)[^\n]*\n)*)" + re.escape(section),
+                      rb"\1### Session lifecycle" + newline, kept)
+    if kept == raw:
+        return False
+    path.write_bytes(kept)
+    print(f"Removed the instruction to load ~/.profile from {path}")
+    return True
+
+
 def cmd_setup_agents_md(args):
     """Output recommended AGENTS.md block for Codex/kindex integration.
 
@@ -7064,7 +7139,8 @@ def cmd_setup_agents_md(args):
         if agents_md.exists():
             existing = agents_md.read_text(encoding="utf-8")
             if any(marker in existing for marker in _KINDEX_BLOCK_MARKERS):
-                print(f"Kindex directives already present in {agents_md}")
+                if not _drop_profile_instruction(agents_md):
+                    print(f"Kindex directives already present in {agents_md}")
                 return
             with open(agents_md, "a", encoding="utf-8", newline="\n") as f:
                 f.write("\n" + block)
@@ -7107,7 +7183,8 @@ def cmd_setup_gemini_md(args):
         if gemini_md.exists():
             existing = gemini_md.read_text(encoding="utf-8")
             if any(marker in existing for marker in _KINDEX_BLOCK_MARKERS):
-                print(f"Kindex directives already present in {gemini_md}")
+                if not _drop_profile_instruction(gemini_md):
+                    print(f"Kindex directives already present in {gemini_md}")
                 return
             with open(gemini_md, "a", encoding="utf-8", newline="\n") as f:
                 f.write("\n" + block)
@@ -7150,6 +7227,7 @@ def cmd_setup_antigravity_hooks(args):
 
     for a in actions:
         print(f"  {a}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_antigravity_md(args):
@@ -7203,6 +7281,7 @@ def cmd_setup_opencode_hooks(args):
 
     for a in actions:
         print(f"  {a}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_cursor_mcp(args):
@@ -7227,6 +7306,7 @@ def cmd_setup_cursor_hooks(args):
     operation = uninstall_cursor_hooks if getattr(args, "uninstall", False) else install_cursor_hooks
     for action in operation(_config(args), dry_run=getattr(args, "dry_run", False)):
         print(f"  {action}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_cursor_rules(args):
@@ -7241,7 +7321,8 @@ def cmd_setup_cursor_rules(args):
         cfg = _config(args)
         rule_path = cfg.cursor_path / "rules" / "kindex.mdc"
         if rule_path.exists():
-            print(f"Kindex Cursor rule already present at {rule_path}")
+            if not _drop_profile_instruction(rule_path):
+                print(f"Kindex Cursor rule already present at {rule_path}")
             return
         rule_path.parent.mkdir(parents=True, exist_ok=True)
         rule_path.write_text(block, encoding="utf-8", newline="\n")
@@ -7264,6 +7345,7 @@ def cmd_setup_grok_hooks(args):
     operation = uninstall_grok_hooks if getattr(args, "uninstall", False) else install_grok_hooks
     for action in operation(_config(args), dry_run=getattr(args, "dry_run", False)):
         print(f"  {action}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_grok_rules(args):
@@ -7277,7 +7359,8 @@ def cmd_setup_grok_rules(args):
     if getattr(args, "install", False):
         rule_path = _config(args).grok_path / "rules" / "kindex.md"
         if rule_path.exists():
-            print(f"Kindex Grok Build rule already present at {rule_path}")
+            if not _drop_profile_instruction(rule_path):
+                print(f"Kindex Grok Build rule already present at {rule_path}")
             return
         rule_path.parent.mkdir(parents=True, exist_ok=True)
         rule_path.write_text(block, encoding="utf-8", newline="\n")
@@ -7393,9 +7476,6 @@ def _kindex_agents_md_block() -> str:
 
 Kindex is a persistent knowledge graph the user relies on as memory across \
 sessions. Use the tools of the `kindex` MCP server proactively, as described below.
-
-### Startup environment
-- At the start of each session, source `~/.profile` into the shell environment before running project commands when feasible.
 
 ### Session lifecycle
 1. **Start**: call `tag_start` with a name and focus for the current task, OR \
@@ -7735,7 +7815,6 @@ def _config_write(key: str, value: str, config_path: str | None = None,
         from .config import (
             _contained_resolve,
             _maybe_upgrade_kin_file,
-            _project_config_paths,
             resolve_project_root,
         )
         # Auto-upgrade old .kin file before searching local paths
@@ -7745,14 +7824,10 @@ def _config_write(key: str, value: str, config_path: str | None = None,
         # Only this project's own files. The read path also inherits from
         # ancestor directories; writing to the first ancestor found silently
         # reconfigured every sibling repository under it.
-        # Compared as the read path resolves them (a kin.yaml may be a
-        # symlink to another name).
-        own = {resolved for candidate in (root / ".kin" / "config", root / "kin.yaml",
-                                          root / "conv.yaml")
-               if (resolved := _contained_resolve(candidate)) is not None}
-        for p in _project_config_paths(root):
-            if p in own and p.exists():
-                path = p
+        for candidate in (root / ".kin" / "config", root / "kin.yaml", root / "conv.yaml"):
+            resolved = _contained_resolve(candidate)
+            if resolved is not None and resolved.exists():
+                path = resolved
                 break
         if path is None:
             path = root / ".kin" / "config"
@@ -7765,6 +7840,8 @@ def _config_write(key: str, value: str, config_path: str | None = None,
         data = {}
 
     _dotset(data, key, _coerce_value(value))
+    if key == "default_profile" and (config_path or global_):
+        data["default_graph_confirmed"] = True
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False), encoding="utf-8")
@@ -9189,9 +9266,11 @@ def _antigravity_repeat_invocation(adapter: str, payload) -> bool:
 
 def _degraded_hook_output(args, exc: BaseException) -> str:
     from .agent_adapters import normalize_adapter, render_hook_context
+    from .config import GraphNotChosenError
 
     command = getattr(args, "command", None)
-    remedy = getattr(exc, "remedy", "")
+    unchosen = isinstance(exc, GraphNotChosenError)
+    remedy = str(exc) if unchosen else getattr(exc, "remedy", "")
     line = (f"# kindex degraded: {type(exc).__name__} — "
             + (f"{remedy}; " if remedy else "")
             + "session starting without memory context")
@@ -9204,7 +9283,7 @@ def _degraded_hook_output(args, exc: BaseException) -> str:
     if _antigravity_repeat_invocation(adapter, getattr(args, "hook_payload", None)):
         return ""
     if command == "agent-prime-hook":
-        if adapter == "grok":
+        if adapter == "grok" and not (unchosen and _first_lately(args, exc)):
             # It runs before every tool call, so the same line would repeat all session.
             return ""
         rendered = render_hook_context(
@@ -9223,6 +9302,27 @@ def _degraded_hook_output(args, exc: BaseException) -> str:
         f"kindex degraded: {type(exc).__name__}", adapter=adapter, event=event) + "\n"
 
 
+def _first_lately(args, exc: BaseException) -> bool:
+    """Whether the ledger holds this failure of this hook once in ten minutes:
+    the event just recorded."""
+    from .config import load_config, read_degraded_events
+
+    try:
+        cfg = load_config(getattr(args, "config", None), project_path=getattr(args, "project_path", None))
+    except Exception:
+        cfg = None  # where _record_hook_failure wrote it, too
+    return sum(event.get("cmd") == _ledger_command(args) and event.get("error_class") == type(exc).__name__
+               for event in read_degraded_events(cfg, days=10 / (24 * 60))) <= 1
+
+
+def _ledger_command(args) -> str:
+    """The failed command. Grok Build's prime hook is told apart, because what
+    it says depends on what it said before (see _first_lately)."""
+    command = getattr(args, "command", None) or "unknown"
+    return (f"{command} --adapter grok" if command == "agent-prime-hook"
+            and getattr(args, "adapter", None) == "grok" else command)
+
+
 def _record_hook_failure(args, exc: BaseException) -> None:
     from .config import load_config, record_degraded
 
@@ -9235,7 +9335,7 @@ def _record_hook_failure(args, exc: BaseException) -> None:
         )
     except Exception:
         cfg = None
-    record_degraded(getattr(args, "command", None) or "unknown", exc,
+    record_degraded(_ledger_command(args), exc,
                     config=cfg, override_dir=getattr(args, "data_dir", None))
 
 
