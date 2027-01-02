@@ -345,7 +345,7 @@ def score_engine(engine_name: str, sample: list[dict], *,
             continue
 
         proposed = [
-            str(item.get("title") or item.get("question") or "")
+            str(item.get("title") or "").strip() or str(item.get("question") or "")
             for item in (result.concepts + result.decisions + result.questions)
         ]
         proposed = [p for p in proposed if p.strip()]
