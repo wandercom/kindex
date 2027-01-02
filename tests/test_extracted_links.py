@@ -580,3 +580,35 @@ def test_an_inbox_item_without_concepts_is_kept_whole(tmp_path, raw_reply, monke
     finally:
         store.close()
     assert parse_frontmatter(item)[0]["processed"]
+
+
+def test_a_padded_title_that_several_nodes_share_links_to_none(graph, model, monkeypatch):
+    store, cfg = graph
+    twins = [store.add_node("Alpha service", body) for body in ("One.", "Another.")]
+    beta = store.add_node("Beta cache", "Described by hand.")
+    model([dict(LINK, from_title=" Alpha service ", type="blocks")])
+    _learn(graph, monkeypatch)
+    assert not [e for e in store.edges_to(beta) if e["from_id"] in twins and e["type"] == "blocks"]
+    messages = [e["msg"] for e in read_degraded_events(cfg)]
+    assert any("several nodes" in msg for msg in messages)
+    assert not any("Alpha" in msg for msg in messages)
+
+
+def test_inbox_items_that_begin_alike_get_their_own_titles(tmp_path, raw_reply, monkeypatch):
+    from kindex import cli
+    raw_reply(dict(NOTHING, decisions=[{"title": "Keep the old queue"}]))
+    config = Config(data_dir=str(tmp_path / "data"))
+    config.inbox_dir.mkdir(parents=True)
+    start = "The same opening words for every item in this inbox, well past sixty characters, then "
+    bodies = [start + end for end in ("one", "two", "three", "two")]
+    for number, body in enumerate(bodies):
+        (config.inbox_dir / f"{number}.md").write_text(body)
+    monkeypatch.setattr("sys.argv", ["kin", "learn", "--from-inbox", "--data-dir", config.data_dir])
+    cli.main()
+    store = Store(config)
+    try:
+        nodes = store.all_nodes(limit=10)
+    finally:
+        store.close()
+    assert sorted(n["content"].strip() for n in nodes) == sorted(set(bodies))
+    assert len({n["title"] for n in nodes}) == 3

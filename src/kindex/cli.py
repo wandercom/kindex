@@ -971,14 +971,18 @@ def cmd_learn(args):
                 # The inbox keeps concepts. When the model found only something else
                 # (a decision, a question), the item itself is the note, as it is
                 # for `kin add`.
-                title = content.strip()[:60].strip() + ("..." if len(content.strip()) > 60 else "")
-                if (not extraction.get("concepts")
-                        and any(extraction.get(kind) for kind in
-                                ("decisions", "questions", "connections", "bridge_opportunities"))
-                        and (store.get_node_by_title(title) or {}).get("content") != content):
-                    store.add_node(title=title, content=content, prov_source=str(f.name))
-                    print(f"  Kept whole: {title}")
-                    kept += 1
+                if not extraction.get("concepts") and any(extraction.get(kind) for kind in (
+                        "decisions", "questions", "connections", "bridge_opportunities")):
+                    start = content.strip()[:60].strip() + ("..." if len(content.strip()) > 60 else "")
+                    title, number = start, 1
+                    # Items can begin alike, and a title should name one note.
+                    while (there := store.get_node_by_title(title)) and there.get("content") != content:
+                        number += 1
+                        title = f"{start} ({number})"
+                    if not there:
+                        store.add_node(title=title, content=content, prov_source=str(f.name))
+                        print(f"  Kept whole: {title}")
+                        kept += 1
 
             count += kept
             if failures and not kept:

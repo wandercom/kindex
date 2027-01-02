@@ -183,8 +183,16 @@ def _usable_connections(raw: Any, problems: list[str]) -> list[dict]:
 
 def linked_node(store, title: str) -> dict | None:
     """The node that one end of an extracted link names: the one with exactly
-    this title, or else the one it names without the spaces around it."""
-    return store.get_node_by_title(title) or store.get_node_by_title(title.strip())
+    this title, or else the only one it names without the spaces around it."""
+    from .store import AmbiguousTitleError
+    node = store.get_node_by_title(title)
+    if node or title == title.strip():
+        return node
+    try:
+        return store.resolve_node_for_write(title.strip())
+    except AmbiguousTitleError:
+        record_extraction_problems(["link to a title that several nodes have left out"], store.config)
+        return None
 
 
 def _usable_bridges(raw: Any, problems: list[str]) -> list[dict]:
