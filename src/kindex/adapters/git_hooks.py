@@ -153,9 +153,9 @@ def _commit_cutoff(since: str) -> int:
 
     instant = isoparse(since)
     seconds = int(instant.replace(microsecond=0).timestamp())
-    # Git timestamps are whole seconds. Check the original fraction because
-    # datetime drops digits beyond microseconds, e.g. .000000001.
-    if re.search(r"[.,]0*[1-9]", since):
+    # Git stores whole seconds. Only check the text for fractions lost beyond
+    # six decimal places (.000000001). A comma or dot can also precede HHMMSS.
+    if instant.microsecond or re.search(r"[.,]0{6,}[1-9]", since):
         seconds += 1
     return max(0, seconds)
 

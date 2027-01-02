@@ -108,28 +108,42 @@ def test_flower_placement_since(tmp_path, repo, seed):
     assert full == expected
 
 
+def check_cli_import(repo, data_dir, since, expected, tip):
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    result = subprocess.run(
+        [sys.executable, "-m", "kindex.cli", "ingest", "commits",
+         "--since", since, "--limit", "1", "--data-dir", data_dir],
+        cwd=repo, env={**os.environ, "PYTHONPATH": src},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"commits: {expected}" in result.stdout
+    with closing(Store(Config(data_dir=data_dir))) as store:
+        assert [node["extra"]["sha"] for node in store.all_nodes(node_type="session")] == [tip]
+
+
 @pytest.mark.parametrize("since", ["2024-02-28", " 2024-02-28 "])
 def test_date_only_since_replay_across_tip_time(tmp_path, repo, monkeypatch, since):
     record_placement(repo, "snapdragon", "2024-02-29T12:00:00Z")
     record_placement(repo, "lupin", "2024-02-28T09:21:36Z")
     tip = git(repo, "rev-parse", "HEAD")
     data_dir = str(tmp_path / "graph")
-    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
 
     # Move Git's clock past the tip's time of day without sleeping or changing HEAD.
     for now, expected in [("09:21:32", "1 created"), ("09:21:37", "no changes")]:
         clock = datetime.fromisoformat(f"2024-02-28T{now}+00:00")
         monkeypatch.setenv("GIT_TEST_DATE_NOW", str(int(clock.timestamp())))
-        result = subprocess.run(
-            [sys.executable, "-m", "kindex.cli", "ingest", "commits",
-             "--since", since, "--limit", "1", "--data-dir", data_dir],
-            cwd=repo, capture_output=True, text=True, timeout=10,
-        )
-        assert result.returncode == 0, result.stderr
-        assert f"commits: {expected}" in result.stdout
+        check_cli_import(repo, data_dir, since, expected, tip)
 
-    with closing(Store(Config(data_dir=data_dir))) as store:
-        assert [node["extra"]["sha"] for node in store.all_nodes(node_type="session")] == [tip]
+
+def test_cli_comma_since_matches_isoformat(tmp_path, repo):
+    noon = datetime.fromisoformat("2028-02-28T12:00:00+00:00")
+    record_placement(repo, "snapdragon | bed 1", "2028-02-28T12:00:01Z")
+    record_placement(repo, "lupin", noon.isoformat())
+    tip = git(repo, "rev-parse", "HEAD")
+    data_dir = str(tmp_path / "graph")
+    check_cli_import(repo, data_dir, noon.isoformat(sep=","), "1 created", tip)
+    check_cli_import(repo, data_dir, noon.isoformat(), "no changes", tip)
 
 
 @pytest.fixture(params=["native", "pre-2.37"])
@@ -150,6 +164,14 @@ def cutoff_repo(repo, monkeypatch, request):
 
 
 @pytest.mark.parametrize("since, expected", [
+    # datetime.isoformat(sep=...) can put a comma or dot before the hour.
+    ("2028-02-28T12:00:00+00:00", ["lupin"]),
+    ("2028-02-28,12:00:00+00:00", ["lupin"]),
+    ("2028-02-28.12:00:00+00:00", ["lupin"]),
+    ("20280228,120000Z", ["lupin"]),
+    ("20280228.120000Z", ["lupin"]),
+    ("2028-02-28,12:00:00.000000000Z", ["lupin"]),
+    ("2028-02-28.12:00:00,000000001Z", ["snapdragon | bed 1"]),
     ("2028-02-28T12:00:00.000Z", ["lupin"]),
     ("2028-02-28T12:00:00.5Z", ["snapdragon | bed 1"]),
     ("2028-02-28T07:00:00.000001-05:00", ["snapdragon | bed 1"]),
