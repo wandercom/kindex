@@ -12,14 +12,13 @@ import datetime
 import re
 from typing import TYPE_CHECKING
 
-from .privacy import redact_text
 from .sessions import get_tag, link_node_to_tag, list_tags, start_tag
 
 if TYPE_CHECKING:
     from .store import Store
 
 TAG_PREFIX = "crib-"
-_HEADING = re.compile(r"^# (Now|Restart|End|Reference:[ \t]*(.*?))[ \t]*$", re.MULTILINE)
+_HEADING = re.compile(r"^# (?:(Now|Restart|End)[ \t]*|Reference:([^\r\n]*))\r?$", re.MULTILINE)
 
 
 def parse_notes(text: str) -> tuple[str, str, list[tuple[str, str]]]:
@@ -43,11 +42,13 @@ def parse_notes(text: str) -> tuple[str, str, list[tuple[str, str]]]:
             raise ValueError(f'the notes have no "{name}" part where it belongs')
     references = []
     for heading, body in zip(headings[2:-1], bodies[2:]):
-        if heading[2] is None:
+        title = heading[2]
+        if title is None:
             raise ValueError(f'the notes have a second "{heading[1]}" part')
-        if not heading[2] or not body:
-            raise ValueError(f'the notes have a reference without a title or text: "{heading[2]}"')
-        references.append((heading[2], body))
+        title = title.strip()
+        if not title or not body:
+            raise ValueError(f'the notes have a reference without a title or text: "{title}"')
+        references.append((title, body))
     return bodies[0], bodies[1], references
 
 
@@ -58,6 +59,8 @@ def save_notes(store: Store, text: str, *, project_path: str, running: str = "")
     them all. A save that is cut short leaves no tag that looks complete. The tag
     starts paused: an active one would collect what other sessions capture.
     """
+    from .privacy import redact_text
+
     now, restart, references = parse_notes(text)
     if running.strip():
         references.append(("Scheduled prompts and background work, as Claude Code listed them",
