@@ -54,20 +54,163 @@ _AUTH = re.compile(
     r"(?P<prefix>\b(?:Authorization|Proxy-Authorization)[\"']?\s*[:=]\s*"
     r"[\"']?(?:Bearer|Basic|Token)\s+)(?P<value>[A-Za-z0-9._~+/=-]+)", re.I,
 )
-_HEADER = re.compile(r"^(?P<prefix>\s*(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie):\s*)[^\r\n]+", re.I | re.M)
+# Explicit assignments in prose, shell, JSON, YAML and URL query strings.
+# Environment key prefixes are recognized; *_env names are deliberately not.
+_ASSIGNMENT_NAME = (
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z][A-Za-z0-9_]*[_-])?"
+    r"(?:api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|"
+    r"client[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|"
+    r"password|passwd|private[_-]?key|authorization|proxy[_-]?authorization|"
+    r"cookie|set[_-]?cookie|secret)\b[\"']?"
+)
+_ASSIGNMENT_VALUE = r'''"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;&\}\"']+'''
+_INLINE_ASSIGNMENT = rf"{_ASSIGNMENT_NAME}[^\S\r\n]*[:=][^\S\r\n]*(?:{_ASSIGNMENT_VALUE})"
+# Match the start of the string or a line after CR, LF or CRLF. Keep
+# indentation separate so it can never consume the next header.
+_HEADER_START = r"(?<![^\r\n])[^\S\r\n]*"
+# Even when the matcher backtracks, one CRLF is only one line break.
+_LINE_BREAK = r"(?:\r\n|\r(?!\n)|\n)"
+_SYMBOL_MARKER = r"[^\x00-\x7f\w\s]"
+_LIST_MARKER = rf"(?:[-*+]|{_SYMBOL_MARKER})[^\S\r\n]+"
+_QUOTED_LABEL = (
+    r"""(?:'[^'=\\\r\n]+'|"[^"=\\\r\n]+"|"""
+    r"‘[^’=\\\r\n]+’|“[^”=\\\r\n]+”)"
+)
+# An '=' inside a Markdown link destination or autolink belongs to the URL.
+# Keep checking assignments in the label, after the link and in URL parameters.
+_INLINE_LINK = (
+    r"[*_]{0,3}(?:!?\[[^\]=\r\n]*\]\([^\r\n)]*\)|<https?://[^\s<>]+>)"
+    r"(?![*_]{0,3}[^\S\r\n]*=)"
+)
+_COOKIE_PAIR = r"[^\s=]+[^\S\r\n]*="
+# Walk all nested list markers before checking the item. Never backtrack to
+# treat an inner dash as prose, or strip a cookie name such as '- =value'.
+_LIST_PREFIX = rf"(?:(?!{_COOKIE_PAIR}){_LIST_MARKER})*(?!{_LIST_MARKER})"
+# Alphabetic units need a separator so an alphanumeric token or a bare
+# numeric credential cannot be mistaken for a measurement.
+_MEASUREMENT = r"[+-]?\d+(?:\.\d+)?(?:[^\S\r\n]*[°%]|[^\S\r\n]+[^\W\d_]+)"
+# Require a phrase at the start of a caption and after a colon, so a
+# short list or key/value pair stays protected. Commas can add one word.
+_CAPTION_WORD = r'[^\s\[\]{},:"=]+'
+_CAPTION_WORDS = rf"(?=\w){_CAPTION_WORD}(?:[^\S\r\n]+{_CAPTION_WORD})*"
+_MEASURED_LABEL = rf"{_CAPTION_WORDS}[^\S\r\n]*=[^\S\r\n]*{_MEASUREMENT}"
+_MEASURED_DETAIL = rf"(?:[^\S\r\n]+\({_MEASURED_LABEL}\))?"
+_PROSE_WORD = rf"\*{{0,3}}(?=\w){_CAPTION_WORD}"
+_CAPTION_LABEL = rf"(?:{_PROSE_WORD}|{_QUOTED_LABEL})"
+_PHRASE = rf"{_CAPTION_WORDS}[^\S\r\n]+{_CAPTION_WORD}"
+_CAPTION_PHRASE = (
+    # Quotes can enclose just a label or the whole phrase.
+    rf'(?:{_CAPTION_LABEL}(?:[^\S\r\n]+(?:{_CAPTION_WORD}|"[^"=\\\r\n]+"))+'
+    rf"""|"{_PHRASE}"|“{_PHRASE}”|'{_PHRASE}'|‘{_PHRASE}’)"""
+)
+_BRACKETED_CAPTION = (
+    rf"\[(?:{_CAPTION_LABEL}:[^\S\r\n]+)?{_CAPTION_PHRASE}"
+    rf"(?::[^\S\r\n]+{_CAPTION_PHRASE}|,[^\S\r\n]+{_CAPTION_WORDS})*"
+    rf"{_MEASURED_DETAIL}\]"
+)
+# A Markdown blockquote can contain a label and a phrase on the same
+# line. A YAML folded scalar would start its contents on the next line.
+_BLOCKQUOTE = (
+    rf"(?:>[^\S\r\n]*)+{_CAPTION_WORDS}:[^\S\r\n]+{_CAPTION_PHRASE}"
+    r"(?=[,\s]|\Z)(?![^\S\r\n]*=)"
+)
+# A list item or indented label can introduce prose. Require two words
+# before any comment. Only allow assignments that will be masked separately.
+_LABELED_PROSE = (
+    rf"(?:\*{{0,3}}{_CAPTION_WORDS}|{_QUOTED_LABEL}):[^\S\r\n]+"
+    rf"{_PROSE_WORD}(?:[^\S\r\n]+{_PROSE_WORD})+{_MEASURED_DETAIL}"
+    rf"(?:,[^\S\r\n]+(?:{_CAPTION_WORDS}|{_INLINE_ASSIGNMENT}))*"
+    r"[^\S\r\n]*(?=[\r\n]|\Z)"
+)
+# A closed label or task box followed by prose is not a YAML collection.
+# Match quoted words in full so a ']' inside a quoted item cannot end it.
+_LABEL_WORD = rf"(?:(?=\w){_CAPTION_WORD}|{_QUOTED_LABEL})"
+_ANNOTATED_PROSE = (
+    rf"\[(?: |{_LABEL_WORD}(?:[^\S\r\n]+{_LABEL_WORD})*"
+    rf"|{_MEASURED_LABEL})\]"
+    # Check for an assignment after any dash or bullet, including emphasis.
+    rf"[^\S\r\n]+{_LIST_PREFIX}(?!{_COOKIE_PAIR})\*{{0,3}}\w"
+)
+# A flat sequence ends at the first ']'. An apostrophe following a word
+# character is literal, so it cannot extend a label across the next one.
+# Nested or quoted items can contain ']' and need the final bracket.
+_YAML_SEQUENCE = (
+    r"""\[(?:[^\[\]"'\r\n]|(?<=\w)')*"""
+    r"""(?:(?:[\["]|(?<!\w)')[^\r\n]*)?\]"""
+)
+# YAML anchors and tags can precede a scalar. Protect a flow collection or
+# a cookie pair inside it, without treating an '=' after a task box as one.
+_YAML_VALUE = (
+    r"(?:[&!][^\s,\[\]{}]*[^\S\r\n]+"
+    rf"|(?:{_YAML_SEQUENCE}|\{{[^\r\n]*\}})[^\S\r\n]*(?:#|[\r\n]|\Z)"
+    r"|[\[{][^\]}\r\n]*=)"
+)
+_QUOTED_PROSE = (
+    # Punctuation can join a quoted label to a word or another quoted label.
+    # Require it outside the quotes and exclude assignment and escape syntax.
+    rf"""(?:{_QUOTED_LABEL}[^\w\s='"\\]+(?:\w|{_QUOTED_LABEL}(?![^\S\r\n]*=))"""
+    # A parenthesized annotation between a closed label and prose can
+    # contain a measurement such as "(angle=30°)".
+    rf"|{_QUOTED_LABEL}:?[^\S\r\n]+\(\w[^()\r\n]*\)[^\S\r\n]+\w"
+    # Check the first word after a label and any blockquote or list markers.
+    rf"|{_QUOTED_LABEL}:?[^\S\r\n]*{_LINE_BREAK}[^\S\r\n]*(?:>[^\S\r\n]*)*"
+    # A symbol such as an arrow can touch the text on the continuation line.
+    rf"(?:{_LIST_MARKER}|{_SYMBOL_MARKER})?"
+    r"(?:\[[^\[\]=\r\n]+\][^\S\r\n]+)?"  # Task box or bracketed annotation.
+    rf"(?:{_INLINE_LINK}|(?!{_COOKIE_PAIR})\*{{0,3}}"
+    rf"(?:\w|(?:{_QUOTED_LABEL}|`[^`=\r\n]+`)(?![^\S\r\n]*=)"
+    r"|\(\w[^)\r\n]*\)))"
+    # A second word can complete a cookie name ("session id=value").
+    # Check both leading tokens for assignment, allowing measurements later.
+    rf"|(?![^\s=]+(?:[^\S\r\n]+|{_LINE_BREAK}[^\S\r\n]*){_COOKIE_PAIR})"
+    # A wrap can separate the first two words only inside an open quote.
+    r"(?=[^\s=]+[^\S\r\n][^\w=\r\n]*\w"
+    rf"""|(?:'[^'\s=]+|"[^"\s=]+){_LINE_BREAK}[^\S\r\n]*\w)"""
+    # Leading apostrophes in elisions and decades need no closing quote.
+    r"(?:'(?:[^\W\d_]+|[0-9]0s)[^\S\r\n](?![^'\r\n]*'[^\S\r\n]*=)"
+    # Allow a matching quote on a later line of the same paragraph.
+    r"""|(?P<quote>['"])"""
+    rf"(?:(?!(?P=quote))[^\r\n]|{_LINE_BREAK}(?![^\S\r\n]*(?:{_LINE_BREAK}|\Z)))+"
+    r"(?P=quote)(?![^\S\r\n]*=)))"
+)
+# Both redaction passes must leave an empty heading's paragraph available
+# for independent credential checks. Links and annotated prose can be
+# indented, but a standalone bracketed caption could then be a YAML list.
+_EMPTY_COOKIE = (
+    rf"(?P<heading>(?P<indent>{_HEADER_START})Cookie:)"
+    rf"(?=(?:[^\S\r\n]*{_LINE_BREAK}){{2,}}"
+    rf"(?:[^\S\r\n]*{_LIST_PREFIX}"
+    rf"(?:{_INLINE_LINK}|{_ANNOTATED_PROSE}|{_BLOCKQUOTE}|{_LABELED_PROSE})"
+    # A quoted key at the heading's level starts a sibling field regardless
+    # of the format of its contents. Indented keys may belong to Cookie.
+    r"|(?!(?P=indent)[^\S\r\n]+)[^\S\r\n]*"
+    rf"(?:{_BRACKETED_CAPTION}|{_QUOTED_LABEL}:)[^\S\r\n]*(?:[\r\n]|\Z)"
+    # YAML permits a sequence dash aligned with its parent key. A mapping
+    # without the dash still needs deeper indentation to belong to Cookie.
+    # A Markdown heading starts a YAML comment, even if it contains a colon.
+    r"|(?!(?P=indent)-?[^\S\r\n]+(?!#{1,6}[^\S\r\n])\S[^\r\n]*:[^\S\r\n]+\S)"
+    # A scalar, including an aligned sequence item, can end in a YAML comment.
+    rf"(?!(?:[^\S\r\n]+|(?P=indent)-[^\S\r\n]+)(?:{_LIST_MARKER})*"
+    r"\S+(?:[^\S\r\n]+#|[^\S\r\n]*(?:[\r\n]|\Z)))"
+    rf"[^\S\r\n]*{_LIST_PREFIX}"
+    # A cookie name can contain apostrophes. Check the entire leading
+    # name for an assignment before interpreting quotes as a label.
+    rf"(?!{_YAML_VALUE}|{_COOKIE_PAIR})"
+    rf"""(?:[^\s"']|{_QUOTED_PROSE})))"""
+)
+_HEADER = re.compile(
+    _EMPTY_COOKIE + r"|"
+    rf"(?P<prefix>{_HEADER_START}(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie):\s*)[^\r\n]+",
+    re.I,
+)
 _KEY_DECLARATION = re.compile(
     r"(?P<prefix>\bAPI[ _-]?(?:key|token)\s+is\s+)"
     r"(?P<value>[^\s,;]+)", re.I,
 )
-# Explicit assignments in prose, shell, JSON, YAML and URL query strings.
-# Environment key prefixes are recognized; *_env names are deliberately not.
 _ASSIGNMENT = re.compile(
-    r"(?P<prefix>(?<![A-Za-z0-9_])(?:[A-Za-z][A-Za-z0-9_]*[_-])?"
-    r"(?:api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|"
-    r"client[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|"
-    r"password|passwd|private[_-]?key|authorization|proxy[_-]?authorization|"
-    r"cookie|set[_-]?cookie|secret)\b[\"']?\s*[:=]\s*)"
-    r'''(?P<value>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;&\}\"']+)''', re.I,
+    _EMPTY_COOKIE + r"|"
+    rf"(?P<prefix>{_ASSIGNMENT_NAME}\s*[:=]\s*)(?P<value>{_ASSIGNMENT_VALUE})",
+    re.I,
 )
 
 
@@ -95,7 +238,7 @@ def redact_text(text: str) -> str:
         return text
     text = mask_known_secrets(text)
     text = _PRIVATE_KEY.sub(REDACTED, text)
-    text = _HEADER.sub(lambda m: m["prefix"] + REDACTED, text)
+    text = _HEADER.sub(lambda m: m["heading"] or m["prefix"] + REDACTED, text)
     text = _KEY_DECLARATION.sub(lambda m: m["prefix"] + _hidden(m["value"]), text)
     text = _URL_USERINFO.sub(lambda m: m["scheme"] + REDACTED + "@", text)
     text = _URL_CREDENTIAL.sub(lambda m: m["prefix"] + _hidden(m["value"]), text)
@@ -103,6 +246,8 @@ def redact_text(text: str) -> str:
     text = _AUTH.sub(lambda m: m["prefix"] + _hidden(m["value"]), text)
 
     def assignment(match: re.Match) -> str:
+        if match["heading"]:
+            return match["heading"]
         value = match["value"]
         quote = value[0] if value[:1] in ("'", '"') else ""
         inside = value[1:-1] if quote else value
