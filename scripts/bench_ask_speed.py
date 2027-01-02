@@ -31,11 +31,11 @@ import os
 import platform
 import re
 import shutil
-import statistics
 import subprocess
 import sys
 import tempfile
 import time
+from fractions import Fraction
 from pathlib import Path
 
 MCP_DRIVER = r"""
@@ -60,8 +60,16 @@ print(json.dumps({"seconds": times, "chars": sizes}))
 
 def summary(values: list[float], digits: int = 3) -> dict:
     values = sorted(values)
-    p90 = values[min(len(values) - 1, round(0.9 * (len(values) - 1)))]
-    return {"n": len(values), "min": round(values[0], digits), "median": round(statistics.median(values), digits),
+    n = len(values)
+    p90 = values[min(n - 1, round(0.9 * (n - 1)))]
+    mid = n // 2
+    if n % 2:
+        median = round(values[mid], digits)
+    else:
+        # A float midpoint can round onto a decimal tie before display rounding.
+        midpoint = (Fraction(values[mid - 1]) + Fraction(values[mid])) / 2
+        median = float(round(midpoint, digits))
+    return {"n": n, "min": round(values[0], digits), "median": median,
             "p90": round(p90, digits), "max": round(values[-1], digits)}
 
 
