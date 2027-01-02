@@ -3,6 +3,8 @@
 
 Usage: PYTHONHASHSEED=0 PYTHONPATH=src python scripts/future_recall_ablation.py --work-dir NEW_DIR
 Validator executes only after implementation and this runner are frozen.
+Verify runner v2 with `python3 qa/freeze_manifest.py` before evaluation.
+TEST_FREEZE.sha256 records the original runner, before manifest preflight.
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import socket
 import statistics
 import sys
@@ -41,10 +44,26 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def read_manifest(path):
+    contents = path.read_text()
+    if not contents.strip():
+        raise ValueError(f'Empty freeze manifest: {path.name}')
+    entries = []
+    for number, line in enumerate(contents.splitlines(), 1):
+        fields = line.split()
+        if len(fields) != 2 or not re.fullmatch(r'[0-9a-f]{64}', fields[0]):
+            raise ValueError(f'Invalid freeze manifest entry in {path.name} at line {number}')
+        entries.append(fields)
+    return entries
+
+
 def check_manifest(path):
+    return _verify_entries(path, read_manifest(path))
+
+
+def _verify_entries(path, entries):
     result = {}
-    for line in path.read_text().splitlines():
-        expected, name = line.split()
+    for expected, name in entries:
         actual = digest(path.parent / name)
         if actual != expected:
             raise ValueError(f'Frozen fixture mismatch: {name}')
@@ -138,8 +157,13 @@ def run(args):
     if os.environ.get('PYTHONHASHSEED') != '0':
         raise ValueError('Launch with PYTHONHASHSEED=0; runtime assignment cannot fix set iteration')
     # Verify bytes before opening any Kindex store. Queries are parsed only after index freeze.
-    fixture_hashes = check_manifest(FIXTURE/'FREEZE.sha256')
-    stress_hashes = check_manifest(FIXTURE/'STRESS_FREEZE.sha256')
+    # Parse both manifests completely before hashing any corpus bytes.
+    main_path = FIXTURE/'FREEZE.sha256'
+    stress_path = FIXTURE/'STRESS_FREEZE.sha256'
+    main_entries = read_manifest(main_path)
+    stress_entries = read_manifest(stress_path)
+    fixture_hashes = _verify_entries(main_path, main_entries)
+    stress_hashes = _verify_entries(stress_path, stress_entries)
     sources = json.loads((FIXTURE/'sources.json').read_text())['sources']
     args.work_dir.mkdir(parents=True, exist_ok=False)
     # Never inspect or resolve user config/profiles; force disposable paths before imports.
@@ -191,6 +215,7 @@ def run(args):
         # This durable freeze exists before loading inquiry text or executing queries.
         freeze={**fixture_hashes, **stress_hashes,
                 'generator_module_sha256':digest(recall_cues.__file__),
+                'runner_version':'v2',
                 'runner_sha256':digest(__file__),
                 'cue_index_before_query_sha256':index_digest(stores['cues'])}
         (args.work_dir/'PRE_QUERY_FREEZE.json').write_text(json.dumps(freeze,indent=2)+'\n')
