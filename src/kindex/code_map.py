@@ -473,24 +473,33 @@ def ingest_understand_anything(
     *,
     limit: int = 10000,
     verbose: bool = False,
+    snapshot: dict[str, Any] | None = None,
 ) -> IngestResult:
-    """Ingest an Understand-Anything knowledge-graph.json into Kindex."""
-    graph_path = _resolve_ua_graph(path_or_directory)
+    """Import a graph from disk or an already checked snapshot of the given file.
+
+    For an in-memory snapshot use the original graph path as provenance,
+    even if the file has been replaced since the adapter's date check.
+    """
     from .project_store import content_indexing_refusal
+
+    graph_path = (
+        _resolve_ua_graph(path_or_directory) if snapshot is None else Path(path_or_directory)
+    )
     reason = content_indexing_refusal(store.config, source_paths=(path_or_directory, graph_path))
     if reason:
         return IngestResult(errors=[reason])
-    if not graph_path.exists():
-        return IngestResult(errors=[f"Understand-Anything graph not found: {graph_path}"])
 
-    try:
-        graph = json.loads(graph_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as e:
-        return IngestResult(errors=[f"Invalid JSON in {graph_path}: {e}"])
+    if snapshot is None:
+        try:
+            snapshot = json.loads(graph_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, NotADirectoryError):
+            return IngestResult(errors=[f"Understand-Anything graph not found: {graph_path}"])
+        except json.JSONDecodeError as e:
+            return IngestResult(errors=[f"Invalid JSON in {graph_path}: {e}"])
 
-    nodes = graph.get("nodes") or []
-    edges = graph.get("edges") or []
-    project = graph.get("project") or {}
+    nodes = snapshot.get("nodes") or []
+    edges = snapshot.get("edges") or []
+    project = snapshot.get("project") or {}
 
     created = updated = skipped = edges_created = 0
     id_map: dict[str, str] = {}
@@ -517,29 +526,19 @@ def ingest_understand_anything(
         }
         node_type = "artifact" if item.get("type") in ("file", "module") else "concept"
 
-        existing = store.get_node(node_id)
-        if existing:
-            store.update_node(
-                node_id,
-                title=title,
-                content=content,
-                domains=sorted(set(tags)),
-                extra=extra,
-                prov_source=str(graph_path),
-            )
-            updated += 1
-        else:
-            store.add_node(
-                title=title,
-                content=content,
-                node_id=node_id,
-                node_type=node_type,
-                domains=sorted(set(tags)),
-                prov_activity="understand-anything-import",
-                prov_source=str(graph_path),
-                extra=extra,
-            )
+        if store.import_document(
+            node_id=node_id,
+            node_type=node_type,
+            title=title,
+            content=content,
+            domains=sorted(set(tags)),
+            prov_activity="understand-anything-import",
+            prov_source=str(graph_path),
+            extra=extra,
+        ):
             created += 1
+        else:
+            updated += 1
 
     for edge in edges:
         source = str(edge.get("source") or "")
