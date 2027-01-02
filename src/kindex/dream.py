@@ -21,7 +21,9 @@ import difflib
 import fcntl
 import logging
 import os
+import sqlite3
 import subprocess
+from copy import copy
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -29,7 +31,7 @@ if TYPE_CHECKING:
     from .config import Config
     from .store import Store
 
-from .schema import EDIT_POLICY
+from .schema import EDIT_POLICY, edit_class_for
 
 from .privacy import protect_logger
 from .privacy import redacting_print as print
@@ -52,6 +54,7 @@ DEFAULT_MAX_DOMAIN_LINK_SUGGESTIONS = 50
 DOMAIN_SUGGESTION_SOURCE = "dream-cycle-domain"
 # Fuzzy near-miss pairs staged by dedup: weaker links kept for review.
 DEDUP_SUGGESTION_SOURCE = "dream-cycle"
+CLUSTER_SUMMARY_SOURCE = "dream-deep-cluster-summary"
 
 # Runaway-merge guards.
 #
@@ -203,6 +206,138 @@ def combined_similarity(node_a: dict, node_b: dict) -> float:
 # ── Core operations ──────────────────────────────────────────────────
 
 
+def _merge_protected(node: dict) -> bool:
+    # Summary identity comes from the cluster members. A matching title and
+    # body can belong to an unrelated note or a completely different cluster.
+    return (
+        node.get("type") in PROTECTED_TYPES
+        or node.get("prov_source") == CLUSTER_SUMMARY_SOURCE
+    )
+
+
+def _summary_title(store: Store, signature: str, title: str, *, shared: bool = False) -> str:
+    """Choose a display label that doesn't shadow a title, alias or node ID."""
+    if not shared and not store.peek_node(title) and not store.get_node_by_title(title):
+        return title
+
+    if signature:
+        marker = f"{signature[:8]} · "
+        # Reuse the signed label when a later note copies a numbered title.
+        prefix, _, unprefixed = title.partition(" · ")
+        if prefix.isdecimal() and unprefixed.startswith(marker):
+            title = unprefixed
+        if not title.startswith(marker):
+            title = marker + title
+
+    # Older summaries can have recorded members but no signature.
+    candidate = title
+    number = 2
+    while store.peek_node(candidate) or store.get_node_by_title(candidate):
+        candidate = f"{number} · {title}"
+        number += 1
+    return candidate
+
+
+class _SummaryTransaction:
+    """Run update_node inside the caller's transaction."""
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.execute = connection.execute
+
+    def commit(self) -> None:
+        """The writer commits the summary and audit row together."""
+
+
+def _qualify_in_transaction(store: Store, summary: dict, *, action: str = "update_node") -> bool:
+    """Qualify a label without claiming the old title as an alias."""
+    from .store import _trunc, active_lock
+
+    if (active_lock(summary) is not None
+            or edit_class_for("concept", store.config.edit_policy) != "editable"):
+        return False
+    nid = summary["id"]
+    extra = summary["extra"]
+    signature = extra.get("cluster_signature") if isinstance(extra, dict) else None
+    candidate = _summary_title(
+        store, signature if isinstance(signature, str) else "", summary["title"],
+    )
+    # As in coordination archival, let update_node share the writer's transaction.
+    writer = copy(store)
+    writer._conn = _SummaryTransaction(store.conn)
+    writer.update_node(nid, title=candidate, _log_activity=False)
+    store._log_in_transaction(
+        store.conn, action, nid, candidate, "dream-cycle",
+        {"fields": ["title"], "type": summary["type"],
+         "diffs": {"title": {"old": _trunc(summary["title"]), "new": _trunc(candidate)}}},
+    )
+    _retire_title_suggestions(store, summary["title"])
+    # Match edit_node's best-effort refresh. It commits with the new label.
+    try:
+        from .vectors import enqueue_embedding
+        queued = enqueue_embedding(store, nid, commit=False)
+    except Exception:
+        queued = False
+    if not queued:
+        logger.warning("Could not queue embedding refresh for node %s", nid)
+    return True
+
+
+def _retire_title_suggestions(store: Store, title: str) -> None:
+    """Retire suggestions that named a node by the title a summary gives up.
+
+    Two nodes had the title, so the suggestion can mean either. Once one node
+    keeps it, auto-apply would link that node. A stale pair can be raised again.
+    """
+    ids = [row["id"] for row in store.conn.execute(
+        """SELECT id FROM suggestions
+            WHERE status = 'pending' AND kind = 'bridge' AND identity_kind = 'title'
+              AND lower(?) IN (lower(concept_a), lower(concept_b))""",
+        (title,),
+    ).fetchall()]
+    if ids:
+        store.conn.executemany(
+            "UPDATE suggestions SET status = 'stale' WHERE id = ?", [(i,) for i in ids],
+        )
+        store._log_in_transaction(
+            store.conn, "retire_suggestions", "", "", "dream-cycle",
+            {"count": len(ids), "ids": ids[:50]},
+        )
+
+
+def _disambiguate_summary_titles(config: Config, store: Store) -> None:
+    """Keep an independently written note addressable after a copied title."""
+    if edit_class_for("concept", config.edit_policy) != "editable":
+        return
+
+    # Scan without a writer lock. Only actual collisions need a transaction.
+    summaries = store.conn.execute(
+        """SELECT id, title FROM nodes
+            WHERE status = 'active' AND type = 'concept' AND prov_source = ?
+              AND json_valid(extra) AND lower(title) IN (
+                  SELECT lower(title) FROM nodes WHERE status = 'active'
+                  GROUP BY lower(title) HAVING count(*) > 1
+              ) ORDER BY id""",
+        (CLUSTER_SUMMARY_SOURCE,),
+    ).fetchall()
+    for row in summaries:
+        store.conn.execute("BEGIN IMMEDIATE")
+        with store.conn:
+            # Either party can have been renamed or retired since the scan.
+            # Read the signature and lock from the same snapshot as the edit.
+            summary = store.peek_node(row["id"])
+            if (not summary or summary["status"] != "active" or summary["type"] != "concept"
+                    or summary["prov_source"] != CLUSTER_SUMMARY_SOURCE
+                    or summary["title"] != row["title"]):
+                continue
+            other = store.conn.execute(
+                """SELECT 1 FROM nodes WHERE status = 'active' AND id != ?
+                    AND lower(title) = lower(?) LIMIT 1""",
+                (row["id"], row["title"]),
+            ).fetchone()
+            if other:
+                _qualify_in_transaction(store, summary, action="edit_node")
+
+
 def find_duplicates(
     store: Store,
     merge_threshold: float = DEFAULT_MERGE_THRESHOLD,
@@ -213,8 +348,7 @@ def find_duplicates(
     Returns {"merge": [(a, b, score)], "suggest": [(a, b, score)]}.
     """
     nodes = store.all_nodes(status="active", limit=5000)
-    # Filter out protected types
-    nodes = [n for n in nodes if n.get("type", "concept") not in PROTECTED_TYPES]
+    nodes = [n for n in nodes if not _merge_protected(n)]
 
     merge_pairs: list[tuple[str, str, float]] = []
     suggest_pairs: list[tuple[str, str, float]] = []
@@ -304,10 +438,8 @@ def merge_nodes(store: Store, source_id: str, target_id: str) -> bool:
     target = store.get_node(target_id)
     if not source or not target or source["id"] == target["id"]:
         return False
-    # Defense in depth: never merge protected types even if a caller bypasses
-    # find_duplicates' filter — subsystem-owned/history-bearing nodes survive.
-    if (source.get("type", "concept") in PROTECTED_TYPES
-            or target.get("type", "concept") in PROTECTED_TYPES):
+    # Recheck both endpoints even when a caller bypasses find_duplicates.
+    if _merge_protected(source) or _merge_protected(target):
         return False
 
     # Runaway guards, checked BEFORE any mutation so a refusal leaves both
@@ -561,6 +693,9 @@ def dream_lightweight(
     No LLM calls (CD003).
     """
     results: dict = {}
+
+    if not dry_run:
+        _disambiguate_summary_titles(config, store)
 
     # Fuzzy dedup
     dupes = find_duplicates(store)

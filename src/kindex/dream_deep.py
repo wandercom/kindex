@@ -13,13 +13,21 @@ import hashlib
 import json
 import logging
 import subprocess
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, AbstractSet
 
 if TYPE_CHECKING:
     from .config import Config
     from .store import Store
 
-from .dream import PROTECTED_TYPES, dream_full
+from .dream import (
+    CLUSTER_SUMMARY_SOURCE,
+    DEFAULT_MERGE_THRESHOLD,
+    PROTECTED_TYPES,
+    _qualify_in_transaction,
+    _summary_title,
+    combined_similarity,
+    dream_full,
+)
 
 from .privacy import protect_logger, redact_text
 from .privacy import redacting_print as print
@@ -27,7 +35,128 @@ from .privacy import redacting_print as print
 logger = protect_logger(logging.getLogger(__name__))
 
 DEFAULT_CLUSTER_OVERLAP_THRESHOLD = 0.6
-CLUSTER_SUMMARY_SOURCE = "dream-deep-cluster-summary"
+CLUSTER_LINK_PROVENANCE = "dream-cycle cluster summary"
+
+
+def _qualify_previous_summary(store: Store, node_id: str, title: str) -> None:
+    """Recheck a previous result under the write lock after another LLM call."""
+    store.conn.execute("BEGIN IMMEDIATE")
+    with store.conn:
+        node = store.peek_node(node_id)
+        if (node and node["status"] == "active" and node["type"] == "concept"
+                and node["prov_source"] == CLUSTER_SUMMARY_SOURCE and node["title"] == title):
+            _qualify_in_transaction(store, node)
+
+
+def _reserve_summary_titles(store: Store) -> None:
+    """Keep labels unambiguous immediately for writes on this connection.
+
+    Every Dream cycle protects summaries independently of these local triggers.
+    """
+    # Replacing a SQLite function is forbidden while a cursor is active.
+    # The triggers and the function share the lifetime of this connection.
+    if store.conn.execute(
+        "SELECT 1 FROM sqlite_temp_master WHERE type = 'trigger' AND name = 'kindex_summary_insert'"
+    ).fetchone():
+        return
+
+    # Compare labels in SQL. Python also folds accented letters, which title
+    # lookups keep apart, so it would move a label that nothing shadows.
+    find = """SELECT * FROM nodes
+               WHERE status = 'active' AND type = 'concept' AND prov_source = ? AND """
+
+    def disambiguate(title: str, content: str, node_type: str) -> None:
+        # Look up current labels, including summaries created on later runs.
+        exact = store.conn.execute(
+            find + "lower(title) = lower(?)", (CLUSTER_SUMMARY_SOURCE, title),
+        ).fetchall()
+        if exact:
+            for row in exact:
+                _qualify_in_transaction(store, store._row_to_dict(row))
+            return
+
+        # Only consider punctuation variants of an unedited, copied label.
+        # A rename keeps the previous title in aka. Never move a chosen label
+        # or treat a protected node as a fuzzy duplicate.
+        if node_type in PROTECTED_TYPES:
+            return
+        note = {"title": title, "content": content}
+        for row in store.conn.execute(
+            find + "lower(rtrim(title, '.!?')) = lower(rtrim(?, '.!?'))",
+            (CLUSTER_SUMMARY_SOURCE, title),
+        ).fetchall():
+            summary = store._row_to_dict(row)
+            if summary["aka"]:
+                continue
+            score = max(combined_similarity(summary, note), combined_similarity(note, summary))
+            if score >= DEFAULT_MERGE_THRESHOLD:
+                _qualify_in_transaction(store, summary)
+
+    store.conn.create_function("kindex_disambiguate_summary", 3, disambiguate)
+    for event, operation in (("insert", "INSERT"), ("edit", "UPDATE OF title, content, status")):
+        store.conn.execute(f"""
+            CREATE TEMP TRIGGER IF NOT EXISTS kindex_summary_{event}
+            AFTER {operation} ON main.nodes
+            WHEN NEW.status = 'active' AND NEW.prov_source != '{CLUSTER_SUMMARY_SOURCE}'
+            BEGIN
+                SELECT kindex_disambiguate_summary(NEW.title, NEW.content, NEW.type);
+            END
+        """)
+
+
+def _context_links(store: Store, summary_id: str) -> frozenset[str]:
+    """Link attribution can change through kin link or disappear on export."""
+    return frozenset(
+        edge["to_id"] for edge in store.edges_from(summary_id)
+        if edge["type"] == "context_of"
+    )
+
+
+def _link_members(store: Store, summary_id: str, members: AbstractSet[str]) -> None:
+    """Resume an interrupted series of individually committed edge writes."""
+    for member_id in sorted(members - _context_links(store, summary_id)):
+        store.add_edge(
+            summary_id, member_id,
+            edge_type="context_of",
+            weight=0.5,
+            provenance=CLUSTER_LINK_PROVENANCE,
+        )
+
+
+def _covering_summary(
+    store: Store, members: frozenset[str], signature: str,
+) -> tuple[bool, str | None]:
+    """Return whether a live summary covers these members.
+
+    The ID is set only when that summary recorded exactly these members, so
+    that an interrupted series of links can be resumed.
+    """
+    covered = False
+    for row in store.conn.execute(
+        """SELECT id, extra FROM nodes
+             WHERE status = 'active' AND prov_source = ? AND json_valid(extra)""",
+        (CLUSTER_SUMMARY_SOURCE,),
+    ).fetchall():
+        extra = json.loads(row["extra"] or "{}")
+        if not isinstance(extra, dict):
+            continue
+        recorded = extra.get("cluster_members")
+        known = extra.get("cluster_signature")
+        if isinstance(recorded, list) and recorded and all(isinstance(m, str) for m in recorded):
+            if members == set(recorded):
+                return True, row["id"]
+            covered = covered or _clusters_overlap(members, set(recorded))
+        elif isinstance(known, str) and known:
+            # Preserve signature-only suppression, but never infer missing
+            # edges from a digest without a recorded set of members.
+            covered = covered or known == signature
+        else:
+            # Transfers omit membership metadata. Never infer missing links
+            # or rewrite existing edges from this evidence. One summary must
+            # cover every candidate member. Additional context is harmless,
+            # but a partial export cannot suppress a larger cluster.
+            covered = covered or members <= _context_links(store, row["id"])
+    return covered, None
 
 
 def dream_deep(
@@ -47,75 +176,61 @@ def dream_deep(
     # Find dense clusters for summarisation
     clusters = _find_clusters(store, min_size=4, max_hops=2)
     summaries_created = 0
-    existing_signatures: set[str] = set()
-    existing_member_sets: list[set[str]] = []
-    for row in store.conn.execute(
-        """SELECT extra FROM nodes
-             WHERE status = 'active' AND prov_source = ? AND json_valid(extra)""",
-        (CLUSTER_SUMMARY_SOURCE,),
-    ).fetchall():
-        extra = json.loads(row["extra"] or "{}")
-        signature = extra.get("cluster_signature")
-        if isinstance(signature, str) and signature:
-            existing_signatures.add(signature)
-        members = extra.get("cluster_members")
-        if isinstance(members, list):
-            member_ids = {member for member in members if isinstance(member, str)}
-            if member_ids:
-                existing_member_sets.append(member_ids)
-
     attempts = 0
+    # A label maps to the first unqualified result, or None once qualified.
+    generated_titles: dict[str, tuple[str, str] | None] = {}
     for cluster in clusters:
         # Failed calls cost too: attempts are bounded, not just successes.
         if summaries_created >= MAX_SUMMARIES or attempts >= MAX_SUMMARY_ATTEMPTS:
             break
+        member_ids = frozenset(node["id"] for node in cluster)
         signature = _cluster_signature(cluster)
-        member_ids = {node["id"] for node in cluster}
-        if signature in existing_signatures or any(
-            _clusters_overlap(member_ids, existing)
-            for existing in existing_member_sets
-        ):
-            continue
-        if dry_run:
-            logger.info("Would summarise cluster: %s", [n["title"] for n in cluster])
-            summaries_created += 1
+        covered, existing = _covering_summary(store, member_ids, signature)
+        if not covered:
+            if dry_run:
+                logger.info("Would summarise cluster: %s", [n["title"] for n in cluster])
+                summaries_created += 1
+                continue
+
+            attempts += 1
+            summary = _llm_summarise_cluster(cluster, timeout=timeout)
+            if not summary:
+                continue
+            # An import can bring this cluster's summary during the slow call.
+            covered, existing = _covering_summary(store, member_ids, signature)
+        if covered:
+            if existing and not dry_run:
+                _link_members(store, existing, member_ids)
             continue
 
-        attempts += 1
-        summary = _llm_summarise_cluster(cluster, timeout=timeout)
-        if not summary:
-            continue
-
-        # Check for existing summary node (idempotency — CD004)
-        existing = store.get_node_by_title(summary["title"])
-        if existing:
-            continue
-
+        # Commit each result and its links before the next interruptible call.
+        # If a later cluster shares the label, qualify the first one then.
+        label = summary["title"].lower()
+        title = _summary_title(store, signature, summary["title"], shared=label in generated_titles)
         nid = store.add_node(
-            title=summary["title"],
+            title=title,
             content=summary["content"],
             node_type="concept",
             prov_activity="dream-cycle",
             prov_source=CLUSTER_SUMMARY_SOURCE,
+            prov_why="Deep Dream grouped these connected members by shared domain.",
             weight=max(n.get("weight", 0.5) for n in cluster),
             extra={
                 "cluster_signature": signature,
-                "cluster_members": sorted(node["id"] for node in cluster),
+                "cluster_members": sorted(member_ids),
             },
         )
-        for member in cluster:
-            store.add_edge(
-                nid, member["id"],
-                edge_type="context_of",
-                weight=0.5,
-                provenance="dream-cycle cluster summary",
-            )
+        _link_members(store, nid, member_ids)
         summaries_created += 1
-        existing_signatures.add(signature)
-        existing_member_sets.append(member_ids)
+        previous = generated_titles.get(label)
+        if previous is not None:
+            _qualify_previous_summary(store, *previous)
+        generated_titles[label] = (nid, title) if title == summary["title"] else None
         if verbose:
-            print(f"  Cluster summary: {summary['title']} ({len(cluster)} members)")
+            print(f"  Cluster summary: {title} ({len(member_ids)} members)")
 
+    if not dry_run:
+        _reserve_summary_titles(store)
     results["cluster_summaries"] = summaries_created
     return results
 
@@ -225,8 +340,8 @@ def _dedupe_overlapping_clusters(
 
 
 def _clusters_overlap(
-    left: set[str],
-    right: set[str],
+    left: AbstractSet[str],
+    right: AbstractSet[str],
     threshold: float = DEFAULT_CLUSTER_OVERLAP_THRESHOLD,
 ) -> bool:
     """Return whether two non-empty member sets describe the same cluster."""
@@ -241,8 +356,14 @@ def _clusters_overlap(
 
 def _cluster_signature(cluster: list[dict]) -> str:
     """Return a stable identity for an exact set of cluster members."""
-    member_ids = "\n".join(sorted(node["id"] for node in cluster))
-    return hashlib.sha256(member_ids.encode("utf-8")).hexdigest()
+    ids = sorted(node["id"] for node in cluster)
+    # Keep ordinary signatures stable. JSON escapes embedded newlines, so
+    # its one-line encoding cannot equal a legacy multi-ID payload.
+    if any("\n" in key for key in ids):
+        payload = json.dumps(ids, separators=(",", ":"))
+    else:
+        payload = "\n".join(ids)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _parse_domains(node: dict) -> set[str]:

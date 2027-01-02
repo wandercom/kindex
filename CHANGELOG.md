@@ -14,6 +14,26 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   with it; the fresh session is then told, and `/resume` has the old conversation.
   `kin crib show` prints saved notes again.
 
+### Changed
+- When another active entry has the same title as a summary that `kin dream --deep`
+  wrote, the next Dream run puts a short code in front of the summary's title, as in
+  `1a2b3c4d · Launch plan`. Until now such a title was refused as naming two
+  entries. Now it means the other entry, so use the new title or the ID for the
+  summary. Only the summary's title changes. The new title ends with the old one,
+  and `kin changelog` shows both. To undo it, rename one of the two entries.
+  A locked summary keeps its title.
+- A pending suggestion that used the shared title is marked `stale`, because it
+  could mean either entry. Its text is kept.
+
+### Fixed
+- Dream no longer merges a cluster summary with a note, or with the summary of
+  another cluster, when their titles and text are alike. Every mode could do it, and
+  it archived one of the two and mixed their links.
+- `kin dream --deep` no longer skips a cluster because an unrelated entry has the
+  title that the summary would get, and never takes a title, alias or ID that is in
+  use. It also adds links that an interrupted run left out, and doesn't repeat a
+  summary that an import brought in while it was writing one.
+
 ## [0.58.0] - 2027-01-01
 
 ### Added
