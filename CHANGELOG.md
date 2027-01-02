@@ -5,6 +5,13 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 ## [Unreleased]
 
 ### Added
+- `/crib_clear` for Claude Code 2.1.287 or newer: `kin setup-crib-clear` installs
+  it, beside either adapter. It saves a session's crib notes in Kindex, clears the
+  conversation and gives the notes to the fresh session, so a long session stops
+  rereading its whole history on every call. If the notes can't be saved and
+  read back whole, or the conversation went on meanwhile, nothing is cleared.
+  Something that arrives in the last milliseconds before the clear can still go
+  with it; the fresh session is then told, and `/resume` has the old conversation. `kin crib show` prints saved notes again.
 - Windows support for the repo-local store, `kindex-lite --repo`, the CLI and
   the supervisor. The maintenance commands (`kin cron`, `kin remind check`) run
   too, but Windows has no crontab, so `kin setup-cron` cannot install the jobs
@@ -16,8 +23,7 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   (`sim.command`, the advocate command, reminder actions). The degraded-event
   ledger cap moves the ledger aside instead of replacing an open file, and
   puts the entries back if it cannot finish, or at the next event if it
-  crashed. macOS-only features (launchd,
-  desktop notifications) are unchanged.
+  crashed. macOS-only features (launchd, desktop notifications) are unchanged.
 
 ### Fixed
 - The registered `.kin` merge driver quotes the `kin` program, so a path with

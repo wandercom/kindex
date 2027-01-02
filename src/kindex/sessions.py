@@ -89,8 +89,13 @@ def start_tag(
     remaining: list[str] | None = None,
     project_path: str | None = None,
     prov_who: list[str] | None = None,
+    linked_nodes: list[str] | None = None,
+    paused: bool = False,
 ) -> str:
     """Create a new session tag. Returns the node ID.
+
+    With ``linked_nodes`` and ``paused`` a finished record goes in as one write,
+    so nobody ever sees it active or half linked.
 
     Raises ValueError if a tag with that name already exists and is active.
     """
@@ -115,22 +120,22 @@ def start_tag(
                 "ended_at": None,
                 "summary": "",
                 "decisions": [],
-                "artifacts": [],
+                "artifacts": list(linked_nodes or []),
             }
         )
 
     extra = {
         "tag": tag_name,
-        "session_status": "active",
+        "session_status": "paused" if paused else "active",
         "project_path": project_path,
         "started_at": now,
-        "paused_at": None,
-        "paused_reason": None,
+        "paused_at": now if paused else None,
+        "paused_reason": SESSION_PAUSE_REASON_USER if paused else None,
         "completed_at": None,
         "current_focus": focus,
         "remaining": remaining or [],
         "segments": segments,
-        "linked_nodes": [],
+        "linked_nodes": list(linked_nodes or []),
     }
 
     try:

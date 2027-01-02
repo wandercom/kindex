@@ -1,0 +1,8 @@
+{
+  "name": "kindex-crib",
+  "version": "0.58.0",
+  "description": "/crib_clear saves a session's crib notes in Kindex, clears the conversation and gives the notes to the fresh session (Claude Code mod, 2.1.287+)",
+  "author": {"name": "Wander"},
+  "homepage": "https://kindex.tools/",
+  "license": "BUSL-1.1"
+}

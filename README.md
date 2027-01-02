@@ -1493,6 +1493,8 @@ issues. Its embedding diagnostics never reindex, including with `--fix`.
 | `kin policy [show\|check]` | Show or enforce project work policy from `.kin/config` |
 | `kin setup-merge` | Register the `.kin` structured merge driver in the current git repo |
 | `kin setup-hooks` | Install lifecycle hooks into Claude Code |
+| `kin setup-crib-clear` | Install [`/crib_clear`](docs/claude-function-hooks.md#crib_clear) into Claude Code: save crib notes, clear, carry on from the notes |
+| `kin crib show [tag]` | Print the crib notes that `/crib_clear` saved, this project's newest by default |
 | `kin setup-codex-hooks` | Install prompt-time attention hook into Codex |
 | `kin setup-codex-mcp` | Install kindex MCP server into Codex |
 | `kin setup-gemini-mcp` | Install kindex MCP server into Gemini CLI |
