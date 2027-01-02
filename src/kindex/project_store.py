@@ -95,7 +95,7 @@ def is_transient_workspace(path: Path) -> bool:
     lexical = platform_io.expanduser(Path(path)).absolute()
     for path in dict.fromkeys((lexical, lexical.resolve())):
         for root in (path, *path.parents):
-            if (root / ".kindex-no-index").exists() or (root / ".kindex-no-index").is_symlink():
+            if (root / ".kindex-no-index").exists() or platform_io.is_link(root / ".kindex-no-index"):
                 return True
             if (root / ".git").is_file() and is_linked_worktree(root):
                 return True
@@ -355,7 +355,7 @@ def ensure_local_ignored(data_path: Path) -> None:
         kin = data_path.parent.parent
     else:
         return
-    if kin.is_symlink():
+    if platform_io.is_link(kin):
         return
     if kin.is_file():
         # A legacy .kin file is read in place, but a store cannot be created
@@ -364,7 +364,7 @@ def ensure_local_ignored(data_path: Path) -> None:
         from .config import _maybe_upgrade_kin_file
         _maybe_upgrade_kin_file(kin)
     ignore = kin / ".gitignore"
-    if ignore.is_symlink():
+    if platform_io.is_link(ignore):
         raise ValueError("Refusing symlinked .kin/.gitignore")
     kin.mkdir(parents=True, exist_ok=True)
     existing = ignore.read_bytes() if ignore.exists() else b""
@@ -459,14 +459,14 @@ def project_data_path(root: Path) -> Path:
     populated = []
     for directory in candidates:
         for parent in (root / ".kin", local, directory):
-            if parent.is_symlink():
+            if platform_io.is_link(parent):
                 raise ValueError("Refusing symlinked repo-local Kindex storage")
         has_data = False
         for name in ("kindex.db", "conv.db"):
             path = directory / name
             for suffix in ("", "-wal", "-shm"):
                 leaf = Path(str(path) + suffix)
-                if leaf.is_symlink() or (leaf.exists() and leaf.stat().st_nlink > 1):
+                if platform_io.is_link(leaf) or (leaf.exists() and leaf.stat().st_nlink > 1):
                     raise ValueError("Refusing linked repo-local Kindex database")
             has_data |= database_has_durable_work(path)
         if has_data:

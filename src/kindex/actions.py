@@ -322,7 +322,7 @@ def _run_process(
     """
     if os.name == "nt":
         return _run_process_windows(cmd, shell=shell, input_text=input_text, timeout=timeout,
-                                    grace=grace, max_bytes=max_bytes)
+                                    grace=grace, max_bytes=max_bytes, cwd=cwd)
     import selectors
 
     try:
@@ -428,14 +428,14 @@ _SHELL_COMMAND = "KINDEX_SHELL_COMMAND"
 _SHELL_RUNNER = f'command=${_SHELL_COMMAND}; unset {_SHELL_COMMAND}; eval "$command"'
 
 
-def _run_process_windows(cmd, *, shell, input_text, timeout, grace, max_bytes):
+def _run_process_windows(cmd, *, shell, input_text, timeout, grace, max_bytes, cwd):
     """``_run_process`` for Windows, with the same contract.
 
     Windows cannot select() on pipes and has no process groups: threads
     drain the pipes and feed the prompt, and a timeout or interruption kills
-    the process tree. A descendant still holding the pipes after ``grace``
-    leaves its reader thread (a daemon) blocked; the pipe is then not closed
-    here, because closing it would wait on that blocked read.
+    the process tree. A descendant may still hold the pipes after ``grace``:
+    the threads' blocked calls are then cancelled, so that nothing it writes
+    later is kept and the pipes can be closed.
     """
     import threading
 
@@ -449,17 +449,23 @@ def _run_process_windows(cmd, *, shell, input_text, timeout, grace, max_bytes):
         if sh:
             env = {**os.environ, _SHELL_COMMAND: cmd}
             cmd, shell = [sh, "-c", _SHELL_RUNNER], False
-    proc = subprocess.Popen(
-        cmd, shell=shell, env=env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd, shell=shell, env=env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            cwd=cwd or None,
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except OSError as e:
+        raise _NotLaunched(e.errno, e.strerror, e.filename) from e
+    deadline = time.monotonic() + timeout
     chunks: dict = {proc.stdout: [], proc.stderr: []}
+    finished = threading.Event()
 
     def drain(stream) -> None:
         held = 0
         try:
-            while True:
+            while not finished.is_set():
                 data = stream.read1(65536)
                 if not data:
                     return
@@ -501,6 +507,8 @@ def _run_process_windows(cmd, *, shell, input_text, timeout, grace, max_bytes):
             timed_out = True
             kill_tree()
         settle = time.monotonic() + grace
+        if not timed_out:
+            settle = min(settle, deadline)
         for reader in readers:
             reader.join(timeout=max(0.0, settle - time.monotonic()))
     except BaseException:
@@ -512,14 +520,21 @@ def _run_process_windows(cmd, *, shell, input_text, timeout, grace, max_bytes):
             pass
         raise
     finally:
-        for stream in chunks:
-            if not any(r.is_alive() for r in readers):
+        finished.set()
+        for worker in workers:
+            for _ in range(100):  # a call can start just after it was cancelled
+                if not worker.is_alive():
+                    break
+                platform_io.cancel_io(worker)
+                worker.join(timeout=0.05)
+        for stream, reader in zip(chunks, readers):
+            if not reader.is_alive():  # closing would wait for a read still blocked
                 stream.close()
     try:
         returncode = proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         returncode = None
-    decode = lambda parts: b"".join(list(parts)).decode("utf-8", errors="replace")  # noqa: E731
+    decode = lambda parts: b"".join(parts).decode("utf-8", errors="replace")  # noqa: E731
     return (None if timed_out else returncode,
             decode(chunks[proc.stdout]), decode(chunks[proc.stderr]))
 

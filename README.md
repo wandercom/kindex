@@ -1503,7 +1503,7 @@ issues. Its embedding diagnostics never reindex, including with `--fix`.
 | `kin setup-muse-mcp` | Install kindex MCP server into Muse |
 | `kin setup-grok-mcp` | Install kindex MCP server into Grok Build |
 | `kin setup-grok-hooks` | Install context, supervisor and session hooks into Grok Build |
-| `kin setup-cron` | Install periodic maintenance + dedicated reminder-check job (launchd/crontab) |
+| `kin setup-cron` | Install periodic maintenance + dedicated reminder-check job (launchd/crontab, so not on Windows) |
 | `kin setup-claude-md` | Output/install recommended CLAUDE.md kindex directives |
 | `kin setup-agents-md` | Output/install recommended AGENTS.md kindex directives (Codex, OpenCode) |
 | `kin setup-gemini-md` | Output/install recommended GEMINI.md kindex directives |

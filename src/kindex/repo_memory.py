@@ -30,7 +30,7 @@ def _path(root):
     directory = Path(root) / ".kin"
     legacy = directory / "knowledge.json"
     current = directory / "knowledge.jsonl"
-    present = [p for p in (legacy, current) if p.exists() or p.is_symlink()]
+    present = [p for p in (legacy, current) if p.exists() or platform_io.is_link(p)]
     # A client from before JSONL writes knowledge.json beside a newer client's
     # knowledge.jsonl; choosing either would silently drop the other's records.
     if len(present) == 2:
@@ -38,7 +38,7 @@ def _path(root):
                          "merge them into one before publishing or importing")
     # Never migrate a tracked JSON artifact implicitly. New repos use JSONL.
     path = legacy if present == [legacy] else current
-    if path.is_symlink() or path.parent.is_symlink():
+    if platform_io.is_link(path) or platform_io.is_link(path.parent):
         raise ValueError("Refusing symlinked repo evidence")
     return path
 
@@ -134,7 +134,7 @@ def _artifact_lock(root):
     """
     path = _path(root)
     local = path.parent / "local"
-    if local.is_symlink():
+    if platform_io.is_link(local):
         raise ValueError("Refusing symlinked repo evidence lock directory")
     local.mkdir(parents=True, exist_ok=True)
     fd = open_nofollow(local / "repo-memory.lock", os.O_CREAT | os.O_RDWR, 0o600)

@@ -64,7 +64,7 @@ class _Dependencies:
 
 def _refuse_links(path: Path) -> None:
     """Refuse linked storage before a reader follows it, including sidecars."""
-    if path.is_symlink():
+    if platform_io.is_link(path):
         raise ScopeRefused(f"Refusing symlink in repository scope: {path}")
     if path.exists() and not path.is_dir() and path.stat().st_nlink > 1:
         raise ScopeRefused(f"Refusing hardlinked file in repository scope: {path}")

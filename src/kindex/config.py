@@ -6,6 +6,7 @@ import contextlib
 import copy
 import errno
 import os
+import re
 import shlex
 import stat
 from pathlib import Path
@@ -1904,35 +1905,60 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[os.write(fd, view):]
 
 
-def _cap_degraded_ledger_windows(path: Path) -> None:
+def _moved_aside(path: Path) -> dict[int, Path]:
+    """The pieces of a ledger that a Windows cap moved aside, by number, oldest
+    first. Any left without a cap running are from one that crashed."""
+    found = {}
+    for piece in path.parent.glob(path.name + ".capping*"):
+        name = re.fullmatch(r"\.capping(?:\.(\d+))?", piece.name[len(path.name):])
+        if name:
+            found[int(name[1] or 0)] = piece
+    return dict(sorted(found.items()))
+
+
+def _cap_degraded_ledger_windows(path: Path, trim: bool = True) -> None:
     """The cap where an open file cannot be replaced (Windows), under the
     cap's lock. The ledger is first moved aside: the move fails while an
     appender holds it open (the cap is then declined), and once it succeeds
     no append can reach the moved file, so it is read whole. The trimmed
     ledger is renamed back without replacing; a ledger appenders created in
-    the meantime is moved aside and folded in after it. A run that cannot
-    finish appends what it holds instead (R4.1: no silent loss), and a
-    moved-aside file a crash left behind is read first on the next cap."""
+    the meantime is moved aside and folded in after it. Each move takes a name
+    of its own and the pieces go only once the ledger is in place, so a crash
+    leaves every entry on disk (R4.1: no silent loss): the next append reads
+    the pieces first, without ``trim`` when the ledger is not over its size.
+    A run that cannot finish appends them to the ledger instead."""
     import tempfile
 
     binary = getattr(os, "O_BINARY", 0)  # os.open is text mode on Windows: \n became \r\n
-    aside = path.with_name(path.name + ".capping")
-    held = aside.read_bytes() if aside.exists() else b""
+    pieces = _moved_aside(path)
+
+    def move_aside() -> None:
+        number = max(pieces, default=-1) + 1
+        piece = path.with_name(path.name + ".capping" + (f".{number}" if number else ""))
+        os.replace(path, piece)
+        pieces[number] = piece
+
+    def read(piece: Path) -> bytes:
+        data = piece.read_bytes()
+        return data + b"\n" if data and not data.endswith(b"\n") else data
+
+    def append(target: Path, data: bytes) -> None:
+        fd = os.open(str(target), os.O_WRONLY | os.O_APPEND | os.O_CREAT | binary, 0o600)
+        try:
+            _write_all(fd, data)
+        finally:
+            os.close(fd)
+
     try:
-        os.replace(path, aside)
+        move_aside()
     except OSError:
         return  # an appender has it open: decline, the file grows for now
-    # Until the trimmed ledger is in place, `unplaced` holds every entry read
-    # so far and `aside_read` says whether it includes the aside file's own.
-    unplaced, aside_read, placed = held, False, False
+    placed = False
     tmp = None
     try:
-        held += aside.read_bytes()
-        unplaced, aside_read = held, True
-        lines = held.splitlines(keepends=True)
-        if lines and not lines[-1].endswith(b"\n"):
-            lines[-1] += b"\n"
-        content = b"".join(lines[-_DEGRADED_KEEP_LINES:])
+        content = b"".join(map(read, pieces.values()))
+        if trim or len(content) > _DEGRADED_MAX_BYTES:
+            content = b"".join(content.splitlines(keepends=True)[-_DEGRADED_KEEP_LINES:])
         fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
         tmp = Path(tmp_name)
         try:
@@ -1949,51 +1975,31 @@ def _cap_degraded_ledger_windows(path: Path) -> None:
             except FileExistsError:
                 pass
             try:
-                os.replace(path, aside)  # fresh appends: fold them in after
+                move_aside()  # fresh appends: fold them in after
             except OSError:
                 continue
-            aside_read = False
-            fresh = aside.read_bytes()
-            unplaced, aside_read = unplaced + fresh, True
+            fresh = read(pieces[max(pieces)])
             content += fresh
-            fd = os.open(str(tmp), os.O_WRONLY | os.O_APPEND | binary)
-            try:
-                _write_all(fd, fresh)
-            finally:
-                os.close(fd)
+            append(tmp, fresh)
         else:
-            fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT | binary, 0o600)
-            try:
-                _write_all(fd, content)
-            finally:
-                os.close(fd)
+            append(path, content)
             placed = True
-        aside.unlink(missing_ok=True)
+        for piece in pieces.values():
+            piece.unlink(missing_ok=True)
     except BaseException:
         if not placed:
-            # Readers only see the ledger: put back what was moved aside.
-            _restore_moved_aside(path, aside, unplaced, aside_read, binary)
+            # Put back what was moved aside. If that fails too the pieces stay,
+            # and the next append reads them first.
+            try:
+                append(path, b"".join(map(read, pieces.values())))
+                for piece in pieces.values():
+                    piece.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
-
-
-def _restore_moved_aside(path: Path, aside: Path, unplaced: bytes, aside_read: bool,
-                         binary: int) -> None:
-    """Append entries a failed Windows cap moved aside back onto the ledger."""
-    try:
-        if not aside_read and aside.exists():
-            unplaced += aside.read_bytes()
-        if unplaced:
-            fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT | binary, 0o600)
-            try:
-                _write_all(fd, unplaced)
-            finally:
-                os.close(fd)
-        aside.unlink(missing_ok=True)
-    except OSError:
-        pass  # the aside file stays; the next cap reads it first
 
 
 def _try_cap_degraded_ledger(path: Path) -> None:
@@ -2004,7 +2010,8 @@ def _try_cap_degraded_ledger(path: Path) -> None:
     recovers it by re-reading the old inode's tail after the replace
     (R4.1: no silent loss). Never blocks."""
     try:
-        if path.stat().st_size <= _DEGRADED_MAX_BYTES:
+        oversized = path.stat().st_size > _DEGRADED_MAX_BYTES
+        if not oversized and not (platform_io.WINDOWS and _moved_aside(path)):
             return
         lock_path = path.with_suffix(path.suffix + ".lock")
         lock_fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT, 0o600)
@@ -2016,8 +2023,8 @@ def _try_cap_degraded_ledger(path: Path) -> None:
         except (BlockingIOError, OSError):
             return  # Lock unavailable — decline the cap, never block
 
-        if os.name == "nt":
-            _cap_degraded_ledger_windows(path)
+        if platform_io.WINDOWS:
+            _cap_degraded_ledger_windows(path, trim=oversized)
             return
 
         # Keep a handle to the current inode so we can detect appends
@@ -2117,7 +2124,8 @@ def read_degraded_events(config: Config | None = None,
     cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
     events = []
     try:
-        candidates = _degraded_ledger_candidates(config, override_dir)
+        candidates = [piece for ledger in _degraded_ledger_candidates(config, override_dir)
+                      for piece in (*_moved_aside(ledger).values(), ledger)]
     except Exception:
         return []
     for path in candidates:

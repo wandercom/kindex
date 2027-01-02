@@ -100,7 +100,6 @@ class _StateLock:
         import os
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT, 0o600)
-        from . import platform_io
         platform_io.lock(self.fd)
         return self
 

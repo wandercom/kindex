@@ -6,6 +6,8 @@ POSIX keeps ``O_NOFOLLOW`` and ``flock``. Windows has neither, so:
   final component, checked before opening and again against the opened handle,
   so a link swapped in between the two checks is refused too. The error is the
   same ``ELOOP`` that ``O_NOFOLLOW`` raises on Linux.
+* ``is_link`` is ``Path.is_symlink()`` that also sees a junction, which
+  redirects a directory just as a symlink does.
 * ``lock`` takes a one-byte ``msvcrt`` lock far past any data the file holds.
   Windows byte-range locks are mandatory; locking byte 0 would block ordinary
   reads and writes of a lock file that also carries data.
@@ -17,7 +19,7 @@ the descriptor is closed or the process exits.
 directory with ``os.open``; NTFS journals the rename itself, so it is a no-op.
 
 ``home`` and ``expanduser`` resolve ``~`` like ``Path.home`` and
-``os.path.expanduser`` on POSIX. On Windows, Python ignores ``HOME`` and reads
+``Path.expanduser`` (``os.path.expanduser`` for a string) on POSIX. On Windows, Python ignores ``HOME`` and reads
 ``USERPROFILE``; these honor ``HOME`` first, as git does, so Git Bash/MSYS
 users (and anything that isolates a run by setting ``HOME``) get the same home
 on every platform. An MSYS-style ``HOME=/c/Users/me`` is read as ``C:/Users/me``.
@@ -27,7 +29,11 @@ for "no config") to Windows' ``nul`` when a program, not a shell, passes it.
 
 ``kill_tree`` is ``killpg(pid, SIGKILL)`` for a child started in its own
 session; Windows has no process groups, so it kills the process tree with
-``taskkill /T /F``. Both raise ``ProcessLookupError`` when nothing is left.
+``taskkill /T /F``. Both raise ``ProcessLookupError`` when nothing is left and
+``PermissionError`` when the kill did not happen.
+
+``cancel_io`` ends a pipe read or write that a thread is blocked in. Windows
+cannot ``select()`` on a pipe, and closing one waits for the blocked call.
 
 ``essential_environment`` is what a minimal child environment must still carry:
 nothing on POSIX; on Windows the system (never per-user) variables without
@@ -58,7 +64,7 @@ except ImportError:  # Windows
     fcntl = None
     import msvcrt
 
-__all__ = ["open_nofollow", "lock", "unlock", "fsync_directory", "home", "expanduser", "null_device", "kill_tree", "essential_environment", "posix_shell", "shell_can_run"]
+__all__ = ["open_nofollow", "is_link", "lock", "unlock", "fsync_directory", "home", "expanduser", "null_device", "kill_tree", "cancel_io", "essential_environment", "posix_shell", "shell_can_run"]
 
 #: The Windows branches below test this flag, not ``os.name``, so tests can
 #: exercise them on POSIX without patching ``os.name`` (which makes pathlib
@@ -81,6 +87,14 @@ def _is_link(info: os.stat_result) -> bool:
     attributes = getattr(info, "st_file_attributes", 0)
     return (bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
             and getattr(info, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
+
+
+def is_link(path) -> bool:
+    """Whether ``path`` itself is a symlink or, on Windows, a junction. False when nothing is there."""
+    try:
+        return _is_link(os.lstat(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 def _refuse(path) -> OSError:
@@ -168,14 +182,22 @@ def home() -> Path:
 
 
 def expanduser(path):
-    """``os.path.expanduser`` that follows ``home()``; returns the same type it was given."""
+    """``Path.expanduser`` or, for a string, ``os.path.expanduser``, following ``home()``.
+
+    Like them, a path whose home cannot be found is an error for a Path (left
+    as it is, ``~`` would be a folder in the current directory) and unchanged
+    for a string."""
     text = os.fspath(path)
     value = _windows_home()
     if value and (text == "~" or text[:2] in ("~/", "~\\")):
         text = value + text[1:]
     else:
         text = os.path.expanduser(text)
-    return type(path)(text) if isinstance(path, PurePath) else text
+    if not isinstance(path, PurePath):
+        return text
+    if text.startswith("~"):
+        raise RuntimeError("Could not determine home directory.")
+    return type(path)(text)
 
 
 def null_device(path):
@@ -183,6 +205,9 @@ def null_device(path):
     if WINDOWS and os.fspath(path).replace("\\", "/") == "/dev/null":
         return type(path)(os.devnull) if isinstance(path, PurePath) else os.devnull
     return path
+
+
+_TASKKILL_SECONDS = 10
 
 
 def kill_tree(pid: int) -> None:
@@ -194,12 +219,34 @@ def kill_tree(pid: int) -> None:
     # fake msvcrt would otherwise make subprocess import _winapi on POSIX.
     import subprocess
 
-    result = subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
-                            capture_output=True, stdin=subprocess.DEVNULL)
+    # By its full path: a bare name is looked up in the current directory first.
+    taskkill = os.path.join(os.environ.get("SYSTEMROOT") or r"C:\Windows", "System32", "taskkill.exe")
+    try:
+        result = subprocess.run([taskkill, "/T", "/F", "/PID", str(pid)], capture_output=True,
+                                stdin=subprocess.DEVNULL, timeout=_TASKKILL_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise PermissionError(errno.EPERM, f"taskkill failed: {error}", pid) from error
     if result.returncode == 128:  # no such process
         raise ProcessLookupError(errno.ESRCH, "No such process", pid)
     if result.returncode:
         raise PermissionError(errno.EPERM, result.stderr.decode(errors="replace").strip() or "taskkill failed", pid)
+
+
+def cancel_io(thread) -> None:
+    """Make the blocking read or write that ``thread`` is in fail (Windows only).
+    Nothing happens when it is in none, so repeat until the thread has ended."""
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.OpenThread.restype = ctypes.c_void_p
+    kernel32.OpenThread.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+    kernel32.CancelSynchronousIo.argtypes = kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    handle = kernel32.OpenThread(0x0001, False, thread.native_id)  # THREAD_TERMINATE
+    if handle:
+        try:
+            kernel32.CancelSynchronousIo(handle)
+        finally:
+            kernel32.CloseHandle(handle)
 
 
 _WINDOWS_ESSENTIAL = ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT")

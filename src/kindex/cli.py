@@ -7038,10 +7038,12 @@ def cmd_setup_cron(args):
                 from .setup import is_kindex_cron_line
                 filtered = [l for l in lines if not is_kindex_cron_line(l)]
                 if len(filtered) < len(lines):
+                    actions = ["Removed crontab entries"]
                     if not dry_run:
                         new_crontab = "\n".join(filtered) + "\n"
-                        run_crontab("-", input=new_crontab)
-                    actions = ["Removed crontab entries"]
+                        written = run_crontab("-", input=new_crontab)
+                        if written.returncode != 0:
+                            actions = [f"Failed to remove crontab entries: {written.stderr}"]
                 else:
                     actions = ["No crontab entry found"]
             else:
@@ -9346,6 +9348,7 @@ def main():
     sys.excepthook = _redacted_excepthook
     # A pipe on Windows takes the ANSI code page (cp1252), which cannot encode
     # the ✓/✗ marks or most node text: print a replacement, never crash mid-output.
+    # JSON loses nothing: redacting_print escapes what such a stream can't carry.
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")

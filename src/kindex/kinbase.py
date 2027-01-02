@@ -102,7 +102,7 @@ def _validate(doc, *, unknown=False):
 def _read_events(root):
     canonical, public_key = _dependencies()
     events = root / ".kin" / "events"
-    if (root / ".kin").is_symlink() or events.is_symlink():
+    if platform_io.is_link(root / ".kin") or platform_io.is_link(events):
         raise ValueError("Refusing symlinked Kinbase event directory")
     if not events.is_dir():
         raise ValueError("Kinbase event directory is missing or unreadable")
@@ -114,7 +114,7 @@ def _read_events(root):
     for directory, dirs, files in os.walk(events, followlinks=False, onerror=walk_error):
         for name in list(dirs):
             path = Path(directory) / name
-            if path.is_symlink():
+            if platform_io.is_link(path):
                 quarantine.append({"path": str(path.relative_to(events)), "reason": "symlink directory"})
                 dirs.remove(name)
         for name in sorted(files):
@@ -123,7 +123,7 @@ def _read_events(root):
             path = Path(directory) / name
             relative = path.relative_to(events).as_posix()
             try:
-                if path.is_symlink():
+                if platform_io.is_link(path):
                     raise ValueError("symlink event")
                 if not _EVENT_PATH.fullmatch(relative):
                     raise ValueError("invalid content-addressed event path")
@@ -422,17 +422,17 @@ def _submission_paths(root: Path, artifact: Path | None = None) -> Path:
     directory = root / ".kin" / "local" / "kindex" / "kinbase-submissions"
     for path in (root / ".kin", root / ".kin" / "local",
                  root / ".kin" / "local" / "kindex", directory):
-        if path.is_symlink() or (path.exists() and not path.is_dir()):
+        if platform_io.is_link(path) or (path.exists() and not path.is_dir()):
             raise ValueError("Refusing linked or non-directory Kinbase submission storage")
     ignore = root / ".kin" / ".gitignore"
-    if ignore.is_symlink() or (ignore.exists() and ignore.stat().st_nlink > 1):
+    if platform_io.is_link(ignore) or (ignore.exists() and ignore.stat().st_nlink > 1):
         raise ValueError("Refusing linked .kin/.gitignore")
     if artifact is not None:
-        if artifact.is_symlink() or (artifact.exists() and
+        if platform_io.is_link(artifact) or (artifact.exists() and
                 (not artifact.is_file() or artifact.stat().st_nlink > 1)):
             raise ValueError("Refusing linked Kinbase submission artifact")
         if any(Path(str(artifact) + suffix).exists()
-               or Path(str(artifact) + suffix).is_symlink()
+               or platform_io.is_link(str(artifact) + suffix)
                for suffix in ("-wal", "-shm", "-journal")):
             raise ValueError("Refusing mutable Kinbase submission artifact with SQLite sidecars")
     return directory

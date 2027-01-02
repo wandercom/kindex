@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import json
 import builtins
+import codecs
 import logging
 import re
+import sys
 import traceback
 from typing import Any
 
@@ -191,12 +193,25 @@ def redacting_print(*values, sep=" ", end="\n", file=None, flush=False) -> None:
     """A complete Kindex print event; joins arguments before credential checks.
 
     This does not claim to intercept arbitrary writes or fragmented byte streams.
-    Already-safe JSON retains its original formatting and serialized shape.
+    Already-safe JSON retains its original formatting and serialized shape,
+    except that on a stream that is not UTF-8 its non-ASCII characters become
+    JSON escapes: a code page drops some, and readers of JSON expect UTF-8.
     """
     separator = " " if sep is None else sep
     ending = "\n" if end is None else end
     rendered = separator.join(str(value) for value in values) + ending
-    builtins.print(redact_serialized(rendered), end="", file=file, flush=flush)
+    text = redact_serialized(rendered)
+    encoding = getattr(sys.stdout if file is None else file, "encoding", None) or "utf-8"
+    if not text.isascii() and not codecs.lookup(encoding).name.startswith("utf") and _is_json(text):
+        text = re.sub(r"[^\x00-\x7f]", lambda found: json.dumps(found[0])[1:-1], text)
+    builtins.print(text, end="", file=file, flush=flush)
+
+
+def _is_json(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), (dict, list, str))
+    except ValueError:
+        return False
 
 
 class RedactingFilter(logging.Filter):
