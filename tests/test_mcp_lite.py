@@ -6,6 +6,7 @@ helpers. All graphs, config files and HOME paths are disposable fixtures.
 
 import asyncio
 import importlib
+import os
 import re
 import subprocess
 import sys
@@ -304,10 +305,15 @@ def test_url_shaped_file_referent_cannot_bypass_file_scope_guard(isolated, tmp_p
 
 
 @pytest.mark.parametrize("replacement", ["root_symlink", "root_directory", "local_symlink", "db_symlink"])
-def test_scope_replacement_during_server_lifetime_fails_closed(isolated, tmp_path, replacement):
+def test_scope_replacement_during_server_lifetime_fails_closed(isolated, tmp_path, monkeypatch, replacement):
     repo = isolated["repo"]
     server = _server(repo)
     assert "Local boundaryneedle" in _call(server, "search", query="boundaryneedle")
+    if os.name == "nt":
+        # Neither the current folder nor an open database can be renamed there.
+        monkeypatch.chdir(tmp_path)
+        for key in ("local", "outer", "other"):
+            isolated[key].close()
     if replacement.startswith("root_"):
         repo.rename(tmp_path / "original-repo")
         if replacement == "root_symlink":

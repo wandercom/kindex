@@ -1,0 +1,57 @@
+name: Windows
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # CI runs the whole suite on Linux. Much of it assumes POSIX (paths such as
+  # /repo, modes, signals, scripts with a shebang), so Windows runs the files
+  # that cover the Windows port, each one whole.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,mcp,vectors]"
+      - run: >-
+          pytest -n auto --dist loadfile --timeout 300
+          tests/supervisor_acceptance/test_supervisor_acceptance.py
+          tests/test_claude_install.py
+          tests/test_cli_output_encoding.py
+          tests/test_cron_reliability.py
+          tests/test_daemon.py
+          tests/test_dream.py
+          tests/test_graph_transfer.py
+          tests/test_historical_native_contract.py
+          tests/test_hook_scope_fail_open.py
+          tests/test_implicit_scope.py
+          tests/test_integrations_review.py
+          tests/test_kin_merge.py
+          tests/test_mcp_lite.py
+          tests/test_notification_targets.py
+          tests/test_ollama_review_contract.py
+          tests/test_platform_io.py
+          tests/test_prime_surfaces.py
+          tests/test_privacy.py
+          tests/test_profiles.py
+          tests/test_project_config.py
+          tests/test_reminders.py
+          tests/test_run_process_portable.py
+          tests/test_scheduling.py
+          tests/test_sessions.py
+          tests/test_setup.py
+          tests/test_sim.py
+          tests/test_sim_queue_contract.py
+          tests/test_snapshots.py
+          tests/test_v8_config_seam.py
+          tests/test_v8_ledger_race.py

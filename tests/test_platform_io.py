@@ -220,8 +220,9 @@ def test_paths_without_a_leading_tilde_are_unchanged(tmp_path, monkeypatch):
     assert platform_io.expanduser(Path("a") / "b") == Path("a") / "b"
 
 
-def test_a_path_whose_home_is_unknown_is_an_error_not_a_relative_path():
+def test_a_path_whose_home_is_unknown_is_an_error_not_a_relative_path(monkeypatch):
     """Left as it was, ~name/graph is a folder in the current directory."""
+    monkeypatch.setenv("USERNAME", "not-the-home-folder")  # or Windows guesses a folder beside it
     with pytest.raises(RuntimeError):
         Path("~no-such-user-here/graph").expanduser()
     with pytest.raises(RuntimeError):

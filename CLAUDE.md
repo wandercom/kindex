@@ -33,7 +33,8 @@ The `CI` workflow runs full `pytest` with Python 3.12, Node.js 24, and `.[dev,mc
 requests and pushes to `main`. It also supports manual dispatch and reusable
 workflow calls. `Publish to PyPI` runs only on `v*` tag pushes and invokes `CI`
 before building and publishing. The `test` check must be required in branch
-protection to prevent merging a failing suite.
+protection to prevent merging a failing suite. The `Windows` workflow runs the
+test files listed in it on Windows; add a file there when it covers the port.
 
 ## Key File Locations
 

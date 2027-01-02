@@ -437,7 +437,7 @@ def test_setup_merge_driver_install_is_idempotent_and_reversible(tmp_path):
     assert ".kin/config text eol=lf !working-tree-encoding" in attrs
     (repo / ".kin").mkdir()
     config = repo / ".kin" / "config"
-    config.write_text("name: Café\n", encoding="utf-8")
+    config.write_text("name: Café\n", encoding="utf-8", newline="\n")
     _git(repo, "add", ".kin/config")
     assert subprocess.check_output(["git", "-C", str(repo), "show", ":.kin/config"]) == config.read_bytes()
 

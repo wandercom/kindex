@@ -846,7 +846,7 @@ class TestSetupMuse:
         assert data["provider"] == "meta"
         server = data["mcpServers"]["kindex"]
         assert server["type"] == "stdio"
-        assert server["command"].endswith("kin-mcp")
+        assert Path(server["command"]).name.lower().removesuffix(".exe") == "kin-mcp"
         assert server["args"] == []
         assert server["mode"] == "optional"
         assert "mcp_servers" not in data

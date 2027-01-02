@@ -221,7 +221,8 @@ def test_ledger_trim_keeps_mode_0600(tmp_path, monkeypatch):
         os.umask(old_umask)
     ledger = degraded_ledger_path(None)
     assert len(ledger.read_text().splitlines()) <= 4, "the cap ran"
-    assert stat.S_IMODE(ledger.stat().st_mode) == 0o600
+    # Windows keeps no permission bits besides read-only.
+    assert stat.S_IMODE(ledger.stat().st_mode) == (0o666 if os.name == "nt" else 0o600)
 
 
 def test_ledger_trim_survives_short_writes(tmp_path, monkeypatch):
