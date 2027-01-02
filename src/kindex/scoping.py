@@ -41,13 +41,13 @@ def extra_conversation_id(extra: dict[str, Any] | None) -> str:
 
 
 def extra_scope(extra: dict[str, Any] | None) -> str:
-    """Return the explicit scope marker carried in an item's extra JSON."""
+    """Return the first nonblank scope marker in priority order."""
     if not extra:
         return ""
     for key in SCOPE_KEYS:
-        value = extra.get(key)
-        if value:
-            return str(value).strip().lower()
+        scope = str(extra.get(key) or "").strip().lower()
+        if scope:
+            return scope
     return ""
 
 
