@@ -687,17 +687,16 @@ def scan_kin_files(config: Config, store: Store, verbose: bool = False) -> int:
                     from .config import _load_kin_config_with_inheritance
                     raw_dir = _load_kin_config_with_inheritance(
                         config_file).get("data_dir")
-                except UnicodeError:
-                    from .config import record_degraded
-                    error = ValueError(
-                        f"Project config inherited by {config_file} is not UTF-8; "
-                        "source files left unchanged. Back them up and convert "
-                        "a copy after confirming their encoding."
-                    )
-                    record_degraded("scan-kin-files", error, config)
-                    print(f"  {error}", file=sys.stderr)
-                    raw_dir = None
-                except Exception:
+                except Exception as unread:
+                    if isinstance(unread.__cause__, UnicodeError):
+                        from .config import record_degraded
+                        error = ValueError(
+                            f"Project config inherited by {config_file} is not UTF-8; "
+                            "source files left unchanged. Back them up and convert "
+                            "a copy after confirming their encoding."
+                        )
+                        record_degraded("scan-kin-files", error, config)
+                        print(f"  {error}", file=sys.stderr)
                     raw_dir = None
             if raw_dir:
                 resolved_dir = Path(str(raw_dir)).expanduser()

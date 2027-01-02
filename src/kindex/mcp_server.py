@@ -317,11 +317,11 @@ def _get_store():
     if scoped is not None:
         return scoped.store, scoped.config
     if _store is None:
-        from .config import load_config, record_degraded
+        from .config import launch_config, record_degraded
         from .store import Store
 
         try:
-            _config = load_config()
+            _config = launch_config()
         except Exception as e:
             record_degraded("mcp", e)
             raise MemoryUnavailableError(e) from e
@@ -359,7 +359,7 @@ def _global_store(store, config, *, write=False):
     home_dir = getattr(config, "_global_data_dir", None)
     if not project or not home_dir or config.active_profile:
         return None
-    from .config import Config, record_degraded
+    from .config import Config, launch_profile, record_degraded
 
     home = None
     try:
@@ -369,6 +369,7 @@ def _global_store(store, config, *, write=False):
         home_config.data_dir = home_dir
         # Profiles are anchored to the user config, not the project config.
         home_config.profiles = config.profiles
+        launch_profile(home_config)
         matching_profiles = [name for name, entry in config.profiles.items()
                              if entry.data_dir and
                              home_config.data_path.resolve() ==
@@ -754,8 +755,16 @@ def _default_agent(agent: str = "") -> str:
     """Explicit agent name, or the resolved stable agent identity."""
     if agent and agent.strip():
         return agent.strip()
-    from .config import resolve_agent_id
-    return resolve_agent_id(_get_config())
+    from .config import AgentNotNamedError, launch_config, resolve_agent_id
+    from .locks import unnamed_agent_notice
+    store, config = _get_store()
+    notice = None if _request_scope.get() else unnamed_agent_notice(store, config)
+    if notice:
+        # The name may have been saved since this server read its configuration.
+        config.agent_id = launch_config().agent_id
+        if not config.agent_id:
+            raise MemoryUnavailableError(AgentNotNamedError(notice))
+    return resolve_agent_id(config)
 
 
 def _agent_without_legacy_store(agent: str = "") -> str:
@@ -978,9 +987,9 @@ def _practical_config():
         return scoped.config
     if _config is not None:
         return _config
-    from .config import load_config
+    from .config import launch_config
     try:
-        return load_config()
+        return launch_config()
     except ValueError:
         raise _PracticalConfigError("Configuration is unavailable") from None
 
@@ -1601,8 +1610,12 @@ def supersede(node_id: str, new_text: str, expires: str = "", reason: str = "") 
 
 
 def _context_hits(stores, topic: str, top_k: int, client: str | None,
-                  *, trusted_only: bool, evaluation_time: str):
-    """Retrieve each graph independently before rank federation and rendering."""
+                  *, trusted_only: bool, evaluation_time: str, exclude_types=()):
+    """Retrieve each graph independently before rank federation and rendering.
+
+    Notes of exclude_types are never results. An imported fact keeps its open
+    Unknowns (question nodes) even when questions are excluded.
+    """
     from .retrieve import federate_graph_results, hybrid_search
     from .store import node_expired, node_retired
     from .trust import in_force
@@ -1610,9 +1623,12 @@ def _context_hits(stores, topic: str, top_k: int, client: str | None,
     hits = {}
     warnings = {}
     scope_args = {}
-    if client:
+    excluded = frozenset(exclude_types)
+    if client or excluded:
         from .agent_adapters import adapter_scoped_out
-        scope_args["node_filter"] = lambda node: not adapter_scoped_out(node.get("tags"), client)
+        scope_args["node_filter"] = lambda node: (
+            node.get("type") not in excluded
+            and not (client and adapter_scoped_out(node.get("tags"), client)))
     for graph, store in stores.items():
         fence, grounding = {}, {}
         if topic:
@@ -1626,7 +1642,8 @@ def _context_hits(stores, topic: str, top_k: int, client: str | None,
         else:
             if not trusted_only:
                 rows = store.recent_nodes(
-                    n=top_k, keep=lambda node: not node_retired(node) and in_force(node))
+                    n=top_k, keep=lambda node: (not node_retired(node) and in_force(node)
+                                                and node.get("type") not in excluded))
             else:
                 from .trust import filter_trusted_nodes
                 recent = store.recent_nodes(n=top_k)
@@ -1638,6 +1655,11 @@ def _context_hits(stores, topic: str, top_k: int, client: str | None,
                 omissions["inactive"] = omissions.get("inactive", 0) + len(inactive)
                 fence["trusted_omissions"] = omissions
         hits[graph] = _scope_results(rows, client)
+        if "question" in excluded:
+            from .kinbase import attach_unknowns
+            for row in hits[graph]:
+                attach_unknowns(store, row, node_filter=lambda node: not (
+                    client and adapter_scoped_out(node.get("tags"), client)))
         warnings[graph] = (grounding, fence.get("trusted_omissions"))
     merged = federate_graph_results(hits.get("project", []), hits.get("global", []),
                                     top_k=top_k)
@@ -3316,7 +3338,8 @@ def prime(topic: str = "", graph: str = "auto") -> str:
             now = operation_now()
             client = _mcp_client()
             results, warnings = _context_hits(
-                stores, topic, 15, client, trusted_only=False, evaluation_time=now)
+                stores, topic, 15, client, trusted_only=False, evaluation_time=now,
+                exclude_types=_get_config().prime.exclude_types)
             if not results:
                 return "No knowledge available for priming."
             if len(stores) == 1 and not _graph_aware_session() and "project" in stores:

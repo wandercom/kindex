@@ -21,6 +21,7 @@ from kindex.supervisor import _transcript
 
 SESSION = "01a2c3b3-8fa2-7651-b6d4-e605348ad870"
 KIN = f"{sys.executable} -m kindex.cli"
+GROK_PRIME = "agent-prime-hook --adapter grok --event PreToolUse"
 HISTORY = [
     {"type": "system", "content": "You are Grok"},
     {"type": "user", "content": [{"type": "text", "text": "<user_info>\nOS Version: linux\n</user_info>"}]},
@@ -126,8 +127,14 @@ def test_every_installed_hook_command_is_one_the_cli_accepts(tmp_path):
     from kindex.cli import build_parser
     for event, entries in setup.grok_hook_manifest(config, "kin").items():
         command = entries[0]["hooks"][0]["command"]
-        words = command.rsplit("exec kin ", 1)[1].rstrip("'").split()
+        words = command.removeprefix("kin ").split()
         assert build_parser().parse_args(words).adapter == "grok", event
+
+
+@pytest.mark.parametrize("block", ["_kindex_agents_md_block", "_kindex_grok_rule_block", "_kindex_cursor_rule_block"])
+def test_no_generated_instructions_send_an_agent_to_the_shell_profile(block):
+    from kindex import cli
+    assert ".profile" not in getattr(cli, block)()
 
 
 def test_the_session_is_primed_once_with_its_first_tool_call(tmp_path):
@@ -171,7 +178,7 @@ def _own(**changes):
     _own(command="true"),
     _own(command="echo agent-prime-hook --adapter grok --event PreToolUse"),
     _own(command="/bin/bash -lc '; exec echo agent-prime-hook --adapter grok --event PreToolUse'"),
-    _own(command=lambda own: own.replace("exec ", "exec echo ")),
+    _own(command=f"/bin/bash -lc 'source ~/.profile >/dev/null 2>&1 || true; exec echo {GROK_PRIME}'"),
     _own(command=lambda own: f"echo {shlex.quote(own)}"),
     _own(command=lambda own: own.replace(KIN, "/no/such/kin")),
     _own(command=lambda own: own.replace("--event PreToolUse", "--event Stop")),
@@ -183,7 +190,11 @@ def test_a_grok_hook_file_that_does_not_prime_silences_no_prime(tmp_path, hooks)
     _expect_prime(tmp_path, hooks, printed=True)
 
 
-@pytest.mark.parametrize("hooks", [_own(), _own(timeout=20)])
+@pytest.mark.parametrize("hooks", [
+    _own(), _own(timeout=20),
+    # What 0.57.0 and earlier installed.
+    _own(command=f"/bin/bash -lc 'source ~/.profile >/dev/null 2>&1 || true; exec {KIN} {GROK_PRIME}'"),
+])
 def test_a_grok_hook_file_that_primes_silences_the_copied_prime(tmp_path, hooks):
     _expect_prime(tmp_path, hooks, printed=False)
 
@@ -198,6 +209,24 @@ def test_an_interpreter_silences_the_copied_prime_only_while_it_has_kindex(tmp_p
         (packages / "all.pth").write_text("\n".join(p for p in sys.path if p), encoding="utf-8")
     manifest = setup.grok_hook_manifest(Config(), f"{python} -m kindex.cli")
     _expect_prime(tmp_path, json.dumps({"hooks": manifest}), printed=not installed)
+
+
+@pytest.mark.parametrize("own, printed", [
+    (lambda kin: f"{kin} {GROK_PRIME}", True),
+    (lambda kin: f"/bin/bash -lc 'source ~/.profile >/dev/null 2>&1 || true; exec {kin} {GROK_PRIME}'", False),
+])
+def test_a_kin_that_only_the_profile_lets_start_counts_only_behind_the_profile(tmp_path, own, printed):
+    """The old copied hook has loaded the profile; Grok's own hook may not have."""
+    native = tmp_path / "kin"
+    native.write_text('#!/bin/sh\ntest -n "$PYTHONPATH"\n')
+    native.chmod(0o755)
+    path = tmp_path / ".grok/hooks/kindex.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(_own(command=own(native)), encoding="utf-8")
+    stdin = json.dumps(payload("PreToolUse", tmp_path, workspace_roots=[str(tmp_path)]))
+    done = kin(tmp_path, "prime", "--for", "hook", stdin=stdin,
+               env={"GROK_HOOK_EVENT": "pre_tool_use", "PYTHONPATH": str(tmp_path)})
+    assert bool(done.stdout) is printed, done.stderr
 
 
 def test_a_kin_that_does_not_start_silences_no_prime(tmp_path):

@@ -706,6 +706,41 @@ class TestMCPPrimeHeader:
         assert stats["nodes"] > 0
 
 
+class TestMCPPrimeExcludeTypes:
+    @pytest.mark.parametrize("topic", ["notes", ""])
+    def test_an_excluded_type_gives_its_places_to_the_next_notes(self, patch_store, topic):
+        from kindex.mcp_server import prime
+
+        store, cfg = patch_store
+        store.add_node("Notes archive layout", content="Where the notes live",
+                       node_type="concept", node_id="notes-layout")
+        for i in range(40):
+            store.add_node("Session: -home-dev-notes", content=f"Session {i} in notes",
+                           node_type="session", node_id=f"sess-{i}")
+        assert "Session: -home-dev-notes" in prime(topic)
+        cfg.prime.exclude_types = ["session"]
+        block = prime(topic)
+        assert "Session: -home-dev-notes" not in block
+        assert "Notes archive layout" in block
+
+    def test_excluding_questions_keeps_an_imported_facts_unknowns(self, patch_store):
+        from kindex.mcp_server import prime
+
+        store, cfg = patch_store
+        source = {"repo": "/tmp/somerepo", "mode": "raw", "logical_key": "deploy.policy"}
+        store.add_node("deploy skips tests on Fridays", "deploy skips tests on Fridays",
+                       node_id="policy", standing="authoritative",
+                       extra={"kinbase": {**source, "provenance": "human"}})
+        store.add_node("Is the Friday deploy policy still in force?",
+                       "Is the Friday deploy policy still in force?",
+                       node_id="question", node_type="question",
+                       extra={"kinbase": {**source, "status": "open",
+                                          "owner_role": "release-manager"}})
+        cfg.prime.exclude_types = ["question"]
+        block = prime("deploy Friday")
+        assert "Unknown [open]: Is the Friday deploy policy still in force?" in block
+
+
 class TestMCPGraphMergePolicy:
     def test_refuses_managed_types_and_preserves_collab_state(
             self, patch_store, agent_env):

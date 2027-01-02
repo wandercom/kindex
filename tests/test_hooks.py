@@ -124,12 +124,12 @@ def _key_concepts(block: str) -> str:
 
 @pytest.fixture
 def crowded_store(store):
-    """More topic-matching session nodes than Key concepts has slots.
+    """More topic-matching session nodes than the search reads at once.
 
     Auto-captured session nodes are titled after the working directory, so
     they match the topic prime detects from it.
     """
-    for i in range(10):
+    for i in range(40):
         store.add_node("Session: -home-dev-notes", content=f"Session {i} in notes",
                        node_type="session", node_id=f"sess-{i}")
     store.add_node("Notes archive layout", content="Where the notes live and how they are filed",
@@ -234,6 +234,17 @@ class TestPrimeExcludeTypes:
         assert not path.exists()
         _config_write("prime.exclude_types", "session", str(path))
         assert load_config(path).prime.exclude_types == ["session"]
+
+    @pytest.mark.parametrize("key", ["prime", "prime.exclude_types.value"])
+    def test_config_set_refuses_a_path_that_would_break_loading(self, tmp_path, key):
+        from pydantic import ValidationError
+
+        from kindex.cli import _config_write
+
+        path = tmp_path / "kin.yaml"
+        with pytest.raises(ValidationError):
+            _config_write(key, "session", str(path))
+        assert not path.exists()
 
     def test_an_unknown_type_in_kin_yaml_is_refused_at_load(self, tmp_path):
         from pydantic import ValidationError

@@ -121,6 +121,32 @@ class TestSetupHooks:
         assert "hooks" in data
 
 
+@pytest.mark.parametrize("command", [
+    "setup-hooks", "setup-codex-hooks", "setup-antigravity-hooks",
+    "setup-opencode-hooks", "setup-cursor-hooks", "setup-grok-hooks",
+])
+def test_hook_setup_names_what_only_the_shell_selects(command, tmp_path, monkeypatch, capsys):
+    """A hook without KIN_PROFILE uses the default graph and can't tell why."""
+    from kindex.cli import main
+
+    config = Path.home() / ".config" / "kindex" / "kin.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f"profiles:\n  work:\n    data_dir: {tmp_path / 'work'}\n")
+
+    def output(*args):
+        monkeypatch.setattr("sys.argv", ["kin", command, *args])
+        main()
+        return capsys.readouterr().out
+
+    assert "Warning:" not in output()
+    monkeypatch.setenv("KIN_PROFILE", "work")
+    monkeypatch.setenv("KIN_AGENT_ID", "agent-1")
+    warned = output()
+    assert "Warning: KIN_PROFILE is set in this shell" in warned
+    assert "Warning: KIN_AGENT_ID is set in this shell" in warned
+    assert "Warning:" not in output("--uninstall")
+
+
 class TestSetupCodex:
     def test_setup_codex_mcp_installs(self, tmp_path):
         """Should install Kindex MCP server into Codex config.toml."""
@@ -218,7 +244,6 @@ class TestSetupCodex:
         assert "attention-hook" in prompt_hooks[0]["hooks"][0]["command"]
         assert "--deadline-ms 3500" in prompt_hooks[0]["hooks"][0]["command"]
         assert "--adapter" in prompt_hooks[0]["hooks"][0]["command"]
-        assert "source ~/.profile" in prompt_hooks[0]["hooks"][0]["command"]
         post_hooks = data["hooks"]["PostToolUse"]
         assert len(post_hooks) == 1
         assert "attention-hook" in post_hooks[0]["hooks"][0]["command"]
@@ -230,7 +255,6 @@ class TestSetupCodex:
         session_cmd = session_hooks[0]["hooks"][0]["command"]
         assert "prime" in session_cmd and "--for hook" in session_cmd
         assert "--adapter codex" in session_cmd
-        assert "source ~/.profile" in session_cmd
 
     def test_setup_opencode_hooks_installs_plugin(self, tmp_path):
         """Installs an auto-loaded OpenCode plugin that primes from the repo."""
@@ -522,7 +546,6 @@ class TestSetupAntigravity:
         assert "supervisor-hook" in str(block["PreInvocation"])
         assert "attention-hook" in str(block["PreToolUse"])
         assert "agent-stop-hook" in str(block["Stop"])
-        assert "source ~/.profile" in str(block)
 
     def test_uninstall_antigravity_hooks_preserves_other_hooks(self, tmp_path):
         from kindex.setup import uninstall_antigravity_hooks

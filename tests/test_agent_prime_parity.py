@@ -50,7 +50,7 @@ def _kin_args(command):
     """The kin arguments of an installed hook, for either supported launcher:
     `kin ...` or `<python> -m kindex.cli ...`."""
     import shlex
-    parts = shlex.split(shlex.split(command)[-1].split("exec ", 1)[1])
+    parts = shlex.split(command)
     if parts[1:3] == ["-m", "kindex.cli"]:
         return parts[3:]
     assert Path(parts[0]).name == "kin", parts
