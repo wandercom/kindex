@@ -59,7 +59,8 @@ it afresh without losing the thread:
 2. Kindex saves them as a paused session tag with linked nodes, recognized secrets
    redacted, together with Claude Code's own list of scheduled prompts and
    background work.
-3. The conversation is cleared. If any step before this fails, nothing is cleared.
+3. The notes are read back whole, and the conversation is cleared. If a step before
+   this fails, or the conversation went on meanwhile, nothing is cleared.
 4. The fresh session gets the notes as its first prompt: the state in full, and the
    references by id, to open only when needed.
 

@@ -31,19 +31,34 @@ async function crib($: EngineInterface, args: string[], stdin: string): Promise<
   return value;
 }
 
-async function clearAndHandBack($: EngineInterface, tag: string, prompt: string) {
+interface Conversation { session: string; additions: number }
+
+let running = "";
+let busy = false;
+// Counts what the person or Claude added, so that only the conversation the
+// notes were written from is cleared.
+let additions = 0;
+
+async function clearAndHandBack($: EngineInterface, from: Conversation, tag: string, prompt: string) {
+  let step = "nothing was cleared";
   try {
+    if (from.session !== await $.session.id() || from.additions !== additions) {
+      throw new Error("the conversation went on while they were written");
+    }
     await $.command.run({command: "clear"});
-    await $.prompt.submit({text: prompt});
+    step = "they weren't handed back";
+    // A plugin's hooks don't hear its own clear, so what comes in between that
+    // look and the clear can't stop it. The old conversation still holds it.
+    await $.prompt.submit({text: from.additions === additions ? prompt : prompt
+      + "\n\nSomething came in just as the old conversation was cleared, and these notes don't cover it. If you don't see it here, tell the person: /resume shows the old conversation."});
   } catch (error) {
-    $.ui.log(`The crib notes are saved as ${tag}, but they weren't handed back (${error instanceof Error ? error.message : error}). Run: kin crib show ${tag}`);
+    $.ui.log(`The crib notes are saved as ${tag}, but ${step}: ${error instanceof Error ? error.message : error}. Run: kin crib show ${tag}`);
+  } finally {
+    busy = false;
   }
 }
 
 export const register: Register = (on) => {
-  let running = "";
-  let busy = false;
-
   on("session.start", async ($, e, next) => {
     const result = await next(e);
     await $.command.register({name: COMMAND, argumentHint: "[what the notes must cover]",
@@ -58,10 +73,22 @@ export const register: Register = (on) => {
     return next(e);
   });
 
+  on("prompt.submit", async ($, e, next) => {
+    additions++;
+    return next(e);
+  });
+
+  on("turn.start", async ($, e, next) => {
+    if (e.agentId === undefined) additions++;
+    return next(e);
+  });
+
   on("command.run", {command: COMMAND}, async ($, e) => {
     if (busy) return {text: "Crib notes are already being written.", isTextDisplayOnly: true};
     busy = true;
+    let isHandedOn = false;
     try {
+      const from = {session: await $.session.id(), additions};
       $.ui.status("Writing crib notes");
       const reply = await $.model.fork({prompt: request
         + (e.args.trim() ? `\n\nThe person asks that the notes cover this: ${e.args.trim()}` : "")
@@ -74,12 +101,14 @@ export const register: Register = (on) => {
       const {tag, prompt} = saved;
       if (typeof tag !== "string" || typeof prompt !== "string") throw new Error("kin gave no notes back");
       // Claude Code refuses a command from inside a command's own hook.
-      $.clock.after(100, () => clearAndHandBack($, tag, prompt));
-      return {text: `Crib notes saved in Kindex as ${tag}. /resume brings the old conversation back.`, isTextDisplayOnly: true};
+      $.clock.after(100, () => clearAndHandBack($, from, tag, prompt));
+      isHandedOn = true;
+      return {text: `Crib notes saved in Kindex as ${tag}. The conversation is cleared next; /resume brings it back.`, isTextDisplayOnly: true};
     } catch (error) {
       return {text: `Nothing was cleared. The crib notes weren't saved: ${error instanceof Error ? error.message : error}`, isTextDisplayOnly: true};
     } finally {
-      busy = false;
+      // Once handed on, the command stays busy until the clear is settled.
+      if (!isHandedOn) busy = false;
       $.ui.status(undefined);
     }
   });

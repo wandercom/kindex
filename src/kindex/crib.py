@@ -13,54 +13,73 @@ import re
 from typing import TYPE_CHECKING
 
 from .privacy import redact_text
-from .sessions import get_tag, link_node_to_tag, list_tags, pause_tag, start_tag
+from .sessions import get_tag, link_node_to_tag, list_tags, start_tag
 
 if TYPE_CHECKING:
     from .store import Store
 
 TAG_PREFIX = "crib-"
-_HEADING = re.compile(r"^# (Now|Restart|End|Reference: *(\S.*?))[ \t]*$", re.MULTILINE)
+_HEADING = re.compile(r"^# (Now|Restart|End|Reference:[ \t]*(.*?))[ \t]*$", re.MULTILINE)
 
 
 def parse_notes(text: str) -> tuple[str, str, list[tuple[str, str]]]:
     """Split notes into (now, restart, references).
 
-    The caller clears the conversation once the notes are saved, so notes that
-    are missing a part, or that stop before "# End", are refused.
+    The caller clears the conversation once the notes are saved, so anything but
+    the whole shape is refused: Now, Restart, any references, then "# End", each
+    with something under it and nothing outside them.
     """
-    parts = {"Now": "", "Restart": ""}
-    references: list[tuple[str, str]] = []
     headings = list(_HEADING.finditer(text))
     if not headings or headings[-1][1] != "End":
         raise ValueError("the notes stop before their end")
-    for heading, following in zip(headings, headings[1:]):
-        body = text[heading.end():following.start()].strip()
-        if heading[2]:
-            if body:
-                references.append((heading[2], body))
-        elif heading[1] in parts:
-            parts[heading[1]] = f"{parts[heading[1]]}\n\n{body}".strip()
-    for name, body in parts.items():
-        if not body:
-            raise ValueError(f'the notes have no "{name}" part')
-    return parts["Now"], parts["Restart"], references
+    if text[headings[-1].end():].strip():
+        raise ValueError("the notes go on after their end")
+    if text[:headings[0].start()].strip():
+        raise ValueError("the notes don't start with their first heading")
+    bodies = [text[heading.end():following.start()].strip()
+              for heading, following in zip(headings, headings[1:])]
+    for place, name in enumerate(("Now", "Restart")):
+        if len(bodies) <= place or headings[place][1] != name or not bodies[place]:
+            raise ValueError(f'the notes have no "{name}" part where it belongs')
+    references = []
+    for heading, body in zip(headings[2:-1], bodies[2:]):
+        if heading[2] is None:
+            raise ValueError(f'the notes have a second "{heading[1]}" part')
+        if not heading[2] or not body:
+            raise ValueError(f'the notes have a reference without a title or text: "{heading[2]}"')
+        references.append((heading[2], body))
+    return bodies[0], bodies[1], references
 
 
 def save_notes(store: Store, text: str, *, project_path: str, running: str = "") -> str:
-    """Save notes and return the name of the session tag that holds them."""
+    """Save notes, read them back, and return the name of the tag that holds them.
+
+    The references go in first and the tag last, in one write that already names
+    them all. A save that is cut short leaves no tag that looks complete. The tag
+    starts paused: an active one would collect what other sessions capture.
+    """
     now, restart, references = parse_notes(text)
     if running.strip():
         references.append(("Scheduled prompts and background work, as Claude Code listed them",
                            running.strip()))
     name = TAG_PREFIX + datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    start_tag(store, name, description=f"{now}\n\n# Restart\n\n{restart}",
-              focus=redact_text(now.splitlines()[0]), project_path=project_path)
-    for title, body in references:
-        node_id = store.add_node(title=title, content=body, node_type="session",
-                                 prov_activity="crib-notes", prov_source=project_path)
+    description = f"{now}\n\n# Restart\n\n{restart}"
+    node_ids = [store.add_node(title=title, content=body, node_type="session",
+                               prov_activity="crib-notes", prov_source=project_path)
+                for title, body in references]
+    start_tag(store, name, description=description, focus=redact_text(now.splitlines()[0]),
+              project_path=project_path, linked_nodes=node_ids, paused=True)
+    for node_id in node_ids:
         link_node_to_tag(store, name, node_id, project_path=project_path)
-    # Paused: an active tag would collect what other sessions in the project capture.
-    pause_tag(store, name, project_path=project_path)
+
+    tag = get_tag(store, name, project_path=project_path)
+    nodes = [store.get_node(node_id) for node_id in node_ids]
+    if (not tag or tag["content"] != redact_text(description)
+            or tag["extra"].get("session_status") != "paused"
+            or tag["extra"].get("linked_nodes") != node_ids
+            or [node and (node["title"], node["content"]) for node in nodes]
+            != [(redact_text(title), redact_text(body)) for title, body in references]):
+        raise ValueError(f"{name} didn't read back from Kindex as it was written")
     return name
 
 
@@ -76,7 +95,7 @@ def hand_back(store: Store, name: str | None = None, *, project_path: str) -> st
                     if str((t.get("extra") or {}).get("tag", "")).startswith(TAG_PREFIX)), None)
     if not tag:
         raise ValueError(f"No crib notes found: {name or project_path}")
-    nodes = [store.get_node(node_id) for node_id in tag["extra"].get("linked_nodes", [])]
+    nodes = {node_id: store.get_node(node_id) for node_id in tag["extra"].get("linked_nodes", [])}
     lines = [
         f"These are the crib notes of the session you are taking over. It saved them in Kindex "
         f"as {tag['extra']['tag']} and was then cleared. They record where things stood and give "
@@ -86,11 +105,11 @@ def hand_back(store: Store, name: str | None = None, *, project_path: str) -> st
         "",
         tag["content"],
     ]
-    if any(nodes):
+    if nodes:
         lines += ["", "# References", "",
                   "Read one only when you need it, with `kin show ID` or the Kindex `show` tool.", ""]
-        lines += [f"- {node['id']}: {node['title']}. {node['content'].splitlines()[0]}"
-                  for node in nodes if node]
+        lines += [f"- {node_id}: {node['title']}. {node['content'].splitlines()[0]}" if node
+                  else f"- {node_id}: no longer in Kindex" for node_id, node in nodes.items()]
     lines += ["", "First see which of the things under Restart are still running, and set up again "
               "only those that are not. Then check anything that may have changed, and carry on "
               "with the next step unless the notes say that it waits for someone."]
