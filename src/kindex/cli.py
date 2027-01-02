@@ -7852,6 +7852,13 @@ def _config_write(key: str, value: str, config_path: str | None = None,
         from .config import SimConfig
         # Reject invalid values before creating or modifying configuration files.
         SimConfig(**{parts[-1]: _coerce_value(value)})
+    if parts[0] == "prime":
+        from .config import PrimeConfig
+        # A bad type name or a deeper path written here would fail every later
+        # config load.
+        setting: dict = {}
+        _dotset(setting, key, _coerce_value(value))
+        PrimeConfig.model_validate(setting["prime"])
 
     if config_path:
         from .config import _resolve_path

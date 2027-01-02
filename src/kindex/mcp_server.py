@@ -1610,8 +1610,12 @@ def supersede(node_id: str, new_text: str, expires: str = "", reason: str = "") 
 
 
 def _context_hits(stores, topic: str, top_k: int, client: str | None,
-                  *, trusted_only: bool, evaluation_time: str):
-    """Retrieve each graph independently before rank federation and rendering."""
+                  *, trusted_only: bool, evaluation_time: str, exclude_types=()):
+    """Retrieve each graph independently before rank federation and rendering.
+
+    Notes of exclude_types are never results. An imported fact keeps its open
+    Unknowns (question nodes) even when questions are excluded.
+    """
     from .retrieve import federate_graph_results, hybrid_search
     from .store import node_expired, node_retired
     from .trust import in_force
@@ -1619,9 +1623,12 @@ def _context_hits(stores, topic: str, top_k: int, client: str | None,
     hits = {}
     warnings = {}
     scope_args = {}
-    if client:
+    excluded = frozenset(exclude_types)
+    if client or excluded:
         from .agent_adapters import adapter_scoped_out
-        scope_args["node_filter"] = lambda node: not adapter_scoped_out(node.get("tags"), client)
+        scope_args["node_filter"] = lambda node: (
+            node.get("type") not in excluded
+            and not (client and adapter_scoped_out(node.get("tags"), client)))
     for graph, store in stores.items():
         fence, grounding = {}, {}
         if topic:
@@ -1635,7 +1642,8 @@ def _context_hits(stores, topic: str, top_k: int, client: str | None,
         else:
             if not trusted_only:
                 rows = store.recent_nodes(
-                    n=top_k, keep=lambda node: not node_retired(node) and in_force(node))
+                    n=top_k, keep=lambda node: (not node_retired(node) and in_force(node)
+                                                and node.get("type") not in excluded))
             else:
                 from .trust import filter_trusted_nodes
                 recent = store.recent_nodes(n=top_k)
@@ -1647,6 +1655,11 @@ def _context_hits(stores, topic: str, top_k: int, client: str | None,
                 omissions["inactive"] = omissions.get("inactive", 0) + len(inactive)
                 fence["trusted_omissions"] = omissions
         hits[graph] = _scope_results(rows, client)
+        if "question" in excluded:
+            from .kinbase import attach_unknowns
+            for row in hits[graph]:
+                attach_unknowns(store, row, node_filter=lambda node: not (
+                    client and adapter_scoped_out(node.get("tags"), client)))
         warnings[graph] = (grounding, fence.get("trusted_omissions"))
     merged = federate_graph_results(hits.get("project", []), hits.get("global", []),
                                     top_k=top_k)
@@ -3325,7 +3338,8 @@ def prime(topic: str = "", graph: str = "auto") -> str:
             now = operation_now()
             client = _mcp_client()
             results, warnings = _context_hits(
-                stores, topic, 15, client, trusted_only=False, evaluation_time=now)
+                stores, topic, 15, client, trusted_only=False, evaluation_time=now,
+                exclude_types=_get_config().prime.exclude_types)
             if not results:
                 return "No knowledge available for priming."
             if len(stores) == 1 and not _graph_aware_session() and "project" in stores:

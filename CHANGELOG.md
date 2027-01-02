@@ -5,6 +5,17 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 ## [Unreleased]
 
 ### Added
+- `prime.exclude_types` keeps the listed node types out of the "Key concepts"
+  section of `kin prime`, and out of the MCP `prime` prompt, for example
+  `[session]` when auto-captured session nodes titled after the working
+  directory crowd out real concepts. Excluded
+  types are filtered as text and recall-cue candidates are admitted, so the
+  next matches fill their slots; an imported fact still keeps its open
+  Unknowns when `question` is excluded. The default is empty and leaves the
+  prime unchanged; an unknown type name, or a longer
+  setting path, is refused by `kin config set`, and an unknown type when the
+  config loads. Only the user's config may set it: a
+  repository's `.kin/config` cannot hide node types from the prime.
 - `/crib_clear` for Claude Code 2.1.287 or newer: `kin setup-crib-clear` installs
   it, beside either adapter. It saves a session's crib notes in Kindex, clears the
   conversation and gives the notes to the fresh session, so a long session stops
