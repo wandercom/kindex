@@ -60,7 +60,10 @@ it afresh without losing the thread:
    redacted, together with Claude Code's own list of scheduled prompts and
    background work.
 3. The notes are read back whole, and the conversation is cleared. If a step before
-   this fails, or the conversation went on meanwhile, nothing is cleared.
+   this fails, or the conversation went on meanwhile, nothing is cleared. For a few
+   milliseconds after that last look something can still slip in, such as the word
+   that background work is done. It is cleared with the rest, and the fresh session
+   is told that something is missing.
 4. The fresh session gets the notes as its first prompt: the state in full, and the
    references by id, to open only when needed.
 
