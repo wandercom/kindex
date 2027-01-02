@@ -3,6 +3,8 @@
 import datetime
 import json
 import os
+import re
+from pathlib import Path
 
 import pytest
 
@@ -474,6 +476,52 @@ class TestDreamCycle:
 
         assert forced["detached"] is True
         assert len(calls) == 2
+
+
+    @pytest.mark.parametrize("select", ["data_dir", "profile", "data_dir_over_profile"])
+    def test_detach_dream_without_kin_on_path_keeps_the_graph(self, select, tmp_path, monkeypatch):
+        """An agent started from the desktop often has no `kin` on its PATH."""
+        import shlex
+        import subprocess
+        import sys
+
+        from kindex.config import load_config
+        from kindex.dream import detach_dream
+
+        # A folder with a space: the fallback names the interpreter by its path.
+        python = tmp_path / "my env" / "python"
+        python.parent.mkdir()
+        python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        python.chmod(0o755)
+        user_config = Path.home() / ".config" / "kindex" / "kin.yaml"
+        user_config.parent.mkdir(parents=True)
+        user_config.write_text(
+            "default_profile: personal\nprofiles:\n"
+            f"  personal: {{data_dir: {tmp_path / 'personal'}}}\n"
+            f"  work: {{data_dir: {tmp_path / 'work'}}}\n")
+        cfg = load_config(profile=None if select == "data_dir" else "work",
+                          data_dir=None if select == "profile" else str(tmp_path / "other"))
+        graph = tmp_path / ("work" if select == "profile" else "other")
+        store = Store(cfg)
+        for _ in range(2):
+            store.add_node("Identical concept", content="Same stuff")
+        store.close()
+        started = []
+        popen = subprocess.Popen
+
+        def record(cmd, **kwargs):
+            started.append(popen(cmd, **kwargs))
+            return started[-1]
+
+        monkeypatch.setattr(sys, "executable", str(python))
+        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+        monkeypatch.setattr("kindex.dream.subprocess.Popen", record)
+
+        assert detach_dream(cfg, mode="lightweight")["detached"] is True
+
+        assert started[0].wait(timeout=60) == 0
+        assert re.search(r"Merged: +1\b", (graph / "logs" / "dream.log").read_text())
+        assert not (tmp_path / "personal").exists()
 
 
 class TestDreamIdempotent:

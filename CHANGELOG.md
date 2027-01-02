@@ -11,6 +11,99 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   is retained. JSON output remains machine-readable with verbose diagnostics.
   Existing indexing remains non-destructive.
 
+## [0.58.0] - 2027-01-01
+
+### Added
+- After the upgrade, a hook or MCP server that can't tell which graph you meant
+  opens none. It says which command saves the choice, at every session start and
+  in every MCP answer, until you run it:
+  - You have profiles, no `default_profile`, and nothing else selects a graph:
+    run `kin config --global set default_profile NAME`. To keep a default graph
+    that belongs to no profile, run
+    `kin config --global set default_graph_confirmed true`.
+  - You have a `default_profile`, but hooks worked before on the graph of another
+    profile without `roots`: run the same command with the one you mean.
+
+  A place that would tell but can't be read (a closed folder, a link to nothing, a
+  broken or locked database, a broken config file, a repository that git can't
+  read) counts as a maybe: no graph opens, and the message names the place. Only a
+  place where nothing is counts as no. An empty or comment-only config file still
+  sets nothing.
+
+  With one graph, or when a saved default, `roots`, the project's `profile:` or
+  `KIN_PROFILE` decides, nothing changes.
+- An MCP server asks for `agent_id` before it locks or claims, when a lock that
+  0.57.0 or earlier made is still open under another name, or can't be read.
+  Session start says so too.
+- The commands that install hooks warn when `KIN_PROFILE` or `KIN_AGENT_ID` is
+  set in the shell they run from, because a hook sees them only if the agent was
+  started with them.
+
+### Changed
+- Commands in a terminal stop, too, at a config file that is a link to nothing,
+  not a file, or a value without settings such as `[]` or `false`. Kindex took it
+  for no file, or an empty one, and used the default graph. This also goes for a
+  file that a project's config inherits, for `inherits` itself when it is not a
+  list of files, and for a `profile` or `data_dir` that is there but blank or not a
+  name. `profile:` with nothing after it still names none. The setup commands open
+  no graph, so they go on.
+- A profile with a blank `data_dir` or root is an error. A blank one meant the
+  config file's folder, or whatever folder Kindex ran in.
+- `kin profile create` stops at a config file or a `profiles` value that it can't
+  read. It took a falsy one for none and wrote over it.
+- No hook that Kindex installs loads `~/.profile` any more: Claude Code, Codex,
+  Antigravity, Cursor, OpenCode, Grok Build and the packaged Claude plugin all
+  run `kin` directly, in the environment the agent was started with.
+- **Check what only your profile sets.** The hooks no longer have it, mostly
+  without an error, unless the agent was started from a shell that does:
+  - `KIN_PROFILE`: hooks and the MCP server stop and ask, as above. Kindex can't
+    tell when you have a `default_profile` and the other profile has `roots`, or
+    was used only by Codex or Cursor: the default is used. Save your choice.
+    A repository with a Kindex store of its own uses that one.
+  - `KIN_AGENT_ID`: locks and claims use `user@host`. With no lock open from
+    before the upgrade, Kindex can't tell. Set `agent_id` in `kin.yaml`.
+  - API keys: the hooks make no model calls that need one. Capture falls back to
+    matching phrases and stages fewer notes for review, or none.
+  - Folders on `PATH`: reviews that run on a subscription don't find `claude`,
+    `codex`, `agy` or `tmux` there.
+- **Run setup again for each agent you use, before you start it:** the hooks
+  already installed keep loading the profile until you do. The README lists the
+  commands under "Upgrading from 0.57.0 and earlier". Setup replaces only the
+  hooks that Kindex wrote.
+- **Trust the Codex hooks again** after setup, when Codex asks at startup or in
+  `/hooks`. Codex does not run changed hooks until you do.
+- The packaged Claude plugin's MCP server no longer loads `~/.profile` either. It
+  looks for an installed `kin-mcp`, then for `uvx`, on `PATH` and where pipx, uv
+  and Homebrew put them. Update the plugin and restart Claude Code to get it.
+- The instructions that Kindex writes for agents (`AGENTS.md`, `GEMINI.md`, the
+  Cursor rule and the Grok Build rule) no longer tell them to source
+  `~/.profile`. Running the same setup command again with `--install` takes that
+  section out of Kindex's own block and leaves the rest of the file as it is,
+  the same words elsewhere included.
+- The modern Claude adapter no longer skips a turn that ends while another is
+  being captured, nor one whose supervisor call fails. Turns that overlap can therefore mean more calls to your model
+  provider. Run `kin setup-hooks --mode modern` again to get it.
+- `kin mask` says `No stored occurrences of known secret values in scanned
+  tables.` when it could not read every table, and names the ones it skipped. A
+  script that looks for the old sentence may miss it.
+
+### Fixed
+- The Stop hook that setup installs starts Dream when `kin` is not on the agent's
+  `PATH`, as in an agent started from the desktop. It also works when Python is
+  in a folder with a space in its name.
+- `kin dream --detach` with `--profile` or `--data-dir` works on that graph. It
+  used the default one.
+- A commit whose subject or author holds a `|` is imported with the right title
+  and author. Commits already imported stay as they are.
+- A lock lasts its full time over a daylight saving change, and for a reader in
+  another time zone.
+- `kindex-remote --host` works with a loopback address other than `127.0.0.1`.
+- An OpenAI stream that ends without its response is reported as an error, not
+  taken as an empty answer.
+- Background logs keep the time at the start of each line after a failed write.
+- Many small faults in how evidence is read, ranked and checked, and in how
+  search excerpts are cut at blank lines.
+
 ## [0.57.0] - 2026-12-31
 
 ### Added

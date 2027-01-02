@@ -60,12 +60,17 @@ def rebuild_embeddings(store, confirm: Callable[[dict], bool], *, verbose: bool 
         with vectors.embedding_writer_lock(store) as acquired:
             if not acquired:
                 return {**plan, "status": "refused", "message": "Another embedding writer is active"}
+            # Read before the nodes are selected, so an edit during planning
+            # can't be approved with a selection that misses it.
+            before_planning = _approval_state(store)
             vectors.validate_embedding_rebuild_target(store)
             nodes, estimate = vectors.plan_embedding_rebuild(store)
             plan.update(estimate)
             plan.update(_stored_identity(store))
             plan["target_fingerprint"] = plan["fingerprint"]
             approved = _approval_state(store)
+            if approved != before_planning:
+                return {**plan, "status": "refused", "message": _CHANGED}
             if not confirm(plan):
                 return {**plan, "status": "cancelled", "message": "Rebuild was not confirmed; index preserved"}
             if approved != _approval_state(store):
@@ -124,17 +129,23 @@ def rebuild_embeddings(store, confirm: Callable[[dict], bool], *, verbose: bool 
             result = {**plan, **vectors.drain_embedding_queue(
                 store, max_jobs=len(nodes), time_budget=float("inf"),
                 on_progress=report_progress if verbose else None)}
-            if result["status"] == "empty":
-                result["status"] = "ok"
-            if result["status"] == "ok" and result.get("pending"):
+            if result["status"] in {"ok", "empty"}:
+                # The drain reads an unreadable queue as an empty one. Only a
+                # strict read can show that the selected work is done.
                 try:
                     pending_selected = set(vectors.embedding_queue_snapshot(store)).intersection(
                         node["id"] for node in nodes)
+                except Exception:
+                    result.update(status="persistence_error", pending=None)
+                else:
                     if pending_selected:
                         result["status"] = "failed"
                         result["message"] = "Selected rebuild work remains queued."
-                except Exception:
-                    result.update(status="persistence_error", pending=None)
+                    elif result["status"] == "empty" and nodes:
+                        # The reset queued these nodes, and nothing embedded them.
+                        result.update(status="persistence_error", pending=None)
+                    else:
+                        result["status"] = "ok"
             if result["status"] == "deferred":
                 result["status"] = "failed"
                 result["message"] = (

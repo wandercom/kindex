@@ -359,6 +359,65 @@ def test_rebuild_unknown_pending_storage_failure_still_reports_recovery(graph, m
     assert len(state(graph["target"])["node_vectors"]) == 2
 
 
+@pytest.mark.parametrize("damage", ["unreadable", "{not json", '{"a": 1}', "[]"])
+def test_rebuild_never_reports_success_when_its_queue_was_lost(graph, monkeypatch, capsys, damage):
+    """The ordinary drain reads a damaged or unreadable queue as an empty one."""
+    before = state(graph["original"])
+    drain = vectors.drain_embedding_queue
+
+    def drain_a_lost_queue(store, *args, **kwargs):
+        if damage != "unreadable":
+            store.set_meta(vectors.EMBED_QUEUE_META, damage)
+            return drain(store, *args, **kwargs)
+        read = store.get_meta
+
+        def unreadable(key, *rest):
+            if key == vectors.EMBED_QUEUE_META:
+                raise sqlite3.OperationalError("disk I/O error")
+            return read(key, *rest)
+
+        store.get_meta = unreadable
+        return drain(store, *args, **kwargs)
+
+    monkeypatch.setattr(vectors, "drain_embedding_queue", drain_a_lost_queue)
+    code, output = invoke(graph, monkeypatch, capsys, "rebuild", "--yes", "--json")
+    result, _ = json.JSONDecoder().raw_decode(output)
+    assert code == 1, output
+    assert result["status"] == "persistence_error"
+    assert result["queue_pending"] is None
+    assert result["resume"] == f"kin embed drain --max-jobs {sys.maxsize} --time-budget inf"
+    assert "inspect kin embed status" in result["message"]
+    assert_backup_preserved(graph, output, before)
+
+
+@pytest.mark.parametrize("moment", ["before the nodes are read", "after the nodes are read"])
+def test_an_edit_during_planning_is_never_approved(graph, monkeypatch, capsys, moment):
+    """A note another client saves while the plan is made must not be left out."""
+    select = vectors.select_reindex_nodes
+
+    def save_a_note():
+        with closing(Store(graph["original"], manage_project_storage=False)) as other:
+            other.add_node("gamma", content="gamma arrived during planning", queue_embedding=False)
+
+    def select_with_a_concurrent_edit(store, **filters):
+        if moment.startswith("before"):
+            save_a_note()
+        nodes = select(store, **filters)
+        if moment.startswith("after"):
+            save_a_note()
+        return nodes
+
+    monkeypatch.setattr(vectors, "select_reindex_nodes", select_with_a_concurrent_edit)
+    code, output = invoke(graph, monkeypatch, capsys, "rebuild", "--yes", "--json")
+    result, _ = json.JSONDecoder().raw_decode(output)
+    assert code == 1, output
+    assert result["status"] == "refused"
+    assert "preview again" in result["message"]
+    assert graph["provider"].calls == []
+    assert backups(graph) == []
+    assert len(state(graph["original"])["node_vectors"]) == 2
+
+
 @pytest.mark.parametrize("prequarantined", [True, False])
 @pytest.mark.parametrize("graph", [1536], indirect=True)
 @pytest.mark.parametrize("json_output", [False, True])
