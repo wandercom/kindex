@@ -1,7 +1,7 @@
 """The remote graph setting: who may set it, when it is used, what it may reveal.
 
 Authority: normative. Every expected value comes from the remote graph setting
-contract, revision 4fc9d63afa7c; the D and C ids below are its ids. All
+contract, revision 5c7abea71cd5; the D and C ids below are its ids. All
 addresses and secrets are made up.
 
 Each "stay local" case starts from a setup whose positive control, in this same
@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from kindex.attach import read_config
 from kindex.config import Config, RemoteGraphConfig, launch_config, load_config
 from kindex.remote_graph import credentials, remote_for
 
@@ -386,6 +387,7 @@ def test_acceptable_url_is_loaded(world, url):
         pytest.param("http://126.255.255.255/", id="below 127/8"),
         pytest.param("http://128.0.0.0/", id="above 127/8"),
         pytest.param("http://[::2]/", id="beside ::1"),
+        pytest.param("http://[::ffff:127.0.0.1]/", id="mapped loopback"),
         pytest.param("http://localhost@example.com/", id="loopback as user name"),
         pytest.param("https://someone@example.com/", id="user name"),
         pytest.param("https://:word@example.com/", id="password"),
@@ -415,6 +417,30 @@ def test_unacceptable_url_is_refused(world, url):
 # --- C4 and D6: what a refused section may reveal -----------------------------
 
 
+def attach_own_file():
+    return read_config(None, None)
+
+
+def attach_named_file():
+    """Read the same settings from a named file, leaving no user's own file."""
+    home = Path(os.environ["HOME"])
+    named = home / "named.yaml"
+    (home / ".config" / "kindex" / "kin.yaml").rename(named)
+    return read_config(str(named), None)
+
+
+every_reader = pytest.mark.parametrize(
+    "load", [load_config, launch_config, attach_own_file, attach_named_file]
+)
+
+
+@pytest.mark.parametrize("load", [attach_own_file, attach_named_file])
+def test_attach_reader_loads_a_good_section(world, load):
+    """Positive control for the refusals below. Falsifier: every section is refused."""
+    user_with_folder(world)
+    assert load().remote == RemoteGraphConfig(**REMOTE)
+
+
 def refused_text(load, caplog, capfd):
     """Everything a refusal shows: str, repr, traceback with its chain, output."""
     with caplog.at_level(0), pytest.raises(ValueError) as caught:
@@ -434,7 +460,7 @@ def refused_text(load, caplog, capfd):
     return str(error), shown
 
 
-@both_loaders
+@every_reader
 @pytest.mark.parametrize(
     "section",
     [
@@ -454,7 +480,7 @@ def test_misplaced_secret_is_refused_with_advice(world, load, section, caplog, c
     assert "keychain" in message.lower()
 
 
-@both_loaders
+@every_reader
 @pytest.mark.parametrize(
     "section",
     [
@@ -477,16 +503,17 @@ def test_refused_section_never_shows_its_values(world, load, section, caplog, ca
     assert MARKER not in shown
 
 
+@every_reader
 @pytest.mark.parametrize(
     "section",
     [False, 0, "", [], {}, {"url": URL, "client_id_env": 77817781}],
     ids=["false", "zero", "empty text", "empty list", "empty mapping", "number"],
 )
-def test_unusable_section_is_refused_not_dropped(world, section):
+def test_unusable_section_is_refused_not_dropped(world, load, section):
     """Falsifier: a falsy section passes as absent, or a number becomes text."""
-    write_yaml(world.user_file, {"remote": section})
+    write_yaml(world.user_file, {"data_dir": str(world.graph), "remote": section})
     with pytest.raises(ValueError) as caught:
-        load_config()
+        load()
     assert "77817781" not in str(caught.value)
 
 
