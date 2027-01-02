@@ -1058,6 +1058,7 @@ def _validate_remote(settings: dict) -> None:
 
 class Config(BaseModel):
     remote: RemoteGraphConfig | None = None
+    _local_graph_chosen: bool = PrivateAttr(default=False)
     _project_path: Path | None = PrivateAttr(default=None)
     # Original selected workspace spelling for indexing policy. Physical root
     # resolution must not erase a marked/worktree ancestor of a symlink alias.
@@ -1383,6 +1384,8 @@ def load_config(
     # a discarded ambient selector. Retain only its contained authority.
     cfg._project_input_path = (_bound_root if _bound_root is not None else
                                Path(selected or Path.cwd()).expanduser().absolute())
+    if config_path or data_dir or profile or os.environ.get("KIN_PROFILE"):
+        cfg._local_graph_chosen = True
     activate_secret_mask(cfg.secret_mask)
     return cfg
 
@@ -1647,6 +1650,8 @@ def _load_config(
         # explicit --data-dir or a user profile replaces the repository's.
         from .project_store import refuse_tracked_store
         refuse_tracked_store(Path(project_data_dir))
+        if not cfg.active_profile and not selected_project_store:
+            cfg._local_graph_chosen = True
     return cfg
 
 
@@ -1763,6 +1768,7 @@ def _activate_profile(cfg: Config, name: str, source: str,
     cfg.data_dir = str(profile_dir)
     cfg.active_profile = name
     cfg.profile_source = source
+    cfg._local_graph_chosen = source in ("roots", "kin")
     return cfg
 
 
@@ -1846,7 +1852,12 @@ def launch_config(config_path: str | None = None, project_path: str | None = Non
         except OSError as error:
             raise _config_unreadable(error.filename, error.strerror) from error
     only = launch_profile(cfg, config_path)
-    return load_config(config_path, project_path, only, launch=True) if only else cfg
+    if not only:
+        return cfg
+    # The second call's profile was inferred, not chosen by the caller.
+    inferred = load_config(config_path, project_path, only, launch=True)
+    inferred._local_graph_chosen = cfg._local_graph_chosen
+    return inferred
 
 
 def _refuse_repository_unknown_to_git(config: Config) -> None:
