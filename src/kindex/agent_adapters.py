@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
-from typing import Any
+from typing import Any, Literal
 
 
 ADAPTER_ALIASES = {
@@ -260,39 +260,473 @@ def extract_shell_command(payload: dict[str, Any] | None) -> str:
     return str(tool_input or "")
 
 
-_CONFIG_WRITE_RE = re.compile(
-    r"(?:^|[;&|]\s*)"
-    r"(?:"
-    r"(?:[A-Za-z0-9_./-]*kin)|"
-    r"(?:python3?|[A-Za-z0-9_./-]*python3?)\s+-m\s+kindex\.cli"
-    r")\s+"
-    r"(?:agent-config\s+set|config\s+set)\b"
+_PYTHON_NAME = r"python(?:3(?:\.[0-9]+)?)?"
+_SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
+_SHELL_WORD_START = r"(?:^|(?<=[ \t;&|()\n]))"
+_SHELL_QUOTES = re.compile(r'''\\.|\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:\\.|[^"\\])*"''', re.DOTALL)
+# Keep quoted words and substitutions intact while separating shell groups.
+# Match redirections before separators so >&2 stays with its command.
+_SHELL_PARTS = re.compile(
+    rf"{_SHELL_QUOTES.pattern}|"
+    r"\$\([^()]*\)|`[^`]*`|"
+    rf"(?P<comment>{_SHELL_WORD_START}#[^\n]*)|"
+    rf"(?:{_SHELL_WORD_START}[0-9]+)?(?P<redirect><<<|<<-?|[<>]&|&>>?|>\||>>|<>|[<>])|"
+    r"(?P<boundary>[ \t\r()]+)|"
+    r"(?P<separator>[;&|]+|\n)",
+    re.DOTALL,
 )
+# Single quotes and escapes keep substitution examples literal. Double
+# quotes still allow the shell to run a command before calling a printer.
+_SUBSTITUTION = r"\$\((?P<command>[^()]*)\)|`(?P<backtick>[^`]*)`"
+_SHELL_EXPANSIONS = re.compile(
+    r"\\.|'[^']*'|" + _SUBSTITUTION + r"|(?P<parameter>\$(?=[\w@*#?$!{-]))", re.DOTALL,
+)
+# Inside an unquoted here-document even single quotes are literal text.
+_HEREDOC_SUBSTITUTIONS = re.compile(
+    r"\\.|" + _SUBSTITUTION + r"|(?P<open>\$\((?!\()|`)", re.DOTALL,
+)
+_PRINTERS = {"echo", "printf"}
+_TEXT_FILTERS = {"cat", "grep", "head", "sed", "sort", "tail"}
+_UV_GLOBAL_FLAG = re.compile(r"-(?:q+|v+)|--(?:quiet|verbose|offline|no-cache|no-config|no-progress)")
+_SHELLS = {"sh", "ash", "bash", "csh", "dash", "fish", "ksh", "mksh", "tcsh", "zsh"}
+_COMMAND_PREFIXES = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}
+# A filter we cannot model may remove or reorder lines. Keep its possible
+# output for downstream shells, but only apply line counts to known text.
+_ShellOutput = tuple[Literal["literal", "filtered", "write"], str]
+_EMPTY: _ShellOutput = ("literal", "")
+_WRITE: _ShellOutput = ("write", "")
+
+
+def _unescape_text(text: str) -> str:
+    """Decode common literal escapes without evaluating shell expressions."""
+    escapes = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'", '"': '"'}
+    return re.sub(r"\\(.)", lambda m: escapes.get(m[1], m[0]), text)
+
+
+def _normalize_shell_quote(match: re.Match[str]) -> str:
+    """Fold line continuations and translate Bash ANSI-C quotes for shlex."""
+    text = match[0]
+    if text.startswith("$'"):
+        value = _unescape_text(text[2:-1])
+        return "'" + value.replace("'", r"'\''") + "'"
+    if text.startswith('"'):
+        return re.sub(r"\\\\|\\\n", lambda m: "" if m[0] == "\\\n" else m[0], text)
+    return "" if text == "\\\n" else text
+
+
+def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
+    """Return the executable basename and arguments after known wrappers.
+
+    A wrapper can take a word like `echo` as data (e.g. `env -u echo`).
+    For unknown prefixes, leave the whole command to the write scan.
+    """
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        idx += 1
+        if token in {"builtin", "exec", "--"}:
+            continue
+        base = token.rsplit("/", 1)[-1]
+        if token == "command":
+            value_options = set()
+            flags = {"-p"}
+        elif base == "time":
+            value_options = {"-f", "--format", "-o", "--output"}
+            flags = {"-p", "--portability", "-a", "--append", "-l", "-v", "--verbose"}
+        elif base == "nice":
+            value_options = {"-n", "--adjustment"}
+            flags = set()
+        elif base == "env":
+            value_options = {"-u", "--unset", "-C", "--chdir"}
+            flags = {"-i", "--ignore-environment", "-"}
+        elif base == "uv":
+            # Global flags can appear on either side of the run subcommand.
+            while idx < len(tokens) and _UV_GLOBAL_FLAG.fullmatch(tokens[idx]):
+                idx += 1
+            if tokens[idx:idx + 1] != ["run"]:
+                return base, tokens[idx:]
+            idx += 1
+            value_options = {"--project", "--directory", "--python", "-p", "--with"}
+            flags = {"--no-project", "--no-sync", "--isolated", "--frozen", "--locked"}
+        elif base == "timeout" and idx < len(tokens) and not tokens[idx].startswith("-"):
+            idx += 1  # duration
+            continue
+        else:
+            return ("", []) if token.startswith("-") else (base, tokens[idx:])
+
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            option = tokens[idx]
+            idx += 1
+            if option == "--":
+                break
+            if option in value_options:
+                idx += 1
+            elif base == "uv" and _UV_GLOBAL_FLAG.fullmatch(option):
+                continue
+            elif base == "nice" and re.fullmatch(r"-(?:n[+-]?|-?)[0-9]+", option):
+                continue  # Attached adjustment, e.g. -n5 or -5.
+            elif option not in flags and "=" not in option:
+                return "", []
+        # Unlike a shell assignment, env's NAME=VALUE is an argument.
+        # It still counts if the shell removed quotes around the whole word.
+        if base == "env":
+            while idx < len(tokens) and _SHELL_ASSIGNMENT.match(tokens[idx]):
+                idx += 1
+    return "", []
+
+
+def _shell_invocation_output(args: list[str], stdin: _ShellOutput) -> _ShellOutput:
+    """Determine whether the shell checks syntax, runs a -c script, or reads stdin."""
+    noexec = has_command = stdin_script = False
+    idx = 0
+    while idx < len(args) and args[idx].startswith(("-", "+")):
+        option = args[idx]
+        idx += 1
+        if option in {"-", "--"}:
+            break
+        if option in {"--rcfile", "--init-file"}:
+            idx += 1
+        elif option == "--command":
+            has_command = True
+        elif option[1:].isalpha():
+            # Short options may be grouped (-nc) or reversed with +n.
+            enabled = option.startswith("-")
+            for flag in option[1:]:
+                if flag in {"o", "O"}:
+                    if flag == "o" and idx < len(args) and args[idx] == "noexec":
+                        noexec = enabled
+                    idx += 1
+                elif flag == "n":
+                    noexec = enabled
+                elif flag == "c":
+                    has_command = True
+                elif flag == "s":
+                    stdin_script = enabled
+
+    # A syntax check consumes its input without executing or forwarding it.
+    if noexec:
+        return _EMPTY
+    if has_command:
+        if idx >= len(args):
+            return _EMPTY
+        # The word after the script is $0. Only the script can turn the
+        # remaining arguments into a command, for example via exec "$@".
+        return _shell_output(args[idx], stdin, args[idx + 1:])
+    _, script = stdin
+    if stdin_script and script:
+        # With -s the shell keeps its own $0 and the first operand is $1.
+        return _shell_output(script, positional=["", *args[idx:]])
+    if _writes_config(args[idx:]):
+        return _WRITE
+    return _shell_output(script) if script else _EMPTY
+
+
+def _shell_words(word: str, positional: list[str] | None) -> list[str]:
+    """Expand standalone positional parameters without reparsing data as shell syntax."""
+    if positional is None or "$" not in word:
+        return shlex.split(word)
+    quoted = word.startswith('"') and word.endswith('"')
+    parameter = word[1:-1] if quoted else word
+    if parameter in {"$@", "${@}", "$*", "${*}"}:
+        values = positional[1:]
+        if quoted and "*" in parameter:
+            return [" ".join(values)]
+    elif match := re.fullmatch(r"\$(?:([0-9])|\{([0-9]+)\})", parameter):
+        idx = int(match[1] or match[2])
+        values = positional[idx:idx + 1]
+    else:
+        return shlex.split(word)
+    return values if quoted else [part for value in values for part in value.split()]
+
+
+def _writes_config(tokens: list[str]) -> bool:
+    # Wrappers may take arbitrary options and arguments before the executable.
+    for idx, token in enumerate(tokens):
+        base = token.rsplit("/", 1)[-1]
+        if base == "kin":
+            action = idx + 1
+        elif (
+            re.fullmatch(_PYTHON_NAME, base)
+            and tokens[idx + 1:idx + 3] == ["-m", "kindex.cli"]
+        ):
+            action = idx + 3
+        else:
+            continue
+        if tokens[action:action + 2] in (["config", "set"], ["agent-config", "set"]):
+            return True
+    return False
+
+
+def _read_heredoc(
+    command: str, start: int, delimiter: str, strip_tabs: bool, quoted: bool,
+    positional: list[str] | None,
+) -> tuple[_ShellOutput, int]:
+    """Read one document and check substitutions before any pipeline filtering."""
+    pos = start
+    while pos < len(command):
+        end = command.index("\n", pos)
+        line = command[pos:end]
+        if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+            break
+        pos = end + 1
+    else:
+        # A << without a matching delimiter may be an arithmetic shift.
+        return _EMPTY, start
+    body = command[start:pos]
+    if strip_tabs:
+        body = re.sub(r"^\t+", "", body, flags=re.MULTILINE)
+    if not quoted:
+        for sub in _HEREDOC_SUBSTITUTIONS.finditer(command, start, pos):
+            if sub.lastgroup == "open":
+                # Let the shell scanner handle a nested expression.
+                return _EMPTY, sub.end()
+            if sub.lastgroup and _shell_output(sub[sub.lastgroup], positional=positional) == _WRITE:
+                return _WRITE, end + 1
+        if any(c in body for c in "$`\\"):
+            return ("filtered", body), end + 1
+    return ("literal", body), end + 1
+
+
+def _printer_output(name: str, args: list[str]) -> _ShellOutput:
+    """Keep the line boundaries of literal examples passed to a pipeline."""
+    if name == "echo":
+        if not args or not args[0].startswith("-"):
+            return "literal", " ".join(args) + "\n"
+        if args[0] == "-n":
+            return "literal", " ".join(args[1:])
+        if args[0] == "-e":
+            return "literal", _unescape_text(" ".join(args[1:])) + "\n"
+    elif args:
+        # Accept only plain string fields and short separators so repeated
+        # formats can't amplify a small command into unbounded output.
+        fmt = _unescape_text(args[0])
+        if "%" not in fmt and not fmt.startswith("-"):
+            return "literal", fmt
+        if re.fullmatch(r"(?:%s[ \t\n]?)+", fmt):
+            suffixes = fmt.split("%s")[1:]
+            values = args[1:] or [""]
+            # printf repeats the format and fills missing fields with "".
+            values.extend([""] * (-len(values) % len(suffixes)))
+            return "literal", "".join(
+                value + suffixes[i % len(suffixes)] for i, value in enumerate(values)
+            )
+    return "filtered", " ".join(args)
+
+
+def _grep_output(args: list[str], text: str) -> _ShellOutput:
+    """Select stdin lines for one fixed string or optionally anchored literal."""
+    if not text:
+        return _EMPTY
+    flags = set()
+    idx = 0
+    while idx < len(args) and args[idx].startswith("-") and args[idx] != "-":
+        option = args[idx]
+        idx += 1
+        if option in {"--", "-e"}:
+            break
+        if not re.fullmatch(r"-[Fvqx]+", option):
+            return "filtered", text
+        flags.update(option[1:])
+    if "q" in flags:
+        return _EMPTY
+    if idx >= len(args) or args[idx + 1:] not in ([], ["-"]):
+        return "filtered", text
+
+    # Never evaluate a supplied regular expression or assume a dynamic
+    # pattern can't match a write. Preserve possible input in those cases.
+    pattern = args[idx]
+    prefix = suffix = "x" in flags
+    if "F" not in flags:
+        prefix |= pattern.startswith("^")
+        suffix |= pattern.endswith("$")
+        pattern = pattern.removeprefix("^").removesuffix("$")
+        if any(c in pattern for c in r"[]\.*^"):
+            return "filtered", text
+    if any(c in pattern for c in "$`\n"):
+        return "filtered", text
+    selected = []
+    for line in text.removesuffix("\n").split("\n"):
+        if prefix and suffix:
+            matches = line == pattern
+        elif prefix:
+            matches = line.startswith(pattern)
+        elif suffix:
+            matches = line.endswith(pattern)
+        else:
+            matches = pattern in line
+        if matches != ("v" in flags):
+            selected.append(line + "\n")
+    return "literal", "".join(selected)
+
+
+def _line_filter_output(name: str, args: list[str], text: str) -> _ShellOutput:
+    """Restrict literal input to the lines forwarded by head or tail."""
+    from_start = False
+    if not args or args == ["-"]:
+        count = 10
+    else:
+        match = re.fullmatch(
+            r"(?:(?:-n ?|--lines[= ])(?P<sign>[+-]?)|-)(?P<count>[0-9]+)(?: -)?",
+            " ".join(args),
+        )
+        if not match or (name == "head" and match["sign"]):
+            return "filtered", text
+        from_start = match["sign"] == "+"
+        digits = match["count"].lstrip("0") or "0"
+        # Avoid converting arbitrarily long counts to integers.
+        if len(digits) > len(str(len(text))):
+            return _EMPTY if from_start else ("literal", text)
+        count = int(digits)
+
+    if name == "tail" and not from_start:
+        start = len(text)
+        for _ in range(count):
+            # A trailing newline terminates the current line. Find the one
+            # before it, so the last line counts even without a terminator.
+            start = text.rfind("\n", 0, start - 1) + 1
+            if not start:
+                break
+        return "literal", text[start:]
+
+    # head keeps the first N lines. tail -n +N drops the first N-1 lines.
+    if from_start:
+        count = max(0, count - 1)
+    end = 0
+    for _ in range(count):
+        newline = text.find("\n", end)
+        if newline < 0:
+            end = len(text)
+            break
+        end = newline + 1
+    return "literal", text[end:] if from_start else text[:end]
 
 
 def is_kindex_config_write(payload: dict[str, Any] | None) -> bool:
     """True when a tool call is trying to mutate Kindex configuration."""
-    command = extract_shell_command(payload)
-    if not command.strip():
-        return False
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        tokens = []
-    for idx, token in enumerate(tokens):
-        base = token.rsplit("/", 1)[-1]
-        if base == "kin" and tokens[idx + 1:idx + 3] == ["agent-config", "set"]:
-            return True
-        if base == "kin" and tokens[idx + 1:idx + 3] == ["config", "set"]:
-            return True
-        if (
-            base in {"python", "python3"}
-            and tokens[idx + 1:idx + 4] == ["-m", "kindex.cli", "agent-config"]
-            and len(tokens) > idx + 4
-            and tokens[idx + 4] == "set"
+    return _shell_output(extract_shell_command(payload)) == _WRITE
+
+
+def _pipeline_stage(tokens: list[str], stdin: _ShellOutput, dynamic: bool) -> _ShellOutput:
+    """Check one command and carry its possible output to the next stage."""
+    kind, text = stdin
+    name, args = _unwrap_command(tokens)
+    if name in _PRINTERS:
+        if dynamic:
+            # Expansion can add or remove arguments, changing line numbers.
+            return "filtered", " ".join(args)
+        return _printer_output(name, args)
+    if not tokens or name == "wc":
+        return _EMPTY
+    if name == "cat" and (not args or args == ["-"]):
+        return stdin
+    if name in {"head", "tail"} and kind == "literal":
+        return _line_filter_output(name, args, text)
+    if name == "grep" and kind == "literal":
+        return _grep_output(args, text)
+    if name in _TEXT_FILTERS:
+        return "filtered", text
+    if name in _SHELLS:
+        return _shell_invocation_output(args, stdin)
+    if name == "eval" and args:
+        return _shell_output(" ".join(args), stdin)
+
+    # A shell can follow an unfamiliar wrapper. Its positional parameters
+    # still belong to the script, so only scan the prefix for a direct write.
+    start = len(tokens) - len(args) if name else 0
+    for idx in range(start, len(tokens)):
+        if tokens[idx].rsplit("/", 1)[-1] in _SHELLS:
+            if _writes_config(tokens[:idx]):
+                return _WRITE
+            return _shell_invocation_output(tokens[idx + 1:], stdin)
+    if _writes_config(tokens):
+        return _WRITE
+    # These commands can evaluate input without an explicit shell stage.
+    if name in {"parallel", "ssh", "eval"} or (
+        name in {".", "source"} and args and args[0] in {"/dev/stdin", "/dev/fd/0"}
+    ):
+        return _shell_output(text) if text else _EMPTY
+    return "filtered", text
+
+
+def _shell_output(
+    command: str, stdin: _ShellOutput = _EMPTY, positional: list[str] | None = None,
+) -> _ShellOutput:
+    """Detect a write or collect text that a later shell could execute."""
+    command += "\n"
+    output = []
+    filtered = False
+    start = pos = 0
+    tokens = []
+    dynamic = False
+    redirect = None
+    documents = []
+    stages = []
+    while part := _SHELL_PARTS.search(command, pos):
+        pos = part.end()
+        if not part.lastgroup:
+            continue
+        word = command[start:part.start()]
+        start = pos
+        if "\\\n" in word or "$'" in word:
+            word = _SHELL_QUOTES.sub(_normalize_shell_quote, word)
+        if "$" in word or "`" in word:
+            for sub in _SHELL_EXPANSIONS.finditer(word):
+                if not sub.lastgroup:
+                    continue
+                dynamic = True
+                if sub.lastgroup != "parameter" and _shell_output(
+                    sub[sub.lastgroup], positional=positional,
+                ) == _WRITE:
+                    return _WRITE
+        # Only bare prefixes before the command have shell syntax. Check
+        # before unquoting so "build=debug/bin/python3" stays an executable.
+        if not tokens and not redirect and (
+            word in _COMMAND_PREFIXES or _SHELL_ASSIGNMENT.match(word)
         ):
-            return True
-    return bool(_CONFIG_WRITE_RE.search(command))
+            word = ""
+        if word:
+            try:
+                words = shlex.split(word) if redirect else _shell_words(word, positional)
+            except ValueError:
+                # Keep unfamiliar quoting opaque. A later argument cannot
+                # undo a write already queued on this command line.
+                words = [word]
+            if redirect:
+                target = words.pop(0)
+                if redirect in {"<<", "<<-"}:
+                    quoted = any(c in word for c in "'\"\\")
+                    documents.append((target, redirect == "<<-", quoted))
+                redirect = None
+            tokens.extend(words)
+        if part["boundary"] or part["comment"]:
+            continue
+        redirect = part["redirect"]
+        if redirect:
+            continue
+
+        # All here-documents on a line begin after its newline, in declaration
+        # order. Associate each with its own stage before following the pipes.
+        stages.append((tokens, documents, part["separator"] in {"|", "|&"}, dynamic))
+        tokens, documents, dynamic = [], [], False
+        if part["separator"] != "\n":
+            continue
+        stream = stdin
+        for argv, docs, piped, expands in stages:
+            for doc in docs:
+                stream, pos = _read_heredoc(command, pos, *doc, positional)
+                if stream == _WRITE:
+                    return _WRITE
+            stream = _pipeline_stage(argv, stream, expands)
+            if stream == _WRITE:
+                return _WRITE
+            if not piped:
+                kind, text = stream
+                filtered |= kind == "filtered"
+                output.append(text)
+                stream = stdin
+        stages.clear()
+        start = pos
+    return ("filtered" if filtered else "literal"), "".join(output)
 
 
 def permission_gate_output(
