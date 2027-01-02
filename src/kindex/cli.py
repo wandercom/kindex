@@ -950,13 +950,17 @@ def cmd_learn(args):
                 continue
 
             failures: list[str] = []
-            saved = False  # whether the graph holds what the item says
             content = meta.get("content", body or "")
-            if isinstance(content, str) and content.strip():
+            clean = redact_text(content) if isinstance(content, str) else ""
+            # Whether the graph holds what the item says: here, word for word.
+            saved = bool(clean.strip()) and store.conn.execute(
+                "SELECT 1 FROM nodes WHERE content = ?", (clean,)).fetchone() is not None
+            if clean.strip() and not saved:
                 from .extract import extract
                 existing = [n["title"] for n in store.all_nodes(limit=200)]
                 extraction = extract(content, existing, cfg, ledger, failures=failures)
 
+                left_out = False
                 for concept in extraction.get("concepts", []):
                     there = store.get_node_by_title(concept["title"])
                     if not there:
@@ -969,30 +973,31 @@ def cmd_learn(args):
                         )
                         print(f"  Extracted: {concept['title']}")
                         count += 1
-                    text = concept.get("content", content)
-                    saved = saved or bool(text.strip()) and (
-                        not there or there.get("content") == redact_text(text))
+                    text = redact_text(concept.get("content", content))
+                    if text.strip():
+                        if there and there.get("content") != text:
+                            left_out = True  # known under this title, with other text
+                        else:
+                            saved = True
 
-                # The inbox keeps concepts. When none of them holds any text (the model
-                # found only a decision, or keywords found only a phrase), the item
-                # itself is the note, as it is for `kin add`.
-                if not saved and any(extraction.get(kind) for kind in (
+                # The inbox keeps concepts. When one could not be added, the model's answer
+                # was not had in full, or none holds any text (it found only a decision, or
+                # keywords found only a phrase), the item itself is the note, as it is for
+                # `kin add`.
+                if (left_out or failures or not saved) and any(extraction.get(kind) for kind in (
                         "concepts", "decisions", "questions", "connections", "bridge_opportunities")):
-                    clean = redact_text(content)
-                    if not store.conn.execute(
-                            "SELECT 1 FROM nodes WHERE content = ?", (clean,)).fetchone():
-                        start = clean.strip()[:60].strip() + ("..." if len(clean.strip()) > 60 else "")
-                        # Redacted again, because the cut can fall inside a marker.
-                        title = start = redact_text(start)
-                        number = 1
-                        # Items can begin alike, and a title should name one note. The number
-                        # goes first: redaction can take the rest of a line.
-                        while store.get_node_by_title(title):
-                            number += 1
-                            title = f"({number}) {start}"
-                        store.add_node(title=title, content=content, prov_source=str(f.name))
-                        print(f"  Kept whole: {title}")
-                        count += 1
+                    start = clean.strip()[:60].strip() + ("..." if len(clean.strip()) > 60 else "")
+                    # Redacted again, because the cut can fall inside a marker.
+                    title = start = redact_text(start)
+                    number = 1
+                    # Items can begin alike, and a title should name one note. The number
+                    # goes first: redaction can take the rest of a line.
+                    while store.get_node_by_title(title):
+                        number += 1
+                        title = f"({number}) {start}"
+                    store.add_node(title=title, content=content, prov_source=str(f.name))
+                    print(f"  Kept whole: {title}")
+                    count += 1
                     saved = True
 
             if failures and not saved:

@@ -706,3 +706,36 @@ def test_an_inbox_item_already_saved_is_done_when_the_reply_is_partly_unreadable
     raw_reply({"concepts": "broken", "decisions": [{"title": "Keep the lamp"}]})
     notes, done = inbox(b=text)
     assert len(notes) == 1 and done == {"a": True, "b": True}
+
+
+def test_one_new_concept_does_not_hide_one_that_could_not_be_added(inbox, raw_reply):
+    raw_reply(dict(NOTHING, concepts=[{"title": "Queue", "content": "First."}]))
+    inbox(a="The first text about it")
+    raw_reply(dict(NOTHING, concepts=[{"title": "Queue", "content": "Second."},
+                                      {"title": "Ledger", "content": "New."}]))
+    notes, done = inbox(b="The second text about it")
+    assert {n["content"].strip() for n in notes} == {"First.", "New.", "The second text about it"}
+    assert done == {"a": True, "b": True}
+
+
+def test_an_inbox_item_already_saved_needs_no_model(inbox, raw_reply, monkeypatch):
+    text = "the lamp is on and the door is open"
+    raw_reply(dict(NOTHING, decisions=[{"title": "Keep the lamp"}]))
+    inbox(a=text)
+    asked = []
+    monkeypatch.setattr("kindex.extract._get_client", lambda *a, **k: asked.append(1))
+    notes, done = inbox(b=text)
+    assert len(notes) == 1 and done == {"a": True, "b": True} and not asked
+
+
+def test_concepts_that_were_all_added_need_no_copy_of_the_item(inbox, raw_reply):
+    raw_reply(dict(NOTHING, concepts=[{"title": "Queue", "content": "One."}, {"title": "Ledger", "content": "Two."}]))
+    notes, _ = inbox(a="A text about both")
+    assert {n["content"] for n in notes} == {"One.", "Two."}
+
+
+def test_a_keyword_fragment_does_not_stand_in_for_an_unreadable_reply(inbox, raw_reply):
+    raw_reply({"concepts": "broken"})
+    text = "We learned that replay is cheap. We decided to keep the old queue until March."
+    notes, done = inbox(a=text)
+    assert text in [n["content"].strip() for n in notes] and done == {"a": True}

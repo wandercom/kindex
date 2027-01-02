@@ -53,9 +53,10 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   the whole text when nothing in the reply can be used. Links that cannot be read
   are left out.
 - `kin learn --from-inbox` leaves an item for the next run when the model's answer
-  could not be had or read and nothing was saved from the item. An item that
-  gave no concept with any text (only decisions, questions, links or a bare
-  phrase) is kept whole as a note, instead of being marked processed without it.
+  could not be had or read and nothing was found in the item without it. An item is
+  kept whole as a note when its concepts don't hold what it says: it gave none with
+  any text, one is already known with other text, or keywords had to stand in for
+  the model. It used to be marked processed without that text.
 - `kin compact-hook` prints `staged 0 capture candidate(s)` when it was given text
   and found nothing in it, so a caller can tell that from a failure (#124). Run as
   an agent's own hook it still prints nothing then.
