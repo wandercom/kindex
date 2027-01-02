@@ -16,6 +16,14 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   setting path, is refused by `kin config set`, and an unknown type when the
   config loads. Only the user's config may set it: a
   repository's `.kin/config` cannot hide node types from the prime.
+- `/crib_clear` for Claude Code 2.1.287 or newer: `kin setup-crib-clear` installs
+  it, beside either adapter. It saves a session's crib notes in Kindex, clears the
+  conversation and gives the notes to the fresh session, so a long session stops
+  rereading its whole history on every call. If the notes can't be saved and
+  read back whole, or the conversation went on meanwhile, nothing is cleared.
+  Something that arrives in the last milliseconds before the clear can still go
+  with it; the fresh session is then told, and `/resume` has the old conversation.
+  `kin crib show` prints saved notes again.
 
 ## [0.58.0] - 2027-01-01
 
