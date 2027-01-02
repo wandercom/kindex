@@ -164,10 +164,17 @@ class Vault:
         if node is None:
             raise KeyError(f"Node '{source}' not found")
 
-        existing = node.edge_to(target) if hasattr(node, "edge_to") else None
+        existing = node.edge_to(target)
         if existing:
             existing.weight = weight
             existing.reason = reason
+            if isinstance(node, SkillNode):
+                # Older skills can repeat a target. The graph uses the last
+                # match and traversal uses the strongest, so keep them in sync.
+                for edge in node.connects_to:
+                    if edge.target == target and edge is not existing:
+                        edge.weight = weight
+                        edge.reason = reason
         else:
             edge = Edge(target=target, weight=weight, reason=reason)
             node.connects_to.append(edge)

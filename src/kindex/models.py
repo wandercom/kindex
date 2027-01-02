@@ -95,6 +95,12 @@ class SkillNode(BaseModel):
     path: Path | None = Field(default=None, exclude=True)
     slug: str = Field(default="", exclude=True)
 
+    def edge_to(self, target: str) -> Edge | None:
+        for edge in self.connects_to:
+            if edge.target == target:
+                return edge
+        return None
+
     def frontmatter_dict(self) -> dict[str, Any]:
         d = self.model_dump(exclude={"body", "path", "slug"}, exclude_none=True)
         if "connects_to" in d:
