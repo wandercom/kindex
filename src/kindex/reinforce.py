@@ -351,6 +351,28 @@ class _ReinforcementTransaction:
         """Only changing_state commits, once the completion marker is written."""
 
 
+def _ranking_store(store: "Store", outcomes: list[ReinforceOutcome]) -> "Store":
+    """Let each missed query see the credits earned before it in this grade.
+
+    Search can call an embedding provider, so keep it outside the write lock.
+    Only deliveries increment the deposit count that selects a conditioned
+    trail. Grading adds the same amount to both trails, whichever one wins.
+    """
+    view = copy(store)
+
+    def scores(node_ids: set[str], **kwargs) -> list[tuple[str, float]]:
+        strengths = dict(store.pheromone_scores(node_ids, **kwargs))
+        for outcome in outcomes:
+            nid = store._live_node_id(outcome.node_id)
+            if nid in node_ids:
+                # Match Store.deposit_pheromone's precision after each addition.
+                strengths[nid] = round(strengths.get(nid, 0.0) + outcome.amount, 4)
+        return [(nid, value) for nid, value in strengths.items() if value > 0]
+
+    view.pheromone_scores = scores
+    return view
+
+
 def _load_state(store: "Store", conversation_id: str) -> dict[str, Any]:
     from .attention import _load_state as _ls
     return _ls(store, conversation_id)
@@ -534,8 +556,8 @@ def _reinforce_claimed(store, config, conversation_id, trace, injected,
             str(item.get("evidence", ""))[:200], injected=True)
 
     # ── ARM B: counterfactual / missed injection ────────────────────────
-    # Finish all searches before taking the conversation's write lock.
     outcomes = list(observed_by_id.values())
+    ranking_store = _ranking_store(store, outcomes)
     gaps: list[tuple[str, str]] = []
     for item in parsed.get("missed", []) or []:
         if not isinstance(item, dict):
@@ -549,7 +571,7 @@ def _reinforce_claimed(store, config, conversation_id, trace, injected,
         conf = _confidence(item)
         if conf < floor:
             continue
-        matches = _match_missing(store, query, config.attention.reinforce_counterfactual_top_k)
+        matches = _match_missing(ranking_store, query, config.attention.reinforce_counterfactual_top_k)
         if matches:
             for node in matches:
                 if node["id"] in injected_by_id:
@@ -579,14 +601,16 @@ def _reinforce_claimed(store, config, conversation_id, trace, injected,
                 concept_a=query, concept_b="(missing)",
                 reason=f"Would have helped this session but no node covers it: {evidence}",
                 source=f"reinforce:{conversation_id}")
-        coactivated = _deposit_coactivation(writer, config, outcomes, ctx)
-
         state["reinforced_at"] = _now()
         state["reinforce_counts"] = {
             "observed": sum(1 for o in outcomes if o.injected),
             "counterfactual": sum(1 for o in outcomes if not o.injected),
             "gaps": len(gaps),
         }
+
+    # A failed pair insert can roll back its whole SQLite transaction. Record
+    # these optional pairs only after node credit and completion are durable.
+    coactivated = _deposit_coactivation(store, config, outcomes, ctx)
 
     # New signal just landed — re-evaluate maturity and ramp the ranking weight.
     ramp = auto_ramp_pheromone_weight(store, config)

@@ -15,8 +15,17 @@ from kindex.attention import (
     _record_attention_delivery,
 )
 from kindex.config import AttentionConfig, Config
-from kindex.reinforce import reinforce_session
+from kindex.reinforce import drain_reinforce_queue, enqueue_reinforce, reinforce_session
 from kindex.store import Store
+
+
+def _grader(*, observed=(), missed=()):
+    client = Mock()
+    client.messages.create.return_value = SimpleNamespace(
+        content=[{"text": json.dumps({"observed": observed, "missed": missed})}],
+        usage=SimpleNamespace(input_tokens=20, output_tokens=10),
+    )
+    return client
 
 
 def _counts(store):
@@ -45,8 +54,82 @@ def _interrupt_on_credit_commit(store, node_id, grade):
         grade()
 
 
+def _check_pair_write(tmp_path, failure):
+    """A failed optional pair must leave both confirmed uses durable."""
+    cfg = Config(data_dir=str(tmp_path))
+    with closing(Store(cfg)) as store:
+        sheets = {"C": "Sheet C", "node:C": "Sheet A", "B": "Sheet B"}
+        delivered = []
+        for nid, title in sheets.items():
+            store.add_node(title, node_id=nid, queue_embedding=False)
+            delivered.append(AttentionInjection(f"node:{nid}", title, title))
+        _record_attention_delivery(store, cfg, "pair", delivered)
+        assert enqueue_reinforce(store, "pair", trace="Split serifs")
+        client = _grader(observed=[
+            {"id": nid, "category": "used", "confidence": 0.9, "evidence": "Split serifs"}
+            for nid in ("B", "C")
+        ])
+
+        if failure == "interrupt":
+            def interrupt_pair(sql):
+                if sql.lstrip().startswith("INSERT INTO node_coactivation"):
+                    store.conn.interrupt()
+
+            store.conn.set_trace_callback(interrupt_pair)
+        elif failure == "full":
+            # Force just the pair insert to exceed this fixture's SQLite page limit.
+            store.conn.execute("CREATE INDEX large_pair ON node_coactivation(zeroblob(1048576))")
+            pages = store.conn.execute("PRAGMA page_count").fetchone()[0]
+            store.conn.execute(f"PRAGMA max_page_count = {pages + 4}")
+
+        result = drain_reinforce_queue(store, cfg, client=client)
+        assert result["graded"] == 1 and result["pending"] == 0
+        store.close()
+        assert _counts(store) == {"B": 1, "C": 1, "node:C": 0}
+        assert _load_state(store, "pair")["reinforce_counts"]["observed"] == 2
+        pairs = [tuple(row) for row in store.conn.execute(
+            "SELECT node_a, node_b, events FROM node_coactivation"
+        )]
+        assert pairs == ([] if failure else [("B", "C", 1)])
+        retry = reinforce_session(store, cfg, "pair", "Split serifs", client=client)
+        assert retry["status"] == "already_reinforced"
+        assert _counts(store) == {"B": 1, "C": 1, "node:C": 0}
+        client.messages.create.assert_called_once()
+
+
+def _check_missed_order(tmp_path, deliveries):
+    """The second query ranks against the first query's deposit on X."""
+    cfg = Config(data_dir=str(tmp_path), attention=AttentionConfig(
+        pheromone_half_life_days=0, reinforce_counterfactual_top_k=1,
+    ))
+    cfg.ranking.pheromone_weight = 0.4
+    with closing(Store(cfg)) as store:
+        store.add_node("Swash kerning", node_id="X", weight=0.1, queue_embedding=False)
+        store.add_node("Kerning guide", node_id="Y", weight=0.5, queue_embedding=False)
+        store.add_node("Kerning", node_id="D", weight=1.0, queue_embedding=False)
+        for i in range(deliveries):
+            _record_attention_delivery(store, cfg, f"prior-{i}", [
+                AttentionInjection("node:Y", "Kerning guide", "Kerning guide")
+            ])
+        client = _grader(missed=[
+            {"query": query, "category": "user_correction", "confidence": 0.9,
+             "evidence": f"Fix {query}"} for query in ("swash", "kerning")
+        ])
+        result = reinforce_session(store, cfg, "misses", "Fix swash. Fix kerning.", client=client)
+        # X's correction has strength 4. With only one or two prior deliveries,
+        # Y's normalized bonus now leaves it behind the higher-weight D.
+        second = "D" if deliveries < 3 else "Y"
+        assert [o["node_id"] for o in result["outcomes"]] == ["X", second]
+        assert all(not o["injected"] for o in result["outcomes"])
+        store.close()
+        assert {nid: n for nid, n in _counts(store).items() if n} == {"X": 1, second: 1}
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_type_tray_outcomes(tmp_path, seed):
+    _check_missed_order(tmp_path / "misses", seed)
+    _check_pair_write(tmp_path / "pairs", (None, "interrupt", "full")[seed % 3])
+
     rng = random.Random(seed)
     alias_cases = ("alias_first", "exact_first", "weak_exact")
     actions = ["collision", "ordinary", "prefixed", "unknown",
@@ -105,18 +188,14 @@ def test_type_tray_outcomes(tmp_path, seed):
             elif action == "weak_exact":
                 observed = [{**observation, "confidence": 0.1},
                             {**observation, "id": f"node:{a}"}]
-            reply = SimpleNamespace(
-                content=[{"text": json.dumps({"observed": observed, "missed": []})}],
-                usage=SimpleNamespace(input_tokens=20, output_tokens=10),
-            )
-            client = Mock()
-            client.messages.create.return_value = reply
+            client = _grader(observed=observed)
 
             def grade():
                 return reinforce_session(store, cfg, conversation, "Split serifs",
                                          client=client, ledger=ledger)
 
             if action == "interrupted":
+                reply = client.messages.create.return_value
                 client.messages.create.side_effect = [InterruptedError(), reply, reply]
                 assert grade()["status"] == "llm_error"
                 assert _counts(store) == expected
