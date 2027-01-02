@@ -540,8 +540,26 @@ def _fallback_windows(text, tokens, breaks, protected, matched_ends=()):
             break
 
 
+def _shared_edges(windows, *, keep_whole=()):
+    """Find adjacent matches, optionally excluding cuts through query words."""
+    preceding = {end: literal for _, _, end, literal in windows}
+    edges = set()
+    for _, start, _, literal in windows:
+        if start not in preceding:
+            continue
+        if keep_whole:
+            left = preceding[start].casefold()
+            if any(
+                word.start() < len(left) < word.end() and word.group() in keep_whole
+                for word in _TOKENS.finditer(left + literal.casefold())
+            ):
+                continue
+        edges.add(start)
+    return edges
+
+
 def _ranked_window_groups(content, tokens):
-    """Rank by score and byte offset, deferring cuts that only add padding."""
+    """Yield ranked windows and whether a paragraph reset can add padding."""
     changed = "\u2029" in content and any(
         _changed_by_u2029(match.group()) for match in _PARAGRAPH_BREAK.finditer(content)
     )
@@ -551,8 +569,6 @@ def _ranked_window_groups(content, tokens):
     for ending, earlier in _EARLIER_BREAKS:
         if ending in content:
             patterns.extend(earlier)
-    if changed and "\u2028" in content:
-        patterns.append(_OLD_BREAK)
 
     # Different break rules often yield the same paragraph-local span.
     # Keep its first (highest priority) cut and rank it only once.
@@ -566,26 +582,45 @@ def _ranked_window_groups(content, tokens):
     protected.sort()
     matched_ends = sorted({end for _, end in by_span}) if changed else ()
     for priority, pattern in enumerate(patterns, 1):
-        if pattern is _OLD_BREAK:
-            # A U+2029 break elsewhere can enable pre-U+2028 cuts here.
-            # Protect equally scoring windows from extra padding that could
-            # displace a second fitting excerpt. Cheaper cuts still compete.
-            protected = sorted((rank[0], start, end, literal)
-                               for rank, start, end, literal in by_span.values())
         windows = _fallback_windows(content, tokens, pattern, protected, matched_ends)
         for start, end, literal, score, rank_at in windows:
             by_span.setdefault((start, end), ((-score, rank_at, priority), start, end, literal))
+
+    deferred = []
+    if changed and "\u2028" in content:
+        # A U+2029 break can make pre-U+2028 cuts useful. Compare against
+        # all existing matches so that pure padding cannot displace one.
+        protected = sorted((rank[0], start, end, literal)
+                           for rank, start, end, literal in by_span.values())
+        windows = _fallback_windows(content, tokens, _OLD_BREAK, protected, matched_ends)
+        legacy = {
+            (start, end): ((-score, rank_at, len(patterns) + 1), start, end, literal)
+            for start, end, literal, score, rank_at in windows
+        }
+        edges = sorted(_shared_edges(by_span.values()))
+        legacy_edges = _shared_edges(legacy.values(), keep_whole=tokens)
+        for (start, end), ranked in legacy.items():
+            if (start, end) in by_span:
+                continue
+            # A cut overlapping two adjacent hits can displace both. Let it
+            # compete only with a matching neighbor and an intact word boundary.
+            index = bisect_left(edges, start + 1)
+            crosses_pair = index < len(edges) and edges[index] < end
+            if crosses_pair and start not in legacy_edges and end not in legacy_edges:
+                deferred.append(ranked)
+            else:
+                by_span[start, end] = ranked
     if by_span:
-        yield sorted(by_span.values())
+        yield sorted(by_span.values()), changed
     if not changed and "\u2028" in content:
         # A pre-U+2028 cut can add padding to an already fitting pair.
-        fallback = sorted(
+        deferred = [
             ((-score, start, 0), start, end, literal)
             for start, end, literal, score, _ in _fallback_windows(content, tokens, _OLD_BREAK, protected)
             if (start, end) not in by_span
-        )
-        if fallback:
-            yield fallback
+        ]
+    if deferred:
+        yield sorted(deferred), False
 
 
 def _envelope(scope, entries, *, handoff=False, selection=None):
@@ -650,7 +685,8 @@ def _baseline(store, request, graph, evaluation, scope):
                 current_client_scope=CurrentClientBinding(**state["binding"])).model_dump()
 
         whole = entry(0, len(body), node["content"])
-        whole_key = (node["id"], snapshot["source_sha256"], snapshot["metadata_sha256"], 0, len(body))
+        source_key = (node["id"], snapshot["source_sha256"], snapshot["metadata_sha256"])
+        whole_key = (*source_key, 0, len(body))
         if whole_key in seen:
             continue
         candidate = _envelope(scope, entries + [whole])
@@ -666,32 +702,50 @@ def _baseline(store, request, graph, evaluation, scope):
         # independent of that final ordering.
         selected = []
         matched = False
-        for windows in _ranked_window_groups(node["content"], tokens):
+        for windows, changed in _ranked_window_groups(node["content"], tokens):
             matched = True
-            for _, start, end, literal in windows:
-                if any(
-                    start < piece["span"]["end_byte"] and end > piece["span"]["start_byte"]
-                    for piece in selected
-                ):
-                    continue
-                key = (node["id"], snapshot["source_sha256"], snapshot["metadata_sha256"], start, end)
-                if key in seen:
+            first_choices = [None]
+            for (neg_score, _, priority), start, end, literal in windows:
+                if selected:
+                    span = selected[0]["span"]
+                    if start < span["end_byte"] and end > span["start_byte"]:
+                        continue
+                if (*source_key, start, end) in seen:
                     continue
                 piece = entry(start, end, literal)
-                ordered = sorted(selected + [piece], key=lambda value: value["span"]["start_byte"])
-                candidate = _envelope(scope, entries + ordered)
-                if len(candidate.encode("utf-8")) <= request.retrieval_max_bytes:
+                for first in first_choices:
+                    ordered = [piece] if first is None else sorted(
+                        [first, piece], key=lambda value: value["span"]["start_byte"]
+                    )
+                    candidate = _envelope(scope, entries + ordered)
+                    if len(candidate.encode("utf-8")) > request.retrieval_max_bytes:
+                        continue
                     selected = ordered
-                    seen.add(key)
                     text = candidate
-                    if len(selected) == 2:
-                        break
+                    break
                 else:
                     _add_omission(omissions, "budget", node_id=node["id"])
+                    continue
+                if len(selected) == 2:
+                    break
+                first_choices = [piece]
+                if changed and priority == 0:
+                    # A reset can prepend padding to a formerly fitting tail.
+                    # A contained suffix with the same score retains every
+                    # distinct match. Use it only if it saves a second entry.
+                    first_choices.extend(
+                        entry(lo, hi, tail)
+                        for (other_score, _, _), lo, hi, tail in windows
+                        if other_score == neg_score and start < lo and hi == end
+                        and (*source_key, lo, hi) not in seen
+                    )
             if selected:
                 break
         if not matched:
             _add_omission(omissions, "no_literal_match", node_id=node["id"])
+        for piece in selected:
+            span = piece["span"]
+            seen.add((*source_key, span["start_byte"], span["end_byte"]))
         entries.extend(selected)
         included.extend(_summary(piece, native_rank=rank) for piece in selected)
     result = _component(text, included, omissions, "native_rrf")

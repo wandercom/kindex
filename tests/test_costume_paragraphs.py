@@ -18,9 +18,15 @@ def _span(body, literal):
     return {"start_byte": start, "end_byte": start + len(raw), "sha256": sha256(raw).hexdigest()}
 
 
+def _escaped_json(value):
+    # Scope paths and literals are both part of the markup-safe wire format.
+    wire = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return wire.translate(str.maketrans({"<": r"\u003c", ">": r"\u003e", "&": r"\u0026"}))
+
+
 def _variable_bytes(body, literal):
     # The remainder of the escaped envelope costs the same for every span.
-    return len(json.dumps([literal, _span(body, literal)], ensure_ascii=True))
+    return len(_escaped_json([literal, _span(body, literal)]))
 
 
 def _check_spans(body, result, literals):
@@ -130,7 +136,7 @@ def _check_document(path, title, description, excerpt, actions, *, smaller=None,
 
 
 def _check_pair(path, body, query, actions, left, right, *, one_byte_short,
-                competing=False, former=None):
+                competing=False, former=None, spare=False):
     with _document(path, query, body, actions, query) as (_, retrieve):
         full = retrieve(16384)["retrieval"]
         envelope = json.loads(full["text"])
@@ -144,7 +150,7 @@ def _check_pair(path, body, query, actions, left, right, *, one_byte_short,
                 {**whole, "text": literal, "span": _span(body, literal)}
                 for literal in (first, second)
             ]
-            return json.dumps({**envelope, "entries": entries}, sort_keys=True, separators=(",", ":"))
+            return _escaped_json({**envelope, "entries": entries})
 
         expected = pair(left, right)
         fit = len(expected.encode())
@@ -166,6 +172,19 @@ def _check_pair(path, body, query, actions, left, right, *, one_byte_short,
         assert short["status"] == "partial"
         assert [item["reason"] for item in short["retrieval"]["omissions"]] == ["budget"]
         _check_spans(body, short["retrieval"], one_byte_short)
+        if spare:
+            # The project path affects which envelope fits a fixed budget.
+            for limit in (4096, 5400, full["utf8_bytes"] - 1):
+                response = retrieve(limit)
+                if limit >= full["utf8_bytes"]:
+                    assert response["retrieval"] == full
+                elif limit >= fit:
+                    assert response == exact
+                elif limit >= short["retrieval"]["utf8_bytes"]:
+                    assert response == short
+                else:
+                    assert response["status"] == "partial"
+                    assert [o["reason"] for o in response["retrieval"]["omissions"]] == ["budget"]
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -348,3 +367,71 @@ def test_costume_paragraphs(tmp_path, seed):
         else:
             _check_pair(tmp_path / "escaped", body, query, actions,
                         left, right, one_byte_short=[left], competing=True, former=former)
+
+        if seed in (0, 1):
+            # Both matches precede the only U+2029 break. The cut at 1536
+            # ends with just the first letter of the second match.
+            left = "alpha " + "elm " * 187 + "birch "
+            body = "A\u2028\u2028" + "oak " * 192 + left + "blueberry\n\n" + "oak " * 500
+            body += ("\u2028" if seed == 0 else "\u2029") * 2 + "end"
+            assert body.encode()[775:1544] == (left + "blueberry").encode()
+            _check_pair(tmp_path / "blueberry", body, "alpha blueberry", actions,
+                        left, "blueberry", one_byte_short=[left], spare=True)
+
+        if seed in (2, 3):
+            left, right = ("alpha", "beta") if seed == 2 else ("<alpha>", "beta & silk")
+            body = left + "\n\n" + right + "\n\n" + tail * 2
+            _check_pair(tmp_path / "a&b" / "markup", body, "alpha beta", actions,
+                        left, right, one_byte_short=[left])
+
+        if seed in (6, 7):
+            # The padded first paragraph fits alone, but only the cut at
+            # byte 768 leaves enough room for the second match.
+            head = "A\u2029" + ("\u2029" if seed == 6 else "\r\n")
+            padded = "." * (768 - len(head.encode())) + "none"
+            body = head + padded + "\n\ngold\n\n" + tail * 2
+            assert body.encode()[768:778] == b"none\n\ngold"
+            _check_pair(tmp_path / "gold", body, "none gold", actions,
+                        "none", "gold", one_byte_short=[padded])
+
+        if seed in (4, 5, 8, 9):
+            # A legacy cut covers alpha and beta but splits crown. It must
+            # not displace two fitting windows in an unchanged paragraph.
+            # Vary whether the shared edge also falls within beta.
+            split = seed < 6
+            left = "." * 761 + ("alpha b" if split else "alpha  ")
+            right = ("eta" if split else "beta").ljust(760, ".") + "crown..."
+            suffix = "\n\n" + tail * 2 + "\u2029" + other + "end"
+            body = "A\u2028\u2028" + left + right + suffix
+            assert body.encode()[7:1543] == (left + right).encode()
+            assert body.encode()[1535:1540] == b"crown"
+            _check_pair(tmp_path / "crown", body, "alpha beta crown", actions,
+                        left, right, one_byte_short=[left if split else right], spare=True)
+
+            if split:
+                # Escaped markup makes each current window too expensive.
+                # The isolated legacy match must still be available here.
+                middle = "alpha  " + "beta".ljust(761, ".")
+                body = "A\u2028\u2028" + "<" * 761 + middle + ">" * 7 + suffix
+                assert body.encode()[768:1536] == middle.encode()
+                query = "alpha beta"
+                with _document(tmp_path / "reserve", query, body, actions, query) as (_, retrieve):
+                    full = retrieve(16384)["retrieval"]
+                    _check_spans(body, full, [body])
+                    assert retrieve(full["utf8_bytes"])["retrieval"] == full
+                    fixed = full["utf8_bytes"] - _variable_bytes(body, body)
+                    fit = fixed + _variable_bytes(body, middle)
+                    result = retrieve(fit)["retrieval"]
+                    assert result["utf8_bytes"] == fit
+                    _check_spans(body, result, [middle])
+                    short = retrieve(fit - 1)["retrieval"]
+                    assert not short["text"] and not short["included"]
+                    assert [o["reason"] for o in short["omissions"]] == ["budget"]
+            else:
+                # Both legacy windows now match oak, but their shared edge
+                # at byte 1536 still breaks the only occurrence of crown.
+                right = "oak".ljust(759, ".") + "crown oak"
+                body = "A\u2028\u2028" + left + right + suffix
+                assert body.encode()[1534:1543] == b"crown oak"
+                _check_pair(tmp_path / "repeated-oak", body, "alpha oak crown", actions,
+                            left, right, one_byte_short=[right], spare=True)
