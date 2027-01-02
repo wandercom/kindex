@@ -60,22 +60,19 @@ def _reserve_summary_titles(store: Store) -> None:
     ).fetchone():
         return
 
+    # Compare labels in SQL. Python also folds accented letters, which title
+    # lookups keep apart, so it would move a label that nothing shadows.
+    find = """SELECT * FROM nodes
+               WHERE status = 'active' AND type = 'concept' AND prov_source = ? AND """
+
     def disambiguate(title: str, content: str, node_type: str) -> None:
         # Look up current labels, including summaries created on later runs.
-        # Use the same initial candidate buckets as find_duplicates.
-        candidates = [
-            store._row_to_dict(row) for row in store.conn.execute(
-                """SELECT * FROM nodes
-                    WHERE status = 'active' AND type = 'concept' AND prov_source = ?
-                      AND lower(substr(title, 1, 4)) = lower(substr(?, 1, 4))""",
-                (CLUSTER_SUMMARY_SOURCE, title),
-            )
-        ]
-        incoming = title.lower()
-        exact = [n for n in candidates if n["title"].lower() == incoming]
+        exact = store.conn.execute(
+            find + "lower(title) = lower(?)", (CLUSTER_SUMMARY_SOURCE, title),
+        ).fetchall()
         if exact:
-            for summary in exact:
-                _qualify_in_transaction(store, summary)
+            for row in exact:
+                _qualify_in_transaction(store, store._row_to_dict(row))
             return
 
         # Only consider punctuation variants of an unedited, copied label.
@@ -84,9 +81,12 @@ def _reserve_summary_titles(store: Store) -> None:
         if node_type in PROTECTED_TYPES:
             return
         note = {"title": title, "content": content}
-        label = incoming.rstrip(".!?")
-        for summary in candidates:
-            if summary["aka"] or summary["title"].lower().rstrip(".!?") != label:
+        for row in store.conn.execute(
+            find + "lower(rtrim(title, '.!?')) = lower(rtrim(?, '.!?'))",
+            (CLUSTER_SUMMARY_SOURCE, title),
+        ).fetchall():
+            summary = store._row_to_dict(row)
+            if summary["aka"]:
                 continue
             score = max(combined_similarity(summary, note), combined_similarity(note, summary))
             if score >= DEFAULT_MERGE_THRESHOLD:
@@ -123,6 +123,42 @@ def _link_members(store: Store, summary_id: str, members: AbstractSet[str]) -> N
         )
 
 
+def _covering_summary(
+    store: Store, members: frozenset[str], signature: str,
+) -> tuple[bool, str | None]:
+    """Return whether a live summary covers these members.
+
+    The ID is set only when that summary recorded exactly these members, so
+    that an interrupted series of links can be resumed.
+    """
+    covered = False
+    for row in store.conn.execute(
+        """SELECT id, extra FROM nodes
+             WHERE status = 'active' AND prov_source = ? AND json_valid(extra)""",
+        (CLUSTER_SUMMARY_SOURCE,),
+    ).fetchall():
+        extra = json.loads(row["extra"] or "{}")
+        if not isinstance(extra, dict):
+            continue
+        recorded = extra.get("cluster_members")
+        known = extra.get("cluster_signature")
+        if isinstance(recorded, list) and recorded and all(isinstance(m, str) for m in recorded):
+            if members == set(recorded):
+                return True, row["id"]
+            covered = covered or _clusters_overlap(members, set(recorded))
+        elif isinstance(known, str) and known:
+            # Preserve signature-only suppression, but never infer missing
+            # edges from a digest without a recorded set of members.
+            covered = covered or known == signature
+        else:
+            # Transfers omit membership metadata. Never infer missing links
+            # or rewrite existing edges from this evidence. One summary must
+            # cover every candidate member. Additional context is harmless,
+            # but a partial export cannot suppress a larger cluster.
+            covered = covered or members <= _context_links(store, row["id"])
+    return covered, None
+
+
 def dream_deep(
     config: Config,
     store: Store,
@@ -140,33 +176,6 @@ def dream_deep(
     # Find dense clusters for summarisation
     clusters = _find_clusters(store, min_size=4, max_hops=2)
     summaries_created = 0
-    summaries_by_members: dict[frozenset[str], str] = {}
-    signatures_without_members: set[str] = set()
-    linked_only: set[frozenset[str]] = set()
-    summaries = store.conn.execute(
-        """SELECT id, extra FROM nodes
-             WHERE status = 'active' AND prov_source = ? AND json_valid(extra)""",
-        (CLUSTER_SUMMARY_SOURCE,),
-    ).fetchall()
-    for row in summaries:
-        extra = json.loads(row["extra"] or "{}")
-        if not isinstance(extra, dict):
-            continue
-        signature = extra.get("cluster_signature")
-        if not isinstance(signature, str):
-            signature = ""
-        members = extra.get("cluster_members")
-        if isinstance(members, list) and members and all(isinstance(m, str) for m in members):
-            summaries_by_members[frozenset(members)] = row["id"]
-        elif signature:
-            # Preserve signature-only suppression, but never infer missing
-            # edges from a digest without a recorded set of members.
-            signatures_without_members.add(signature)
-        else:
-            # Transfers omit membership metadata. Never infer missing links
-            # or rewrite existing edges from this evidence.
-            linked_only.add(_context_links(store, row["id"]))
-
     attempts = 0
     # A label maps to the first unqualified result, or None once qualified.
     generated_titles: dict[str, tuple[str, str] | None] = {}
@@ -175,28 +184,23 @@ def dream_deep(
         if summaries_created >= MAX_SUMMARIES or attempts >= MAX_SUMMARY_ATTEMPTS:
             break
         member_ids = frozenset(node["id"] for node in cluster)
-        if member_ids in summaries_by_members:
-            if not dry_run:
-                _link_members(store, summaries_by_members[member_ids], member_ids)
-            continue
-        # One summary must cover every candidate member. Additional context
-        # is harmless, but a partial export cannot suppress a larger cluster.
-        if any(member_ids <= links for links in linked_only):
-            continue
         signature = _cluster_signature(cluster)
-        if signature in signatures_without_members or any(
-            _clusters_overlap(member_ids, existing)
-            for existing in summaries_by_members
-        ):
-            continue
-        if dry_run:
-            logger.info("Would summarise cluster: %s", [n["title"] for n in cluster])
-            summaries_created += 1
-            continue
+        covered, existing = _covering_summary(store, member_ids, signature)
+        if not covered:
+            if dry_run:
+                logger.info("Would summarise cluster: %s", [n["title"] for n in cluster])
+                summaries_created += 1
+                continue
 
-        attempts += 1
-        summary = _llm_summarise_cluster(cluster, timeout=timeout)
-        if not summary:
+            attempts += 1
+            summary = _llm_summarise_cluster(cluster, timeout=timeout)
+            if not summary:
+                continue
+            # An import can bring this cluster's summary during the slow call.
+            covered, existing = _covering_summary(store, member_ids, signature)
+        if covered:
+            if existing and not dry_run:
+                _link_members(store, existing, member_ids)
             continue
 
         # Commit each result and its links before the next interruptible call.
@@ -217,7 +221,6 @@ def dream_deep(
             },
         )
         _link_members(store, nid, member_ids)
-        summaries_by_members[member_ids] = nid
         summaries_created += 1
         previous = generated_titles.get(label)
         if previous is not None:
@@ -226,7 +229,7 @@ def dream_deep(
         if verbose:
             print(f"  Cluster summary: {title} ({len(member_ids)} members)")
 
-    if not dry_run and (summaries or summaries_created):
+    if not dry_run:
         _reserve_summary_titles(store)
     results["cluster_summaries"] = summaries_created
     return results

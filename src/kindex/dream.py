@@ -270,7 +270,38 @@ def _qualify_in_transaction(store: Store, summary: dict, *, action: str = "updat
         {"fields": ["title"], "type": summary["type"],
          "diffs": {"title": {"old": _trunc(summary["title"]), "new": _trunc(candidate)}}},
     )
+    _retire_title_suggestions(store, summary["title"])
+    # Match edit_node's best-effort refresh. It commits with the new label.
+    try:
+        from .vectors import enqueue_embedding
+        queued = enqueue_embedding(store, nid, commit=False)
+    except Exception:
+        queued = False
+    if not queued:
+        logger.warning("Could not queue embedding refresh for node %s", nid)
     return True
+
+
+def _retire_title_suggestions(store: Store, title: str) -> None:
+    """Retire suggestions that named a node by the title a summary gives up.
+
+    Two nodes had the title, so the suggestion can mean either. Once one node
+    keeps it, auto-apply would link that node. A stale pair can be raised again.
+    """
+    ids = [row["id"] for row in store.conn.execute(
+        """SELECT id FROM suggestions
+            WHERE status = 'pending' AND kind = 'bridge' AND identity_kind = 'title'
+              AND lower(?) IN (lower(concept_a), lower(concept_b))""",
+        (title,),
+    ).fetchall()]
+    if ids:
+        store.conn.executemany(
+            "UPDATE suggestions SET status = 'stale' WHERE id = ?", [(i,) for i in ids],
+        )
+        store._log_in_transaction(
+            store.conn, "retire_suggestions", "", "", "dream-cycle",
+            {"count": len(ids), "ids": ids[:50]},
+        )
 
 
 def _disambiguate_summary_titles(config: Config, store: Store) -> None:
@@ -303,17 +334,8 @@ def _disambiguate_summary_titles(config: Config, store: Store) -> None:
                     AND lower(title) = lower(?) LIMIT 1""",
                 (row["id"], row["title"]),
             ).fetchone()
-            if not other or not _qualify_in_transaction(store, summary, action="edit_node"):
-                continue
-
-        # Match edit_node's best-effort refresh after the edit and audit commit.
-        try:
-            from .vectors import enqueue_embedding
-            queued = enqueue_embedding(store, row["id"])
-        except Exception:
-            queued = False
-        if not queued:
-            logger.warning("Could not queue embedding refresh for node %s", row["id"])
+            if other:
+                _qualify_in_transaction(store, summary, action="edit_node")
 
 
 def find_duplicates(

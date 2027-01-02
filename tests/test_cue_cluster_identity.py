@@ -1150,3 +1150,159 @@ def test_first_summary_can_change_during_next_generation(tmp_path, monkeypatch, 
         assert first["title"] == expected
         assert first["extra"]["cluster_members"] == moon
         assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+
+
+@pytest.mark.parametrize("order", ["summary", "note"])
+def test_pending_suggestion_does_not_move_to_the_note(tmp_path, local_summary, order):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        summary = _moon_summary(config, store)
+        store.add_node("Final beat cue", "Count the chairs.", node_id="chairs")
+        pair = ["final beat", "Final beat cue"]
+        if order == "note":
+            pair.reverse()
+        named = store.add_suggestion(*pair, source="daemon-cron")
+        other = store.add_suggestion("Final beat cue", "Later idea", source="daemon-cron")
+
+    with closing(Store(config)) as store:
+        store.add_node("Final beat", "Fold the drape.", node_id="curtain")
+        assert dream.dream_lightweight(config, store)["suggestions_applied"] == 0
+        assert store.peek_node(summary["id"])["title"] != "Final beat"
+        assert not store.edges_from("curtain")
+        assert not store.edges_from("chairs")
+        # The row keeps its wording, and the pair can be raised again.
+        rows = {r["id"]: r for r in store.conn.execute("SELECT * FROM suggestions")}
+        assert [rows[named]["concept_a"], rows[named]["concept_b"]] == pair
+        assert rows[named]["status"] == "stale"
+        assert rows[other]["status"] == "pending"
+        assert not store.suggestion_exists(*pair, status=None)
+        retired, = [e for e in store.recent_activity() if e["action"] == "retire_suggestions"]
+        assert retired["details"]["ids"] == [named]
+
+
+@pytest.mark.parametrize("other_title", ["Final élan", "Final élan!"])
+@pytest.mark.parametrize("edited", [False, True])
+def test_accented_labels_stay_apart_as_in_title_lookups(
+    tmp_path, monkeypatch, other_title, edited,
+):
+    config = Config(data_dir=str(tmp_path))
+    content = "Lift the moon on the last cue."
+    monkeypatch.setattr(
+        dream_deep, "_llm_summarise_cluster",
+        lambda cluster, timeout: {
+            "title": "Draft" if edited else "Final Élan", "content": content,
+        },
+    )
+    with closing(Store(config)) as store:
+        summary = _moon_summary(config, store)
+        if edited:
+            store.edit_node(summary["id"], title="Final Élan")
+        store.add_node(other_title, content, node_id="curtain")
+        assert dream.dream_lightweight(config, store)["merged"] == 0
+        assert store.resolve_node_for_write("Final Élan")["id"] == summary["id"]
+        assert store.resolve_node_for_write(other_title)["id"] == "curtain"
+
+
+@pytest.mark.parametrize("when", ["immediate", "reopened", "next-cluster"])
+def test_qualified_label_refreshes_its_embedding(tmp_path, local_summary, when):
+    from kindex.vectors import _load_embedding_queue, _write_embedding_meta
+
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        summary = _moon_summary(config, store)
+        _write_embedding_meta(store, [], {}, commit=True)
+        if when == "immediate":
+            store.add_node("Final beat", "Fold the drape.", node_id="curtain")
+        elif when == "next-cluster":
+            dream_deep._qualify_previous_summary(store, summary["id"], "Final beat")
+    with closing(Store(config)) as store:
+        if when == "reopened":
+            store.add_node("Final beat", "Fold the drape.", node_id="curtain")
+            dream.dream_lightweight(config, store)
+        assert store.peek_node(summary["id"])["title"] != "Final beat"
+        assert summary["id"] in _load_embedding_queue(store)
+
+
+@pytest.mark.parametrize("links", [0, 4])
+def test_summary_imported_during_generation_is_not_repeated(tmp_path, monkeypatch, links):
+    config = Config(data_dir=str(tmp_path))
+
+    def summarise(cluster, *, timeout):
+        members = sorted(node["id"] for node in cluster)
+        # Another process adds the earlier version's summary meanwhile.
+        with closing(Store(config)) as other:
+            other.add_node(
+                "Final beat", "Lift moon", node_id="earlier",
+                prov_source=dream_deep.CLUSTER_SUMMARY_SOURCE,
+                extra={} if links else {"cluster_members": members},
+            )
+            for member in members[:links]:
+                other.add_edge("earlier", member, "context_of")
+        return {"title": "Final beat", "content": "Lift moon"}
+
+    monkeypatch.setattr(dream_deep, "_llm_summarise_cluster", summarise)
+    with closing(Store(config)) as store:
+        members = _add_moon_cluster(store)
+        assert dream_deep.dream_deep(config, store)["cluster_summaries"] == 0
+        summary, = [
+            n for n in store.all_nodes() if n["prov_source"] == dream_deep.CLUSTER_SUMMARY_SOURCE
+        ]
+        assert summary["id"] == "earlier" and summary["title"] == "Final beat"
+        assert sorted(e["to_id"] for e in store.edges_from("earlier")) == members
+
+
+def test_generated_title_leaves_an_alias_to_its_owner(tmp_path, local_summary):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        store.add_node("Curtain call", "Fold the drape.", node_id="curtain", aka=["final beat"])
+        summary = _moon_summary(config, store)
+        assert summary["title"].endswith(" · Final beat")
+    _cli(tmp_path, "edit", "Final beat", "--content", "Pack the drape.")
+    _cli(tmp_path, "link", "Final beat", "cue", "relates_to", "--why", "Rehearsal")
+    with closing(Store(config)) as store:
+        assert store.peek_node("curtain")["content"] == "Pack the drape."
+        assert [e["to_id"] for e in store.edges_from("curtain")] == ["cue"]
+        assert store.peek_node(summary["id"]) == summary
+
+
+@pytest.mark.parametrize("modes", [
+    ("lightweight", "deep", "full", "deep"), ("full", "deep", "lightweight", "deep"),
+])
+def test_routine_dream_changes_only_a_shared_label(tmp_path, local_summary, modes):
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        groups = [_add_moon_cluster(store), _add_weather_cluster(store, "rain")]
+        # Two summaries and a note with one title and body, as an import can leave them.
+        for key, group in zip(("first", "second"), groups):
+            signature = hashlib.sha256("\n".join(group).encode()).hexdigest()
+            store.add_node(
+                "Final beat", "Lift moon", node_id=key, aka=[f"{key} alias"],
+                prov_source=dream_deep.CLUSTER_SUMMARY_SOURCE,
+                extra={"cluster_signature": signature, "cluster_members": group},
+            )
+            for member in group:
+                store.add_edge(key, member, "context_of")
+        store.add_node("Final beat", "Lift moon", node_id="curtain", weight=0.9)
+        before = {n["id"]: n for n in store.all_nodes()}
+        edges = [tuple(r) for r in store.conn.execute("SELECT * FROM edges ORDER BY id")]
+
+    with closing(Store(config)) as store:
+        for mode in modes:
+            dream.dream_cycle(config, store, mode=mode)
+        after = {n["id"]: n for n in store.all_nodes()}
+        assert after.keys() == before.keys()
+        assert [tuple(r) for r in store.conn.execute("SELECT * FROM edges ORDER BY id")] == edges
+        changed = {
+            (key, field) for key in before for field in before[key]
+            if field not in ("last_accessed", "updated_at")
+            and before[key][field] != after[key][field]
+        }
+        assert changed == {("first", "title"), ("second", "title")}
+        # The new title ends with the old one, and the change log keeps both.
+        for key in ("first", "second"):
+            assert after[key]["title"].endswith(" · Final beat")
+            edit, = [e for e in store.recent_activity() if e["target_id"] == key
+                     and e["action"] == "edit_node"]
+            assert edit["details"]["diffs"]["title"] == {
+                "old": "Final beat", "new": after[key]["title"],
+            }
