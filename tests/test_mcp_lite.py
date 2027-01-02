@@ -6,6 +6,7 @@ helpers. All graphs, config files and HOME paths are disposable fixtures.
 
 import asyncio
 import importlib
+import os
 import re
 import subprocess
 import sys
@@ -304,10 +305,15 @@ def test_url_shaped_file_referent_cannot_bypass_file_scope_guard(isolated, tmp_p
 
 
 @pytest.mark.parametrize("replacement", ["root_symlink", "root_directory", "local_symlink", "db_symlink"])
-def test_scope_replacement_during_server_lifetime_fails_closed(isolated, tmp_path, replacement):
+def test_scope_replacement_during_server_lifetime_fails_closed(isolated, tmp_path, monkeypatch, replacement):
     repo = isolated["repo"]
     server = _server(repo)
     assert "Local boundaryneedle" in _call(server, "search", query="boundaryneedle")
+    if os.name == "nt":
+        # Neither the current folder nor an open database can be renamed there.
+        monkeypatch.chdir(tmp_path)
+        for key in ("local", "outer", "other"):
+            isolated[key].close()
     if replacement.startswith("root_"):
         repo.rename(tmp_path / "original-repo")
         if replacement == "root_symlink":
@@ -340,6 +346,7 @@ def test_hardlinked_database_escape_is_rejected(isolated, tmp_path, database_nam
 
 
 def test_ambient_provider_credentials_do_not_enable_network_calls(isolated, monkeypatch):
+    import ipaddress
     import socket
     import urllib.request
 
@@ -355,7 +362,20 @@ def test_ambient_provider_credentials_do_not_enable_network_calls(isolated, monk
     for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "VOYAGE_API_KEY",
                 "GEMINI_API_KEY", "GOOGLE_API_KEY"):
         monkeypatch.setenv(key, "fixture-provider-credential")
-    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    real_connect = socket.socket.connect
+
+    def loopback_or_forbidden(sock, address, *args, **kwargs):
+        # Windows' asyncio builds its self-pipe with a loopback connect; that is
+        # no provider. Every other address is, a hostname included.
+        host = address[0] if isinstance(address, tuple) else None
+        try:
+            loopback = host is not None and ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = False
+        if loopback:
+            return real_connect(sock, address, *args, **kwargs)
+        return forbidden(sock, address, *args, **kwargs)
+    monkeypatch.setattr(socket.socket, "connect", loopback_or_forbidden)
     monkeypatch.setattr(urllib.request, "urlopen", forbidden)
     monkeypatch.setattr(httpx.Client, "send", forbidden)
     monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)

@@ -10,6 +10,9 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from . import platform_io
+from .platform_io import open_nofollow
+
 
 class ProjectKnowledgeState(BaseModel):
     state: Literal["wip", "established"] = "wip"
@@ -29,7 +32,7 @@ def project_knowledge_state(root: Path) -> dict:
     """
     if is_transient_workspace(root):
         return ProjectKnowledgeState().model_dump()
-    root = Path(root).expanduser().resolve()
+    root = platform_io.expanduser(Path(root)).resolve()
     try:
         records = json.loads(project_knowledge_path().read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -49,7 +52,7 @@ def project_knowledge_state(root: Path) -> dict:
 
 def is_linked_worktree(root: Path) -> bool:
     """Git's workspace identity, not its directory name, determines WIP."""
-    root = Path(root).expanduser().resolve()
+    root = platform_io.expanduser(Path(root)).resolve()
     root = _enclosing_worktree(root) or root
     if not (root / ".git").is_file():
         return False
@@ -75,7 +78,7 @@ def project_is_established(root: Path, data_dir: Path | None = None) -> bool:
     if data_dir is not None and is_transient_workspace(data_dir):
         return False
     return (data_dir is None or decision["data_dir"] is None
-            or str(Path(data_dir).expanduser().resolve()) == decision["data_dir"])
+            or str(platform_io.expanduser(Path(data_dir)).resolve()) == decision["data_dir"])
 
 
 def is_transient_workspace(path: Path) -> bool:
@@ -89,10 +92,10 @@ def is_transient_workspace(path: Path) -> bool:
     # Both names carry policy: a canonical alias into a task tree and an
     # alias out of a marked tree are excluded. Resolving first loses the
     # latter's lexical ancestors and silently bypasses its marker.
-    lexical = Path(path).expanduser().absolute()
+    lexical = platform_io.expanduser(Path(path)).absolute()
     for path in dict.fromkeys((lexical, lexical.resolve())):
         for root in (path, *path.parents):
-            if (root / ".kindex-no-index").exists() or (root / ".kindex-no-index").is_symlink():
+            if (root / ".kindex-no-index").exists() or platform_io.is_link(root / ".kindex-no-index"):
                 return True
             if (root / ".git").is_file() and is_linked_worktree(root):
                 return True
@@ -168,14 +171,14 @@ def set_project_knowledge_state(
 
     if state == "established" and is_transient_workspace(root):
         raise ValueError("Transient workspaces remain WIP; index the canonical checkout after merging")
-    root = Path(root).expanduser().resolve()
+    root = platform_io.expanduser(Path(root)).resolve()
     if state == "established" and not root.is_dir():
         raise ValueError("Project path must be an existing directory")
     decision = ProjectKnowledgeState(state=state)
     if state == "wip":
         directory = None  # revocation must work even if storage is conflicted
     elif data_dir is not None:
-        directory = Path(data_dir).expanduser()
+        directory = platform_io.expanduser(Path(data_dir))
         directory = root / directory if not directory.is_absolute() else directory
         if is_transient_workspace(directory):
             raise ValueError("Transient workspace storage cannot be established")
@@ -297,7 +300,7 @@ def tracked_store_refusal(directory: Path) -> str | None:
     worktree, a store git cannot vouch for (git missing, timed out, or
     refusing the repository) is refused: the answer must come from git.
     """
-    directory = Path(directory).expanduser()
+    directory = platform_io.expanduser(Path(directory))
     if not directory.exists():
         return None
     real = directory.resolve()
@@ -352,7 +355,7 @@ def ensure_local_ignored(data_path: Path) -> None:
         kin = data_path.parent.parent
     else:
         return
-    if kin.is_symlink():
+    if platform_io.is_link(kin):
         return
     if kin.is_file():
         # A legacy .kin file is read in place, but a store cannot be created
@@ -361,13 +364,13 @@ def ensure_local_ignored(data_path: Path) -> None:
         from .config import _maybe_upgrade_kin_file
         _maybe_upgrade_kin_file(kin)
     ignore = kin / ".gitignore"
-    if ignore.is_symlink():
+    if platform_io.is_link(ignore):
         raise ValueError("Refusing symlinked .kin/.gitignore")
     kin.mkdir(parents=True, exist_ok=True)
     existing = ignore.read_bytes() if ignore.exists() else b""
     if b"local/" in (line.rstrip(b"\r") for line in existing.splitlines()):
         return
-    fd = os.open(str(ignore), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    fd = open_nofollow(ignore, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     try:
         os.write(fd, (b"\n" if existing and not existing.endswith(b"\n") else b"") + b"local/\n")
     finally:
@@ -378,7 +381,7 @@ def project_graph_registry_path() -> Path:
     """The machine's record of repo-local graphs opened outside any profile,
     beside the scheduler state."""
     base = os.environ.get("XDG_STATE_HOME", "").strip()
-    state = Path(base) if base else Path.home() / ".local" / "state"
+    state = Path(base) if base else platform_io.home() / ".local" / "state"
     return state / "kindex" / "project-graphs.json"
 
 
@@ -456,14 +459,14 @@ def project_data_path(root: Path) -> Path:
     populated = []
     for directory in candidates:
         for parent in (root / ".kin", local, directory):
-            if parent.is_symlink():
+            if platform_io.is_link(parent):
                 raise ValueError("Refusing symlinked repo-local Kindex storage")
         has_data = False
         for name in ("kindex.db", "conv.db"):
             path = directory / name
             for suffix in ("", "-wal", "-shm"):
                 leaf = Path(str(path) + suffix)
-                if leaf.is_symlink() or (leaf.exists() and leaf.stat().st_nlink > 1):
+                if platform_io.is_link(leaf) or (leaf.exists() and leaf.stat().st_nlink > 1):
                     raise ValueError("Refusing linked repo-local Kindex database")
             has_data |= database_has_durable_work(path)
         if has_data:

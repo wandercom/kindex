@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -342,7 +344,7 @@ def _git(repo, *args):
 
 
 @pytest.mark.skipif(
-    subprocess.run(["which", "git"], capture_output=True).returncode != 0,
+    shutil.which("git") is None,
     reason="git not available",
 )
 def test_git_merge_resolves_via_driver(tmp_path):
@@ -351,7 +353,7 @@ def test_git_merge_resolves_via_driver(tmp_path):
     _git(repo, "init", "-q")
     _git(repo, "config", "user.email", "t@t.t")
     _git(repo, "config", "user.name", "T")
-    driver = f"{sys.executable} -m kindex.cli merge-kin %O %A %B %P"
+    driver = f"{shlex.quote(sys.executable)} -m kindex.cli merge-kin %O %A %B %P"
     _git(repo, "config", "merge.kindex.driver", driver)
     (repo / ".gitattributes").write_text(".kin/index.json merge=kindex\n")
     idx = repo / ".kin" / "index.json"
@@ -377,7 +379,42 @@ def test_git_merge_resolves_via_driver(tmp_path):
 
 
 @pytest.mark.skipif(
-    subprocess.run(["which", "git"], capture_output=True).returncode != 0,
+    shutil.which("git") is None,
+    reason="git not available",
+)
+def test_setup_merge_driver_quotes_the_kin_program_for_sh(tmp_path, monkeypatch):
+    """git runs the driver through sh; an unquoted path lost its spaces (and,
+    on Windows, its backslashes)."""
+    import kindex.setup as setup
+    repo = tmp_path / "r"; repo.mkdir()
+    _git(repo, "init", "-q")
+    kin = r"C:\Program Files\kin dir\kin.exe"
+    monkeypatch.setattr(setup.shutil, "which", lambda name: kin if name == "kin" else None)
+    setup.install_merge_driver(setup.git_repo_root(repo))
+    driver = _git(repo, "config", "merge.kindex.driver").stdout.strip()
+    assert shlex.split(driver) == [kin, "merge-kin", "%O", "%A", "%B", "%P"]
+
+
+@pytest.mark.skipif(
+    shutil.which("git") is None,
+    reason="git not available",
+)
+def test_setup_merge_driver_quotes_the_python_fallback_for_sh(tmp_path, monkeypatch):
+    """Without kin on PATH the driver runs `python -m kindex.cli`; a Windows
+    interpreter path keeps its backslashes and spaces."""
+    import kindex.setup as setup
+    repo = tmp_path / "r"; repo.mkdir()
+    _git(repo, "init", "-q")
+    python = r"C:\Program Files\Python313\python.exe"
+    monkeypatch.setattr(setup.shutil, "which", lambda name: None)
+    monkeypatch.setattr(setup.sys, "executable", python)
+    setup.install_merge_driver(setup.git_repo_root(repo))
+    driver = _git(repo, "config", "merge.kindex.driver").stdout.strip()
+    assert shlex.split(driver) == [python, "-m", "kindex.cli", "merge-kin", "%O", "%A", "%B", "%P"]
+
+
+@pytest.mark.skipif(
+    shutil.which("git") is None,
     reason="git not available",
 )
 def test_setup_merge_driver_install_is_idempotent_and_reversible(tmp_path):
@@ -400,7 +437,7 @@ def test_setup_merge_driver_install_is_idempotent_and_reversible(tmp_path):
     assert ".kin/config text eol=lf !working-tree-encoding" in attrs
     (repo / ".kin").mkdir()
     config = repo / ".kin" / "config"
-    config.write_text("name: Café\n", encoding="utf-8")
+    config.write_text("name: Café\n", encoding="utf-8", newline="\n")
     _git(repo, "add", ".kin/config")
     assert subprocess.check_output(["git", "-C", str(repo), "show", ":.kin/config"]) == config.read_bytes()
 
@@ -422,7 +459,7 @@ def _init_repo(repo):
 
 
 @pytest.mark.skipif(
-    subprocess.run(["which", "git"], capture_output=True).returncode != 0,
+    shutil.which("git") is None,
     reason="git not available",
 )
 def test_kin_index_auto_registers_merge_driver(tmp_path):
@@ -448,7 +485,7 @@ def test_kin_index_auto_registers_merge_driver(tmp_path):
 
 
 @pytest.mark.skipif(
-    subprocess.run(["which", "git"], capture_output=True).returncode != 0,
+    shutil.which("git") is None,
     reason="git not available",
 )
 def test_kin_index_anchors_at_git_root_from_subdirectory(tmp_path):
@@ -469,7 +506,7 @@ def test_kin_index_anchors_at_git_root_from_subdirectory(tmp_path):
 
 
 @pytest.mark.skipif(
-    subprocess.run(["which", "git"], capture_output=True).returncode != 0,
+    shutil.which("git") is None,
     reason="git not available",
 )
 def test_kin_index_respects_no_merge_driver_flag(tmp_path):

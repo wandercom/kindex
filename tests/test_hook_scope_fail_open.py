@@ -221,7 +221,8 @@ def test_ledger_trim_keeps_mode_0600(tmp_path, monkeypatch):
         os.umask(old_umask)
     ledger = degraded_ledger_path(None)
     assert len(ledger.read_text().splitlines()) <= 4, "the cap ran"
-    assert stat.S_IMODE(ledger.stat().st_mode) == 0o600
+    # Windows keeps no permission bits besides read-only.
+    assert stat.S_IMODE(ledger.stat().st_mode) == (0o666 if os.name == "nt" else 0o600)
 
 
 def test_ledger_trim_survives_short_writes(tmp_path, monkeypatch):
@@ -249,3 +250,133 @@ def test_ledger_trim_survives_short_writes(tmp_path, monkeypatch):
     assert len(lines) <= 4, "the cap ran"
     assert json.loads(lines[-1])["msg"] == "written in pieces"
     assert all(json.loads(line)["cmd"] == "prompt-check" for line in lines)
+
+
+def _numbered(*numbers):
+    return "".join(f"{number}\n" for number in numbers).encode()
+
+
+def test_windows_cap_reads_a_ledger_a_crash_left_aside_first(tmp_path, monkeypatch):
+    import kindex.config as config
+    monkeypatch.setattr(config, "_DEGRADED_KEEP_LINES", 3)
+    ledger = tmp_path / "degraded.jsonl"
+    ledger.write_bytes(_numbered(4, 5))
+    (tmp_path / "degraded.jsonl.capping").write_bytes(_numbered(1, 2, 3))
+    config._cap_degraded_ledger_windows(ledger)
+    assert ledger.read_bytes() == _numbered(3, 4, 5)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["degraded.jsonl"]
+
+
+def test_windows_recovers_what_a_crashed_cap_left_aside_at_the_next_event(tmp_path, monkeypatch):
+    """A ledger under its size was never capped again, so the pieces stayed hidden."""
+    import kindex.config as config
+    from kindex.config import read_degraded_events, record_degraded
+    monkeypatch.setattr(config.platform_io, "WINDOWS", True)
+    monkeypatch.setattr(config, "_DEGRADED_KEEP_LINES", 1)
+    ledger = tmp_path / "degraded.jsonl"
+    record_degraded("prompt-check", ValueError("before the crash"), override_dir=str(tmp_path))
+    record_degraded("prompt-check", ValueError("also before"), override_dir=str(tmp_path))
+    os.replace(ledger, tmp_path / "degraded.jsonl.capping")
+    assert [e["msg"] for e in read_degraded_events(override_dir=str(tmp_path))] == ["before the crash", "also before"]
+    record_degraded("prompt-check", ValueError("after it"), override_dir=str(tmp_path))
+    assert [json.loads(line)["msg"] for line in ledger.read_text().splitlines()] == [
+        "before the crash", "also before", "after it"]
+    assert not list(tmp_path.glob("*.capping*"))
+
+
+@pytest.mark.parametrize("crash_at", ["fchmod", "_write_all"])
+def test_windows_cap_never_overwrites_what_a_crash_left_aside(tmp_path, monkeypatch, crash_at):
+    import kindex.config as config
+    monkeypatch.setattr(config, "_DEGRADED_KEEP_LINES", 9)
+    ledger = tmp_path / "degraded.jsonl"
+    ledger.write_bytes(_numbered(4, 5))
+    (tmp_path / "degraded.jsonl.capping").write_bytes(_numbered(1, 2, 3))
+
+    class Crash(BaseException):
+        pass
+
+    def die(*args, **kwargs):
+        raise Crash
+    with monkeypatch.context() as patch:
+        # A killed process also runs no cleanup.
+        patch.setattr(config.os if crash_at == "fchmod" else config, crash_at, die, raising=False)
+        patch.setattr(config.Path, "unlink", die)
+        with pytest.raises(Crash):
+            config._cap_degraded_ledger_windows(ledger)
+        on_disk = b"".join(path.read_bytes() for path in sorted(tmp_path.glob("degraded.jsonl*")))
+    assert {b"1", b"2", b"3", b"4", b"5"} <= set(on_disk.split())
+    ledger.write_bytes(_numbered(6))
+    config._cap_degraded_ledger_windows(ledger)
+    assert ledger.read_bytes() == _numbered(1, 2, 3, 4, 5, 6)
+
+
+def test_windows_cap_declines_while_an_appender_holds_the_ledger(tmp_path, monkeypatch):
+    import kindex.config as config
+    monkeypatch.setattr(config, "_DEGRADED_KEEP_LINES", 3)
+    ledger = tmp_path / "degraded.jsonl"
+    ledger.write_bytes(_numbered(1, 2, 3, 4, 5))
+
+    def held_open(source, target):
+        raise PermissionError(13, "The process cannot access the file", str(source))
+    monkeypatch.setattr(config.os, "replace", held_open)
+    config._cap_degraded_ledger_windows(ledger)
+    assert ledger.read_bytes() == _numbered(1, 2, 3, 4, 5)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["degraded.jsonl"]
+
+
+def test_windows_cap_folds_in_appends_that_recreated_the_ledger(tmp_path, monkeypatch):
+    import kindex.config as config
+    monkeypatch.setattr(config, "_DEGRADED_KEEP_LINES", 3)
+    ledger = tmp_path / "degraded.jsonl"
+    ledger.write_bytes(_numbered(1, 2, 3, 4, 5))
+    real_rename, renames = os.rename, []
+
+    def appender_got_there_first(source, target):
+        renames.append(target)
+        if len(renames) == 1:
+            ledger.write_bytes(_numbered(6))
+            raise FileExistsError(17, "File exists", str(target))
+        real_rename(source, target)
+    monkeypatch.setattr(config.os, "rename", appender_got_there_first)
+    config._cap_degraded_ledger_windows(ledger)
+    assert ledger.read_bytes() == _numbered(3, 4, 5, 6)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["degraded.jsonl"]
+
+
+@pytest.mark.parametrize("fail_at", ["fchmod", "write"])
+def test_windows_cap_that_fails_after_the_move_aside_restores_the_ledger(tmp_path, monkeypatch, fail_at):
+    import kindex.config as config
+    monkeypatch.setattr(config, "_DEGRADED_KEEP_LINES", 3)
+    ledger = tmp_path / "degraded.jsonl"
+    ledger.write_bytes(_numbered(4, 5))
+    (tmp_path / "degraded.jsonl.capping").write_bytes(_numbered(1, 2, 3))
+
+    real_write_all, writes = config._write_all, []
+
+    def boom(*args):
+        raise OSError(28, "No space left on device")
+
+    def first_write_fails(fd, data):  # the trimmed copy; the restore still writes
+        writes.append(data)
+        if len(writes) == 1:
+            boom()
+        real_write_all(fd, data)
+    if fail_at == "fchmod":
+        monkeypatch.setattr(config.os, "fchmod", boom, raising=False)
+    else:
+        monkeypatch.setattr(config, "_write_all", first_write_fails)
+    with pytest.raises(OSError):
+        config._cap_degraded_ledger_windows(ledger)
+    assert ledger.read_bytes() == _numbered(1, 2, 3, 4, 5)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["degraded.jsonl"]
+
+
+def test_windows_cap_runs_without_fchmod(tmp_path, monkeypatch):
+    import kindex.config as config
+    monkeypatch.setattr(config, "_DEGRADED_KEEP_LINES", 3)
+    monkeypatch.delattr(config.os, "fchmod", raising=False)
+    ledger = tmp_path / "degraded.jsonl"
+    ledger.write_bytes(_numbered(1, 2, 3, 4, 5))
+    config._cap_degraded_ledger_windows(ledger)
+    assert ledger.read_bytes() == _numbered(3, 4, 5)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["degraded.jsonl"]

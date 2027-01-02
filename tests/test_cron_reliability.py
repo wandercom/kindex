@@ -12,6 +12,7 @@ import datetime
 
 import pytest
 
+from kindex import platform_io
 from kindex.config import Config, ProfileEntry
 from kindex.store import Store
 
@@ -990,9 +991,8 @@ class TestProjectDataDirAnchoring:
 
 class TestSchedulerCommandShape:
     def _install_home(self, tmp_path, monkeypatch):
-        from pathlib import Path
 
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+        monkeypatch.setattr(platform_io, "home", lambda: tmp_path)
         calls = []
         monkeypatch.setattr(
             "kindex.setup.subprocess.run",
@@ -1436,12 +1436,11 @@ class TestSchedulerLogLocation:
 
     def test_launchd_plists_log_to_base_dir(self, tmp_path, monkeypatch):
         import plistlib
-        from pathlib import Path
 
         from kindex import setup as ksetup
 
         cfg, base, prof = _profile_config(tmp_path)
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+        monkeypatch.setattr(platform_io, "home", lambda: tmp_path)
         monkeypatch.setattr(
             "kindex.setup.subprocess.run",
             lambda *a, **kw: type("P", (), {"returncode": 0, "stdout": ""})(),

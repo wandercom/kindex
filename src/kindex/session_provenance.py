@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from . import platform_io
 from .project_store import is_transient_workspace, session_cwd_status
 from .routing import _encode_claude_project_dir, _session_cwd
 
@@ -62,7 +63,7 @@ def _encoded_candidates(config, encoded: str, *, historical_path: str | None = N
     excluded_scope = False
     from .config import active_root, _resolve_path
     for root in roots:
-        path = _resolve_path(root) if active_root() else Path(root).expanduser().absolute()
+        path = _resolve_path(root) if active_root() else platform_io.expanduser(Path(root)).absolute()
         # A marked alias out to a canonical directory is not discovery
         # authority for that target. Check its supplied ancestry first.
         if is_transient_workspace(path):

@@ -21,6 +21,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import platform_io
 from .privacy import redact, safe_error
 from .schema import ALL_NODE_TYPES, STANDINGS
 from .trust import parse_rfc3339
@@ -101,7 +102,7 @@ def _validate(doc, *, unknown=False):
 def _read_events(root):
     canonical, public_key = _dependencies()
     events = root / ".kin" / "events"
-    if (root / ".kin").is_symlink() or events.is_symlink():
+    if platform_io.is_link(root / ".kin") or platform_io.is_link(events):
         raise ValueError("Refusing symlinked Kinbase event directory")
     if not events.is_dir():
         raise ValueError("Kinbase event directory is missing or unreadable")
@@ -113,7 +114,7 @@ def _read_events(root):
     for directory, dirs, files in os.walk(events, followlinks=False, onerror=walk_error):
         for name in list(dirs):
             path = Path(directory) / name
-            if path.is_symlink():
+            if platform_io.is_link(path):
                 quarantine.append({"path": str(path.relative_to(events)), "reason": "symlink directory"})
                 dirs.remove(name)
         for name in sorted(files):
@@ -122,7 +123,7 @@ def _read_events(root):
             path = Path(directory) / name
             relative = path.relative_to(events).as_posix()
             try:
-                if path.is_symlink():
+                if platform_io.is_link(path):
                     raise ValueError("symlink event")
                 if not _EVENT_PATH.fullmatch(relative):
                     raise ValueError("invalid content-addressed event path")
@@ -403,14 +404,14 @@ def read_status(repo: str | Path, *, binary="kinbase") -> dict:
     that client with no cancellation path. A recoverable failure that is already
     possible beats an unrecoverable one that is not.
     """
-    root = Path(repo).expanduser().resolve(strict=True)
+    root = platform_io.expanduser(Path(repo)).resolve(strict=True)
     return _query(["status", "--repo", str(root)], binary, STATUS_TIMEOUT_S, _SNAPSHOT_CLOCK)
 
 
 def read_explain(repo: str | Path, logical_key: str, decision: str, *,
                  binary="kinbase") -> dict:
     """Why one logical key reads as it does, and what evidence would change it."""
-    root = Path(repo).expanduser().resolve(strict=True)
+    root = platform_io.expanduser(Path(repo)).resolve(strict=True)
     return _query(
         ["explain", logical_key, "--repo", str(root), "--decision", decision],
         binary, EXPLAIN_TIMEOUT_S, _SNAPSHOT_CLOCK)
@@ -421,17 +422,17 @@ def _submission_paths(root: Path, artifact: Path | None = None) -> Path:
     directory = root / ".kin" / "local" / "kindex" / "kinbase-submissions"
     for path in (root / ".kin", root / ".kin" / "local",
                  root / ".kin" / "local" / "kindex", directory):
-        if path.is_symlink() or (path.exists() and not path.is_dir()):
+        if platform_io.is_link(path) or (path.exists() and not path.is_dir()):
             raise ValueError("Refusing linked or non-directory Kinbase submission storage")
     ignore = root / ".kin" / ".gitignore"
-    if ignore.is_symlink() or (ignore.exists() and ignore.stat().st_nlink > 1):
+    if platform_io.is_link(ignore) or (ignore.exists() and ignore.stat().st_nlink > 1):
         raise ValueError("Refusing linked .kin/.gitignore")
     if artifact is not None:
-        if artifact.is_symlink() or (artifact.exists() and
+        if platform_io.is_link(artifact) or (artifact.exists() and
                 (not artifact.is_file() or artifact.stat().st_nlink > 1)):
             raise ValueError("Refusing linked Kinbase submission artifact")
         if any(Path(str(artifact) + suffix).exists()
-               or Path(str(artifact) + suffix).is_symlink()
+               or platform_io.is_link(str(artifact) + suffix)
                for suffix in ("-wal", "-shm", "-journal")):
             raise ValueError("Refusing mutable Kinbase submission artifact with SQLite sidecars")
     return directory
@@ -501,7 +502,7 @@ def submit_observation(repo: str | Path, text: str, node_type: str = "concept", 
         raise ValueError("Submission text exceeds the 16 KiB limit")
     if redact(text) != text:
         raise ValueError("Submission contains recognized credentials; remove them before submitting")
-    root = Path(repo).expanduser().resolve(strict=True)
+    root = platform_io.expanduser(Path(repo)).resolve(strict=True)
     if not root.is_dir():
         raise ValueError("Submission repository must be an existing directory")
     executable = shutil.which(str(binary))
@@ -559,7 +560,7 @@ def sync_kinbase(store, repo: str | Path, *, mode="auto", binary="kinbase",
     """
     if mode not in ("auto", "raw", "reduced"):
         raise ValueError("Kinbase mode must be auto, raw, or reduced")
-    root = Path(repo).expanduser().resolve(strict=True)
+    root = platform_io.expanduser(Path(repo)).resolve(strict=True)
     executable = shutil.which(str(binary))
     if mode == "auto":
         mode = "reduced" if executable else "raw"

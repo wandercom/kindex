@@ -6,6 +6,7 @@ import contextlib
 import copy
 import errno
 import os
+import re
 import shlex
 import stat
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any, Callable, Iterator, Literal
 import yaml
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
+from . import platform_io
 from .secret_mask import SecretMaskConfig
 from .secret_mask import configure as configure_secret_mask
 
@@ -127,7 +129,7 @@ _LOCAL_PATHS = [
     Path("conv.yaml"),                                 # legacy
 ]
 # Flat list for backward compat (used by config set to find first existing)
-_SEARCH_PATHS = _LOCAL_PATHS + _home_config_paths(Path.home())
+_SEARCH_PATHS = _LOCAL_PATHS + _home_config_paths(platform_io.home())
 
 
 def _effective_global_paths() -> list[Path]:
@@ -136,7 +138,7 @@ def _effective_global_paths() -> list[Path]:
         return _home_config_paths(_bound_root)
     if _GLOBAL_PATHS is not None:
         return list(_GLOBAL_PATHS)
-    return _home_config_paths(Path.home())
+    return _home_config_paths(platform_io.home())
 
 
 def _effective_local_paths() -> list[Path]:
@@ -159,7 +161,7 @@ def _effective_home() -> Path:
     """HOME for resolution, under the bound root when bound (R1.5)."""
     if _bound_root is not None:
         return _bound_root
-    return Path.home()
+    return platform_io.home()
 
 
 def _resolve_path(path: str | Path) -> Path:
@@ -173,13 +175,13 @@ def _resolve_path(path: str | Path) -> Path:
     - relative traversals (``../escaped``) are collapsed so they cannot
       escape above the root
     This ensures no config resolution can escape the binding (R1.5).
-    When unbound, behavior is byte-identical to ``Path(path).expanduser().resolve()``.
+    When unbound, behavior is byte-identical to ``platform_io.expanduser(Path(path)).resolve()``.
     """
     s = str(path)
     if s.startswith("~"):
         resolved = (_effective_home() / s[1:].lstrip("/")).resolve()
     else:
-        resolved = Path(s).expanduser().resolve()
+        resolved = platform_io.expanduser(Path(s)).resolve()
     if _bound_root is not None:
         root = _bound_root
         try:
@@ -216,7 +218,7 @@ def _contained_resolve(path: str | Path) -> Path | None:
     return None (unusable candidate). When unbound, return the resolved
     path unchanged.
     """
-    resolved = Path(str(path)).expanduser().resolve()
+    resolved = platform_io.expanduser(Path(str(path))).resolve()
     if _bound_root is not None:
         try:
             resolved.relative_to(_bound_root)
@@ -240,7 +242,7 @@ def _global_write_path() -> Path | None:
     if _bound_root is not None:
         fallback = _contained_resolve(_bound_root / "kin.yaml")
     else:
-        fallback = Path.home() / "kin.yaml"
+        fallback = platform_io.home() / "kin.yaml"
     path = _contained_resolve(_effective_global_paths()[0]) or fallback
     if path is None:
         return None
@@ -1130,7 +1132,7 @@ def _detect_user(project_path: str | Path | None = None) -> str:
 
     commands: list[list[str]] = []
     if project_path:
-        repo_path = str(Path(project_path).expanduser().resolve())
+        repo_path = str(platform_io.expanduser(Path(project_path)).resolve())
         # `git config user.name` follows git's normal precedence: local, then global.
         commands.append(["git", "-C", repo_path, "config", "user.name"])
     commands.append(["git", "config", "--global", "user.name"])
@@ -1213,7 +1215,10 @@ def _strip_project_authority(data: dict) -> tuple[dict, list[str]]:
 
 def _same_path(left: str | Path, right: str | Path) -> bool:
     try:
-        return left == right or Path(left).expanduser().resolve() == Path(right).expanduser().resolve()
+        return left == right or (
+            platform_io.expanduser(Path(left)).resolve()
+            == platform_io.expanduser(Path(right)).resolve()
+        )
     except (OSError, RuntimeError, ValueError):
         return False
 
@@ -1262,7 +1267,7 @@ def load_config(
     # A bound configuration may not inspect paths outside its root, including
     # a discarded ambient selector. Retain only its contained authority.
     cfg._project_input_path = (_bound_root if _bound_root is not None else
-                               Path(selected or Path.cwd()).expanduser().absolute())
+                               platform_io.expanduser(Path(selected or Path.cwd())).absolute())
     activate_secret_mask(cfg.secret_mask)
     return cfg
 
@@ -1298,7 +1303,7 @@ def _look(path: str | Path) -> os.stat_result | None:
     """What is at a path, or None when nothing is there. Raises OSError when that
     can't be told: a closed folder, or a link to nothing at the path or on the
     way to it, because what it points to may be on a disk that is not there."""
-    path = Path(path).expanduser().absolute()
+    path = platform_io.expanduser(Path(path)).absolute()
     try:
         return os.stat(path)
     except (FileNotFoundError, NotADirectoryError):
@@ -1402,7 +1407,7 @@ def _load_config(
     project_root = resolve_project_root(project_path)
 
     if config_path:
-        p = _resolve_path(config_path)
+        p = _resolve_path(platform_io.null_device(config_path))
         if not p.exists() and _bound_root is None:
             raise ValueError(f"Kindex config file not found: {config_path}")
         if p.exists():
@@ -1458,9 +1463,9 @@ def _load_config(
             # with --project-path would silently open <cwd>/.kindex-data, and
             # a run from a subdirectory would split the graph.
             raw_dd = data.get("data_dir")
-            if raw_dd and not Path(str(raw_dd)).expanduser().is_absolute():
+            if raw_dd and not platform_io.expanduser(Path(str(raw_dd))).is_absolute():
                 config_root = p.parent.parent if p.parent.name == ".kin" else p.parent
-                data["data_dir"] = str(config_root / Path(str(raw_dd)).expanduser())
+                data["data_dir"] = str(config_root / platform_io.expanduser(Path(str(raw_dd))))
             if data.get("data_dir"):
                 project_data_dir = str(data["data_dir"])
             merged = _deep_merge(merged, data)
@@ -1509,7 +1514,7 @@ def _load_config(
     explicit_canonical = bool(data_dir and canonical)
     declared_local = False
     if project_data_dir:
-        declared_path = Path(project_data_dir).expanduser().resolve()
+        declared_path = platform_io.expanduser(Path(project_data_dir)).resolve()
         declared_local = (declared_path.is_relative_to(project_root.resolve())
                           and _same_path(cfg.data_dir, declared_path)
                           and not _same_path(declared_path, _resolve_path(global_data_dir)))
@@ -1534,7 +1539,7 @@ def _override_data_dir(config: Config, data_dir: str | Path | None) -> Config:
         return config
     if config.active_profile:
         try:
-            same = Path(data_dir).expanduser().resolve() == Path(config.data_dir).expanduser().resolve()
+            same = platform_io.expanduser(Path(data_dir)).resolve() == platform_io.expanduser(Path(config.data_dir)).resolve()
         except (OSError, ValueError):
             same = False
         if not same:
@@ -1555,7 +1560,7 @@ def trusted_supervisor_config(project_path: str | Path, data_dir: str) -> Config
     cfg = Config(**data, data_dir=data_dir)
     cfg._project_path = Path(project_path).resolve()
     cfg._project_input_path = (_bound_root if _bound_root is not None else
-                               Path(project_path).expanduser().absolute())
+                               platform_io.expanduser(Path(project_path)).absolute())
     return cfg
 
 
@@ -1590,7 +1595,7 @@ def _resolve_profile(cfg: Config, explicit: str | None,
         for name, entry in cfg.profiles.items():
             for root in entry.roots:
                 try:
-                    rp = Path(root).expanduser().resolve()
+                    rp = platform_io.expanduser(Path(root)).resolve()
                 except (OSError, RuntimeError):
                     continue  # launch_profile asks why
                 if cwd == rp or rp in cwd.parents:
@@ -1615,7 +1620,7 @@ def _anchor_profile_dirs(cfg: Config, profiles_base: Path | None) -> None:
     if profiles_base is None:
         return
     for entry in cfg.profiles.values():
-        data_dir = Path(entry.data_dir).expanduser()
+        data_dir = platform_io.expanduser(Path(entry.data_dir))
         if not data_dir.is_absolute():
             entry.data_dir = str(profiles_base / data_dir)
 
@@ -1629,7 +1634,7 @@ def _activate_profile(cfg: Config, name: str, source: str,
             f"known profiles: {known}"
         )
     cfg._legacy_data_dir = cfg.data_dir
-    profile_dir = Path(cfg.profiles[name].data_dir).expanduser()
+    profile_dir = platform_io.expanduser(Path(cfg.profiles[name].data_dir))
     if not profile_dir.is_absolute():
         # Relative to the config that declared it, not to wherever the
         # process runs (which made one profile a store per directory).
@@ -1657,7 +1662,7 @@ class AgentNotNamedError(ValueError):
 def _graph_file(data_dir: str) -> Path | None:
     """The graph in a folder, or None when there is none. Raises OSError when
     that can't be told."""
-    directory = Path(data_dir).expanduser()
+    directory = platform_io.expanduser(Path(data_dir))
     for name in ("kindex.db", "conv.db"):
         if _is_file(directory / name):
             return directory / name
@@ -1900,6 +1905,103 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[os.write(fd, view):]
 
 
+def _moved_aside(path: Path) -> dict[int, Path]:
+    """The pieces of a ledger that a Windows cap moved aside, by number, oldest
+    first. Any left without a cap running are from one that crashed."""
+    found = {}
+    for piece in path.parent.glob(path.name + ".capping*"):
+        name = re.fullmatch(r"\.capping(?:\.(\d+))?", piece.name[len(path.name):])
+        if name:
+            found[int(name[1] or 0)] = piece
+    return dict(sorted(found.items()))
+
+
+def _cap_degraded_ledger_windows(path: Path, trim: bool = True) -> None:
+    """The cap where an open file cannot be replaced (Windows), under the
+    cap's lock. The ledger is first moved aside: the move fails while an
+    appender holds it open (the cap is then declined), and once it succeeds
+    no append can reach the moved file, so it is read whole. The trimmed
+    ledger is renamed back without replacing; a ledger appenders created in
+    the meantime is moved aside and folded in after it. Each move takes a name
+    of its own and the pieces go only once the ledger is in place, so a crash
+    leaves every entry on disk (R4.1: no silent loss): the next append reads
+    the pieces first, without ``trim`` when the ledger is not over its size.
+    A run that cannot finish appends them to the ledger instead."""
+    import tempfile
+
+    binary = getattr(os, "O_BINARY", 0)  # os.open is text mode on Windows: \n became \r\n
+    pieces = _moved_aside(path)
+
+    def move_aside() -> None:
+        number = max(pieces, default=-1) + 1
+        piece = path.with_name(path.name + ".capping" + (f".{number}" if number else ""))
+        os.replace(path, piece)
+        pieces[number] = piece
+
+    def read(piece: Path) -> bytes:
+        data = piece.read_bytes()
+        return data + b"\n" if data and not data.endswith(b"\n") else data
+
+    def append(target: Path, data: bytes) -> None:
+        fd = os.open(str(target), os.O_WRONLY | os.O_APPEND | os.O_CREAT | binary, 0o600)
+        try:
+            _write_all(fd, data)
+        finally:
+            os.close(fd)
+
+    try:
+        move_aside()
+    except OSError:
+        return  # an appender has it open: decline, the file grows for now
+    placed = False
+    tmp = None
+    try:
+        content = b"".join(map(read, pieces.values()))
+        if trim or len(content) > _DEGRADED_MAX_BYTES:
+            content = b"".join(content.splitlines(keepends=True)[-_DEGRADED_KEEP_LINES:])
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+        tmp = Path(tmp_name)
+        try:
+            if hasattr(os, "fchmod"):  # Windows has no fchmod before Python 3.13
+                os.fchmod(fd, 0o600)
+            _write_all(fd, content)
+        finally:
+            os.close(fd)
+        for _ in range(3):
+            try:
+                os.rename(tmp, path)  # never replaces on Windows
+                placed = True
+                break
+            except FileExistsError:
+                pass
+            try:
+                move_aside()  # fresh appends: fold them in after
+            except OSError:
+                continue
+            fresh = read(pieces[max(pieces)])
+            content += fresh
+            append(tmp, fresh)
+        else:
+            append(path, content)
+            placed = True
+        for piece in pieces.values():
+            piece.unlink(missing_ok=True)
+    except BaseException:
+        if not placed:
+            # Put back what was moved aside. If that fails too the pieces stay,
+            # and the next append reads them first.
+            try:
+                append(path, b"".join(map(read, pieces.values())))
+                for piece in pieces.values():
+                    piece.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def _try_cap_degraded_ledger(path: Path) -> None:
     """Try to cap the ledger under a non-blocking lock. If the lock is
     unavailable, decline (the file grows temporarily). When the cap runs,
@@ -1907,10 +2009,9 @@ def _try_cap_degraded_ledger(path: Path) -> None:
     the read but before the replace goes to the old inode — the cap
     recovers it by re-reading the old inode's tail after the replace
     (R4.1: no silent loss). Never blocks."""
-    import fcntl
-
     try:
-        if path.stat().st_size <= _DEGRADED_MAX_BYTES:
+        oversized = path.stat().st_size > _DEGRADED_MAX_BYTES
+        if not oversized and not (platform_io.WINDOWS and _moved_aside(path)):
             return
         lock_path = path.with_suffix(path.suffix + ".lock")
         lock_fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT, 0o600)
@@ -1918,9 +2019,13 @@ def _try_cap_degraded_ledger(path: Path) -> None:
         return
     try:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            platform_io.lock(lock_fd, blocking=False)
         except (BlockingIOError, OSError):
             return  # Lock unavailable — decline the cap, never block
+
+        if platform_io.WINDOWS:
+            _cap_degraded_ledger_windows(path, trim=oversized)
+            return
 
         # Keep a handle to the current inode so we can detect appends
         # that land after our read but before os.replace.
@@ -1968,7 +2073,7 @@ def _try_cap_degraded_ledger(path: Path) -> None:
         pass
     finally:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            platform_io.unlock(lock_fd)
         except Exception:
             pass
         os.close(lock_fd)
@@ -2019,7 +2124,8 @@ def read_degraded_events(config: Config | None = None,
     cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
     events = []
     try:
-        candidates = _degraded_ledger_candidates(config, override_dir)
+        candidates = [piece for ledger in _degraded_ledger_candidates(config, override_dir)
+                      for piece in (*_moved_aside(ledger).values(), ledger)]
     except Exception:
         return []
     for path in candidates:

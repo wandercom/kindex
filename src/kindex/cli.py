@@ -14,6 +14,7 @@ from pathlib import Path
 
 import yaml
 
+from . import platform_io
 from . import __version__
 from .privacy import redacting_print as print
 from .privacy import safe_error
@@ -2846,7 +2847,7 @@ def cmd_prime(args):
         # are fixed before the process moves to the workspace.
         for name in ("config", "data_dir", "project_path"):
             if getattr(args, name, None):
-                setattr(args, name, os.path.abspath(os.path.expanduser(getattr(args, name))))
+                setattr(args, name, os.path.abspath(platform_io.expanduser(getattr(args, name))))
         try:
             cursor_project = hook_project_path(
                 {"workspace_roots": cursor_payload.get("workspace_roots")},
@@ -3764,7 +3765,7 @@ def cmd_profile(args):
             markers.append("active")
         suffix = f" ({', '.join(markers)})" if markers else ""
         print(f"{name}{suffix}")
-        data_path = Path(entry.data_dir).expanduser()
+        data_path = platform_io.expanduser(Path(entry.data_dir))
         db = data_path / "kindex.db"
         if not db.exists() and (data_path / "conv.db").exists():
             db = data_path / "conv.db"
@@ -3846,7 +3847,7 @@ def _profile_create(args):
     # graph at the base data_dir that no profile registers stops receiving
     # routed sessions once a default profile exists.
     default_name = data.get("default_profile")
-    base_dir = Path(str(data.get("data_dir") or "~/.kindex")).expanduser()
+    base_dir = platform_io.expanduser(Path(str(data.get("data_dir") or "~/.kindex")))
     try:
         base_res = base_dir.resolve()
     except OSError:
@@ -3855,9 +3856,9 @@ def _profile_create(args):
     for entry in profiles.values():
         if isinstance(entry, dict) and entry.get("data_dir"):
             try:
-                registered.add(Path(str(entry["data_dir"])).expanduser().resolve())
+                registered.add(platform_io.expanduser(Path(str(entry["data_dir"]))).resolve())
             except OSError:
-                registered.add(Path(str(entry["data_dir"])).expanduser())
+                registered.add(platform_io.expanduser(Path(str(entry["data_dir"]))))
     legacy_db_exists = ((base_dir / "kindex.db").exists()
                         or (base_dir / "conv.db").exists())
     if base_res not in registered:
@@ -4369,7 +4370,7 @@ def cmd_register(args):
         print(f"Error: '{args.node_id}' not found.", file=sys.stderr)
         sys.exit(1)
 
-    filepath = Path(args.filepath).expanduser().resolve()
+    filepath = platform_io.expanduser(Path(args.filepath)).resolve()
     if not filepath.exists():
         print(f"Warning: '{filepath}' does not exist.", file=sys.stderr)
 
@@ -5769,7 +5770,7 @@ def cmd_supervisor_register(args):
     """
     from .supervisor_health import register_reviewer_session
 
-    project = str(Path(args.project or os.getcwd()).expanduser().resolve())
+    project = str(platform_io.expanduser(Path(args.project or os.getcwd())).resolve())
     try:
         result = register_reviewer_session(args.agent, args.session, project)
     except (OSError, ValueError, sqlite3.Error) as error:
@@ -6989,9 +6990,9 @@ def cmd_attach(args):
     now = args.now if args.now is not None else time.time()
     days = args.days if args.days is not None else attach.DEFAULT_DAYS
     if args.plan:
-        report = attach.plan(cfg, Path.home(), now, _KINDEX_BLOCK_MARKERS, args.config)
+        report = attach.plan(cfg, platform_io.home(), now, _KINDEX_BLOCK_MARKERS, args.config)
     else:
-        report = attach.check(cfg, Path.home(), health_dir(), now, days, _KINDEX_BLOCK_MARKERS)
+        report = attach.check(cfg, platform_io.home(), health_dir(), now, days, _KINDEX_BLOCK_MARKERS)
     print(json.dumps(report.to_json(), indent=2))
 
 
@@ -7079,8 +7080,8 @@ def cmd_setup_cron(args):
             actions += uninstall_reminder_daemon(dry_run=dry_run)
         else:
             # Remove crontab entries (maintenance + reminder check)
-            import subprocess
-            result = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+            from .setup import run_crontab
+            result = run_crontab("-l")
             if result.returncode == 0:
                 lines = result.stdout.splitlines()
                 # Match only our installed shapes — a bare "remind check"
@@ -7088,11 +7089,12 @@ def cmd_setup_cron(args):
                 from .setup import is_kindex_cron_line
                 filtered = [l for l in lines if not is_kindex_cron_line(l)]
                 if len(filtered) < len(lines):
+                    actions = ["Removed crontab entries"]
                     if not dry_run:
                         new_crontab = "\n".join(filtered) + "\n"
-                        subprocess.run(["crontab", "-"], input=new_crontab,
-                                       capture_output=True, text=True)
-                    actions = ["Removed crontab entries"]
+                        written = run_crontab("-", input=new_crontab)
+                        if written.returncode != 0:
+                            actions = [f"Failed to remove crontab entries: {written.stderr}"]
                 else:
                     actions = ["No crontab entry found"]
             else:
@@ -7125,7 +7127,7 @@ def cmd_setup_claude_md(args):
     block = _kindex_claude_md_block()
 
     if getattr(args, "install", False):
-        claude_md = Path.home() / ".claude" / "CLAUDE.md"
+        claude_md = platform_io.home() / ".claude" / "CLAUDE.md"
         if claude_md.exists():
             existing = claude_md.read_text(encoding="utf-8")
             if any(marker in existing for marker in _KINDEX_BLOCK_MARKERS):
@@ -7870,7 +7872,7 @@ def _config_write(key: str, value: str, config_path: str | None = None,
         )
         # Auto-upgrade old .kin file before searching local paths
         root = resolve_project_root(project_path)
-        _maybe_upgrade_kin_file((root / ".kin").expanduser().resolve())
+        _maybe_upgrade_kin_file(platform_io.expanduser(root / ".kin").resolve())
         path = None
         # Only this project's own files. The read path also inherits from
         # ancestor directories; writing to the first ancestor found silently
@@ -7958,7 +7960,7 @@ def cmd_project(args):
     """Manage machine-local knowledge eligibility without opening a graph."""
     from .project_store import project_knowledge_state, set_project_knowledge_state
 
-    root = Path(args.project_path).expanduser()
+    root = platform_io.expanduser(Path(args.project_path))
     try:
         if args.project_action == "status":
             decision = project_knowledge_state(root)
@@ -9408,6 +9410,12 @@ def main():
 
     install_from_env()
     sys.excepthook = _redacted_excepthook
+    # A pipe on Windows takes the ANSI code page (cp1252), which cannot encode
+    # the ✓/✗ marks or most node text: print a replacement, never crash mid-output.
+    # JSON loses nothing: redacting_print escapes what such a stream can't carry.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     from .store import (
         ProfileMismatchError,
         SchemaMigrationError,

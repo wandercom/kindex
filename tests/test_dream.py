@@ -408,7 +408,7 @@ class TestDreamCycle:
 
     def test_cycle_skips_when_locked(self, tmp_path):
         """Simulate lock contention."""
-        import fcntl
+        from kindex import platform_io
 
         cfg = Config(data_dir=str(tmp_path))
         s = Store(cfg)
@@ -417,14 +417,14 @@ class TestDreamCycle:
         lock_file = cfg.data_path / "dream.lock"
         lock_file.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        platform_io.lock(fd, blocking=False)
 
         from kindex.dream import dream_cycle
         results = dream_cycle(cfg, s, mode="lightweight")
         assert results.get("skipped") == "locked"
 
         # Cleanup
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        platform_io.unlock(fd)
         os.close(fd)
         s.close()
 
@@ -489,10 +489,16 @@ class TestDreamCycle:
         from kindex.dream import detach_dream
 
         # A folder with a space: the fallback names the interpreter by its path.
-        python = tmp_path / "my env" / "python"
-        python.parent.mkdir()
-        python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
-        python.chmod(0o755)
+        if os.name == "nt":  # no scripts as programs there, so a real interpreter
+            import venv
+            venv.create(tmp_path / "my env")
+            python = tmp_path / "my env" / "Scripts" / "python.exe"
+            monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, sys.path)))
+        else:
+            python = tmp_path / "my env" / "python"
+            python.parent.mkdir()
+            python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+            python.chmod(0o755)
         user_config = Path.home() / ".config" / "kindex" / "kin.yaml"
         user_config.parent.mkdir(parents=True)
         user_config.write_text(

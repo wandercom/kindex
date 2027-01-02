@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, Callable, Protocol, TypedDict
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from . import platform_io
 from .project_store import content_indexing_refusal
 from .privacy import redact, redact_serialized, redact_text, safe_error
 from .privacy import redacting_print as print
@@ -905,12 +906,9 @@ def embed_document_chunks(text: str, config: Config | None = None) -> list[dict]
 def _embedding_writer_lock(store: Store):
     """Serialize paid writers per graph without holding a SQLite transaction.
 
-    flock is released by the OS on process death. Do not unlink the lock file:
+    The OS releases the lock on process death. Do not unlink the lock file:
     doing so would let another process lock a different inode concurrently.
-    Unsupported platforms fail closed rather than duplicate paid work.
     """
-    import fcntl
-
     path = store.db_path.resolve().with_suffix(".embedding.lock")
     if _EMBED_LOCK.get() == str(path):
         yield True
@@ -918,7 +916,7 @@ def _embedding_writer_lock(store: Store):
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            platform_io.lock(fd, blocking=False)
         except BlockingIOError:
             yield False
             return
@@ -927,7 +925,7 @@ def _embedding_writer_lock(store: Store):
             yield True
         finally:
             _EMBED_LOCK.reset(token)
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            platform_io.unlock(fd)
     finally:
         os.close(fd)
 
@@ -1785,7 +1783,7 @@ def _embedding_rows_fresh(rows, text_hash: str, fingerprint: str) -> bool:
 def _normalize_project_path(path: str | None) -> str | None:
     if not path:
         return None
-    p = Path(path).expanduser()
+    p = platform_io.expanduser(Path(path))
     if p.name == "config" and p.parent.name == ".kin":
         p = p.parent.parent
     elif p.name == ".kin":

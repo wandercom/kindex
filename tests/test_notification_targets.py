@@ -39,7 +39,8 @@ def test_file_append_and_explicit_destination_override(config, tmp_path):
         assert dispatch(reminder, config)[0].success
     assert path.read_text().count('Reminder due: Review changes') == 2
     assert 'Reminder ID: r1' in path.read_text()
-    assert os.stat(path).st_mode & 0o777 == 0o600
+    # Windows keeps no permission bits besides read-only.
+    assert os.stat(path).st_mode & 0o777 == (0o666 if os.name == 'nt' else 0o600)
 
 
 def test_descriptor_is_not_closed(config, tmp_path):
@@ -273,9 +274,12 @@ def test_character_device_and_blocking_pipe(config):
     device = os.open(os.devnull, os.O_WRONLY)
     reader, writer = os.pipe()
     try:
-        os.set_blocking(device, False)
         config.reminders.output_destination = f'fd:{device}'
-        assert dispatch({'title': 'Device notice'}, config)[0].success
+        if os.name == 'nt':  # a device descriptor is always blocking there
+            assert not dispatch({'title': 'Device notice'}, config)[0].success
+        else:
+            os.set_blocking(device, False)
+            assert dispatch({'title': 'Device notice'}, config)[0].success
         config.reminders.output_destination = f'fd:{writer}'
         assert not dispatch({'title': 'Due'}, config)[0].success
     finally:
@@ -347,7 +351,8 @@ def test_blocking_character_descriptor_is_refused(config):
     try:
         config.reminders.output_destination = f'fd:{fd}'
         assert not dispatch({'title': 'Due'}, config)[0].success
-        assert os.get_blocking(fd)
+        if os.name != 'nt':  # which can't be asked about a device there
+            assert os.get_blocking(fd)
     finally:
         os.close(fd)
 
@@ -616,9 +621,51 @@ def test_claude_timeout_is_held_only_for_a_wake(config, store, monkeypatch, wake
     assert actions.execute_action(store, store.get_reminder(rid), config)['status'] == expected
 
 
-def test_output_destination_is_validated_when_configured():
+def test_output_destination_is_validated_when_configured(tmp_path):
     from kindex.config import ReminderConfig
 
-    assert ReminderConfig(output_destination='/tmp/notices.log').output_destination == '/tmp/notices.log'
+    log = str(tmp_path / 'notices.log')
+    assert ReminderConfig(output_destination=log).output_destination == log
     with pytest.raises(ValueError, match='absolute path'):
         ReminderConfig(output_destination='notices.log')
+
+
+def _agent_folder(path, receipt=None):
+    """A folder in which ``python exec ...`` is an agent that answers --help and
+    otherwise records where it ran and what it was told."""
+    path.mkdir()
+    (path / 'exec').write_text(
+        'import json, os, sys\n'
+        "if '--help' in sys.argv:\n"
+        "    print('--session-id')\n"
+        'else:\n'
+        f"    json.dump([os.getcwd(), sys.argv[1:]], open({str(receipt)!r}, 'w'))\n")
+    return path
+
+
+def test_a_wake_runs_in_the_workspace_it_was_made_for(config, store, monkeypatch, tmp_path):
+    import sys
+    from pathlib import Path
+
+    wrong, right = tmp_path / 'wrong.json', tmp_path / 'right.json'
+    workspace = _agent_folder(tmp_path / 'workspace', right)
+    monkeypatch.chdir(_agent_folder(tmp_path / 'scheduler', wrong))
+    monkeypatch.setattr(actions, '_resolve_cli', lambda name: sys.executable)
+    rid = store.add_reminder('Continue', '2099-03-01T10:00:00', extra={
+        'wake_client': 'muse', 'wake_session_id': 'thread-1', 'action_mode': 'muse',
+        'wake_cwd': str(workspace), 'action_instructions': 'Continue.', 'action_status': 'pending'})
+    result = actions.execute_action(store, store.get_reminder(rid), config)
+    assert result['status'] == 'completed', result
+    assert not wrong.exists()
+    ran_in, argv = json.loads(right.read_text())
+    assert Path(ran_in).samefile(workspace)
+    assert '## Instructions\nContinue.' in argv[0] and argv[1:] == ['--session-id', 'thread-1']
+
+
+@pytest.mark.parametrize('client', ['claude', 'codex', 'opencode'])
+def test_a_wake_whose_agent_cannot_start_is_retried(config, store, monkeypatch, tmp_path, client):
+    monkeypatch.setattr(actions, '_resolve_cli', lambda name: str(tmp_path / 'absent-agent'))
+    rid = store.add_reminder('Continue', '2099-03-01T10:00:00', extra={
+        'wake_client': client, 'wake_session_id': 'thread-1', 'action_mode': client,
+        'action_instructions': 'Continue.', 'action_status': 'pending'})
+    assert actions.execute_action(store, store.get_reminder(rid), config)['status'] == 'failed'

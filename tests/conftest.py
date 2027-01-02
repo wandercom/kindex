@@ -57,6 +57,7 @@ def hermetic_user_config(request, tmp_path_factory, monkeypatch):
     name = re.sub(r"\W", "_", request.node.name)[:40]
     home = tmp_path_factory.mktemp(f"home-{name}")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # where Python on Windows looks for it
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     # Ambient selection and routing from the developer's shell or host session.
     # KIN_HEALTH_DIR would also bypass the supervisor-health settings gate.

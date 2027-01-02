@@ -21,6 +21,7 @@ import time
 import uuid
 from typing import Callable
 
+from . import platform_io
 from .commit_proof import FinalPermitProof, _BindingSeed, valid_proof, digest as proof_digest, is_int, sample as proof_sample
 from .privacy import POLICY_VERSION, redact, redact_text, safe_error
 
@@ -184,17 +185,17 @@ def open_project_store(scope: dict, *, migrate: bool = True):
     kin = root / ".kin"
     local = kin / "local"
     refuse_tracked_store(local)
-    if kin.is_symlink() or local.is_symlink() or (local / "kindex").is_symlink():
+    if platform_io.is_link(kin) or platform_io.is_link(local) or platform_io.is_link(local / "kindex"):
         raise ValueError("Refusing symlinked repo-local Kindex storage")
     for leaf in ("kindex.db", "conv.db", "kindex.db-wal", "kindex.db-shm", "conv.db-wal", "conv.db-shm"):
         target = local / "kindex" / leaf
-        if target.is_symlink() or (target.exists() and target.stat().st_nlink > 1):
+        if platform_io.is_link(target) or (target.exists() and target.stat().st_nlink > 1):
             raise ValueError("Refusing linked repo-local Kindex database")
     ensure_local_ignored(local)
     data_dir = project_data_path(root)
     config = trusted_supervisor_config(root, str(data_dir))
     config._project_path = root
-    config._project_input_path = Path(scope["project_path"]).expanduser().absolute()
+    config._project_input_path = platform_io.expanduser(Path(scope["project_path"])).absolute()
     # Discovery is separate from knowledge eligibility. Transient workspaces
     # are not newly registered; old registrations remain harmless because
     # maintenance rechecks the workspace policy before draining paid queues.
