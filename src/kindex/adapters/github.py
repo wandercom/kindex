@@ -22,8 +22,16 @@ def is_gh_available() -> bool:
         return False
 
 
+def _parse_list(output: str) -> list:
+    rows = json.loads(output)
+    if not isinstance(rows, list):
+        raise ValueError("expected a JSON list")
+    return rows
+
+
 def ingest_issues(store: "Store", repo: str, since: str | None = None,
-                  limit: int = 50, verbose: bool = False) -> int:
+                  limit: int = 50, verbose: bool = False,
+                  *, errors: list[str] | None = None) -> int:
     """Ingest GitHub issues as knowledge nodes.
 
     Args:
@@ -46,9 +54,11 @@ def ingest_issues(store: "Store", repo: str, since: str | None = None,
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
+        if errors is not None:
+            errors.append(f"github: fetching issues failed (gh exit {result.returncode})")
         return 0
 
-    issues = json.loads(result.stdout)
+    issues = _parse_list(result.stdout)
     count = 0
 
     for issue in issues:
@@ -94,7 +104,8 @@ def ingest_issues(store: "Store", repo: str, since: str | None = None,
 
 
 def ingest_prs(store: "Store", repo: str, since: str | None = None,
-               limit: int = 30, verbose: bool = False) -> int:
+               limit: int = 30, verbose: bool = False,
+               *, errors: list[str] | None = None) -> int:
     """Ingest GitHub PRs as knowledge nodes."""
     cmd = ["gh", "pr", "list", "--repo", repo, "--json",
            "number,title,body,state,labels,author,createdAt,url,mergedAt",
@@ -102,9 +113,11 @@ def ingest_prs(store: "Store", repo: str, since: str | None = None,
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
+        if errors is not None:
+            errors.append(f"github: fetching pull requests failed (gh exit {result.returncode})")
         return 0
 
-    prs = json.loads(result.stdout)
+    prs = _parse_list(result.stdout)
     count = 0
 
     for pr in prs:
@@ -149,8 +162,31 @@ def ingest_prs(store: "Store", repo: str, since: str | None = None,
     return count
 
 
+def _empty_repository(stderr: str) -> bool:
+    # Only the expected 409 and its optional JSON trace body are harmless.
+    prefixes = ("* Request to ", "* Request at ", "* Request took ", "> ", "< ")
+    lines = [line for line in map(str.strip, stderr.splitlines())
+             if line and not line.startswith(prefixes)]
+    if not lines or lines.pop() != "gh: Git Repository is empty. (HTTP 409)":
+        return False
+    if not lines:
+        return True
+    try:
+        body = json.loads("\n".join(lines))
+    except json.JSONDecodeError:
+        return False
+    return (
+        isinstance(body, dict)
+        and body.get("message") == "Git Repository is empty."
+        and body.get("status", 409) in (409, "409")
+        and not body.get("error")
+        and not body.get("errors")
+    )
+
+
 def ingest_commits(store: "Store", repo: str, since: str | None = None,
-                   limit: int = 50, verbose: bool = False) -> int:
+                   limit: int = 50, verbose: bool = False,
+                   *, errors: list[str] | None = None) -> int:
     """Ingest recent commits as session-like nodes."""
     cmd = ["gh", "api", f"repos/{repo}/commits",
            "--jq", ".[].sha, .[].commit.message, .[].commit.author.name, .[].commit.author.date",
@@ -164,9 +200,13 @@ def ingest_commits(store: "Store", repo: str, since: str | None = None,
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
+        if result.returncode == 1 and _empty_repository(result.stderr or ""):
+            return 0
+        if errors is not None:
+            errors.append(f"github: fetching commits failed (gh exit {result.returncode})")
         return 0
 
-    commits = json.loads(result.stdout)
+    commits = _parse_list(result.stdout)
     count = 0
 
     for commit in commits:
@@ -257,11 +297,18 @@ class GitHubAdapter:
         repo = kwargs.get("repo")
         if not repo:
             return IngestResult(errors=["--repo required for github adapter"])
-        created = 0
-        created += ingest_issues(store, repo, since=since, limit=limit, verbose=verbose)
-        created += ingest_prs(store, repo, since=since, limit=limit, verbose=verbose)
-        created += ingest_commits(store, repo, since=since, limit=limit, verbose=verbose)
-        return IngestResult(created=created)
+        result = IngestResult()
+        steps = (("issues", ingest_issues), ("pull requests", ingest_prs), ("commits", ingest_commits))
+        for step, ingest in steps:
+            try:
+                result.created += ingest(
+                    store, repo, since=since, limit=limit, verbose=verbose, errors=result.errors
+                )
+            except Exception as exc:
+                # The pipeline replaces the entire result if an exception escapes.
+                result.errors.append(f"github: {step}: {type(exc).__name__}: {exc}")
+                break
+        return result
 
 
 adapter = GitHubAdapter()
