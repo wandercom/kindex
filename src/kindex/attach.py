@@ -323,7 +323,7 @@ def _user_config() -> _UserConfig:
 def read_config(config_path: str | None, profile: str | None):
     """Harness directories are user settings. Avoid project discovery (which runs Git)."""
     import yaml
-    from .config import Config, _effective_home, _resolve_path, _resolve_profile
+    from .config import Config, _effective_home, _resolve_path, _resolve_profile, _validate_remote
 
     if config_path:
         # A file whose name loops is not there to read, and is not asked for its resolution.
@@ -349,6 +349,7 @@ def read_config(config_path: str | None, profile: str | None):
     if len(documents) > 1 or not isinstance(data, dict):
         raise ValueError(problem)
     selected = data.pop("profile", None)
+    _validate_remote(data)
     return _resolve_profile(Config.model_validate(data), profile, selected, profiles_base=path.parent)
 
 

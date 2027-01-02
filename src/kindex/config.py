@@ -5,14 +5,17 @@ from __future__ import annotations
 import contextlib
 import copy
 import errno
+import ipaddress
 import os
+import re
 import shlex
 import stat
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
+from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
 from .secret_mask import SecretMaskConfig
 from .secret_mask import configure as configure_secret_mask
@@ -977,7 +980,85 @@ class PrimeConfig(BaseModel):
         return list(dict.fromkeys(value))
 
 
+_REMOTE_CREDENTIAL_ERROR = (
+    "Use an environment variable or the macOS keychain for remote credentials."
+)
+_REMOTE_URL_ERROR = (
+    "Remote url requires HTTPS with a host or loopback HTTP, a valid port if supplied, "
+    "and no credentials, query, fragment, whitespace or control characters."
+)
+
+
+def _valid_remote_url(value: str) -> bool:
+    if re.search(r"[\s\x00-\x1f\x7f-\x9f?#]", value):
+        return False
+    try:
+        parts = urlsplit(value)
+        host = parts.hostname
+        _ = parts.port  # also checks syntax and range
+    except ValueError:
+        return False
+    if not host or "@" in parts.netloc or "\\" in parts.netloc or parts.netloc.endswith(":"):
+        return False
+    if "[" in parts.netloc and not re.fullmatch(r"\[[^]]+\](?::[0-9]+)?", parts.netloc):
+        return False
+    if parts.scheme == "https":
+        return True
+    if parts.scheme != "http":
+        return False
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback if address.version == 4 else address == ipaddress.IPv6Address("::1")
+
+
+class RemoteGraphConfig(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    url: str = Field(repr=False)
+    client_id_env: str = Field(default="", repr=False)
+    client_secret_env: str = Field(default="", repr=False)
+    client_id_keychain: str = Field(default="", repr=False)
+    client_secret_keychain: str = Field(default="", repr=False)
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        if not _valid_remote_url(value):
+            raise ValueError(_REMOTE_URL_ERROR)
+        return value
+
+    @field_validator("client_id_env", "client_secret_env")
+    @classmethod
+    def validate_env(cls, value: str) -> str:
+        if value and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
+            raise ValueError(_REMOTE_CREDENTIAL_ERROR)
+        return value
+
+
+def _validate_remote(settings: dict) -> None:
+    """Keep raw inputs out of outer Config errors and chained tracebacks."""
+    if settings.get("remote") is None:
+        return
+    try:
+        settings["remote"] = RemoteGraphConfig.model_validate(settings["remote"])
+        return
+    except ValidationError as error:
+        errors = error.errors(include_input=False, include_context=False)
+    if any(e["type"] in ("extra_forbidden", "invalid_key") or
+           e["loc"] in (("client_id_env",), ("client_secret_env",)) for e in errors):
+        raise ValueError(_REMOTE_CREDENTIAL_ERROR)
+    if any(e["loc"] == ("url",) for e in errors):
+        raise ValueError(_REMOTE_URL_ERROR)
+    raise ValueError("Remote settings must be a mapping with text fields.")
+
+
 class Config(BaseModel):
+    remote: RemoteGraphConfig | None = None
+    _local_graph_chosen: bool = PrivateAttr(default=False)
     _project_path: Path | None = PrivateAttr(default=None)
     # Original selected workspace spelling for indexing policy. Physical root
     # resolution must not erase a marked/worktree ancestor of a symlink alias.
@@ -1216,7 +1297,7 @@ _PROJECT_LAYER_UNTRUSTED_KEYS = frozenset({
     "profiles", "default_profile", "default_graph_confirmed",
     "project_dirs", "claude_dir", "codex_dir", "gemini_dir", "antigravity_dir",
     "antigravity_cli_dir", "opencode_dir", "cursor_dir", "muse_dir", "grok_dir",
-    "user", "agent_id",
+    "user", "agent_id", "remote",
     # Known-secret masking: a clone may neither switch it off nor weaken it.
     "secret_mask",
     # LLM spend: how hard `kin ask` and conversation digests work.
@@ -1303,6 +1384,8 @@ def load_config(
     # a discarded ambient selector. Retain only its contained authority.
     cfg._project_input_path = (_bound_root if _bound_root is not None else
                                Path(selected or Path.cwd()).expanduser().absolute())
+    if config_path or data_dir or profile or os.environ.get("KIN_PROFILE"):
+        cfg._local_graph_chosen = True
     activate_secret_mask(cfg.secret_mask)
     return cfg
 
@@ -1447,6 +1530,7 @@ def _load_config(
             raise ValueError(f"Kindex config file not found: {config_path}")
         if p.exists():
             data = _read_settings(p, named=not graph)
+            _validate_remote(data)
             kin_profile = data.pop("profile", None)
             cfg = _resolve_profile(Config(**data), profile, kin_profile,
                                    profiles_base=p.parent)
@@ -1471,6 +1555,7 @@ def _load_config(
             profiles_base = found[0].parent
             break  # use first global found
 
+    _validate_remote(merged)
     global_data_dir = str(merged.get("data_dir") or Config().data_dir)
     global_config_data = copy.deepcopy({k: v for k, v in merged.items() if k != "profile"})
 
@@ -1565,6 +1650,8 @@ def _load_config(
         # explicit --data-dir or a user profile replaces the repository's.
         from .project_store import refuse_tracked_store
         refuse_tracked_store(Path(project_data_dir))
+        if not cfg.active_profile and not selected_project_store:
+            cfg._local_graph_chosen = True
     return cfg
 
 
@@ -1681,6 +1768,7 @@ def _activate_profile(cfg: Config, name: str, source: str,
     cfg.data_dir = str(profile_dir)
     cfg.active_profile = name
     cfg.profile_source = source
+    cfg._local_graph_chosen = source in ("roots", "kin")
     return cfg
 
 
@@ -1764,7 +1852,12 @@ def launch_config(config_path: str | None = None, project_path: str | None = Non
         except OSError as error:
             raise _config_unreadable(error.filename, error.strerror) from error
     only = launch_profile(cfg, config_path)
-    return load_config(config_path, project_path, only, launch=True) if only else cfg
+    if not only:
+        return cfg
+    # The second call's profile was inferred, not chosen by the caller.
+    inferred = load_config(config_path, project_path, only, launch=True)
+    inferred._local_graph_chosen = cfg._local_graph_chosen
+    return inferred
 
 
 def _refuse_repository_unknown_to_git(config: Config) -> None:
