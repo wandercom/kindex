@@ -37,16 +37,23 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ### Fixed
 - A note captured at compaction is no longer lost when the model describes one of
-  its links badly: an invented link type, a missing title, or an unusable `why`.
-  The link is left out, or only its `why` is, and the note is saved. Links left
-  out are recorded in `degraded.jsonl` with the type the model proposed.
-- Nor is a note lost over its own details. With an invented note type it is saved
-  as the default type; with unusable `domains`, without them; and control
-  characters are taken out of its text. Content over the limit is still refused
-  and reported, not cut. An invented note type no longer stops `kin add` partway
-  either.
-- `learn` and `kin add` no longer save link types that Kindex does not define when
-  the model invents them. Links already in the graph are not changed.
+  its links badly (an unknown link type, a missing title, an unusable `why`) or
+  one of its own fields (an unknown note type, unusable `domains`, control
+  characters). The link is left out, or the field is, and the note is saved.
+  Content over the limit is still refused and reported, not cut.
+- What the model got wrong is recorded in `degraded.jsonl`. A type it proposed is
+  named only when it is a single word, so no other text from the session is.
+- `learn` and `kin add` leave out links whose type is not one of Kindex's link
+  types. Links already in the graph are not changed, and a link that the model
+  proposes again keeps the weight and reason it already has.
+- An unknown note type no longer stops `kin add` partway, and the model can no
+  longer make it create a task, session or project.
+- A model reply that is not in the expected form is not taken for a text with
+  nothing in it: keyword extraction is used instead, as for a reply that is not
+  JSON.
+- `kin compact-hook` prints `staged 0 capture candidate(s)` when it was given text
+  and found nothing in it, so a caller can tell that from a failure (#124). Run as
+  an agent's own hook it still prints nothing then.
 - The extraction prompt now lists the allowed link types.
 
 ## [0.58.0] - 2027-01-01

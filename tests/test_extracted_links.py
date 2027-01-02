@@ -71,7 +71,7 @@ def test_normalize_edge_type(value, expected):
     (dict(LINK, type=None), None),
     (dict(LINK, to_title=""), None),
     (dict(LINK, from_title=None), None),
-    (dict(LINK, to_title="Beta\x07cache"), None),
+    (dict(LINK, to_title="Beta\x07cache"), "relates_to"),
     ("Alpha -> Beta", None),
     (dict(LINK, why=None), "relates_to"),
     (dict(LINK, why="two\nlines"), "relates_to"),
@@ -127,8 +127,8 @@ def test_a_dropped_link_is_recorded_with_what_the_model_proposed(graph, model):
     model([dict(LINK, type="part_of"), dict(LINK, type="part_of"), GOOD])
     _extract(cfg)
     [event] = read_degraded_events(cfg)
-    assert event["cmd"] == "extract-connections"
-    assert event["msg"] == "left out 2 extracted link(s): unknown type 'part_of'"
+    assert event["cmd"] == "extract"
+    assert event["msg"] == "link of unknown type 'part_of' left out (x2)"
 
 
 def test_usable_links_record_nothing(graph, model):
@@ -151,6 +151,8 @@ BAD_FIELDS = [
     ({"type": None}, "concept", ["demo"]),
     ({"type": ["concept"]}, "concept", ["demo"]),
     ({"type": " Constraint "}, "constraint", ["demo"]),
+    ({"type": " Task "}, "concept", ["demo"]),
+    ({"type": "session"}, "concept", ["demo"]),
     ({"domains": "caching, storage"}, "concept", ["caching", "storage"]),
     ({"domains": None}, "concept", []),
     ({"domains": {"a": 1}}, "concept", []),
@@ -199,15 +201,17 @@ def test_compact_hook_takes_control_characters_out_of_a_note(graph, one_note):
 
 def test_an_item_without_a_title_does_not_cost_the_others():
     from kindex.extract import _usable_notes
-    assert [n["title"] for n in _usable_notes(
-        [{"content": "x"}, {"title": " "}, {"title": 3}, "text", {"title": "Kept"}], "title")] == ["Kept"]
-    assert _usable_notes(None, "title") == _usable_notes("text", "title") == []
+    problems = []
+    notes = _usable_notes([{"content": "x"}, {"title": " "}, "text", {"title": "Kept"}], "title", problems)
+    assert [note["title"] for note in notes] == ["Kept"]
+    assert problems == ["note without a title left out"] * 3
 
 
 @pytest.mark.parametrize("asked, saved", [(None, "concept"), ("skill", "skill")])
-def test_kin_add_survives_an_invented_note_type(tmp_path, one_note, monkeypatch, asked, saved):
+@pytest.mark.parametrize("proposed", ["pattern", " Task "])
+def test_kin_add_survives_a_note_type_it_cannot_create(tmp_path, one_note, monkeypatch, asked, saved, proposed):
     from kindex import cli
-    one_note(type="pattern")
+    one_note(type=proposed)
     argv = ["kin", "add", TEXT, "--data-dir", str(tmp_path / "data")]
     monkeypatch.setattr("sys.argv", argv + (["--type", asked] if asked else []))
     cli.main()
@@ -216,3 +220,188 @@ def test_kin_add_survives_an_invented_note_type(tmp_path, one_note, monkeypatch,
         assert store.get_node_by_title("Alpha service")["type"] == saved
     finally:
         store.close()
+
+
+# ── What was dropped or changed is said, and nothing private with it ──
+
+@pytest.mark.parametrize("fields, said", [
+    ({"type": "pattern"}, "note type 'pattern' not used"),
+    ({"type": "Dana leaves in March"}, "note type (not shown) not used"),
+    ({"domains": ["ok", 3]}, "unusable domains left out"),
+    ({"content": ["a"]}, "content that is not text left out"),
+    ({"type": None, "domains": None}, None),
+])
+def test_a_changed_note_is_recorded(graph, one_note, fields, said):
+    _, cfg = graph
+    one_note(**fields)
+    _extract(cfg)
+    assert [event["msg"] for event in read_degraded_events(cfg)] == ([said] if said else [])
+
+
+@pytest.mark.parametrize("link, said", [
+    (dict(LINK, type="Dana leaves in March"), "link of unknown type (not shown) left out"),
+    (dict(LINK, to_title="", type="part_of"), "link of type 'part_of' without two titles left out"),
+    (dict(LINK, why=3), "link reason that is not text left out"),
+])
+def test_a_changed_link_is_recorded(graph, model, link, said):
+    _, cfg = graph
+    model([link, GOOD])
+    _extract(cfg)
+    assert [event["msg"] for event in read_degraded_events(cfg)] == [said]
+
+
+# ── A reply we cannot read is not an empty one ────────────────────────
+
+UNREADABLE = [
+    [], {}, {"error": "busy"}, {"concepts": {"title": "A"}}, {"concepts": "none"},
+    {"concepts": [{"content": "no title"}]}, {"questions": [{"title": "not under question"}]},
+]
+
+
+@pytest.fixture
+def raw_reply(monkeypatch):
+    def replies(reply):
+        client = SimpleNamespace(messages=SimpleNamespace(create=lambda **k: SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=json.dumps(reply))],
+            usage=SimpleNamespace(input_tokens=1, output_tokens=1))))
+        monkeypatch.setattr("kindex.extract._get_client", lambda *a, **k: client)
+    return replies
+
+
+@pytest.mark.parametrize("reply", UNREADABLE)
+def test_an_unreadable_reply_falls_back_and_is_recorded(graph, raw_reply, reply):
+    from kindex.extract import keyword_extract
+    _, cfg = graph
+    raw_reply(reply)
+    assert _extract(cfg) == keyword_extract(TEXT, existing_titles=[])
+    [event] = read_degraded_events(cfg)
+    assert event["msg"].startswith("reply not used: ")
+
+
+def test_a_reply_that_found_nothing_is_believed(graph, raw_reply):
+    _, cfg = graph
+    raw_reply({"concepts": [], "decisions": None, "questions": [], "connections": []})
+    assert _extract(cfg)["concepts"] == [] and read_degraded_events(cfg) == []
+
+
+def test_an_unreadable_reply_does_not_empty_the_inbox(tmp_path, raw_reply, monkeypatch):
+    """The item is marked processed, so what it says has to be extracted first."""
+    from kindex import cli
+    raw_reply({"concepts": {"title": "A"}})
+    config = Config(data_dir=str(tmp_path / "data"))
+    config.inbox_dir.mkdir(parents=True)
+    (config.inbox_dir / "item.md").write_text(
+        "We learned that the cache invalidation bug was caused by a stale TTL configuration.")
+    monkeypatch.setattr("sys.argv", ["kin", "learn", "--from-inbox", "--data-dir", config.data_dir])
+    cli.main()
+    store = Store(config)
+    try:
+        assert store.all_nodes(limit=10), "processed with nothing kept"
+    finally:
+        store.close()
+
+
+# ── The review queue's limits stay in the review queue ────────────────
+
+def _learn(graph, monkeypatch):
+    import kindex.mcp_server as server
+    monkeypatch.setattr(server, "_store", graph[0])
+    monkeypatch.setattr(server, "_config", graph[1])
+    return server.learn(TEXT)
+
+
+def test_learn_keeps_what_only_the_review_queue_limits(graph, one_note, model, monkeypatch):
+    store, _ = graph
+    one_note(content="", domains=["d" * 200])
+    _learn(graph, monkeypatch)
+    assert store.get_node_by_title("Alpha service")["domains"] == ["d" * 200]
+
+    model([dict(LINK, why="w" * 5000)])
+    _learn(graph, monkeypatch)
+    alpha = store.get_node_by_title("Alpha service")
+    assert [e["provenance"] for e in store.edges_from(alpha["id"]) if e["type"] == "relates_to"] == ["w" * 5000]
+
+
+def test_the_hook_says_what_it_cut_to_fit_the_queue(graph, model):
+    from kindex.cli import _captured_notes
+    model([dict(LINK, why="w" * 5000)])
+    problems = []
+    notes = _captured_notes(_extract(graph[1]), problems)
+    assert len(notes[0]["connections"][0]["why"]) == 2000
+    assert problems == ["link reason cut to 2000 characters"]
+
+
+def test_content_over_the_limit_is_refused_whatever_it_ends_with(graph, one_note, capsys):
+    one_note(content="w" * 4000 + "\x07\x07")
+    assert _capture(*graph) == []
+    assert "1 captured note(s) were not saved" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("proposed", ["depends_on", "Depends On"])
+@pytest.mark.parametrize("entry", ["learn", "kin add"])
+def test_a_proposed_link_does_not_overwrite_the_one_already_there(
+        graph, model, monkeypatch, proposed, entry):
+    from kindex import cli
+    store, cfg = graph
+    a, b = (store.add_node(title, "Described by hand.") for title in TITLES[:2])
+    store.add_edge(a, b, edge_type="depends_on", weight=0.9, provenance="checked by a person")
+    model([dict(LINK, type=proposed)])
+    if entry == "learn":
+        _learn(graph, monkeypatch)
+    else:
+        monkeypatch.setattr("sys.argv", ["kin", "add", TEXT, "--data-dir", cfg.data_dir])
+        cli.main()
+    [edge] = [e for e in store.edges_from(a) if e["to_id"] == b and e["type"] == "depends_on"]
+    assert (edge["weight"], edge["provenance"]) == (0.9, "checked by a person")
+
+
+# ── The count is printed when it is zero (#124) ───────────────────────
+
+NOTHING = {"concepts": [], "decisions": [], "questions": [], "connections": []}
+ZERO = "# Kindex: staged 0 capture candidate(s) for review."
+
+
+def _hook(tmp_path, monkeypatch, text):
+    from kindex import cli
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: False, read=lambda: text))
+    monkeypatch.setattr("sys.argv", ["kin", "compact-hook", "--data-dir", str(tmp_path / "data")])
+    cli.main()
+
+
+@pytest.mark.parametrize("text", [TEXT, "short"])
+def test_a_run_that_finds_nothing_says_so(tmp_path, raw_reply, monkeypatch, capsys, text):
+    raw_reply(NOTHING)
+    _hook(tmp_path, monkeypatch, text)
+    assert capsys.readouterr().out.splitlines() == [ZERO]
+
+
+def test_an_agents_own_hook_stays_quiet_when_nothing_was_found(tmp_path, raw_reply, monkeypatch, capsys):
+    raw_reply(NOTHING)
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(json.dumps({"type": "assistant", "message": {
+        "role": "assistant", "content": [{"type": "text", "text": TEXT}]}}) + "\n")
+    for event in ("PreCompact", "Stop"):
+        _hook(tmp_path, monkeypatch, json.dumps({
+            "hook_event_name": event, "session_id": event, "transcript_path": str(transcript)}))
+        assert capsys.readouterr().out == ""
+
+
+def test_a_failed_extraction_does_not_claim_to_have_found_nothing(tmp_path, monkeypatch, capsys):
+    def fail(*args, **kwargs):
+        raise RuntimeError("no")
+    monkeypatch.setattr("kindex.extract.extract", fail)
+    _hook(tmp_path, monkeypatch, TEXT)
+    assert "staged" not in capsys.readouterr().out
+
+
+def test_a_refused_note_is_not_reported_as_nothing_found(tmp_path, one_note, monkeypatch, capsys):
+    one_note(content="w" * 9000)
+    _hook(tmp_path, monkeypatch, TEXT)
+    out = capsys.readouterr().out
+    assert "were not saved" in out and "staged" not in out
+
+
+def test_the_review_worker_stays_silent(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("KINDEX_REVIEW_WORKER", "1")
+    _hook(tmp_path, monkeypatch, TEXT)
+    assert capsys.readouterr().out == ""

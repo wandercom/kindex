@@ -705,7 +705,7 @@ def test_p2_5_compact_candidate_write_failure_is_host_fail_soft(tmp_path):
     store.conn.commit()
     store.close()
     text = (
-        "We learned that the compact quarantine invariant protects durable "
+        "We decided to keep the compact quarantine because it protects durable "
         "knowledge from an automatic transcript extraction failure."
     )
     result = subprocess.run(
@@ -716,7 +716,8 @@ def test_p2_5_compact_candidate_write_failure_is_host_fail_soft(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     combined = (result.stdout + result.stderr).lower()
-    for success_word in ("successfully", "staged", "captured", "learned", "added"):
+    assert "1 captured note(s) were not saved" in combined, "the forced failure was not reached"
+    for success_word in ("successfully", "staged", "learned", "added"):
         assert success_word not in combined
     check = Store(Config(data_dir=str(data)))
     try:

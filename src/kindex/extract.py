@@ -14,7 +14,7 @@ from .config import Config
 from .llm import _estimate_cost, response_text
 from .privacy import redact, redact_text
 from .privacy import redacting_print as print
-from .schema import ALL_NODE_TYPES, EDGE_TYPES, normalize_edge_type
+from .schema import ADDABLE_NODE_TYPES, EDGE_TYPES, normalize_edge_type
 
 
 def _get_client(config: Config, timeout: float | None = None):
@@ -86,84 +86,125 @@ Rules:
 - A connection's "type" must be exactly one of: {edge_types}. Use relates_to when no other fits"""
 
 
-def _usable_notes(raw: Any, title_key: str) -> list[dict]:
-    """The model's notes of one kind, without the fields that storage would refuse.
+_TYPE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,31}")
+
+
+def _shown_type(value: Any) -> str:
+    """A proposed type as the ledger may show it.
+
+    The model read a private conversation, so only a single name-like word is
+    repeated; anything else could be a piece of that conversation.
+    """
+    if isinstance(value, str) and _TYPE_NAME.fullmatch(value.strip()):
+        return repr(value.strip())
+    return "(not shown)"
+
+
+def _usable_notes(raw: Any, title_key: str, problems: list[str]) -> list[dict]:
+    """The model's notes of one kind, without the fields nothing can be made of.
 
     The note is what matters, so a bad field is treated as one the model left
     out: a note with an invented type gets the caller's default type. Only an
-    item with no title is dropped, because nothing can be stored from it.
-    """
-    from .store import _ANY_CONTROL_RE, _AUDIT_TEXT_LIMIT
+    item with no title is dropped. Each thing changed is added to ``problems``.
 
+    Raises ValueError when notes were proposed and none can be read: that is a
+    reply we did not understand, not a text with nothing in it.
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("notes are not a list")
     notes = []
-    for item in raw if isinstance(raw, list) else []:
-        if not isinstance(item, dict):
+    for item in raw:
+        title = item.get(title_key) if isinstance(item, dict) else None
+        if not isinstance(title, str) or not title.strip():
+            problems.append("note without a title left out")
             continue
         note = {key: value for key, value in item.items() if value is not None}
-        title = note.get(title_key)
-        if not isinstance(title, str) or not title.strip():
-            continue
+        for key in ("content", "rationale", "statement", "context"):
+            if not isinstance(note.get(key, ""), str):
+                del note[key]
+                problems.append(f"{key} that is not text left out")
         if "type" in note:
             proposed = note.pop("type")
             name = proposed.strip().lower() if isinstance(proposed, str) else ""
-            if name in ALL_NODE_TYPES:
+            if name in ADDABLE_NODE_TYPES:
                 note["type"] = name
+            else:
+                problems.append(f"note type {_shown_type(proposed)} not used")
         domains = note.pop("domains", [])
         if isinstance(domains, str):
-            domains = domains.split(",")
-        note["domains"] = [
-            domain.strip() for domain in (domains if isinstance(domains, list) else [])
-            if isinstance(domain, str) and 0 < len(domain.strip()) <= _AUDIT_TEXT_LIMIT
-            and not _ANY_CONTROL_RE.search(domain.strip())]
+            domains = [part for part in domains.split(",") if part.strip()]
+        entries = domains if isinstance(domains, list) else [None]
+        note["domains"] = [entry.strip() for entry in entries
+                           if isinstance(entry, str) and entry.strip()]
+        if len(note["domains"]) < len(entries):
+            problems.append("unusable domains left out")
         notes.append(note)
+    if raw and not notes:
+        raise ValueError("no note can be read")
     return notes
 
 
-def _usable_connections(raw: Any) -> tuple[list[dict], list[str]]:
-    """The model's links that can be stored, and why each other one cannot.
+def _usable_connections(raw: Any, problems: list[str]) -> list[dict]:
+    """The model's links that have two ends and a type Kindex can store.
 
-    A link is an extra to the notes it joins. One that storage would refuse is
-    left out here, so it can neither take a note down with it nor put a made-up
-    relation in the graph. A bad ``why`` costs only the ``why``.
+    A link is an extra to the notes it joins. An unusable one is left out here,
+    so it can neither take a note down with it nor put a made-up relation in
+    the graph. Each thing left out is added to ``problems``.
     """
-    from .store import _ANY_CONTROL_RE, _CAPTURE_WHY_LIMIT
-
     if raw is None:
-        return [], []
+        return []
     if not isinstance(raw, list):
-        return [], ["connections is not a list"]
-    kept: list[dict] = []
-    dropped: list[str] = []
+        problems.append("links that are not a list left out")
+        return []
+    links = []
     for item in raw:
         if not isinstance(item, dict):
-            dropped.append("not an object")
-            continue
-        ends = [item.get("from_title"), item.get("to_title")]
-        if not all(isinstance(end, str) and end.strip()
-                   and not _ANY_CONTROL_RE.search(" ".join(end.split())) for end in ends):
-            dropped.append("missing or unusable title")
+            problems.append("link that is not an object left out")
             continue
         proposed = item.get("type", "relates_to")
+        if not all(isinstance(item.get(end), str) and item[end].strip()
+                   for end in ("from_title", "to_title")):
+            problems.append(f"link of type {_shown_type(proposed)} without two titles left out")
+            continue
         edge_type = normalize_edge_type(proposed)
         if edge_type is None:
-            dropped.append(f"unknown type {str(proposed)[:64]!r}")
+            problems.append(f"link of unknown type {_shown_type(proposed)} left out")
             continue
         link = dict(item, type=edge_type)
-        why = link.pop("why", None)
-        if isinstance(why, str):
-            why = _ANY_CONTROL_RE.sub(" ", why).strip()[:_CAPTURE_WHY_LIMIT].strip()
-            if why:
-                link["why"] = why
-        kept.append(link)
-    return kept, dropped
+        if not isinstance(link.get("why", ""), str):
+            if link.pop("why") is not None:
+                problems.append("link reason that is not text left out")
+        links.append(link)
+    return links
 
 
-def _record_dropped_connections(dropped: list[str], config: Config) -> None:
-    """One ledger event per extraction, naming what the model proposed."""
+def _usable_extraction(reply: Any, problems: list[str]) -> dict:
+    """The model's reply with only what its callers can store.
+
+    Limits that belong to one caller (the review queue's) are left to it.
+    """
+    kinds = (("concepts", "title"), ("decisions", "title"), ("questions", "question"))
+    if not isinstance(reply, dict) or not {"connections", *(k for k, _ in kinds)} & reply.keys():
+        raise ValueError("the reply is not an extraction")
+    extraction = dict(reply)
+    for kind, title_key in kinds:
+        extraction[kind] = _usable_notes(reply.get(kind), title_key, problems)
+    extraction["connections"] = _usable_connections(reply.get("connections"), problems)
+    return extraction
+
+
+def record_extraction_problems(problems: list[str], config: Config) -> None:
+    """One ledger event for everything one extraction had dropped or changed."""
+    if not problems:
+        return
+    from collections import Counter
+
     from .config import record_degraded
-    reasons = "; ".join(dict.fromkeys(dropped))
-    record_degraded("extract-connections", ValueError(
-        f"left out {len(dropped)} extracted link(s): {reasons}"), config=config)
+    listed = "; ".join(f"{text} (x{count})" if count > 1 else text
+                       for text, count in Counter(problems).items())
+    record_degraded("extract", ValueError(listed), config=config)
 
 
 def llm_extract(
@@ -210,14 +251,7 @@ def llm_extract(
         elif "```" in text_out:
             text_out = text_out.split("```")[1].split("```")[0]
 
-        extraction = redact(json.loads(text_out))
-        for kind, title_key in (("concepts", "title"), ("decisions", "title"),
-                                ("questions", "question")):
-            extraction[kind] = _usable_notes(extraction.get(kind), title_key)
-        extraction["connections"], dropped = _usable_connections(extraction.get("connections"))
-        if dropped:
-            _record_dropped_connections(dropped, config)
-        return extraction
+        reply = redact(json.loads(text_out))
     except Exception as error:
         if "timeout" in type(error).__name__.lower():
             # The request was sent and may have been billed; the budget
@@ -228,6 +262,17 @@ def llm_extract(
                 estimate=_estimate_cost(config.llm.model, len(prompt) // 4, 1000),
             )
         return None
+
+    problems: list[str] = []
+    try:
+        extraction = _usable_extraction(reply, problems)
+    except ValueError as error:
+        # The caller falls back to keyword extraction. Passing on an empty
+        # result would say that the text held nothing worth keeping.
+        record_extraction_problems([f"reply not used: {error}"], config)
+        return None
+    record_extraction_problems(problems, config)
+    return extraction
 
 
 # ── Keyword fallback ───────────────────────────────────────────────────

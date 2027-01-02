@@ -3840,12 +3840,17 @@ class Store:
 
     def add_edge(self, from_id: str, to_id: str, edge_type: str = "relates_to",
                  weight: float = 0.5, provenance: str = "",
-                 bidirectional: bool = True) -> None:
-        """Add an edge. Bidirectional by default (enforces graph invariant)."""
+                 bidirectional: bool = True, keep_existing: bool = False) -> None:
+        """Add an edge. Bidirectional by default (enforces graph invariant).
+
+        An edge of this type between these nodes is replaced, or left as it is
+        with ``keep_existing``: a model proposing a link again knows less about
+        it than whoever set its weight and reason.
+        """
         provenance = redact_text(provenance)
         now = _utc_now()
         self.conn.execute(
-            """INSERT OR REPLACE INTO edges
+            f"""INSERT OR {'IGNORE' if keep_existing else 'REPLACE'} INTO edges
                (from_id, to_id, type, weight, provenance, updated_at)
                VALUES (?, ?, ?, ?, ?, ?)""",
             (from_id, to_id, edge_type, weight, provenance, now),

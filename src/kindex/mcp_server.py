@@ -2667,7 +2667,7 @@ def learn(text: str, graph: str = "", source_refs: str = "") -> str:
             store.add_edge(a["id"], b["id"],
                            edge_type=conn.get("type", "relates_to"),
                            weight=0.4,
-                           provenance=conn.get("why", "extracted via MCP"))
+                           provenance=conn.get("why", "extracted via MCP"), keep_existing=True)
             linked += 1
             if evidence_refs:
                 grounded_ids.extend((a["id"], b["id"]))
