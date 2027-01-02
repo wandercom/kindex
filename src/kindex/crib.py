@@ -91,7 +91,7 @@ def hand_back(store: Store, name: str | None = None, *, project_path: str) -> st
     if name:
         tag = get_tag(store, name, project_path=project_path)
     else:
-        tag = next((t for t in list_tags(store, project_path=project_path, limit=200)
+        tag = next((t for t in list_tags(store, project_path=project_path, limit=-1)
                     if str((t.get("extra") or {}).get("tag", "")).startswith(TAG_PREFIX)), None)
     if not tag:
         raise ValueError(f"No crib notes found: {name or project_path}")
@@ -108,8 +108,13 @@ def hand_back(store: Store, name: str | None = None, *, project_path: str) -> st
     if nodes:
         lines += ["", "# References", "",
                   "Read one only when you need it, with `kin show ID` or the Kindex `show` tool.", ""]
-        lines += [f"- {node_id}: {node['title']}. {node['content'].splitlines()[0]}" if node
-                  else f"- {node_id}: no longer in Kindex" for node_id, node in nodes.items()]
+        for node_id, node in nodes.items():
+            if not node:
+                lines.append(f"- {node_id}: no longer in Kindex")
+                continue
+            # A listed prompt can be one very long line, and the node has it whole.
+            first = node["content"].splitlines()[0]
+            lines.append(f"- {node_id}: {node['title']}. {first[:300]}{'…' if len(first) > 300 else ''}")
     lines += ["", "First see which of the things under Restart are still running, and set up again "
               "only those that are not. Then check anything that may have changed, and carry on "
               "with the next step unless the notes say that it waits for someone."]

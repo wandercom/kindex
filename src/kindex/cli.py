@@ -6902,22 +6902,28 @@ def cmd_crib(args):
     from .crib import hand_back, save_notes
     from .privacy import safe_error
     from .store import Store
-    project_path = os.getcwd()
+    project_path = args.project_path or os.getcwd()
+
+    def open_store():
+        # Both actions open the graph that a launched session works on.
+        return Store(launch_config(args.config, args.project_path, args.profile, args.data_dir))
+
     if args.crib_action == "show":
-        store = _store(args)
         try:
-            print(hand_back(store, args.tag_name, project_path=project_path))
+            store = open_store()
+            try:
+                print(hand_back(store, args.tag_name, project_path=project_path))
+            finally:
+                store.close()
         except ValueError as error:
             print(f"Error: {error}", file=sys.stderr)
             raise SystemExit(1)
-        finally:
-            store.close()
         return
     # The caller clears the conversation only on "ok", so every failure, the
     # choice of a graph included, has to reach it as an answer.
     try:
         request = json.load(sys.stdin)
-        store = Store(launch_config(args.config, args.project_path, args.profile, args.data_dir))
+        store = open_store()
         try:
             tag = save_notes(store, request["notes"], project_path=project_path,
                              running=request.get("running") or "")

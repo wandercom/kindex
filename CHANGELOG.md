@@ -11,7 +11,8 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
   rereading its whole history on every call. If the notes can't be saved and
   read back whole, or the conversation went on meanwhile, nothing is cleared.
   Something that arrives in the last milliseconds before the clear can still go
-  with it; the fresh session is then told, and `/resume` has the old conversation. `kin crib show` prints saved notes again.
+  with it; the fresh session is then told, and `/resume` has the old conversation.
+  `kin crib show` prints saved notes again.
 - Windows support for the repo-local store, `kindex-lite --repo`, the CLI and
   the supervisor. The maintenance commands (`kin cron`, `kin remind check`) run
   too, but Windows has no crontab, so `kin setup-cron` cannot install the jobs

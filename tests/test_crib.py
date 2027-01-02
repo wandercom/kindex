@@ -1,5 +1,6 @@
 """/crib_clear: the notes reach the store and come back before anything is cleared."""
 
+import contextlib
 import io
 import json
 import os
@@ -141,6 +142,47 @@ def test_save_answers_with_what_the_store_holds_or_why_not(monkeypatch, capsys, 
     for payload in ("not json", "{}", json.dumps({"notes": "Sorted."})):
         failed = run_save(monkeypatch, capsys, tmp_path, payload)
         assert failed["ok"] is False and failed["error"]
+
+
+def test_show_opens_the_graph_and_project_that_save_wrote(monkeypatch, capsys, tmp_path):
+    """One profile and no default: a launched session works on that profile's graph."""
+    project = tmp_path / "project"
+    (project / "deep").mkdir(parents=True)
+    graph = tmp_path / "work"
+    with contextlib.closing(Store(Config(data_dir=str(graph)))) as profile:
+        profile.conn.execute("SELECT 1")  # a store makes its database on first use
+    config = tmp_path / "kin.yaml"
+    config.write_text(json.dumps({"data_dir": str(tmp_path / "default"),
+                                  "profiles": {"work": {"data_dir": str(graph)}}}))
+
+    def run(*argv):
+        args = cli.build_parser().parse_args(["crib", *argv, "--config", str(config),
+                                              "--project-path", str(project)])
+        args.func(args)
+        return capsys.readouterr().out
+
+    monkeypatch.chdir(project)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"notes": NOTES})))
+    saved = json.loads(run("save"))
+    monkeypatch.chdir(project / "deep")
+    assert run("show").strip() == saved["prompt"].strip()
+    with contextlib.closing(Store(Config(data_dir=str(graph)))) as profile:
+        assert saved["tag"] in hand_back(profile, project_path=str(project))
+
+
+def test_newest_notes_are_found_behind_many_other_tags(store, tmp_path):
+    from kindex.sessions import start_tag
+    name = save_notes(store, NOTES, project_path=str(tmp_path))
+    for number in range(201):
+        start_tag(store, f"work-{number}", project_path=str(tmp_path), paused=True)
+    store.conn.execute("UPDATE nodes SET updated_at = '2020-01-01T00:00:00' WHERE title = ?", (name,))
+    assert name in hand_back(store, project_path=str(tmp_path))
+
+
+def test_a_long_scheduled_prompt_stays_behind_its_reference(store, tmp_path):
+    name = save_notes(store, NOTES, project_path=str(tmp_path), running="x" * 5000)
+    prompt = hand_back(store, name, project_path=str(tmp_path))
+    assert "x" * 300 + "…" in prompt and "x" * 301 not in prompt
 
 
 @pytest.fixture
