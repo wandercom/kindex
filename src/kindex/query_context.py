@@ -5,6 +5,7 @@ trusted host scoping conventions, not authenticated actors or action authority.
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 from contextlib import contextmanager
 import datetime
 import hashlib
@@ -30,16 +31,27 @@ _WARNING = (
 )
 _WINDOW_BYTES = 768
 _TOKENS = re.compile(r"[^\W_]+", re.UNICODE)
-# A CRLF must stay one ending even if the regex backtracks.
-_LINE_END = r"(?:\r\n|\r(?!\n)|[\n\x85\u2028])"
-# Match Unicode whitespace without consuming either surrounding line ending.
-_PARAGRAPH_BREAK = re.compile(rf"{_LINE_END}(?:[^\S\r\n\x85\u2028]*{_LINE_END})+")
-_ASCII_GAP_BREAK = re.compile(rf"{_LINE_END}(?:[ \t]*{_LINE_END})+")
-_PRE_NEL_END = r"(?:\r\n|\r(?!\n)|[\n\u2028])"
-_PRE_NEL_BREAK = re.compile(rf"{_PRE_NEL_END}(?:[^\S\r\n\u2028]*{_PRE_NEL_END})+")
-_PRE_NEL_ASCII_BREAK = re.compile(rf"{_PRE_NEL_END}(?:[ \t]*{_PRE_NEL_END})+")
-_OLD_LINE_END = r"(?:\r\n|\r(?!\n)|\n)"
-_OLD_BREAK = re.compile(rf"{_OLD_LINE_END}(?:[ \t]*{_OLD_LINE_END})+")
+
+
+def _paragraph_breaks(unicode_endings: str):
+    # Keep CRLF indivisible and exclude every line ending from the whitespace gap.
+    end = rf"(?:\r\n|\r(?!\n)|[\n{unicode_endings}])"
+    gap = rf"[^\S\r\n{unicode_endings}]"
+    return (
+        re.compile(rf"{end}(?:{gap}*{end})+"),
+        re.compile(rf"{end}(?:[ \t]*{end})+"),
+    )
+
+
+_UNICODE_ENDINGS = "\x85\u2028\u2029"
+_PARAGRAPH_BREAK, _ASCII_GAP_BREAK = _paragraph_breaks(_UNICODE_ENDINGS)
+# A new paragraph can shift a 768-byte cut past a match. Before U+2028
+# only spaces and tabs were recognized between line endings.
+_, _OLD_BREAK = _paragraph_breaks("")
+_EARLIER_BREAKS = (
+    ("\u2029", _paragraph_breaks("\x85\u2028")),
+    ("\x85", _paragraph_breaks("\u2028")),
+)
 
 
 class _Strict(BaseModel):
@@ -364,16 +376,18 @@ def _window_end(body, start):
     return end
 
 
-def _window_score(paragraph, start, literal, query_tokens):
+def _window_score(paragraph, start, literal, query_tokens, *, starts_before=None):
     # One neighboring character on each side exposes split tokens. Measure
     # match bounds after folding because a character can expand.
     end = start + len(literal)
     left = paragraph[max(0, start - 1):start].casefold()
     right = paragraph[end:end + 1].casefold()
     folded = literal.casefold()
+    stop = len(left) + len(folded)
+    cutoff = stop if starts_before is None else len(left) + len(literal[:starts_before].casefold())
     complete = {
         match.group() for match in _TOKENS.finditer(left + folded + right)
-        if match.start() >= len(left) and match.end() <= len(left) + len(folded)
+        if len(left) <= match.start() < cutoff and match.end() <= stop
     }
     return len(query_tokens & complete)
 
@@ -381,27 +395,35 @@ def _window_score(paragraph, start, literal, query_tokens):
 def _paragraphs(text, breaks):
     cursor = 0
     byte_cursor = 0
-    protect_split_matches = False
+    preceding_break = ""
     for boundary in [*list(breaks.finditer(text)), None]:
         stop = boundary.start() if boundary else len(text)
         paragraph = text[cursor:stop]
         body = paragraph.encode("utf-8")
-        yield byte_cursor, paragraph, body, protect_split_matches
+        yield byte_cursor, paragraph, body, preceding_break
         if boundary:
-            protect_split_matches = bool(re.search(r"\r(?!\n)|[^\S \t\r\n]", boundary.group()))
-            byte_cursor += len(body) + len(boundary.group().encode("utf-8"))
+            preceding_break = boundary.group()
+            byte_cursor += len(body) + len(preceding_break.encode("utf-8"))
             cursor = boundary.end()
 
 
+def _changed_by_u2029(gap: str) -> bool:
+    # Between two older line endings U+2029 was already gap whitespace.
+    return gap.startswith("\u2029") or gap.endswith("\u2029")
+
+
 def _windows(text, query_tokens, breaks=_PARAGRAPH_BREAK):
-    for offset, paragraph, body, protect_split_matches in _paragraphs(text, breaks):
+    for offset, paragraph, body, gap in _paragraphs(text, breaks):
         # Only newly recognized breaks can require protecting a match
         # from a shifted cutoff. Keep established windows query-independent.
+        protect_split_matches = re.search(r"\r(?!\n)|[^\S \t\r\n]", gap)
+        after_new_break = breaks is _PARAGRAPH_BREAK and _changed_by_u2029(gap)
         words = _TOKENS.finditer(paragraph) if protect_split_matches else iter(())
         word = next(words, None)
         char_start = 0
         start = 0
         fixed_end = 0
+        protected_start = False
         while start < len(body):
             # Keep the original cutoffs independent of query matches. After
             # moving a cut, consume any short remainder before advancing again.
@@ -409,6 +431,7 @@ def _windows(text, query_tokens, breaks=_PARAGRAPH_BREAK):
                 fixed_end = _window_end(body, start)
             end = fixed_end if fixed_end - start <= _WINDOW_BYTES else _window_end(body, start)
             literal = body[start:end].decode("utf-8")
+            protect_next = False
             if word and end < len(body):
                 # Only move a cutoff that would split a query match. Keep
                 # original character positions even when casefold expands text.
@@ -423,45 +446,91 @@ def _windows(text, query_tokens, breaks=_PARAGRAPH_BREAK):
                     and len(word.group().encode("utf-8")) <= _WINDOW_BYTES
                 ):
                     next_end = _window_end(body, end) if end == fixed_end else fixed_end
-                    # Extending a matching window backward can push it over
-                    # budget. Keep the cutoff if the next window already matches.
                     following = body[end:next_end].decode("utf-8")
-                    if not _window_score(paragraph, cut, following, query_tokens):
+                    following_score = _window_score(paragraph, cut, following, query_tokens)
+                    if not following_score or (
+                        after_new_break and _window_score(paragraph, char_start, literal, query_tokens)
+                    ):
+                        # A matching left window would block every overlapping
+                        # cut containing the split word. Move the shared edge
+                        # and keep the original right window for tight budgets.
+                        if following_score:
+                            yield offset + end, offset + next_end, following, following_score, False
                         literal = literal[:word.start() - char_start]
                         end = start + len(literal.encode("utf-8"))
+                        protect_next = after_new_break
                         # Consecutive shifts can leave the old cutoff inside
                         # this word. The next window starts at the word and
                         # the byte check above guarantees it fits in full.
                         fixed_end = max(next_end, end + len(word.group().encode("utf-8")))
             if literal.strip():
                 score = _window_score(paragraph, char_start, literal, query_tokens)
-                yield offset + start, offset + end, literal, score
+                yield offset + start, offset + end, literal, score, protected_start
             char_start += len(literal)
             start = end
+            protected_start = protect_next
 
 
-def _fallback_windows(text, tokens, breaks):
+def _fallback_offset(window, protected, paragraph, position, tokens) -> int | None:
+    """Return a ranking offset, or None when a shorter suffix always suffices."""
+    start, end, literal, score = window
+    if not protected:
+        return start
+    # Ranked windows sort by negative score, then start byte. Only look at
+    # equally scoring windows that start inside this cut and cover its end.
+    first = bisect_left(protected, (-score, start + 1))
+    last = bisect_left(protected, (-score, end))
+    for _, other_start, other_end, other_literal in protected[first:last]:
+        if other_end < end:
+            continue
+        if other_end > end:
+            # Only the literal and offsets vary in width for the same source.
+            # Canonical JSON escapes non-ASCII characters and markup.
+            cost = len(evidence._json([start, end, literal]))
+            if cost <= len(evidence._json([other_start, other_end, other_literal])):
+                continue
+        # A recovered word can start in the extra prefix and end past it.
+        prefix = literal.encode("utf-8")[:other_start - start].decode("utf-8")
+        if not _window_score(paragraph, position, literal, tokens, starts_before=len(prefix)):
+            # A shorter suffix always replaces pure padding. With different
+            # ends, keep this cut in case the cheaper one overlaps a winner.
+            return None if end == other_end else other_start
+    return start
+
+
+def _fallback_windows(text, tokens, breaks, protected, matched_ends=()):
     # A paragraph reset can move a match from a short tail into a full
     # window. Retry the former cuts only inside a single current paragraph.
     windows = _windows(text, tokens, breaks)
     window = next(windows, None)
-    for offset, paragraph, body, _ in _paragraphs(text, _PARAGRAPH_BREAK):
+    cuts = iter(matched_ends)
+    cut = next(cuts, None)
+    for offset, paragraph, body, gap in _paragraphs(text, _PARAGRAPH_BREAK):
         limit = offset + len(body)
         cursor = char_start = 0
         while window and window[0] < limit:
             start, end = max(offset, window[0]), min(limit, window[1])
-            if breaks is _OLD_BREAK:
-                # Legacy line-ending cuts must already fit one paragraph.
-                if offset <= window[0] and window[1] <= limit and window[3]:
-                    yield window
-            elif start < end:
+            if start < end:
                 # Legacy cuts and paragraph edges are both UTF-8 boundaries.
                 # Track character offsets incrementally for whole-token scoring.
                 char_start += len(body[cursor:start - offset].decode("utf-8"))
                 literal = body[start - offset:end - offset].decode("utf-8")
                 score = _window_score(paragraph, char_start, literal, tokens)
                 if score:
-                    yield start, end, literal, score
+                    candidate = start, end, literal, score
+                    rank_at = _fallback_offset(candidate, protected, paragraph, char_start, tokens)
+                    if rank_at is not None:
+                        yield start, end, literal, score, rank_at
+                # If a current match takes the left side, the old end can
+                # still fit on the right. Keep both options for score ordering.
+                while cut is not None and cut < end:
+                    if score and start < cut and _changed_by_u2029(gap):
+                        suffix = body[cut - offset:end - offset].decode("utf-8")
+                        position = char_start + len(literal) - len(suffix)
+                        suffix_score = _window_score(paragraph, position, suffix, tokens)
+                        if suffix_score:
+                            yield cut, end, suffix, suffix_score, cut
+                    cut = next(cuts, None)
                 cursor = end - offset
                 char_start += len(literal)
             if window[1] > limit:
@@ -469,6 +538,89 @@ def _fallback_windows(text, tokens, breaks):
             window = next(windows, None)
         if not window:
             break
+
+
+def _shared_edges(windows, *, keep_whole=()):
+    """Find adjacent matches, optionally excluding cuts through query words."""
+    preceding = {end: literal for _, _, end, literal in windows}
+    edges = set()
+    for _, start, _, literal in windows:
+        if start not in preceding:
+            continue
+        if keep_whole:
+            left = preceding[start].casefold()
+            if any(
+                word.start() < len(left) < word.end() and word.group() in keep_whole
+                for word in _TOKENS.finditer(left + literal.casefold())
+            ):
+                continue
+        edges.add(start)
+    return edges
+
+
+def _ranked_window_groups(content, tokens):
+    """Yield ranked windows and whether a paragraph reset can add padding."""
+    changed = "\u2029" in content and any(
+        _changed_by_u2029(match.group()) for match in _PARAGRAPH_BREAK.finditer(content)
+    )
+    patterns = []
+    if re.search(rf"[^\S \t\r\n{_UNICODE_ENDINGS}]", content):
+        patterns.append(_ASCII_GAP_BREAK)
+    for ending, earlier in _EARLIER_BREAKS:
+        if ending in content:
+            patterns.extend(earlier)
+
+    # Different break rules often yield the same paragraph-local span.
+    # Keep its first (highest priority) cut and rank it only once.
+    by_span = {}
+    protected = []
+    for start, end, literal, score, protected_start in _windows(content, tokens):
+        if score:
+            by_span[start, end] = ((-score, start, 0), start, end, literal)
+            if protected_start:
+                protected.append((-score, start, end, literal))
+    protected.sort()
+    matched_ends = sorted({end for _, end in by_span}) if changed else ()
+    for priority, pattern in enumerate(patterns, 1):
+        windows = _fallback_windows(content, tokens, pattern, protected, matched_ends)
+        for start, end, literal, score, rank_at in windows:
+            by_span.setdefault((start, end), ((-score, rank_at, priority), start, end, literal))
+
+    deferred = []
+    if changed and "\u2028" in content:
+        # A U+2029 break can make pre-U+2028 cuts useful. Compare against
+        # all existing matches so that pure padding cannot displace one.
+        protected = sorted((rank[0], start, end, literal)
+                           for rank, start, end, literal in by_span.values())
+        windows = _fallback_windows(content, tokens, _OLD_BREAK, protected, matched_ends)
+        legacy = {
+            (start, end): ((-score, rank_at, len(patterns) + 1), start, end, literal)
+            for start, end, literal, score, rank_at in windows
+        }
+        edges = sorted(_shared_edges(by_span.values()))
+        legacy_edges = _shared_edges(legacy.values(), keep_whole=tokens)
+        for (start, end), ranked in legacy.items():
+            if (start, end) in by_span:
+                continue
+            # A cut overlapping two adjacent hits can displace both. Let it
+            # compete only with a matching neighbor and an intact word boundary.
+            index = bisect_left(edges, start + 1)
+            crosses_pair = index < len(edges) and edges[index] < end
+            if crosses_pair and start not in legacy_edges and end not in legacy_edges:
+                deferred.append(ranked)
+            else:
+                by_span[start, end] = ranked
+    if by_span:
+        yield sorted(by_span.values()), changed
+    if not changed and "\u2028" in content:
+        # A pre-U+2028 cut can add padding to an already fitting pair.
+        deferred = [
+            ((-score, start, 0), start, end, literal)
+            for start, end, literal, score, _ in _fallback_windows(content, tokens, _OLD_BREAK, protected)
+            if (start, end) not in by_span
+        ]
+    if deferred:
+        yield sorted(deferred), False
 
 
 def _envelope(scope, entries, *, handoff=False, selection=None):
@@ -533,7 +685,8 @@ def _baseline(store, request, graph, evaluation, scope):
                 current_client_scope=CurrentClientBinding(**state["binding"])).model_dump()
 
         whole = entry(0, len(body), node["content"])
-        whole_key = (node["id"], snapshot["source_sha256"], snapshot["metadata_sha256"], 0, len(body))
+        source_key = (node["id"], snapshot["source_sha256"], snapshot["metadata_sha256"])
+        whole_key = (*source_key, 0, len(body))
         if whole_key in seen:
             continue
         candidate = _envelope(scope, entries + [whole])
@@ -543,57 +696,56 @@ def _baseline(store, request, graph, evaluation, scope):
             seen.add(whole_key)
             text = candidate
             continue
-        def ranked_windows():
-            content = node["content"]
-            cuts = [_windows(content, tokens)]
-            # Compare shifted cuts only for newly recognized blank lines.
-            if re.search(r"[^\S \t\r\n\x85\u2028]", content):
-                cuts.append(_fallback_windows(content, tokens, _ASCII_GAP_BREAK))
-            if "\x85" in content:
-                # A former cut can retain more query terms across a shifted
-                # window edge. Compare only its paragraph-local overlap.
-                cuts.append(_fallback_windows(content, tokens, _PRE_NEL_BREAK))
-                cuts.append(_fallback_windows(content, tokens, _PRE_NEL_ASCII_BREAK))
-            yield from sorted(
-                (-score, start, priority, end, literal)
-                for priority, windows in enumerate(cuts)
-                for start, end, literal, score in windows if score
-            )
-            # Pre-U+2028 cuts are a last resort after all current cuts fail.
-            if not selected and "\u2028" in content:
-                yield from sorted(
-                    (-score, start, 0, end, literal)
-                    for start, end, literal, score in _fallback_windows(content, tokens, _OLD_BREAK)
-                )
 
         # Consider score order with whole-piece backfill. At most two fitting
         # windows are emitted, in document order; their serialization length is
         # independent of that final ordering.
         selected = []
-        attempted = set()
-        for _, start, _, end, literal in ranked_windows():
-            if (start, end) in attempted or any(
-                start < piece["span"]["end_byte"] and end > piece["span"]["start_byte"]
-                for piece in selected
-            ):
-                continue
-            attempted.add((start, end))
-            key = (node["id"], snapshot["source_sha256"], snapshot["metadata_sha256"], start, end)
-            if key in seen:
-                continue
-            piece = entry(start, end, literal)
-            ordered = sorted(selected + [piece], key=lambda value: value["span"]["start_byte"])
-            candidate = _envelope(scope, entries + ordered)
-            if len(candidate.encode("utf-8")) <= request.retrieval_max_bytes:
-                selected = ordered
-                seen.add(key)
-                text = candidate
+        matched = False
+        for windows, changed in _ranked_window_groups(node["content"], tokens):
+            matched = True
+            first_choices = [None]
+            for (neg_score, _, priority), start, end, literal in windows:
+                if selected:
+                    span = selected[0]["span"]
+                    if start < span["end_byte"] and end > span["start_byte"]:
+                        continue
+                if (*source_key, start, end) in seen:
+                    continue
+                piece = entry(start, end, literal)
+                for first in first_choices:
+                    ordered = [piece] if first is None else sorted(
+                        [first, piece], key=lambda value: value["span"]["start_byte"]
+                    )
+                    candidate = _envelope(scope, entries + ordered)
+                    if len(candidate.encode("utf-8")) > request.retrieval_max_bytes:
+                        continue
+                    selected = ordered
+                    text = candidate
+                    break
+                else:
+                    _add_omission(omissions, "budget", node_id=node["id"])
+                    continue
                 if len(selected) == 2:
                     break
-            else:
-                _add_omission(omissions, "budget", node_id=node["id"])
-        if not attempted:
+                first_choices = [piece]
+                if changed and priority == 0:
+                    # A reset can prepend padding to a formerly fitting tail.
+                    # A contained suffix with the same score retains every
+                    # distinct match. Use it only if it saves a second entry.
+                    first_choices.extend(
+                        entry(lo, hi, tail)
+                        for (other_score, _, _), lo, hi, tail in windows
+                        if other_score == neg_score and start < lo and hi == end
+                        and (*source_key, lo, hi) not in seen
+                    )
+            if selected:
+                break
+        if not matched:
             _add_omission(omissions, "no_literal_match", node_id=node["id"])
+        for piece in selected:
+            span = piece["span"]
+            seen.add((*source_key, span["start_byte"], span["end_byte"]))
         entries.extend(selected)
         included.extend(_summary(piece, native_rank=rank) for piece in selected)
     result = _component(text, included, omissions, "native_rrf")
