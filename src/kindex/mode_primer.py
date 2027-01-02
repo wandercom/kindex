@@ -219,6 +219,7 @@ def parse_extraction_output(raw: str, name: str, fingerprint: ModeFingerprint) -
     sections = {"primer": "", "boundary": "", "permissions": ""}
     current = None
 
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
     for line in raw.split("\n"):
         stripped = line.strip()
         lower = stripped.lower()
