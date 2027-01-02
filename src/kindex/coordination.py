@@ -153,6 +153,7 @@ def create_conversation(
         "members": [_member_entry(created_by)] if created_by else [],
         "resources": [],
         "inject_messages": [],
+        "last_inject_id": 0,
     }
     # One live conversation per name: a second one with the same name took
     # over every name-addressed post, read, inject and end, while members
@@ -165,6 +166,7 @@ def create_conversation(
             raise ValueError(
                 f"A conversation named '{conv_name}' is already active "
                 f"({existing[0]['id']}); join it or end it first")
+        _ensure_inject_counter_triggers(conn)
         conv_id = store.add_node(
             conv_name,
             node_type="coordination",
@@ -501,6 +503,90 @@ def attach_resource(store: Store, conversation: str, node_id: str) -> list:
     return result["resources"]
 
 
+# Legacy conversations lost all evidence of cleared IDs. Reserve a range
+# beyond plausible legacy counts, with room to grow within JSON-safe integers.
+_LEGACY_INJECT_ID_FLOOR = 1 << 48
+
+
+def _ensure_inject_counter_triggers(conn: sqlite3.Connection) -> None:
+    """Remember appends by older clients in the same transaction as their write.
+
+    Legacy writers append the highest ID but leave the counter unchanged.
+    Once they clear that entry there is no way to infer its ID on reopen.
+    Install inside the conversation write transaction so other handles see
+    the trigger as soon as a counter becomes visible.
+    """
+    # A stale whole-extra replacement through update_node must not undo
+    # an allocation. Only a new highest message can advance the counter.
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS coordination_inject_guard
+        BEFORE UPDATE OF extra ON nodes
+        WHEN OLD.type = 'coordination' AND json_valid(OLD.extra)
+          AND json_extract(OLD.extra, '$.last_inject_id') > 0
+          AND (json_type(NEW.extra, '$.last_inject_id') IS NOT 'integer'
+            OR json_extract(NEW.extra, '$.last_inject_id')
+                < json_extract(OLD.extra, '$.last_inject_id')
+            OR (json_extract(NEW.extra, '$.last_inject_id')
+                > json_extract(OLD.extra, '$.last_inject_id')
+              AND json_extract(NEW.extra, '$.last_inject_id')
+                  IS NOT json_extract(NEW.extra, '$.inject_messages[#-1].id')))
+        BEGIN
+            SELECT RAISE(ABORT, 'Invalid standing message counter change');
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS coordination_inject_counter
+        AFTER UPDATE OF extra ON nodes
+        WHEN NEW.type = 'coordination' AND json_valid(NEW.extra)
+          AND json_type(NEW.extra, '$.inject_messages[#-1].id') = 'integer'
+          AND json_extract(NEW.extra, '$.inject_messages[#-1].id')
+              > json_extract(NEW.extra, '$.last_inject_id')
+        BEGIN
+            UPDATE nodes SET extra = json_set(
+                NEW.extra, '$.last_inject_id',
+                json_extract(NEW.extra, '$.inject_messages[#-1].id')
+            ) WHERE id = NEW.id;
+        END
+    """)
+    # A legacy append always raises the last live ID, even if it also
+    # prunes expired entries. A clear can only lower it or leave it alone.
+    # Use a separate trigger so stores with the original trigger upgrade too.
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS coordination_inject_reuse
+        AFTER UPDATE OF extra ON nodes
+        WHEN NEW.type = 'coordination' AND json_valid(NEW.extra) AND json_valid(OLD.extra)
+          AND json_extract(NEW.extra, '$.last_inject_id')
+              = json_extract(OLD.extra, '$.last_inject_id')
+          AND json_type(NEW.extra, '$.inject_messages[#-1].id') = 'integer'
+          AND json_extract(NEW.extra, '$.inject_messages[#-1].id')
+              BETWEEN coalesce(json_extract(OLD.extra, '$.inject_messages[#-1].id'), 0) + 1
+                  AND json_extract(OLD.extra, '$.last_inject_id')
+        BEGIN
+            UPDATE nodes SET extra = json_set(
+                NEW.extra,
+                '$.inject_messages[#-1].id', json_extract(OLD.extra, '$.last_inject_id') + 1,
+                '$.last_inject_id', json_extract(OLD.extra, '$.last_inject_id') + 1
+            ) WHERE id = NEW.id;
+        END
+    """)
+
+
+def _inject_id(message: dict) -> int | None:
+    try:
+        return int(message["id"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        # Unnumbered legacy entries can still be cleared by owner or in bulk.
+        return None
+
+
+def _last_inject_id(extra: dict, msgs: list[dict]) -> int:
+    # Include surviving entries before a clear or expiry pruning discards them.
+    return max(
+        int(extra.get("last_inject_id", _LEGACY_INJECT_ID_FLOOR)),
+        max((_inject_id(m) or 0 for m in msgs), default=0),
+    )
+
+
 def set_inject_message(
     store: Store,
     conversation: str,
@@ -536,8 +622,10 @@ def set_inject_message(
         msgs = [m for m in (extra.get("inject_messages") or [])
                 if isinstance(m, dict)]
         ttl = ttl_minutes if ttl_minutes is not None else _ttl_from_extra(extra)
+        _ensure_inject_counter_triggers(store.conn)
+        extra["last_inject_id"] = _last_inject_id(extra, msgs) + 1
         entry = {
-            "id": max((int(m.get("id", 0)) for m in msgs), default=0) + 1,
+            "id": extra["last_inject_id"],
             "text": text,
             "to": (to or "").strip(),
             "set_by": (set_by or "").strip(),
@@ -580,18 +668,21 @@ def clear_inject_messages(
             if not creator or creator != actor.strip():
                 mine = actor.strip()
         if message_id is not None:
-            target = [m for m in msgs if int(m.get("id", 0)) == int(message_id)]
+            mid = int(message_id)
+            target = [m for m in msgs if _inject_id(m) == mid]
             if mine is not None and any(
                     (m.get("set_by") or "").strip() != mine for m in target):
                 raise ValueError(
                     f"Standing message #{message_id} was set by another agent; "
                     "only it or the conversation's creator may clear it")
-            kept = [m for m in msgs if int(m.get("id", 0)) != int(message_id)]
+            kept = [m for m in msgs if _inject_id(m) != mid]
         elif mine is not None:
             kept = [m for m in msgs if (m.get("set_by") or "").strip() != mine]
         else:
             kept = []
         cleared["count"] = len(msgs) - len(kept)
+        _ensure_inject_counter_triggers(store.conn)
+        extra["last_inject_id"] = _last_inject_id(extra, msgs)
         extra["inject_messages"] = kept
 
     store.atomic_extra_update(node["id"], _mutate)
