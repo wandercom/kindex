@@ -49,8 +49,8 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 - An unknown note type no longer stops `kin add` partway, and the model can no
   longer make it create a task, session or project.
 - A model reply that is not in the expected form is not taken for a text with
-  nothing in it: keyword extraction is used instead, as for a reply that is not
-  JSON.
+  nothing in it: keyword extraction is used for the part that cannot be read, or
+  for the whole text when nothing in the reply can be used.
 - `kin compact-hook` prints `staged 0 capture candidate(s)` when it was given text
   and found nothing in it, so a caller can tell that from a failure (#124). Run as
   an agent's own hook it still prints nothing then.

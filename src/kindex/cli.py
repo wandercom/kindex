@@ -913,10 +913,10 @@ def cmd_add(args):
         from_node = store.get_node_by_title(conn.get("from_title", ""))
         to_node = store.get_node_by_title(conn.get("to_title", ""))
         if from_node and to_node:
-            store.add_edge(from_node["id"], to_node["id"],
-                           edge_type=conn.get("type", "relates_to"),
-                           provenance=conn.get("why", "extracted"), keep_existing=True)
-            print(f"  Linked: {conn['from_title']} → {conn['to_title']}")
+            added = store.add_edge(from_node["id"], to_node["id"],
+                                   edge_type=conn.get("type", "relates_to"),
+                                   provenance=conn.get("why", "extracted"), keep_existing=True)
+            print(f"  {'Linked' if added else 'Already linked'}: {conn['from_title']} → {conn['to_title']}")
 
     # Ensure no orphans — link created nodes to each other if multiple
     if len(created_ids) > 1:
@@ -2592,7 +2592,8 @@ def cmd_compact_hook(args):
         # The request must end (and record its spend) before the caller kills
         # this hook; kindex's own installer derives that kill timeout from
         # llm.timeout plus margin, floor ten seconds. Keep llm.timeout modest.
-        extraction = extract(text, existing, cfg, ledger, timeout=cfg.llm.timeout)
+        failures: list[str] = []
+        extraction = extract(text, existing, cfg, ledger, timeout=cfg.llm.timeout, failures=failures)
     except Exception as exc:
         try:
             from .config import record_degraded
@@ -2611,7 +2612,9 @@ def cmd_compact_hook(args):
     captured = [dict(note, id=uuid.uuid4().hex, source_digest=source_digest)
                 for note in _captured_notes(extraction, problems)]
     record_extraction_problems(problems, cfg)
-    if not captured and not is_envelope:
+    if lost := problems.count(_NOTHING_LEFT):
+        print(f"# Kindex: {lost} captured note(s) were not saved; `kin doctor` says why.")
+    elif not captured and not failures and not is_envelope:
         # A caller that pipes text and reads this line can tell "ran and found
         # nothing" from a run that failed or could not store what it found:
         # those print no such line. An agent's own hook stays quiet, since what
@@ -2677,6 +2680,9 @@ def _capture_domains(domains, problems: list[str]) -> list[str]:
     return kept
 
 
+_NOTHING_LEFT = "note of only control characters left out"
+
+
 def _captured_notes(extraction: dict, problems: list[str] | None = None) -> list[dict]:
     """Everything the extraction found, as arguments for a capture candidate.
 
@@ -2697,8 +2703,11 @@ def _captured_notes(extraction: dict, problems: list[str] | None = None) -> list
     def keep(title, content, node_type, item: dict) -> None:
         # Keyword fallback emits title-only concepts (useful for linking,
         # not worth staging) — never create content-empty candidates.
+        given = [text for text in (title, content) if isinstance(text, str) and text.strip()]
         title, content = _capture_title(title), _capture_content(content)
         if not title or not content:
+            if len(given) == 2:
+                problems.append(_NOTHING_LEFT)
             return
         key = title.casefold()
         notes.append({

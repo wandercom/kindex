@@ -255,6 +255,7 @@ def test_a_changed_link_is_recorded(graph, model, link, said):
 UNREADABLE = [
     [], {}, {"error": "busy"}, {"concepts": {"title": "A"}}, {"concepts": "none"},
     {"concepts": [{"content": "no title"}]}, {"questions": [{"title": "not under question"}]},
+    {"connections": "none"}, {"connections": [dict(LINK, type="part_of")]}, {"bridge_opportunities": ["a"]},
 ]
 
 
@@ -274,8 +275,39 @@ def test_an_unreadable_reply_falls_back_and_is_recorded(graph, raw_reply, reply)
     _, cfg = graph
     raw_reply(reply)
     assert _extract(cfg) == keyword_extract(TEXT, existing_titles=[])
-    [event] = read_degraded_events(cfg)
-    assert event["msg"].startswith("reply not used: ")
+    assert read_degraded_events(cfg)
+
+
+@pytest.mark.parametrize("broken", ["none", [{"title": "not under question"}], {"question": "Why?"}])
+def test_one_unreadable_kind_does_not_cost_the_others(graph, raw_reply, broken):
+    from kindex.extract import keyword_extract
+    _, cfg = graph
+    concept = {"title": "Alpha service", "content": "Reads through the cache.", "domains": ["demo"]}
+    raw_reply({"concepts": [concept], "questions": broken, "connections": [LINK]})
+    extraction = _extract(cfg)
+    assert extraction["concepts"] == [concept]
+    assert extraction["questions"] == keyword_extract(TEXT, existing_titles=[])["questions"]
+    assert [link["type"] for link in extraction["connections"]] == ["relates_to"]
+    assert "questions that cannot be read" in read_degraded_events(cfg)[0]["msg"]
+
+
+def test_a_reply_with_only_bridges_is_used(graph, raw_reply):
+    _, cfg = graph
+    bridge = {"concept_a": "A", "concept_b": "B", "potential_link": "both cache"}
+    raw_reply({"bridge_opportunities": [bridge]})
+    extraction = _extract(cfg)
+    assert extraction["bridge_opportunities"] == [bridge] and extraction["concepts"] == []
+    assert read_degraded_events(cfg) == []
+
+
+def test_every_problem_is_recorded_however_many(graph, model):
+    _, cfg = graph
+    model([dict(LINK, type=f"made_up_{n}") for n in range(20)] + [GOOD])
+    _extract(cfg)
+    messages = [event["msg"] for event in read_degraded_events(cfg)]
+    assert len(messages) > 1 and all(len(message) < 200 for message in messages)
+    assert all(message.startswith("20 problems, part ") for message in messages)
+    assert all(any(f"'made_up_{n}' left out" in message for message in messages) for n in range(20))
 
 
 def test_a_reply_that_found_nothing_is_believed(graph, raw_reply):
@@ -284,10 +316,14 @@ def test_a_reply_that_found_nothing_is_believed(graph, raw_reply):
     assert _extract(cfg)["concepts"] == [] and read_degraded_events(cfg) == []
 
 
-def test_an_unreadable_reply_does_not_empty_the_inbox(tmp_path, raw_reply, monkeypatch):
+@pytest.mark.parametrize("reply", [
+    {"concepts": {"title": "A"}}, {"connections": "none"},
+    {"concepts": "none", "questions": [{"question": "Why was it stale?"}]},
+])
+def test_an_unreadable_reply_does_not_empty_the_inbox(tmp_path, raw_reply, monkeypatch, reply):
     """The item is marked processed, so what it says has to be extracted first."""
     from kindex import cli
-    raw_reply({"concepts": {"title": "A"}})
+    raw_reply(reply)
     config = Config(data_dir=str(tmp_path / "data"))
     config.inbox_dir.mkdir(parents=True)
     (config.inbox_dir / "item.md").write_text(
@@ -340,17 +376,21 @@ def test_content_over_the_limit_is_refused_whatever_it_ends_with(graph, one_note
 @pytest.mark.parametrize("proposed", ["depends_on", "Depends On"])
 @pytest.mark.parametrize("entry", ["learn", "kin add"])
 def test_a_proposed_link_does_not_overwrite_the_one_already_there(
-        graph, model, monkeypatch, proposed, entry):
+        graph, model, monkeypatch, capsys, proposed, entry):
     from kindex import cli
     store, cfg = graph
     a, b = (store.add_node(title, "Described by hand.") for title in TITLES[:2])
     store.add_edge(a, b, edge_type="depends_on", weight=0.9, provenance="checked by a person")
     model([dict(LINK, type=proposed)])
+    logged = "SELECT COUNT(*) FROM activity_log WHERE action = 'add_edge' AND target_id = ?"
+    before = store.conn.execute(logged, (f"{a}->{b}",)).fetchone()[0]
     if entry == "learn":
-        _learn(graph, monkeypatch)
+        assert "1 link(s) (1 already there, not changed)" in _learn(graph, monkeypatch)
     else:
         monkeypatch.setattr("sys.argv", ["kin", "add", TEXT, "--data-dir", cfg.data_dir])
         cli.main()
+        assert "Already linked: Alpha service" in capsys.readouterr().out
+    assert store.conn.execute(logged, (f"{a}->{b}",)).fetchone()[0] == before
     [edge] = [e for e in store.edges_from(a) if e["to_id"] == b and e["type"] == "depends_on"]
     assert (edge["weight"], edge["provenance"]) == (0.9, "checked by a person")
 
@@ -405,3 +445,20 @@ def test_the_review_worker_stays_silent(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("KINDEX_REVIEW_WORKER", "1")
     _hook(tmp_path, monkeypatch, TEXT)
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("fields", [{"title": "\x07\x07"}, {"content": "\x07\x07"}])
+def test_a_note_with_no_text_left_is_reported(tmp_path, one_note, monkeypatch, capsys, fields):
+    one_note(**fields)
+    _hook(tmp_path, monkeypatch, TEXT)
+    out = capsys.readouterr().out
+    assert "1 captured note(s) were not saved" in out and "staged" not in out
+    [event] = read_degraded_events(Config(data_dir=str(tmp_path / "data")))
+    assert event["msg"] == "note of only control characters left out"
+
+
+@pytest.mark.parametrize("reply", [{"concepts": "none"}, {"error": "busy"}])
+def test_an_unreadable_reply_is_not_reported_as_nothing_found(tmp_path, raw_reply, monkeypatch, capsys, reply):
+    raw_reply(reply)
+    _hook(tmp_path, monkeypatch, TEXT)
+    assert "staged 0" not in capsys.readouterr().out

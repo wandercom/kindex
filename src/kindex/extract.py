@@ -100,20 +100,20 @@ def _shown_type(value: Any) -> str:
     return "(not shown)"
 
 
-def _usable_notes(raw: Any, title_key: str, problems: list[str]) -> list[dict]:
+def _usable_notes(raw: Any, title_key: str, problems: list[str]) -> list[dict] | None:
     """The model's notes of one kind, without the fields nothing can be made of.
 
     The note is what matters, so a bad field is treated as one the model left
     out: a note with an invented type gets the caller's default type. Only an
     item with no title is dropped. Each thing changed is added to ``problems``.
 
-    Raises ValueError when notes were proposed and none can be read: that is a
-    reply we did not understand, not a text with nothing in it.
+    Returns None when notes were proposed and none can be read: that is a list
+    we did not understand, not a text with nothing in it.
     """
     if raw is None:
         return []
     if not isinstance(raw, list):
-        raise ValueError("notes are not a list")
+        return None
     notes = []
     for item in raw:
         title = item.get(title_key) if isinstance(item, dict) else None
@@ -141,9 +141,7 @@ def _usable_notes(raw: Any, title_key: str, problems: list[str]) -> list[dict]:
         if len(note["domains"]) < len(entries):
             problems.append("unusable domains left out")
         notes.append(note)
-    if raw and not notes:
-        raise ValueError("no note can be read")
-    return notes
+    return notes if notes or not raw else None
 
 
 def _usable_connections(raw: Any, problems: list[str]) -> list[dict]:
@@ -180,31 +178,60 @@ def _usable_connections(raw: Any, problems: list[str]) -> list[dict]:
     return links
 
 
-def _usable_extraction(reply: Any, problems: list[str]) -> dict:
-    """The model's reply with only what its callers can store.
+_NOTE_KINDS = (("concepts", "title"), ("decisions", "title"), ("questions", "question"))
+
+
+def _usable_extraction(reply: Any, problems: list[str]) -> tuple[dict, list[str]] | None:
+    """What the callers can store of the model's reply, and the kinds of note in
+    it that could not be read. None when a reply that held something, or is not
+    an extraction at all, leaves nothing to store.
 
     Limits that belong to one caller (the review queue's) are left to it.
     """
-    kinds = (("concepts", "title"), ("decisions", "title"), ("questions", "question"))
-    if not isinstance(reply, dict) or not {"connections", *(k for k, _ in kinds)} & reply.keys():
-        raise ValueError("the reply is not an extraction")
-    extraction = dict(reply)
-    for kind, title_key in kinds:
-        extraction[kind] = _usable_notes(reply.get(kind), title_key, problems)
+    kinds = [kind for kind, _ in _NOTE_KINDS] + ["connections", "bridge_opportunities"]
+    if not isinstance(reply, dict) or not set(kinds) & reply.keys():
+        problems.append("reply that is not an extraction")
+        return None
+    extraction, unread, found = dict(reply), [], len(problems)
+    for kind, title_key in _NOTE_KINDS:
+        notes = _usable_notes(reply.get(kind), title_key, problems)
+        if notes is None:
+            unread.append(kind)
+            problems.append(f"{kind} that cannot be read")
+        extraction[kind] = notes or []
     extraction["connections"] = _usable_connections(reply.get("connections"), problems)
-    return extraction
+    bridges = reply.get("bridge_opportunities")
+    extraction["bridge_opportunities"] = [
+        bridge for bridge in (bridges if isinstance(bridges, list) else []) if isinstance(bridge, dict)]
+    if bridges and len(extraction["bridge_opportunities"]) < len(bridges):
+        problems.append("unusable bridge left out")
+    if len(problems) > found and not any(extraction[kind] for kind in kinds):
+        return None
+    return extraction, unread
+
+
+_LEDGER_DETAIL = 150  # a ledger message holds 200 characters, the rest is cut
 
 
 def record_extraction_problems(problems: list[str], config: Config) -> None:
-    """One ledger event for everything one extraction had dropped or changed."""
+    """Record all that one extraction had dropped or changed, in as few ledger
+    events as hold it: a message that is too long would lose its end."""
     if not problems:
         return
     from collections import Counter
 
     from .config import record_degraded
-    listed = "; ".join(f"{text} (x{count})" if count > 1 else text
-                       for text, count in Counter(problems).items())
-    record_degraded("extract", ValueError(listed), config=config)
+    messages: list[str] = []
+    for text, count in Counter(problems).items():
+        text = f"{text} (x{count})" if count > 1 else text
+        if messages and len(messages[-1]) + len(text) + 2 <= _LEDGER_DETAIL:
+            messages[-1] += f"; {text}"
+        else:
+            messages.append(text)
+    for part, message in enumerate(messages, 1):
+        if len(messages) > 1:
+            message = f"{len(problems)} problems, part {part} of {len(messages)}: {message}"
+        record_degraded("extract", ValueError(message), config=config)
 
 
 def llm_extract(
@@ -213,10 +240,13 @@ def llm_extract(
     config: Config,
     ledger: BudgetLedger,
     timeout: float | None = None,
+    failures: list[str] | None = None,
 ) -> dict | None:
     """Run LLM extraction pass. Returns structured dict or None if unavailable.
 
-    ``timeout`` bounds the request (a hook passes its own budget)."""
+    ``timeout`` bounds the request (a hook passes its own budget). When the
+    model was asked and its answer could not be had or read, that is added to
+    ``failures``: the result then says less than the text may hold."""
     if not ledger.can_spend():
         return None
 
@@ -253,6 +283,8 @@ def llm_extract(
 
         reply = redact(json.loads(text_out))
     except Exception as error:
+        if failures is not None:
+            failures.append(type(error).__name__)
         if "timeout" in type(error).__name__.lower():
             # The request was sent and may have been billed; the budget
             # counts its input rather than nothing.
@@ -264,14 +296,21 @@ def llm_extract(
         return None
 
     problems: list[str] = []
-    try:
-        extraction = _usable_extraction(reply, problems)
-    except ValueError as error:
+    usable = _usable_extraction(reply, problems)
+    record_extraction_problems(problems, config)
+    if usable is None:
         # The caller falls back to keyword extraction. Passing on an empty
         # result would say that the text held nothing worth keeping.
-        record_extraction_problems([f"reply not used: {error}"], config)
+        if failures is not None:
+            failures.append("unusable reply")
         return None
-    record_extraction_problems(problems, config)
+    extraction, unread = usable
+    if unread:
+        # The same for one kind of note, without giving up the rest.
+        instead = keyword_extract(text, existing_titles=existing_titles)
+        extraction.update({kind: instead[kind] for kind in unread})
+        if failures is not None:
+            failures.append("unreadable notes")
     return extraction
 
 
@@ -524,9 +563,13 @@ def extract(
     config: Config,
     ledger: BudgetLedger,
     timeout: float | None = None,
+    failures: list[str] | None = None,
 ) -> dict:
-    """Extract knowledge — LLM if available, keyword fallback otherwise."""
-    result = llm_extract(text, existing_titles, config, ledger, timeout=timeout)
+    """Extract knowledge — LLM if available, keyword fallback otherwise.
+
+    ``failures`` is as for ``llm_extract``."""
+    reporting = {} if failures is None else {"failures": failures}
+    result = llm_extract(text, existing_titles, config, ledger, timeout=timeout, **reporting)
     if result is not None:
         return result
     return keyword_extract(text, existing_titles=existing_titles)

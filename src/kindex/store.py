@@ -3840,21 +3840,22 @@ class Store:
 
     def add_edge(self, from_id: str, to_id: str, edge_type: str = "relates_to",
                  weight: float = 0.5, provenance: str = "",
-                 bidirectional: bool = True, keep_existing: bool = False) -> None:
+                 bidirectional: bool = True, keep_existing: bool = False) -> bool:
         """Add an edge. Bidirectional by default (enforces graph invariant).
 
         An edge of this type between these nodes is replaced, or left as it is
         with ``keep_existing``: a model proposing a link again knows less about
-        it than whoever set its weight and reason.
+        it than whoever set its weight and reason. Returns whether this edge was
+        written.
         """
         provenance = redact_text(provenance)
         now = _utc_now()
-        self.conn.execute(
+        written = self.conn.execute(
             f"""INSERT OR {'IGNORE' if keep_existing else 'REPLACE'} INTO edges
                (from_id, to_id, type, weight, provenance, updated_at)
                VALUES (?, ?, ?, ?, ?, ?)""",
             (from_id, to_id, edge_type, weight, provenance, now),
-        )
+        ).rowcount > 0
         if bidirectional:
             self.conn.execute(
                 """INSERT OR IGNORE INTO edges
@@ -3863,8 +3864,10 @@ class Store:
                 (to_id, from_id, edge_type, weight * 0.8, provenance, now),
             )
         self.conn.commit()
-        self._log("add_edge", f"{from_id}->{to_id}", "",
-                  details={"type": edge_type, "weight": weight})
+        if written:
+            self._log("add_edge", f"{from_id}->{to_id}", "",
+                      details={"type": edge_type, "weight": weight})
+        return written
 
     def expand_multihop(
         self,
