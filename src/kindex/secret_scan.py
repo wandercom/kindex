@@ -18,7 +18,9 @@ changing an identifier would break every reference to it.
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import sys
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
@@ -27,6 +29,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, Field
 
 from .secret_mask import SecretMask
+from .secret_mask import mask as mask_known_secrets
 
 if TYPE_CHECKING:
     from .store import Store
@@ -87,8 +90,9 @@ def _scan(conn: sqlite3.Connection, mask: SecretMask, label: str,
         select = ", ".join(_quote(c) for c in columns)
         try:
             cursor = conn.execute(f"SELECT rowid, {select} FROM {_quote(table)}")
-        except sqlite3.OperationalError:
-            report.skipped_tables.append(prefix + table)  # WITHOUT ROWID
+        except sqlite3.OperationalError:  # e.g. WITHOUT ROWID
+            # The scan's mask may no longer be active when the report is read.
+            report.skipped_tables.append(mask.mask(prefix + table))
             continue
         for row in cursor:
             changed: dict[str, str] = {}
@@ -206,25 +210,51 @@ def _apply_archive(path: Path, mask: SecretMask, report: MaskScanReport) -> None
         conn.close()
 
 
+def _display_table(name: str) -> str:
+    """Quote ambiguous labels and escape names that cannot round-trip on stdout."""
+    # Reports can also be constructed directly. Mask before returning or escaping.
+    name = mask_known_secrets(name)
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+
+    def round_trips(text: str) -> bool:
+        try:
+            # Some codecs, including CP932, encode distinct names to the same bytes.
+            return text.encode(encoding).decode(encoding) == text
+        except UnicodeError:
+            return False
+
+    if (name and name == name.strip() and ',' not in name and '"' not in name
+            and name.isprintable() and round_trips(name)):
+        return name
+
+    quoted = json.dumps(name)
+    # JSON escapes non-ASCII, but even ASCII can be unavailable (e.g. '%' on CP864).
+    for char in set(quoted):
+        if not round_trips(char):
+            quoted = quoted.replace(char, f"\\u{ord(char):04x}")
+    return quoted
+
+
 def format_report(report: MaskScanReport) -> str:
     """Human summary: key names, counts and locations only."""
     lines = [f"Secret masking: {len(report.names)} key name(s) from "
              f"{len(report.files)} file(s)"]
     if not report.rows and not report.unmaskable:
-        lines.append("No stored occurrences of known secret values.")
-        return "\n".join(lines)
-    verb = "Masked" if report.applied else "Found"
-    lines.append(f"{verb} {report.rows} row(s) containing known secret values:")
-    lines.extend(f"  ${name}: {count} occurrence(s)" for name, count in report.by_key.items())
-    if report.by_location:
-        lines.append("By location (rows):")
-        lines.extend(f"  {loc}: {count}" for loc, count in report.by_location.items())
-    if report.unmaskable:
-        lines.append("Identifiers containing a known secret (not rewritten; rename by hand):")
-        lines.extend(f"  {loc}: {count}" for loc, count in report.unmaskable.items())
+        scope = " in scanned tables" if report.skipped_tables else ""
+        lines.append(f"No stored occurrences of known secret values{scope}.")
+    else:
+        verb = "Masked" if report.applied else "Found"
+        lines.append(f"{verb} {report.rows} row(s) containing known secret values:")
+        lines.extend(f"  ${name}: {count} occurrence(s)" for name, count in report.by_key.items())
+        if report.by_location:
+            lines.append("By location (rows):")
+            lines.extend(f"  {loc}: {count}" for loc, count in report.by_location.items())
+        if report.unmaskable:
+            lines.append("Identifiers containing a known secret (not rewritten; rename by hand):")
+            lines.extend(f"  {loc}: {count}" for loc, count in report.unmaskable.items())
     if report.skipped_tables:
-        lines.append("Skipped tables: " + ", ".join(report.skipped_tables))
-    if report.applied:
+        lines.append("Skipped tables: " + ", ".join(map(_display_table, report.skipped_tables)))
+    if report.applied and (report.rows or report.unmaskable):
         lines.append("Snapshots taken before the rewrite (they still hold the old "
                      "values; delete them once you have checked the result):")
         lines.extend(f"  {path}" for path in report.snapshots)

@@ -204,19 +204,13 @@ def test_cursor_installer_dryrun_idempotence_preservation_and_uninstall(cursor):
         assert new_entries[0]["command"].strip()
     assert installed["hooks"]["afterFileEdit"] == original["hooks"]["afterFileEdit"]
     # Exercise the installed native command from Cursor's documented user-hook cwd.
-    # Empty isolated profiles make the authorized bash wrapper deterministic.
-    (cursor.home / ".profile").write_text("")
-    (cursor.home / ".bash_profile").write_text("")
     cursor.configure(enabled=False)
     for event in EVENTS:
         previous = original["hooks"].get(event, [])
         entry = next(entry for entry in installed["hooks"][event] if entry not in previous)
         argv = shlex.split(entry["command"])
-        assert Path(argv[0]).name == "bash"
-        assert "-lc" in argv
-        wrapped = shlex.split(argv[argv.index("-lc") + 1])
-        assert "supervisor-hook" in wrapped
-        assert wrapped[wrapped.index("--adapter") + 1] == "cursor"
+        assert "supervisor-hook" in argv
+        assert argv[argv.index("--adapter") + 1] == "cursor"
         invoked = subprocess.run(argv, input=json.dumps(delivery_payload(cursor, event)),
                                  text=True, capture_output=True, env=cursor.env,
                                  cwd=path.parent, timeout=25)

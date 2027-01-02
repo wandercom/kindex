@@ -31,6 +31,15 @@ _SOURCE_DEFAULTS = {
 }
 _JSON_FIELDS = {"aka", "domains", "prov_who", "extra", "referent"}
 _RETIRED = {"archived", "superseded"}
+# FTS5 unicode61 includes private-use characters (Co) in words.
+_WORD_CHAR = r"\w\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd"
+# Only these combining marks are ignored within a unicode61 token.
+# Others (e.g. U+0338) separate independent OR terms.
+_DIACRITICS = (r"\u0300-\u0304\u0306-\u030c\u030f\u0311\u031b"
+               r"\u0323-\u0328\u032d\u032e\u0330\u0331")
+_LIGATURE = re.compile(r"[\u0587\ufb00-\ufb06\ufb13-\ufb17]")
+_LIGATURE_WORD = re.compile(rf"[{_WORD_CHAR}][{_WORD_CHAR}{_DIACRITICS}]*")
+_PLAIN_WORD = re.compile(r"\w+")
 
 
 class RecallCue(BaseModel):
@@ -209,37 +218,89 @@ def build_cues(store, *, node_ids: list[str] | None = None, limit: int = 100) ->
     return counts
 
 
+def _term_key(word: str) -> str:
+    """Merge simple case equivalents (µ and μ) without expanding ﬁ or ß."""
+    return "".join(folded if len(folded := char.casefold()) == 1 else char.lower()
+                   for char in word)
+
+
+def _mixed_words(query: str):
+    """Keep unicode61 spans intact only where a ligature needs them."""
+    for match in _LIGATURE_WORD.finditer(query):
+        if _LIGATURE.search(match[0]):
+            yield match[0]
+        else:
+            # Pasted bullets and combining marks still separate ordinary OR terms.
+            for part in _PLAIN_WORD.finditer(match[0]):
+                yield part[0]
+
+
 def cue_candidates(store, query: str, *, limit: int = 20,
                    node_filter: Callable[[dict], bool] | None = None) -> list[tuple[str, float]]:
     """Rank unique current sources, with bounded refill after source admission."""
     _limit(limit, 100)
-    tokens = list(dict.fromkeys(re.findall(r"\w+", query.casefold())))[:32]
+    # Preserve the entire query when case folding would expand a Latin or
+    # Armenian ligature. Folding even a neighboring word (ﬁnishing Straße)
+    # can give a normalized competitor an equal match in the OR search.
+    has_ligature = _LIGATURE.search(query)
+    words = (_mixed_words(query) if has_ligature else
+             (match[0] for match in _PLAIN_WORD.finditer(query.casefold())))
+    # Send the first spelling to FTS5 unchanged.
+    distinct: dict[str, str] = {}
+    for word in words:
+        key = _term_key(word) if has_ligature else word
+        distinct.setdefault(key, word)
+        if len(distinct) == 32:
+            break
+    tokens = list(distinct.values())
     if not tokens:
         return []
-    expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
-    try:
-        rows = store.conn.execute(
+
+    # A short document matching only a shared word can outrank the complete
+    # span under BM25. The cue length bounds the single quoted phrase.
+    # Only the OR searches need the 32-term cap.
+    searches = []
+    if has_ligature and len(query) <= 240 and tokens != [query]:
+        # NUL separates indexed words but terminates the FTS5 MATCH expression.
+        searches.append([query.replace("\x00", " ")])
+    searches.append(tokens)
+    if has_ligature:
+        normalized = _LIGATURE_WORD.findall(" ".join(tokens).casefold())
+        fallback = [term for term in dict.fromkeys(normalized) if _term_key(term) not in distinct][:32]
+        if fallback:
+            searches.append(fallback)
+
+    def matching_rows(tokens: list[str], budget: int):
+        expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
+        return store.conn.execute(
             "SELECT f.source_id, s.source_hash, s.generator_version, bm25(recall_cues_fts) AS score "
             "FROM recall_cues_fts AS f JOIN recall_cue_sets AS s ON s.source_id=f.source_id "
-            "WHERE recall_cues_fts MATCH ? ORDER BY score, f.source_id LIMIT 4096",
-            (expression,))
+            "WHERE recall_cues_fts MATCH ? ORDER BY score, f.source_id LIMIT ?",
+            (expression, budget))
+
+    try:
         found: list[tuple[str, float]] = []
         seen: set[str] = set()
-        for row in rows:
-            source_id = row["source_id"]
-            if source_id in seen:
-                continue
-            seen.add(source_id)
-            source = store.peek_node(source_id)
-            if (source is None or source.get("status") in _RETIRED
-                    or row["generator_version"] != GENERATOR_VERSION
-                    or source_fingerprint(source) != row["source_hash"]
-                    or (node_filter is not None and not node_filter(source))):
-                continue
-            # BM25 is used for order; reciprocal accepted rank is finite and positive.
-            found.append((source_id, 1.0 / (len(found) + 1)))
-            if len(found) >= limit:
+        budget = 4096
+        for terms in searches:
+            if not budget:
                 break
+            for row in matching_rows(terms, budget):
+                budget -= 1
+                source_id = row["source_id"]
+                if source_id in seen:
+                    continue
+                seen.add(source_id)
+                source = store.peek_node(source_id)
+                if (source is None or source.get("status") in _RETIRED
+                        or row["generator_version"] != GENERATOR_VERSION
+                        or source_fingerprint(source) != row["source_hash"]
+                        or (node_filter is not None and not node_filter(source))):
+                    continue
+                # BM25 is used for order; reciprocal accepted rank is finite and positive.
+                found.append((source_id, 1.0 / (len(found) + 1)))
+                if len(found) >= limit:
+                    return found
         return found
     except (sqlite3.Error, ValueError, TypeError, KeyError):
         _log.warning("Recall cue retrieval unavailable; ordinary retrieval retained")

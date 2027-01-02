@@ -733,9 +733,10 @@ def test_i2_compact_hook_has_no_direct_persistence_or_accept_reachability():
     reachability is demanded. Reintroducing one forbidden call is the smallest
     mutation that turns this guard red.
     """
-    from kindex.cli import cmd_compact_hook
+    from kindex.cli import _stage_captured, cmd_compact_hook
 
-    tree = ast.parse(inspect.getsource(cmd_compact_hook))
+    # The hook stages through one helper, so the rule covers both.
+    tree = ast.parse(inspect.getsource(cmd_compact_hook) + "\n\n" + inspect.getsource(_stage_captured))
     called = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):

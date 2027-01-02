@@ -270,10 +270,15 @@ def _scope(store, scope):
     return owner
 
 
+def _source_id(value):
+    # Native IDs are opaque. Projection budgets account for their UTF-8 bytes.
+    return _string(value, minimum=1)
+
+
 def _source(node, scope):
     metadata = {key: node.get(key) for key in _META}
     metadata["extra"] = {key: node["extra"][key] for key in _EXTRA if key in node["extra"]}
-    return {"node_id": node["id"], "graph_id": scope["graph_id"], "profile": scope["profile"],
+    return {"node_id": _source_id(node["id"]), "graph_id": scope["graph_id"], "profile": scope["profile"],
             "project_path": scope["project_path"], "source_sha256": _sha(node["content"].encode("utf-8")),
             "metadata_sha256": _d("metadata", metadata), "metadata": metadata}
 
@@ -507,7 +512,7 @@ def _payload(request):
 
 def _source_shape(source, scope):
     _obj(source, ("node_id", "graph_id", "profile", "project_path", "source_sha256", "metadata_sha256", "metadata"))
-    _string(source["node_id"], minimum=1, maximum=256)
+    _source_id(source["node_id"])
     for key in ("graph_id", "profile", "project_path"):
         if source[key] != scope[key]:
             _fail()
@@ -521,12 +526,15 @@ def _source_shape(source, scope):
         _fail()
 
 
-def _entry_shape(entry, scope, bounded=False):
+def _entry_shape(entry, scope, *, for_retention=False):
     _obj(entry, ("entry_id", "kind", "source", "group"))
     if entry["kind"] not in ("whole_source", "retained", "assertion", "episode"):
         _fail()
     _source_shape(entry["source"], scope)
-    _group(entry["group"], kind=entry["kind"], bounded=bounded or entry["kind"] not in ("whole_source",))
+    if for_retention:
+        # Older v1 readers reject the entire register for one oversized ID.
+        _string(entry["source"]["node_id"], minimum=1, maximum=256)
+    _group(entry["group"], kind=entry["kind"], bounded=for_retention or entry["kind"] != "whole_source")
     if entry["kind"] == "whole_source":
         _whole_shape(entry["group"], entry["source"])
     if entry["entry_id"] != _d("group", {"source": entry["source"], "group": entry["group"]}):
@@ -574,7 +582,7 @@ def _register(extra, scope, *, absent=True):
                 _fail()
         for key, record in register["retained"].items():
             _obj(record, ("entry", "captured_at"))
-            _entry_shape(record["entry"], scope, bounded=True)
+            _entry_shape(record["entry"], scope, for_retention=True)
             if key != record["entry"]["entry_id"]:
                 _fail()
             _time(record["captured_at"])
@@ -1026,7 +1034,7 @@ def persist(store, request):
         if entry_id not in entries:
             _fail()
         entry = entries[entry_id]
-        _entry_shape(entry, request["scope"], bounded=True)
+        _entry_shape(entry, request["scope"], for_retention=True)
         selected.append(entry)
 
     def mutate(extra, node, owner):
@@ -1168,6 +1176,10 @@ def organize(store, request):
             if reason:
                 counts[reason] += 1
                 continue
+            # Even omitted records appear in retrieval_ids. Fail the whole
+            # request so a correction peer cannot be delivered on its own.
+            if len(node_id.encode("utf-8")) > 128:
+                _fail("unavailable")
             nodes[node_id] = node
         retrieval_ids = list(nodes)
         relations = evidence_organizer._RELATIONS

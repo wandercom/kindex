@@ -94,6 +94,18 @@ class ModeFingerprint:
     style_observations: Optional[str] = None
 
 
+def _snapshot_fingerprint(notes: ModeFingerprint) -> ModeFingerprint:
+    """Own a copy of each note list, excluding subclass metadata."""
+    return ModeFingerprint(
+        concepts=notes.concepts.copy(),
+        decisions=notes.decisions.copy(),
+        questions=notes.questions.copy(),
+        constraints=notes.constraints.copy(),
+        watches=notes.watches.copy(),
+        style_observations=notes.style_observations,
+    )
+
+
 @dataclass
 class ModePrimer:
     """A conversation-priming artifact."""
@@ -163,7 +175,7 @@ class ModePrimer:
 
 
 def build_extraction_input(name: str, fingerprint: ModeFingerprint) -> str:
-    """Build the input for the LLM primer extraction."""
+    """Format a preview without reserving notes for a future response."""
     parts = [f"Mode name: {name}", ""]
 
     if fingerprint.concepts:
@@ -203,7 +215,7 @@ def build_extraction_input(name: str, fingerprint: ModeFingerprint) -> str:
 
 
 def parse_extraction_output(raw: str, name: str, fingerprint: ModeFingerprint) -> ModePrimer:
-    """Parse the LLM's primer extraction into a ModePrimer."""
+    """Give the completed primer its own copy of the supplied notes."""
     sections = {"primer": "", "boundary": "", "permissions": ""}
     current = None
 
@@ -227,5 +239,20 @@ def parse_extraction_output(raw: str, name: str, fingerprint: ModeFingerprint) -
         primer=sections["primer"].strip(),
         boundary=sections["boundary"].strip(),
         permissions=sections["permissions"].strip(),
-        fingerprint=fingerprint,
+        fingerprint=_snapshot_fingerprint(fingerprint),
     )
+
+
+class ExtractionRequest:
+    """Keep this request with its response, even when mode names repeat."""
+
+    def __init__(self, name: str, fingerprint: ModeFingerprint) -> None:
+        self._name = name
+        self._notes = _snapshot_fingerprint(fingerprint)
+
+    @property
+    def prompt(self) -> str:
+        return build_extraction_input(self._name, self._notes)
+
+    def parse(self, raw: str) -> ModePrimer:
+        return parse_extraction_output(raw, self._name, self._notes)

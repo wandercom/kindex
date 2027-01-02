@@ -40,6 +40,7 @@ def _guard_action_credentials(extra):
 
 from .config import Config
 from .schema import (
+    SEARCH_FENCE,
     ALL_NODE_TYPES,
     CREATE_TABLES,
     RECALL_CUES_SCHEMA,
@@ -297,11 +298,25 @@ def active_lock(node: dict) -> dict | None:
     expires_at = lock.get("expires_at")
     if expires_at:
         try:
-            if datetime.fromisoformat(expires_at) <= datetime.now():
+            if "expires_at_epoch" in lock:
+                expired = lock["expires_at_epoch"] <= datetime.now(timezone.utc).timestamp()
+            else:
+                # Older locks only recorded a local wall-clock deadline.
+                expired = datetime.fromisoformat(expires_at) <= datetime.now()
+            if expired:
                 return None
         except (ValueError, TypeError):
             pass  # unparseable expiry — keep the lock active rather than dropping it
     return lock
+
+
+def _extra_dict(raw: str | None) -> dict:
+    """A stored ``extra`` column as a dict; malformed values read as empty."""
+    try:
+        extra = json.loads(raw or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return extra if isinstance(extra, dict) else {}
 
 
 def node_expired(node: dict, today: str | None = None) -> bool:
@@ -2382,11 +2397,22 @@ class Store:
         rows = self.conn.execute(q, params).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
-    def recent_nodes(self, n: int = 20) -> list[dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM nodes ORDER BY updated_at DESC LIMIT ?", (n,)
-        ).fetchall()
-        return [self._row_to_dict(r) for r in rows]
+    def recent_nodes(self, n: int = 20,
+                     keep: Callable[[dict], bool] | None = None) -> list[dict]:
+        """The ``n`` nodes changed last, or the last ``n`` that ``keep`` admits."""
+        if keep is None:
+            rows = self.conn.execute(
+                "SELECT * FROM nodes ORDER BY updated_at DESC LIMIT ?", (n,)
+            ).fetchall()
+            return [self._row_to_dict(r) for r in rows]
+        kept: list[dict] = []
+        for row in self.conn.execute("SELECT * FROM nodes ORDER BY updated_at DESC"):
+            if len(kept) >= n:
+                break
+            node = self._row_to_dict(row)
+            if keep(node):
+                kept.append(node)
+        return kept
 
     def nodes_with_expiry(self, status: str = "active",
                           limit: int = 1000) -> list[dict]:
@@ -2883,7 +2909,7 @@ class Store:
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
-                "SELECT id, title FROM nodes WHERE id = ?", (node_id,)
+                "SELECT id, title, extra FROM nodes WHERE id = ?", (node_id,)
             ).fetchone()
             if row is None:
                 raise ValueError(f"Node not found: {node_id}")
@@ -2895,6 +2921,11 @@ class Store:
                     WHERE id = ?""",
                 (verified, reviewer, method, valid, invalid, updated, node_id),
             )
+            # A new interval replaces the old end, and the reason for it.
+            if "end_reason" in (extra := _extra_dict(row["extra"])):
+                del extra["end_reason"]
+                conn.execute("UPDATE nodes SET extra = ? WHERE id = ?",
+                             (_jdumps(extra), node_id))
             self._log_in_transaction(
                 conn,
                 "verify_node",
@@ -2997,7 +3028,9 @@ class Store:
         """Record an exclusive valid-time end without deleting the node.
 
         `invalidated_by` is the actor the log names; `asserted_by`, when a
-        caller claimed a different one, is recorded beside it."""
+        caller claimed a different one, is recorded beside it.
+        `disposition_code` is why, in words or a code; it stays on the node so
+        every later read can say why the note ended."""
         from .trust import normalize_rfc3339, validate_interval
 
         actor = _clean_audit_text(invalidated_by, field="invalidated_by")
@@ -3012,15 +3045,16 @@ class Store:
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
-                "SELECT id, title, valid_at FROM nodes WHERE id = ?", (node_id,)
+                "SELECT id, title, valid_at, extra FROM nodes WHERE id = ?", (node_id,)
             ).fetchone()
             if row is None:
                 raise ValueError(f"Node not found: {node_id}")
             _, invalid = validate_interval(row["valid_at"], invalid)
             updated = _utc_now()
             conn.execute(
-                "UPDATE nodes SET invalid_at = ?, updated_at = ? WHERE id = ?",
-                (invalid, updated, node_id),
+                "UPDATE nodes SET invalid_at = ?, extra = ?, updated_at = ? WHERE id = ?",
+                (invalid, _jdumps({**_extra_dict(row["extra"]), "end_reason": code}),
+                 updated, node_id),
             )
             self._log_in_transaction(
                 conn,
@@ -3129,8 +3163,15 @@ class Store:
         source_digest: str,
         now: str | None = None,
         ttl_days: int | None = None,
+        waiting_in: tuple[str, str] | None = None,
     ) -> str:
-        """Atomically stage one automatic extraction for human/agent review."""
+        """Atomically stage one automatic extraction for human/agent review.
+
+        ``waiting_in`` is a meta key and a note's id, for a caller that keeps the
+        notes it has yet to stage under ``unstaged`` there. The note leaves that
+        list in the transaction that stages it. If it has left already, another
+        caller dealt with it: nothing is staged and the answer is ``""``.
+        """
         from .trust import normalize_rfc3339, parse_rfc3339
 
         clean_title = _clean_capture_text(
@@ -3192,8 +3233,20 @@ class Store:
                     WHERE payload_digest = ? AND status IN ('pending', 'conflicted')""",
                 (payload_digest,),
             ).fetchone()
+            if waiting_in is not None:
+                key, waiting_id = waiting_in
+                state = json.loads(self.get_meta(key) or "{}")
+                waiting = state.get("unstaged", [])
+                state["unstaged"] = [note for note in waiting if note["id"] != waiting_id]
+                if len(state["unstaged"]) == len(waiting):
+                    conn.rollback()
+                    return ""
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    (key, redact_serialized(json.dumps(state))),
+                )
             if existing is not None:
-                conn.rollback()
+                conn.commit()
                 return existing["id"]
             conn.execute(
                 """INSERT INTO capture_candidates
@@ -4027,8 +4080,8 @@ class Store:
             fts_fence = "1=1"
             like_fence = "1=1"
         else:
-            fts_fence = "n.status NOT IN ('archived', 'superseded')"
-            like_fence = "status NOT IN ('archived', 'superseded')"
+            fts_fence = SEARCH_FENCE.format(prefix="n.")
+            like_fence = SEARCH_FENCE.format(prefix="")
         # Build FTS5 query: quoted phrase OR individual tokens
         phrase = " ".join(tokens)
         safe_phrase = phrase.replace('"', '""')
@@ -4686,44 +4739,37 @@ class Store:
         return self._row_to_dict(row) if row is not None else None
 
     def active_watches(self) -> list[dict]:
-        """Get all active watches that haven't expired."""
-        now = _now()[:10]  # YYYY-MM-DD
+        """Get all active watches that still hold."""
+        from .trust import holds
+
         rows = self.conn.execute(
             """SELECT * FROM nodes WHERE type = 'watch' AND status = 'active'
                ORDER BY weight DESC"""
         ).fetchall()
-        result = []
-        for r in rows:
-            d = self._row_to_dict(r)
-            extra = d.get("extra")
-            expires = extra.get("expires", "") if isinstance(extra, dict) else ""
-            # Include if no (valid) expiry or not yet expired — a watch
-            # with malformed extra still surfaces rather than crashing
-            # every operational pull.
-            if not isinstance(expires, str) or not expires or expires >= now:
-                result.append(d)
-        return result
+        return [watch for row in rows if holds(watch := self._row_to_dict(row))]
 
     def active_constraints(self, trigger: str | None = None) -> list[dict]:
-        """Get active constraints, optionally filtered by trigger."""
-        if trigger:
-            return self.nodes_by_trigger(trigger, node_type="constraint")
-        return self.all_nodes(node_type="constraint", status="active")
+        """Get active constraints that still hold, optionally filtered by trigger."""
+        return self._holding("constraint", trigger)
 
     def active_checkpoints(self, trigger: str | None = None) -> list[dict]:
-        """Get active checkpoints, optionally filtered by trigger."""
-        if trigger:
-            return self.nodes_by_trigger(trigger, node_type="checkpoint")
-        return self.all_nodes(node_type="checkpoint", status="active")
+        """Get active checkpoints that still hold, optionally filtered by trigger."""
+        return self._holding("checkpoint", trigger)
+
+    def _holding(self, node_type: str, trigger: str | None = None) -> list[dict]:
+        from .trust import holds
+
+        rows = (self.nodes_by_trigger(trigger, node_type=node_type) if trigger
+                else self.all_nodes(node_type=node_type, status="active"))
+        return [node for node in rows if holds(node)]
 
     def operational_summary(self, trigger: str | None = None,
                             owner: str | None = None) -> dict:
-        """Summary of all active operational nodes."""
+        """Summary of all active operational nodes that still hold."""
         constraints = self.active_constraints(trigger)
         checkpoints = self.active_checkpoints(trigger)
         watches = self.active_watches()
-        directives = [d for d in self.all_nodes(node_type="directive", status="active")
-                      if not unconfirmed_digest_directive(d)]
+        directives = [d for d in self._holding("directive") if not unconfirmed_digest_directive(d)]
 
         if owner:
             watches = [w for w in watches if (w.get("extra") or {}).get("owner") == owner]

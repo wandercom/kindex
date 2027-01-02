@@ -196,6 +196,8 @@ def main() -> None:
         root = Path(tmp)
         questions, workload = conversation_files(a.locomo, a.conversation, root / "conversations")
         questions = questions[: a.questions]
+        if not questions:
+            raise SystemExit("no questions to benchmark after excluding category 5 and applying --questions")
         (root / "questions.json").write_text(json.dumps(questions))
         report["workload"] = {"locomo_conversation": a.conversation, "sha256": workload,
                               "sessions": len(list((root / "conversations").iterdir())),
@@ -274,7 +276,7 @@ def main() -> None:
                                            "first_text_seconds": summary(firsts[name], 2) if firsts[name] else None,
                                            "answered": len(times[name]), "failed": failed[name],
                                            "model": tokens,
-                                           "per_question": {k: round(v / len(questions)) for k, v in tokens.items()}}
+                                           "per_question": {k: v / len(questions) for k, v in tokens.items()}}
     text = json.dumps(report, indent=2)
     print(text)
     if a.out:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import json
 import os
@@ -80,15 +81,24 @@ class ConfigResolutionError(ValueError):
 
 
 def _config(args):
-    from .config import load_config
+    from functools import partial
+
+    from .config import GraphNotChosenError, launch_config, load_config
+
+    where = (getattr(args, "config", None), getattr(args, "project_path", None), getattr(args, "profile", None))
+    data_dir = getattr(args, "data_dir", None)
     try:
-        cfg = load_config(
-            getattr(args, "config", None),
-            project_path=getattr(args, "project_path", None),
-            profile=getattr(args, "profile", None),
-            data_dir=getattr(args, "data_dir", None),
-        )
+        # Scheduler entries cover every graph, so they have none to choose.
+        if str(getattr(args, "command", "")).startswith("setup-"):
+            load = partial(load_config, graph=False)
+        elif _is_hook_surface(args) and args.command not in ("cron", "remind"):
+            load = launch_config
+        else:
+            load = load_config
+        cfg = load(*where, data_dir)
     except ValueError as e:
+        if isinstance(e, GraphNotChosenError) and _is_hook_surface(args):
+            raise  # main() says it and exits 0
         # Unknown profile, ambiguous scope, or otherwise invalid config.
         raise ConfigResolutionError(str(e)) from e
     return cfg
@@ -188,6 +198,8 @@ def cmd_search(args):
     # the fence note reflects the same filter set the results use.
     fenced_nodes = fence_stats.get("fenced_nodes", [])
 
+    post_filters = []
+
     # --tags: filter by tag membership
     if getattr(args, "tags", None):
         filter_tags = {t.strip().lower() for t in args.tags.split(",") if t.strip()}
@@ -195,8 +207,7 @@ def cmd_search(args):
         def _tag_match(r):
             return bool(filter_tags & {d.lower() for d in (r.get("domains") or [])})
 
-        results = [r for r in results if _tag_match(r)]
-        fenced_nodes = [r for r in fenced_nodes if _tag_match(r)]
+        post_filters.append(_tag_match)
 
     # --mine: filter to nodes owned by current user
     if getattr(args, "mine", False):
@@ -208,8 +219,10 @@ def cmd_search(args):
             owner = extra.get("owner") if isinstance(extra, dict) else None
             return me in (r.get("prov_who") or []) or owner == me
 
-        results = [r for r in results if _mine_match(r)]
-        fenced_nodes = [r for r in fenced_nodes if _mine_match(r)]
+        post_filters.append(_mine_match)
+
+    results, fenced_nodes = ([r for r in rows if all(match(r) for match in post_filters)]
+                             for rows in (results, fenced_nodes))
 
     # The fence note is derived in a single place both surfaces call (R3.1).
     from .retrieve import build_fence_note
@@ -221,8 +234,21 @@ def cmd_search(args):
         from .retrieve import build_trust_note
         trust_note = build_trust_note(fence_stats.get("trusted_omissions"))
 
+    # Matches that no longer hold are named, never quietly left out.
+    # Trusted-only recall admits none; its own note counts what it withheld.
+    from .retrieve import admission, ended_lines, ended_matches, ended_section
+    from .trust import state_of
+    admits = admission(store, tags=(args.tags or "").split(",") if hasattr(args, "tags") else (),
+                       trusted_at=evaluation_time if trusted_only else None)
+    ended = [] if trusted_only else ended_matches(
+        store, query, results, top_k=args.top_k,
+        node_filter=lambda r: all(match(r) for match in post_filters))
+    ended_text = ended_section(ended_lines(store, ended, admits=admits), len(ended))
+
     if not results:
-        print("No results.", file=sys.stderr)
+        print("No current notes match." if ended_text else "No results.", file=sys.stderr)
+        if ended_text:
+            print(ended_text, file=sys.stderr if args.json else sys.stdout)
         if fence_note:
             if args.json:
                 print(fence_note, file=sys.stderr)
@@ -236,6 +262,7 @@ def cmd_search(args):
         out = [{
             "id": r["id"], "type": r["type"], "title": r["title"],
             "weight": r["weight"], "rrf_score": r.get("rrf_score", 0),
+            "state": state_of(store, r, admits=admits).text(),
             "standing": r.get("standing", "unruled"),
             "kinbase": (r.get("extra") or {}).get("kinbase"),
             "kinbase_unknowns": r.get("kinbase_unknowns", []),
@@ -244,6 +271,8 @@ def cmd_search(args):
                       for e in r.get("edges_out", [])],
         } for r in results]
         print(_dumps(out, indent=2))
+        if ended_text:
+            print(ended_text, file=sys.stderr)
         if fence_note:
             print(fence_note, file=sys.stderr)
     else:
@@ -255,7 +284,7 @@ def cmd_search(args):
             content = (r.get("content") or "")[:200]
             edges = r.get("edges_out", [])
 
-            print(f"## [{ntype}] {title} (w={weight:.2f})")
+            print(f"## [{ntype}] {title} (w={weight:.2f}){state_of(store, r, admits=admits).mark()}")
             if content:
                 print(f"  {content}")
             from .kinbase import evidence_note
@@ -265,6 +294,8 @@ def cmd_search(args):
                 connected = ", ".join(e.get("to_title", e["to_id"]) for e in edges[:5])
                 print(f"  → {connected}")
             print()
+        if ended_text:
+            print(ended_text)
         if fence_note:
             print(fence_note)
         if trust_note:
@@ -312,16 +343,24 @@ def cmd_context(args):
         fence_stats=fence_stats,
     )
 
+    from .retrieve import ended_matches
+    ended = [] if trusted_only else ended_matches(store, topic, results, top_k=args.depth or 10)
+
     if args.format == "json":
+        from .trust import state_of
         tier = level or auto_select_tier(tokens)
-        print(_dumps({"query": topic, "level": tier, "results": [{
-            "id": r["id"], "title": r["title"], "type": r["type"],
-        } for r in results]}, indent=2))
+
+        def rows(nodes):
+            return [{"id": r["id"], "title": r["title"], "type": r["type"],
+                     "state": state_of(store, r).text()} for r in nodes]
+
+        print(_dumps({"query": topic, "level": tier, "results": rows(results),
+                      "ended": rows(ended)}, indent=2))
     else:
         block = format_context_block(store, results, query=topic,
                                      level=level, max_tokens_approx=tokens,
                                      trusted_only=trusted_only,
-                                     evaluation_time=evaluation_time)
+                                     evaluation_time=evaluation_time, ended=ended)
         if trusted_only:
             from .retrieve import build_trust_note
             block = block.rstrip() + "\n" + build_trust_note(
@@ -713,8 +752,16 @@ def cmd_add(args):
     creates the node directly with metadata from flags.
     For knowledge types, runs the extraction pipeline — unless a referent
     binding is supplied, which implies direct creation (extraction would
-    rewrite the claim and decouple it from what it was bound to).
+    rewrite the claim and decouple it from what it was bound to) or an end
+    date is, for the same reason.
     """
+    if args.expires is not None:  # An empty one (an unset shell variable) is refused too.
+        from .store import _validate_expires
+        try:
+            _validate_expires(args.expires)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(2)
     store = _store(args)
     ledger, cfg = _ledger(args)
     content = " ".join(args.note)
@@ -768,9 +815,9 @@ def cmd_add(args):
         store.close()
         return
 
-    # A referent-bound claim is created directly: extraction would rewrite
-    # the text and decouple the claim from the state it was bound to.
-    if binding:
+    # A bound or dated claim is created directly: extraction would rewrite the
+    # text, decoupling the claim from the state or the end date it was given.
+    if binding or args.expires:
         nid = store.add_node(
             title=content[:60].strip() or content,
             content=content,
@@ -780,11 +827,14 @@ def cmd_add(args):
             prov_activity="manual-add",
             prov_source="cli",
             prov_who=[current_user],
+            extra={"expires": args.expires} if args.expires else {},
             **binding,
         )
         ref = binding.get("referent") or {}
-        bound = ref.get("path") or ref.get("url") or "clocks only"
-        print(f"  Added (bound to {bound}): {content[:60]} ({nid})")
+        notes = [f"bound to {ref.get('path') or ref.get('url') or 'clocks only'}"] if binding else []
+        if args.expires:
+            notes.append(f"holds until {args.expires}")
+        print(f"  Added ({', '.join(notes)}): {content[:60]} ({nid})")
         store.close()
         return
 
@@ -966,14 +1016,18 @@ def cmd_show(args):
 
     edges_out = store.edges_from(node["id"])
     edges_in = store.edges_to(node["id"])
+    from .trust import state_of
+    state = state_of(store, node).text()
 
     if args.json:
+        node["state"] = state
         node["edges_out"] = edges_out
         node["edges_in"] = edges_in
         print(_dumps(node, indent=2))
     else:
         print(f"# {node['title']} [{node['type']}]")
         print(f"**ID:** {node['id']}")
+        print(f"**State:** {state}")
         print(f"**Weight:** {node['weight']:.2f}")
         print(f"**Status:** {node['status']}")
         print(f"**Tags:** {', '.join(node.get('tags') or node.get('domains') or [])}")
@@ -1032,13 +1086,18 @@ def cmd_list(args):
         nodes = [n for n in nodes if me in (n.get("prov_who") or [])
                  or (n.get("extra") or {}).get("owner") == me]
 
+    from .retrieve import admission
+    from .trust import state_of
+    admits = admission(store, tags=tag_list or (), every_tag=True)
     if args.json:
         print(_dumps([{"id": n["id"], "type": n["type"], "title": n["title"],
-                        "weight": n["weight"], "status": n["status"]}
+                        "weight": n["weight"], "status": n["status"],
+                        "state": state_of(store, n, admits=admits).text()}
                        for n in nodes], indent=2))
     else:
         for n in nodes:
-            print(f"  [{n['type'][:4]:4s}] {n['title'][:50]:50s} w={n['weight']:.2f}  {n['id']}")
+            print(f"  [{n['type'][:4]:4s}] {n['title'][:50]:50s} w={n['weight']:.2f}  {n['id']}"
+                  f"{state_of(store, n, admits=admits).mark()}")
 
     store.close()
 
@@ -1046,10 +1105,11 @@ def cmd_list(args):
 def cmd_recent(args):
     store = _store(args)
     nodes = store.recent_nodes(n=args.n)
+    from .trust import state_of
 
     for n in nodes:
         when = n.get("updated_at", "")[:16]
-        print(f"  {when}  [{n['type'][:4]}] {n['title'][:50]}  {n['id']}")
+        print(f"  {when}  [{n['type'][:4]}] {n['title'][:50]}  {n['id']}{state_of(store, n).mark()}")
 
     store.close()
 
@@ -1057,11 +1117,12 @@ def cmd_recent(args):
 def cmd_orphans(args):
     store = _store(args)
     orphans = store.orphans()
+    from .trust import state_of
 
     if orphans:
         print(f"{len(orphans)} semantic orphan(s):")
         for n in orphans:
-            print(f"  {n['id']}  [{n['type']}] {n['title']}")
+            print(f"  {n['id']}  [{n['type']}] {n['title']}{state_of(store, n).mark()}")
     else:
         print("No semantic orphans. Graph health: good.")
 
@@ -1085,6 +1146,7 @@ def cmd_status(args):
     operational_types = {"constraint", "directive", "checkpoint", "watch"}
     if trigger or filter_type in operational_types:
         ops = store.operational_summary(trigger=trigger, owner=owner)
+        from .trust import state_of
 
         if args.json:
             print(_dumps({
@@ -1117,7 +1179,7 @@ def cmd_status(args):
                     extra = n.get("extra") or {}
                     action = extra.get("action", "warn")
                     trig = extra.get("trigger", "")
-                    print(f"  [{action:5s}] {n['title'][:60]}")
+                    print(f"  [{action:5s}] {n['title'][:60]}{state_of(store, n).mark()}")
                     if trig:
                         print(f"         trigger: {trig}")
                 print()
@@ -1126,7 +1188,7 @@ def cmd_status(args):
                 print(f"## Checkpoints ({len(ops['checkpoints'])})")
                 for n in ops["checkpoints"]:
                     trig = (n.get("extra") or {}).get("trigger", "")
-                    print(f"  [ ] {n['title'][:60]}")
+                    print(f"  [ ] {n['title'][:60]}{state_of(store, n).mark()}")
                     if trig:
                         print(f"      trigger: {trig}")
                 print()
@@ -2474,12 +2536,11 @@ def cmd_compact_hook(args):
         from .ingest import _extract_session_text_since
         read_state_key = "compact_hook.read." + hashlib.sha256(
             str(tpath).encode("utf-8")).hexdigest()[:32]
-        try:
-            read_state = json.loads(store.get_meta(read_state_key) or "{}")
-        except (TypeError, ValueError):
-            read_state = {}
-        if not isinstance(read_state, dict):
-            read_state = {}
+        read_state = _read_capture_state(store, read_state_key)
+        # Notes an earlier run extracted and could not store: its cursor is
+        # past the text they came from, so this is what brings them back.
+        _stage_captured(store, cfg, read_state_key, read_state.pop("unstaged", []))
+        seen = dict(read_state)
         start = int(read_state.get("offset", 0) or 0)
         try:
             if Path(tpath).stat().st_size < start:
@@ -2499,17 +2560,18 @@ def cmd_compact_hook(args):
             # Too little to extract. Keep it for the next turn unless the
             # read stopped short of the end (a long stretch with no assistant
             # text), which is skipped rather than re-read every turn.
-            if not at_end:
-                _save_capture_state(store, read_state_key, topic, offset=next_offset)
-            elif topic != read_state.get("topic", ""):
-                _save_capture_state(store, read_state_key, topic, **{
-                    k: v for k, v in read_state.items() if k != "topic"})
+            if not at_end or topic != read_state.get("topic", ""):
+                if not at_end:
+                    read_state["offset"] = next_offset
+                    read_state.pop("digest", None)
+                read_state["topic"] = topic
+                _save_capture_cursor(store, cfg, read_state_key, seen, read_state)
             _emit_compact_context(store, args, topic)
             store.close()
             return
         if text_digest == read_state.get("digest"):
-            _save_capture_state(store, read_state_key, topic,
-                                offset=next_offset, digest=text_digest)
+            read_state.update(offset=next_offset, topic=topic)
+            _save_capture_cursor(store, cfg, read_state_key, seen, read_state)
             _emit_compact_context(store, args, topic)
             store.close()
             return
@@ -2540,72 +2602,178 @@ def cmd_compact_hook(args):
         return
 
     import hashlib
+    import uuid
 
     source_digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    captured = [dict(note, id=uuid.uuid4().hex, source_digest=source_digest)
+                for note in _captured_notes(extraction)]
     if read_state_key:
-        _save_capture_state(store, read_state_key, topic,
-                            offset=next_offset, digest=source_digest)
-    staged_ids: list[str] = []
-    proposals = extraction.get("connections", [])
-    if not isinstance(proposals, list):
-        proposals = []
-    concepts = extraction.get("concepts", [])
-    if not isinstance(concepts, list):
-        concepts = []
-    capture_instant = operation_now()
-    for concept in concepts:
-        if not isinstance(concept, dict):
-            continue
-        # Keyword fallback emits title-only concepts (useful for linking,
-        # not worth staging) — never create content-empty candidates.
-        content = concept.get("content") or ""
-        title = concept.get("title") or ""
-        if not isinstance(content, str) or not content.strip() or not isinstance(title, str):
-            continue
-        title_key = title.strip().casefold()
-        related_proposals = [
-            proposal for proposal in proposals
-            if isinstance(proposal, dict)
-            and (
-                str(proposal.get("from_title", "")).strip().casefold() == title_key
-                or str(proposal.get("to_title", "")).strip().casefold() == title_key
-            )
-        ]
-        try:
-            staged_ids.append(
-                store.add_capture_candidate(
-                    title=title,
-                    content=content,
-                    node_type=concept.get("type", "concept"),
-                    domains=concept.get("domains", []),
-                    connections=related_proposals,
-                    source_digest=source_digest,
-                    now=capture_instant,
-                )
-            )
-        except Exception as exc:
-            # Host compaction must continue, and failure must never fall back to
-            # durable node/edge creation.
-            try:
-                from .config import record_degraded
-                record_degraded("compact-hook-candidate", exc, config=cfg)
-            except Exception:
-                pass
-
-    count = len(staged_ids)
+        # The cursor moves past this text now, so what was found in it moves
+        # with it until each note is stored. Extracting again instead would be
+        # paid for twice and could word the same notes differently.
+        read_state.update(offset=next_offset, digest=source_digest, topic=topic)
+        if not _save_capture_cursor(store, cfg, read_state_key, seen, read_state, waiting=captured):
+            captured = []  # still in the transcript, or another run has them
+    count = _stage_captured(store, cfg, read_state_key, captured)
 
     # Output context at executive level for re-injection after compaction
-    if count > 0:
-        print(f"# Kindex: staged {count} capture candidate(s) for review.")
     _emit_compact_context(store, args, topic, force=count > 0)
 
     store.close()
 
 
-def _save_capture_state(store, key: str, topic: str, **fields) -> None:
-    if topic:
-        fields["topic"] = topic
-    store.set_meta(key, json.dumps(fields))
+def _capture_title(text) -> str:
+    """Text as a capture title: one line, as long as the store allows."""
+    from .store import _CAPTURE_TITLE_LIMIT
+    return " ".join(text.split())[:_CAPTURE_TITLE_LIMIT].strip() if isinstance(text, str) else ""
+
+
+def _captured_notes(extraction: dict) -> list[dict]:
+    """Everything the extraction found, as arguments for a capture candidate.
+
+    A decision or question often is its own whole text, so that stands in for
+    a missing rationale or context.
+    """
+    def found(kind: str) -> list[dict]:
+        items = extraction.get(kind, [])
+        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+    links = [dict(link, from_title=_capture_title(link.get("from_title")),
+                  to_title=_capture_title(link.get("to_title")))
+             for link in found("connections")]
+    notes = []
+
+    def keep(title, content, node_type, item: dict) -> None:
+        # Keyword fallback emits title-only concepts (useful for linking,
+        # not worth staging) — never create content-empty candidates.
+        title = _capture_title(title)
+        if not title or not isinstance(content, str) or not content.strip():
+            return
+        key = title.casefold()
+        notes.append({
+            "title": title, "content": content, "node_type": node_type,
+            "domains": item.get("domains", []),
+            "connections": [link for link in links
+                            if key in (link["from_title"].casefold(), link["to_title"].casefold())]})
+
+    for item in found("concepts"):
+        keep(item.get("title"), item.get("content"), item.get("type", "concept"), item)
+    for item in found("decisions"):
+        title = item.get("title")
+        keep(title, item.get("statement") or item.get("rationale") or title, "decision", item)
+    for item in found("questions"):
+        # The title is one line of limited length; the content has it all.
+        keep(item.get("question"), "\n\n".join(
+            part for part in (item.get("question"), item.get("context"))
+            if isinstance(part, str) and part.strip()), "question", item)
+    return notes
+
+
+def _stage_captured(store, cfg, state_key: str, notes: list[dict]) -> int:
+    """Stage ``notes`` for review, say what became of them, and return how many
+    were staged. Those the store could not take stay on the list saved under
+    ``state_key``, for the next run.
+
+    A note is staged only while it is on that list, and leaves it in the same
+    transaction. So two runs at once stage it once, and never after a reviewer
+    turned it down.
+
+    Host compaction must continue, and failure must never fall back to durable
+    node/edge creation.
+    """
+    staged, waiting, refused = 0, 0, 0
+    instant = operation_now()
+    for note in notes:
+        fields = {name: value for name, value in note.items() if name != "id"}
+        try:
+            staged += bool(store.add_capture_candidate(
+                **fields, now=instant, waiting_in=(state_key, note["id"]) if state_key else None))
+        except (OSError, sqlite3.Error) as exc:
+            waiting += 1
+            _record_capture_failure(exc, cfg)
+        except Exception as exc:
+            refused += not state_key or _drop_waiting_note(store, cfg, state_key, note["id"])
+            _record_capture_failure(exc, cfg)
+    if not state_key:
+        waiting, refused = 0, refused + waiting
+
+    if staged:
+        print(f"# Kindex: staged {staged} capture candidate(s) for review.")
+    if waiting:
+        _say_captures_wait(waiting)
+    if refused:
+        print(f"# Kindex: {refused} captured note(s) were not saved; `kin doctor` says why.")
+    return staged
+
+
+def _say_captures_wait(count: int) -> None:
+    print(f"# Kindex: {count} captured note(s) could not be stored yet; the next run tries again.")
+
+
+def _record_capture_failure(exc: Exception, cfg) -> None:
+    try:
+        from .config import record_degraded
+        record_degraded("compact-hook-candidate", exc, config=cfg)
+    except Exception:
+        pass
+
+
+def _read_capture_state(store, key: str) -> dict:
+    """How far the compact hook read a transcript (``offset``, ``digest``,
+    ``topic``), and the notes it has yet to stage (``unstaged``)."""
+    try:
+        state = json.loads(store.get_meta(key) or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+@contextlib.contextmanager
+def _changing_capture_state(store, key: str):
+    """That state, read and written back in one transaction: a Stop and a
+    PreCompact hook can work on one transcript at once."""
+    store.conn.execute("BEGIN IMMEDIATE")
+    try:
+        state = _read_capture_state(store, key)
+        yield state
+        store.set_meta(key, json.dumps({name: value for name, value in state.items() if value}))
+    except BaseException:
+        store.conn.rollback()
+        raise
+
+
+def _save_capture_cursor(store, cfg, key: str, seen: dict, cursor: dict,
+                         waiting: list[dict] | None = None) -> bool:
+    """Move the cursor from ``seen`` to ``cursor``, with the notes found on the
+    way put on the waiting list. False if that was not saved: the store failed,
+    or another run has moved the cursor since, and its notes are the ones kept."""
+    try:
+        with _changing_capture_state(store, key) as state:
+            unstaged = state.pop("unstaged", [])
+            unmoved = state == seen
+            if unmoved:
+                state.clear()
+                state.update(cursor)
+                unstaged = unstaged + (waiting or [])
+            state["unstaged"] = unstaged
+        return unmoved
+    except (OSError, sqlite3.Error) as exc:
+        _record_capture_failure(exc, cfg)
+        if waiting:
+            _say_captures_wait(len(waiting))
+        return False
+
+
+def _drop_waiting_note(store, cfg, key: str, note_id: str) -> bool:
+    """Take a refused note off the list; False if another run already had."""
+    try:
+        with _changing_capture_state(store, key) as state:
+            unstaged = state.get("unstaged", [])
+            state["unstaged"] = [note for note in unstaged if note["id"] != note_id]
+        return len(state["unstaged"]) < len(unstaged)
+    except (OSError, sqlite3.Error) as exc:
+        _record_capture_failure(exc, cfg)
+        return True
 
 
 def _topic_line(text: str) -> str:
@@ -2644,14 +2812,15 @@ def _emit_compact_context(store, args, topic: str, *, force: bool = False) -> No
     """
     if not (force or getattr(args, "emit_context", False)) or not topic:
         return
-    from .retrieve import format_context_block, hybrid_search
+    from .retrieve import ended_matches, format_context_block, hybrid_search
     from .vectors import EmbeddingFingerprintMismatch
     try:
         results = hybrid_search(store, topic, top_k=5)
     except EmbeddingFingerprintMismatch as exc:
         print(f"Optional context unavailable: {exc}", file=sys.stderr)
         return
-    print(format_context_block(store, results, query=topic, level="executive"))
+    print(format_context_block(store, results, query=topic, level="executive",
+                               ended=ended_matches(store, topic, results, top_k=5)))
 
 
 # ── prime ─────────────────────────────────────────────────────────────
@@ -3619,7 +3788,8 @@ def _profile_create(args):
         print("Error: --data-dir is required for profile create", file=sys.stderr)
         sys.exit(2)
 
-    from .config import _global_write_path, _resolve_path
+    from .config import (_config_unreadable, _effective_global_paths, _global_write_path, _resolve_path,
+                         _settings_at)
 
     # An explicit --config is the write target (mirrors `kin config set`);
     # otherwise fall through to the global kin.yaml discovery.
@@ -3634,14 +3804,26 @@ def _profile_create(args):
             sys.exit(1)
 
     # Round-trip the existing yaml: load, modify, dump — unknown keys survive.
-    data = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path.exists() else {}
-    profiles = data.get("profiles") or {}
+    # What can't be read may hold profiles, so this may not be the first.
+    try:
+        found = next(filter(None, map(_settings_at, [path] if explicit else _effective_global_paths())), None)
+        data = found[1] if found else {}
+        profiles = {} if data.get("profiles") is None else data["profiles"]
+        if not isinstance(profiles, dict):
+            raise _config_unreadable(path, "`profiles` is not a mapping")
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     if name in profiles:
         print(f"Error: profile '{name}' already exists in {path}", file=sys.stderr)
         sys.exit(1)
 
     roots = [r.strip() for r in (getattr(args, "roots", None) or "").split(",")
              if r.strip()]
+    if not profiles or getattr(args, "set_default", False):
+        # Before the first profile no launch could select one, so there is no
+        # earlier choice to ask about.
+        data["default_graph_confirmed"] = True
     profiles[name] = {"data_dir": profile_data_dir, "roots": roots}
     data["profiles"] = profiles
     if getattr(args, "set_default", False):
@@ -3950,8 +4132,13 @@ def cmd_ask(args):
     # Once the answer pipeline has run, its failure is not followed by another
     # model call: that would charge again and repeat any text already shown.
     attempted = cfg.llm.enabled
+    from .retrieve import (ended_lines, ended_matches, ended_section, format_context_block,
+                           hybrid_search)
     if result is not None:
         print("" if result.streamed else result.answer)
+        ended = ended_matches(store, question, [])
+        if ended:
+            print(f"\n{ended_section(ended_lines(store, ended), len(ended))}")
         if result.omitted or result.truncated:
             print(f"Note: {result.omitted} retrieved item(s) did not fit in the context"
                   f"{f' and {result.truncated} were shortened' if result.truncated else ''} "
@@ -3960,8 +4147,6 @@ def cmd_ask(args):
         return
 
     qtype = _classify_question(question)
-
-    from .retrieve import format_context_block, hybrid_search
 
     # Adjust top_k based on question type
     top_k_map = {
@@ -3973,9 +4158,15 @@ def cmd_ask(args):
     top_k = top_k_map.get(qtype, 10)
 
     results = hybrid_search(store, question, top_k=top_k)
+    ended = ended_matches(store, question, results, top_k=top_k)
+    ended_text = ended_section(ended_lines(store, ended), len(ended))
 
     if not results:
-        print("No relevant knowledge found.", file=sys.stderr)
+        if ended:
+            print("No current notes match.", file=sys.stderr)
+            print(ended_text)
+        else:
+            print("No relevant knowledge found.", file=sys.stderr)
         store.close()
         return
 
@@ -3985,6 +4176,8 @@ def cmd_ask(args):
 
     if answer:
         print(answer)
+        if ended:
+            print(f"\n{ended_text}")
     else:
         # Fallback: show classified context
         level_map = {
@@ -3994,7 +4187,7 @@ def cmd_ask(args):
             "exploratory": "abridged",
         }
         level = level_map.get(qtype, "abridged")
-        block = format_context_block(store, results, query=question, level=level)
+        block = format_context_block(store, results, query=question, level=level, ended=ended)
         reason = "No answer drafted" if attempted else "No LLM available"
         print(f"[{qtype} question] ({reason} — showing search results)\n")
         print(block)
@@ -4665,6 +4858,8 @@ def _cmd_task(args, store):
             max_priority=getattr(args, "priority", None),
             limit=getattr(args, "limit", 20),
         )
+        from .trust import with_state
+        tasks = with_state(store, tasks)
         if getattr(args, "json", False):
             print(_dumps(tasks))
         elif not tasks:
@@ -4679,6 +4874,8 @@ def _cmd_task(args, store):
             raise ValueError("Usage: kin task show --task-id <id>")
         node = store.get_node(task_id)
         if node and node.get("type") == "task":
+            from .trust import with_state
+            [node] = with_state(store, [node])
             if getattr(args, "json", False):
                 print(_dumps(node))
             else:
@@ -4813,6 +5010,8 @@ def _cmd_task(args, store):
         seed_ids = [r["id"] for r in results]
 
         tasks = nearby_tasks(store, seed_ids, max_hops=2)
+        from .trust import with_state
+        tasks = with_state(store, tasks)
         if getattr(args, "json", False):
             print(_dumps(tasks))
         elif not tasks:
@@ -5094,7 +5293,9 @@ def cmd_mode(args):
             print("Usage: kin mode show <name>", file=sys.stderr)
             store.close()
             return
+        from .trust import with_state
         mode = get_mode(store, name)
+        [mode] = with_state(store, [mode]) if mode else [None]
         default = DEFAULT_MODES.get(name) if not mode else None
         print(format_mode_detail(name, mode=mode, default=default))
 
@@ -5587,6 +5788,12 @@ def cmd_prompt_check(args):
     Outputs plain text to stdout that Claude Code adds as visible context.
     Designed to be fast (<2s). Outputs nothing if no reminders are due.
     """
+    from contextlib import ExitStack
+    with ExitStack() as on_exit:
+        _prompt_check(args, on_exit)
+
+
+def _prompt_check(args, on_exit):
     import time
 
     # Measured from process start: the host's two seconds include the shell
@@ -5605,11 +5812,14 @@ def cmd_prompt_check(args):
     strict_scope = bool(getattr(args, "conversation_id", None))
 
     # Conversation-attention checks are separate from time-due reminders.
-    attention_lines: list[str] = []
+    # A failed section is skipped and recorded once the hook has answered:
+    # one invocation that fails as a whole writes only the catch-all's event.
+    section_failures: list[tuple[str, Exception]] = []
+    claim = None
     try:
         from .attention import (
+            AttentionClaim,
             _load_state,
-            _record_attention_delivery,
             extract_conversation_text,
             format_attention_injections,
             pop_pending_attention_injections,
@@ -5646,28 +5856,15 @@ def cmd_prompt_check(args):
             fallback_to_cwd=False,
         )
         if conversation_text and conversation_id:
-            pending = pop_pending_attention_injections(
+            claim = AttentionClaim(store, cfg, conversation_id)
+            on_exit.callback(claim.settle)
+            claim.take(pop_pending_attention_injections(
                 store,
                 cfg,
                 conversation_id,
                 conversation_text,
                 tick=int(_load_state(store, conversation_id).get("ticks", 0)),
-            )
-            if pending:
-                _record_attention_delivery(store, cfg, conversation_id, pending)
-                attention_lines.extend(format_attention_injections(
-                    {"injections": [
-                        {
-                            "id": item.id,
-                            "title": item.title,
-                            "message": item.message,
-                            "reason": item.reason,
-                            "confidence": item.confidence,
-                        }
-                        for item in pending
-                    ]},
-                    display=cfg.attention.display,
-                ))
+            ))
             # The judgement runs in the background drain, which records its
             # own spend; this hook waits only as long as its budget allows. A
             # synchronous call with no deadline was killed by the host
@@ -5684,7 +5881,8 @@ def cmd_prompt_check(args):
             )
             job = prepared.get("job") or {}
             if job and time.monotonic() < deadline:
-                judged = wait_for_pending_attention(
+                # After the queued items popped above, not instead of them.
+                claim.take(wait_for_pending_attention(
                     store,
                     cfg,
                     conversation_id,
@@ -5692,25 +5890,10 @@ def cmd_prompt_check(args):
                     tick=int(prepared.get("ticks", 0) or 0),
                     job_id=str(job.get("job_id") or ""),
                     deadline=deadline,
-                )
-                if judged:
-                    _record_attention_delivery(store, cfg, conversation_id, judged)
-                    # After the queued lines popped above, not instead of them.
-                    attention_lines += format_attention_injections(
-                        {"injections": [
-                            {
-                                "id": item.id,
-                                "title": item.title,
-                                "message": item.message,
-                                "reason": item.reason,
-                                "confidence": item.confidence,
-                            }
-                            for item in judged
-                        ]},
-                        display=cfg.attention.display,
-                    )
-    except Exception:
-        attention_lines = []
+                ))
+    except Exception as exc:
+        # What is already in hand is still said.
+        section_failures.append(("prompt-check.attention", exc))
 
     # Operator guidance is session-scoped: a new session (SessionStart) clears it
     # and tells you once, so stale steering never silently outlives a restart.
@@ -5731,9 +5914,6 @@ def cmd_prompt_check(args):
 
     # Collab updates: new targeted/broadcast messages since the agent's read
     # cursor + standing inject messages, with a per-conversation cooldown.
-    # A failed section is skipped and recorded once the hook has answered:
-    # one invocation that fails as a whole writes only the catch-all's event.
-    section_failures: list[tuple[str, Exception]] = []
     collab_lines: list[str] = []
     collab_failures: list[Exception] = []
     try:
@@ -5763,7 +5943,8 @@ def cmd_prompt_check(args):
         from .retrieve import graph_text
         from .scoping import item_matches_conversation
         from .tasks import list_tasks
-        urgent_tasks = list_tasks(store, status="open", limit=5)
+        from .trust import holds
+        urgent_tasks = [t for t in list_tasks(store, status="open", limit=None) if holds(t)][:5]
         for t in urgent_tasks:
             if not item_matches_conversation(
                 t,
@@ -5787,8 +5968,21 @@ def cmd_prompt_check(args):
         for section, exc in section_failures:
             _record_section_degraded(section, exc, cfg)
 
+    # Everything above takes time, and a note can be withdrawn meanwhile: what
+    # is printed, and recorded as delivered, is decided here.
+    attention_lines: list[str] = []
+    attention_ready: list = []
+    if claim is not None:
+        try:
+            attention_ready = claim.ready()
+            attention_lines = format_attention_injections(
+                {"injections": [vars(item) for item in attention_ready]}, display=cfg.attention.display)
+        except Exception as exc:
+            section_failures.append(("prompt-check.attention", exc))
+
     if (not due and not attention_lines and not task_lines and not sim_lines
             and not collab_lines):
+        on_exit.close()
         store.close()
         record_section_failures()
         return
@@ -5859,6 +6053,9 @@ def cmd_prompt_check(args):
     )
     if rendered:
         print(rendered)
+        if claim is not None and attention_lines:
+            claim.printed = attention_ready
+    on_exit.close()
     store.close()
     record_section_failures()
 
@@ -5877,13 +6074,13 @@ def cmd_attention_hook(args):
     )
     from .agent_settings import apply_agent_overrides, resolve_agent_instance_key
     from .attention import (
+        AttentionClaim,
         extract_conversation_text,
         format_attention_injections,
         is_background_action,
         pop_pending_attention_injections,
         prepare_async_attention_review,
         read_hook_payload,
-        _record_attention_delivery,
         _load_state,
         resolve_conversation_id,
         wait_for_pending_attention,
@@ -5925,6 +6122,7 @@ def cmd_attention_hook(args):
     deadline_ms = max(0, int(getattr(args, "deadline_ms", 3500) or 3500))
     deadline = time.monotonic() + (deadline_ms / 1000.0)
     store = None
+    claim = None
     try:
         cfg = _config(args)
         store = _hook_store(args, cfg)
@@ -5949,63 +6147,49 @@ def cmd_attention_hook(args):
             allow_if_needed()
             return
 
-        delivered = pop_pending_attention_injections(
+        claim = AttentionClaim(store, cfg, conversation_id)
+        pending = pop_pending_attention_injections(
             store,
             cfg,
             conversation_id,
             text,
             tick=int(_load_state(store, conversation_id).get("ticks", 0)),
         )
-        if delivered:
-            _record_attention_delivery(store, cfg, conversation_id, delivered)
-
-        prepared = prepare_async_attention_review(
-            store,
-            cfg,
-            text,
-            conversation_id,
-            force=getattr(args, "force", False),
-            adapter=scope_adapter(adapter),
-            client=adapter,
-            agent_instance=agent_instance,
-        )
-        job = prepared.get("job") or {}
-        if job and time.monotonic() < deadline:
-            immediate = wait_for_pending_attention(
+        try:
+            claim.take(pending)
+            prepared = prepare_async_attention_review(
                 store,
                 cfg,
-                conversation_id,
                 text,
-                tick=int(prepared.get("ticks", 0) or 0),
-                job_id=str(job.get("job_id") or ""),
-                deadline=deadline,
+                conversation_id,
+                force=getattr(args, "force", False),
+                adapter=scope_adapter(adapter),
+                client=adapter,
+                agent_instance=agent_instance,
             )
-            if immediate:
-                _record_attention_delivery(store, cfg, conversation_id, immediate)
-                delivered.extend(immediate)
+            job = prepared.get("job") or {}
+            if job and time.monotonic() < deadline:
+                claim.take(wait_for_pending_attention(
+                    store,
+                    cfg,
+                    conversation_id,
+                    text,
+                    tick=int(prepared.get("ticks", 0) or 0),
+                    job_id=str(job.get("job_id") or ""),
+                    deadline=deadline,
+                ))
+        except Exception as exc:
+            # What is already in hand is still said.
+            _record_hook_failure(args, exc)
 
-        deduped: list = []
-        seen = set()
-        for injection in delivered:
-            key = (injection.id, injection.message)
-            if key in seen:
-                continue
-            seen.add(key)
-            deduped.append(injection)
-        if not deduped:
+        # The wait above takes time, and a note can be withdrawn meanwhile: what
+        # is printed, and recorded as delivered, is decided here.
+        ready = claim.ready()
+        if not ready:
             allow_if_needed()
             return
 
-        result = {"injections": [
-            {
-                "id": item.id,
-                "title": item.title,
-                "message": item.message,
-                "reason": item.reason,
-                "confidence": item.confidence,
-            }
-            for item in deduped
-        ]}
+        result = {"injections": [vars(item) for item in ready]}
         lines = format_attention_injections(result, display=cfg.attention.display)
         if supervisor_context:
             lines.append(supervisor_context)
@@ -6020,6 +6204,7 @@ def cmd_attention_hook(args):
         )
         if rendered:
             print(rendered)
+            claim.printed = ready
     except Exception as exc:
         # Fail open, but never silently: a refused scope or a broken store
         # used to vanish here (or, as SystemExit, block the host). The same
@@ -6032,6 +6217,8 @@ def cmd_attention_hook(args):
             pass
         allow_if_needed()
     finally:
+        if claim is not None:
+            claim.settle()
         if store is not None:
             try:
                 store.close()
@@ -6660,6 +6847,24 @@ def cmd_tag(args):
 
 # ── setup ─────────────────────────────────────────────────────────────
 
+def _print_hook_environment_notice(args) -> None:
+    """Name the Kindex selections that hooks see only if the agent inherits them.
+
+    A hook can't always tell that one is missing (see config.launch_profile).
+    Setup runs in the user's shell, where it is still set.
+    """
+    if getattr(args, "uninstall", False):
+        return
+    for name, instead in (
+        ("KIN_PROFILE", "`default_profile` or a profile's `roots` in kin.yaml, "
+                        "or `profile:` in the project's .kin/config"),
+        ("KIN_AGENT_ID", "`agent_id` in kin.yaml"),
+    ):
+        if os.environ.get(name):
+            print(f"  Warning: {name} is set in this shell. Hooks use it only when the agent is "
+                  f"started with it. To have it always, use {instead}.")
+
+
 def cmd_setup_hooks(args):
     """Select/install one Claude adapter, preserving unrelated hook handlers."""
     from .claude_install import install
@@ -6668,6 +6873,7 @@ def cmd_setup_hooks(args):
                           uninstall=getattr(args, "uninstall", False),
                           retire_commands=getattr(args, "retire_command", None)):
         print(action)
+    _print_hook_environment_notice(args)
 
 
 def cmd_hook_rpc(args):
@@ -6785,6 +6991,7 @@ def cmd_setup_codex_hooks(args):
 
     for a in actions:
         print(f"  {a}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_codex_mcp(args):
@@ -6884,6 +7091,39 @@ def cmd_setup_claude_md(args):
         print(block)
 
 
+# The section that 0.57.0 and earlier put in every instruction block, with the
+# line that follows it. It sent agents to the user's shell profile.
+_PROFILE_INSTRUCTION = (
+    "### Startup environment\n"
+    "- At the start of each session, source `~/.profile` into the shell environment "
+    "before running project commands when feasible.\n"
+    "\n"
+    "### Session lifecycle\n"
+)
+
+
+def _drop_profile_instruction(path: Path) -> bool:
+    """Take the profile section out of an installed block; say whether it was there.
+
+    Only the exact text Kindex wrote goes, and only where Kindex wrote it: as
+    the first section under its own heading. The same words anywhere else are
+    the user's. The rest of the file, line endings included, keeps its bytes.
+    """
+    import re
+    raw = path.read_bytes()
+    kept = raw
+    for newline in (b"\n", b"\r\n"):
+        section = _PROFILE_INSTRUCTION.encode().replace(b"\n", newline)
+        kept = re.sub(rb"(?m)(^## Kindex (?:memory|\(REQUIRED[^\r\n]*)" + newline
+                      + rb"(?:(?!#)[^\n]*\n)*)" + re.escape(section),
+                      rb"\1### Session lifecycle" + newline, kept)
+    if kept == raw:
+        return False
+    path.write_bytes(kept)
+    print(f"Removed the instruction to load ~/.profile from {path}")
+    return True
+
+
 def cmd_setup_agents_md(args):
     """Output recommended AGENTS.md block for Codex/kindex integration.
 
@@ -6899,7 +7139,8 @@ def cmd_setup_agents_md(args):
         if agents_md.exists():
             existing = agents_md.read_text(encoding="utf-8")
             if any(marker in existing for marker in _KINDEX_BLOCK_MARKERS):
-                print(f"Kindex directives already present in {agents_md}")
+                if not _drop_profile_instruction(agents_md):
+                    print(f"Kindex directives already present in {agents_md}")
                 return
             with open(agents_md, "a", encoding="utf-8", newline="\n") as f:
                 f.write("\n" + block)
@@ -6942,7 +7183,8 @@ def cmd_setup_gemini_md(args):
         if gemini_md.exists():
             existing = gemini_md.read_text(encoding="utf-8")
             if any(marker in existing for marker in _KINDEX_BLOCK_MARKERS):
-                print(f"Kindex directives already present in {gemini_md}")
+                if not _drop_profile_instruction(gemini_md):
+                    print(f"Kindex directives already present in {gemini_md}")
                 return
             with open(gemini_md, "a", encoding="utf-8", newline="\n") as f:
                 f.write("\n" + block)
@@ -6985,6 +7227,7 @@ def cmd_setup_antigravity_hooks(args):
 
     for a in actions:
         print(f"  {a}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_antigravity_md(args):
@@ -7038,6 +7281,7 @@ def cmd_setup_opencode_hooks(args):
 
     for a in actions:
         print(f"  {a}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_cursor_mcp(args):
@@ -7062,6 +7306,7 @@ def cmd_setup_cursor_hooks(args):
     operation = uninstall_cursor_hooks if getattr(args, "uninstall", False) else install_cursor_hooks
     for action in operation(_config(args), dry_run=getattr(args, "dry_run", False)):
         print(f"  {action}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_cursor_rules(args):
@@ -7076,7 +7321,8 @@ def cmd_setup_cursor_rules(args):
         cfg = _config(args)
         rule_path = cfg.cursor_path / "rules" / "kindex.mdc"
         if rule_path.exists():
-            print(f"Kindex Cursor rule already present at {rule_path}")
+            if not _drop_profile_instruction(rule_path):
+                print(f"Kindex Cursor rule already present at {rule_path}")
             return
         rule_path.parent.mkdir(parents=True, exist_ok=True)
         rule_path.write_text(block, encoding="utf-8", newline="\n")
@@ -7099,6 +7345,7 @@ def cmd_setup_grok_hooks(args):
     operation = uninstall_grok_hooks if getattr(args, "uninstall", False) else install_grok_hooks
     for action in operation(_config(args), dry_run=getattr(args, "dry_run", False)):
         print(f"  {action}")
+    _print_hook_environment_notice(args)
 
 
 def cmd_setup_grok_rules(args):
@@ -7112,7 +7359,8 @@ def cmd_setup_grok_rules(args):
     if getattr(args, "install", False):
         rule_path = _config(args).grok_path / "rules" / "kindex.md"
         if rule_path.exists():
-            print(f"Kindex Grok Build rule already present at {rule_path}")
+            if not _drop_profile_instruction(rule_path):
+                print(f"Kindex Grok Build rule already present at {rule_path}")
             return
         rule_path.parent.mkdir(parents=True, exist_ok=True)
         rule_path.write_text(block, encoding="utf-8", newline="\n")
@@ -7228,9 +7476,6 @@ def _kindex_agents_md_block() -> str:
 
 Kindex is a persistent knowledge graph the user relies on as memory across \
 sessions. Use the tools of the `kindex` MCP server proactively, as described below.
-
-### Startup environment
-- At the start of each session, source `~/.profile` into the shell environment before running project commands when feasible.
 
 ### Session lifecycle
 1. **Start**: call `tag_start` with a name and focus for the current task, OR \
@@ -7570,7 +7815,6 @@ def _config_write(key: str, value: str, config_path: str | None = None,
         from .config import (
             _contained_resolve,
             _maybe_upgrade_kin_file,
-            _project_config_paths,
             resolve_project_root,
         )
         # Auto-upgrade old .kin file before searching local paths
@@ -7580,14 +7824,10 @@ def _config_write(key: str, value: str, config_path: str | None = None,
         # Only this project's own files. The read path also inherits from
         # ancestor directories; writing to the first ancestor found silently
         # reconfigured every sibling repository under it.
-        # Compared as the read path resolves them (a kin.yaml may be a
-        # symlink to another name).
-        own = {resolved for candidate in (root / ".kin" / "config", root / "kin.yaml",
-                                          root / "conv.yaml")
-               if (resolved := _contained_resolve(candidate)) is not None}
-        for p in _project_config_paths(root):
-            if p in own and p.exists():
-                path = p
+        for candidate in (root / ".kin" / "config", root / "kin.yaml", root / "conv.yaml"):
+            resolved = _contained_resolve(candidate)
+            if resolved is not None and resolved.exists():
+                path = resolved
                 break
         if path is None:
             path = root / ".kin" / "config"
@@ -7600,6 +7840,8 @@ def _config_write(key: str, value: str, config_path: str | None = None,
         data = {}
 
     _dotset(data, key, _coerce_value(value))
+    if key == "default_profile" and (config_path or global_):
+        data["default_graph_confirmed"] = True
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False), encoding="utf-8")
@@ -7840,7 +8082,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("invalidate", help="Set a node's exclusive valid-time end")
     s.add_argument("node", help="Node ID or exact title")
     s.add_argument("--by", required=True, help="Asserted actor identifier")
-    s.add_argument("--code", required=True, help="Bounded machine disposition code")
+    s.add_argument("--code", required=True, help="Why it no longer holds, in a few words or a code; later reads show it")
     s.add_argument("--at", help="Invalidation time (timezone-aware RFC 3339)")
     _common(s)
     s.set_defaults(func=cmd_invalidate)
@@ -7854,7 +8096,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--action", choices=["verify", "warn", "block"], help="Constraint action")
     s.add_argument("--scope", help="Directive scope (e.g. customer-communications)")
     s.add_argument("--owner", help="Person responsible (for watches/directives)")
-    s.add_argument("--expires", help="Expiry date YYYY-MM-DD (for watches)")
+    s.add_argument("--expires", help="Last day the note holds, YYYY-MM-DD. The text is saved as written: "
+                        "nothing is extracted, merged by title or linked automatically")
     s.add_argument("--resets", help="Reset schedule (e.g. monday, monthly)")
     s.add_argument("--attention-trigger",
                    help="Comma-separated conversation trigger terms for attention injection")
@@ -9023,9 +9266,11 @@ def _antigravity_repeat_invocation(adapter: str, payload) -> bool:
 
 def _degraded_hook_output(args, exc: BaseException) -> str:
     from .agent_adapters import normalize_adapter, render_hook_context
+    from .config import GraphNotChosenError
 
     command = getattr(args, "command", None)
-    remedy = getattr(exc, "remedy", "")
+    unchosen = isinstance(exc, GraphNotChosenError)
+    remedy = str(exc) if unchosen else getattr(exc, "remedy", "")
     line = (f"# kindex degraded: {type(exc).__name__} — "
             + (f"{remedy}; " if remedy else "")
             + "session starting without memory context")
@@ -9038,7 +9283,7 @@ def _degraded_hook_output(args, exc: BaseException) -> str:
     if _antigravity_repeat_invocation(adapter, getattr(args, "hook_payload", None)):
         return ""
     if command == "agent-prime-hook":
-        if adapter == "grok":
+        if adapter == "grok" and not (unchosen and _first_lately(args, exc)):
             # It runs before every tool call, so the same line would repeat all session.
             return ""
         rendered = render_hook_context(
@@ -9057,6 +9302,27 @@ def _degraded_hook_output(args, exc: BaseException) -> str:
         f"kindex degraded: {type(exc).__name__}", adapter=adapter, event=event) + "\n"
 
 
+def _first_lately(args, exc: BaseException) -> bool:
+    """Whether the ledger holds this failure of this hook once in ten minutes:
+    the event just recorded."""
+    from .config import load_config, read_degraded_events
+
+    try:
+        cfg = load_config(getattr(args, "config", None), project_path=getattr(args, "project_path", None))
+    except Exception:
+        cfg = None  # where _record_hook_failure wrote it, too
+    return sum(event.get("cmd") == _ledger_command(args) and event.get("error_class") == type(exc).__name__
+               for event in read_degraded_events(cfg, days=10 / (24 * 60))) <= 1
+
+
+def _ledger_command(args) -> str:
+    """The failed command. Grok Build's prime hook is told apart, because what
+    it says depends on what it said before (see _first_lately)."""
+    command = getattr(args, "command", None) or "unknown"
+    return (f"{command} --adapter grok" if command == "agent-prime-hook"
+            and getattr(args, "adapter", None) == "grok" else command)
+
+
 def _record_hook_failure(args, exc: BaseException) -> None:
     from .config import load_config, record_degraded
 
@@ -9069,7 +9335,7 @@ def _record_hook_failure(args, exc: BaseException) -> None:
         )
     except Exception:
         cfg = None
-    record_degraded(getattr(args, "command", None) or "unknown", exc,
+    record_degraded(_ledger_command(args), exc,
                     config=cfg, override_dir=getattr(args, "data_dir", None))
 
 

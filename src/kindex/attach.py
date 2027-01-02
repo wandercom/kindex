@@ -11,6 +11,7 @@ command string and no error message is ever copied into it.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -136,7 +137,9 @@ class NotPlanned(BaseModel):
     harness: str
     part: str
     why: str
-    path: Optional[str] = None      # not-writable only: the file or directory that cannot be written
+    # not-writable: the file or directory that cannot be written; link-loop: the looping directory;
+    # config-link-loop: the leading part of the user config file's name that cannot be followed
+    path: Optional[str] = None
 
 
 class PlanReport(BaseModel):
@@ -184,6 +187,7 @@ class PartSpec(BaseModel):
     record_commands: bool = False   # require a JSON object with optional string commands
     swaps: bool = False             # the installer makes a new file beside the old one and swaps them
     replaces_dangling_link: bool = False  # the installer removes a link that points to nothing
+    reads_user_config: bool = False  # the installer loads the user configuration, unless given --config
     command: tuple[str, ...] = ()   # the existing installer; empty: no step
 
 
@@ -214,7 +218,7 @@ HARNESSES: tuple[HarnessSpec, ...] = (
             events=(("SessionStart", "prime"), ("PreCompact", "compact-hook"),
                     ("UserPromptSubmit", "prompt-check"), ("PreToolUse", "attention-hook"),
                     ("Stop", "compact-hook")),
-            record_file="kindex-adapter" + _JSON, command=("kin", "setup-hooks")),
+            record_file="kindex-adapter" + _JSON, command=("kin", "setup-hooks"), reads_user_config=True),
         instructions=PartSpec(
             kind="text", paths=(("home_claude", "CLAUDE.md"),),
             command=("kin", "setup-claude-md", "--install"))),
@@ -222,21 +226,21 @@ HARNESSES: tuple[HarnessSpec, ...] = (
         name="codex",
         mcp=PartSpec(
             kind="toml-entry", paths=(("codex", "config" + _TOML),),
-            command=("kin", "setup-codex-mcp")),
+            command=("kin", "setup-codex-mcp"), reads_user_config=True),
         hooks=PartSpec(
             kind="hooks", paths=(("codex", "hooks" + _JSON),), root="hooks",
             inspect_events="required",
             events=(("SessionStart", "prime"), ("UserPromptSubmit", "attention-hook"),
                     ("PostToolUse", "attention-hook")),
-            record_file="kindex-hooks" + _JSON, command=("kin", "setup-codex-hooks")),
+            record_file="kindex-hooks" + _JSON, command=("kin", "setup-codex-hooks"), reads_user_config=True),
         instructions=PartSpec(
             kind="text", paths=(("codex", "AGENTS.md"),),
-            command=("kin", "setup-agents-md", "--install", "--global"))),
+            command=("kin", "setup-agents-md", "--install", "--global"), reads_user_config=True)),
     HarnessSpec(
         name="cursor",
         mcp=PartSpec(
             kind="json-entry", paths=(("cursor", "mcp" + _JSON),),
-            command=("kin", "setup-cursor-mcp")),
+            command=("kin", "setup-cursor-mcp"), reads_user_config=True),
         hooks=PartSpec(
             kind="hooks", paths=(("cursor", "hooks" + _JSON),), root="hooks",
             strict_hooks=True,
@@ -244,49 +248,49 @@ HARNESSES: tuple[HarnessSpec, ...] = (
                     ("beforeSubmitPrompt", "supervisor-hook"), ("postToolUse", "supervisor-hook"),
                     ("afterMCPExecution", "supervisor-hook"), ("afterAgentResponse", "supervisor-hook"),
                     ("stop", "supervisor-hook")),
-            command=("kin", "setup-cursor-hooks")),
+            command=("kin", "setup-cursor-hooks"), reads_user_config=True),
         instructions=PartSpec(
             kind="exists", paths=(("cursor", "rules/kindex.mdc"),),
-            command=("kin", "setup-cursor-rules", "--install"))),
+            command=("kin", "setup-cursor-rules", "--install"), reads_user_config=True)),
     HarnessSpec(
         name="antigravity",
         mcp=PartSpec(
             kind="json-entry",
             paths=(("antigravity", "mcp_config" + _JSON), ("antigravity_cli", "mcp_config" + _JSON)),
-            replaces_dangling_link=True, command=("kin", "setup-antigravity-mcp")),
+            replaces_dangling_link=True, command=("kin", "setup-antigravity-mcp"), reads_user_config=True),
         hooks=PartSpec(
             kind="hooks", paths=(("antigravity", "hooks" + _JSON),), root="kindex",
             events=(("PreInvocation", "agent-prime-hook"), ("PreToolUse", "attention-hook"),
                     ("Stop", "agent-stop-hook")),
-            command=("kin", "setup-antigravity-hooks")),
+            command=("kin", "setup-antigravity-hooks"), reads_user_config=True),
         instructions=PartSpec(
             kind="text", paths=(("gemini", "GEMINI.md"),),
-            command=("kin", "setup-antigravity-md", "--install"))),
+            command=("kin", "setup-antigravity-md", "--install"), reads_user_config=True)),
     HarnessSpec(
         name="muse",
         mcp=PartSpec(
             kind="json-entry", paths=(("muse", "settings" + _JSON),), legacy_key=_LEGACY_MCP_KEY,
-            command=("kin", "setup-muse-mcp")),
+            command=("kin", "setup-muse-mcp"), reads_user_config=True),
         hooks=PartSpec(kind="none"),
         instructions=PartSpec(
             kind="text", any_path=True, why_present="shared-rules", write_paths=1,
             paths=(("codex", "AGENTS.md"), ("home_claude", "CLAUDE.md")),
-            command=("kin", "setup-agents-md", "--install", "--global"))),
+            command=("kin", "setup-agents-md", "--install", "--global"), reads_user_config=True)),
     HarnessSpec(
         name="grok",
         mcp=PartSpec(
             kind="toml-entry", paths=(("grok", "config" + _TOML),),
-            command=("kin", "setup-grok-mcp")),
+            command=("kin", "setup-grok-mcp"), reads_user_config=True),
         hooks=PartSpec(
             kind="hooks", paths=(("grok", "hooks/kindex" + _JSON),), root="hooks",
             inspect_events="none",
             events=(("UserPromptSubmit", "supervisor-hook"), ("PreToolUse", "agent-prime-hook"),
                     ("PostToolUse", "attention-hook"), ("PreCompact", "compact-hook"),
                     ("Stop", "agent-stop-hook")),
-            command=("kin", "setup-grok-hooks")),
+            command=("kin", "setup-grok-hooks"), reads_user_config=True),
         instructions=PartSpec(
             kind="exists", paths=(("grok", "rules/kindex.md"),),
-            command=("kin", "setup-grok-rules", "--install"))),
+            command=("kin", "setup-grok-rules", "--install"), reads_user_config=True)),
 )
 
 HARNESS_NAMES = tuple(spec.name for spec in HARNESSES)
@@ -294,18 +298,41 @@ HARNESS_NAMES = tuple(spec.name for spec in HARNESSES)
 UNATTRIBUTED_AGENT = "unknown"
 
 
+class _UserConfig(NamedTuple):
+    path: Optional[Path]     # the user config file in use; None: the defaults
+    passed: Optional[Path]   # the first candidate passed over before it: the leading part that cannot be followed
+
+
+def _user_config() -> _UserConfig:
+    """The first user config candidate that is a file. One whose name cannot be followed is passed over."""
+    from .config import _contained_resolve, _effective_global_paths
+
+    passed = None
+    for candidate in _effective_global_paths():
+        loop = _looping(candidate)
+        if loop:
+            # Not there to read, and not asked for its resolution.
+            passed = passed or loop
+            continue
+        path = _contained_resolve(candidate)
+        if path is not None and path.is_file():
+            return _UserConfig(path, passed)
+    return _UserConfig(None, passed)
+
+
 def read_config(config_path: str | None, profile: str | None):
     """Harness directories are user settings. Avoid project discovery (which runs Git)."""
     import yaml
-    from .config import Config, _contained_resolve, _effective_global_paths, _resolve_path, _resolve_profile
+    from .config import Config, _effective_home, _resolve_path, _resolve_profile
 
     if config_path:
-        path = _resolve_path(config_path)
-        if not path.is_file():
+        # A file whose name loops is not there to read, and is not asked for its resolution.
+        # What ``~`` stands for is the configuration's to say: HOME, or the root it is bound to.
+        path = None if _looping(_named(config_path, _effective_home())) else _resolve_path(config_path)
+        if path is None or not path.is_file():
             raise ValueError(f"Kindex config file not found: {config_path}")
     else:
-        candidates = map(_contained_resolve, _effective_global_paths())
-        path = next((p for p in candidates if p is not None and p.is_file()), None)
+        path = _user_config().path
     if path is None:
         return _resolve_profile(Config(), profile, None)
 
@@ -342,15 +369,28 @@ class Dirs(BaseModel):
 
     @classmethod
     def from_config(cls, cfg, home: Path) -> "Dirs":
-        home = Path(home).resolve()
-        return cls(home=home, home_claude=home / ".claude", claude=cfg.claude_path,
-                   codex=cfg.codex_path, cursor=cfg.cursor_path,
-                   antigravity=cfg.antigravity_path, antigravity_cli=cfg.antigravity_cli_path,
-                   gemini=cfg.gemini_path, muse=cfg.muse_path,
-                   grok=cfg.grok_path)
+        from .config import active_root
+
+        # A name that loops is kept as it is and never asked for its resolution.
+        home = Path(home)
+        home = home if _looping(home) else home.resolve()
+
+        def directory(key: str) -> Path:
+            name = _named(getattr(cfg, key + "_dir"), home)
+            return name if active_root() is None and _looping(name) else getattr(cfg, key + "_path")
+
+        return cls(home=home, home_claude=home / ".claude", claude=directory("claude"),
+                   codex=directory("codex"), cursor=directory("cursor"),
+                   antigravity=directory("antigravity"), antigravity_cli=directory("antigravity_cli"),
+                   gemini=directory("gemini"), muse=directory("muse"),
+                   grok=directory("grok"))
 
     def path(self, ref: tuple[str, str]) -> Path:
         return getattr(self, ref[0]) / ref[1]
+
+    def loop(self, ref: tuple[str, str]) -> Optional[Path]:
+        """The looping directory a file's directory lies below, or None. No name below that one is looked at."""
+        return _looping(getattr(self, ref[0]))
 
     def named(self, cfg) -> "Dirs":
         """These directories as a plan names them: each harness directory as configured.
@@ -362,17 +402,57 @@ class Dirs(BaseModel):
             for key in type(self).model_fields})
 
 
+def _looping(path: Path) -> Optional[Path]:
+    """The shortest leading part of a name that cannot be followed, or None.
+
+    The operating system is asked about each part: its links never end (``ELOOP``), or it
+    stops on the part for another reason and the place the part leads as text is such a loop.
+    ``Path.resolve()`` is not asked: for such a name it raises on Python 3.12 and returns
+    quietly on 3.13 and later.
+    """
+    for part in (*reversed(path.parents), path):
+        try:
+            os.stat(part)
+        except OSError as error:
+            if error.errno == errno.ELOOP or _leads_to_loop(part):
+                return part
+    return None
+
+
+def _leads_to_loop(name: Path) -> bool:
+    """Whether the place a name leads as text is a link loop to the operating system.
+
+    ``os.path.realpath`` follows the links part by part as the operating system does, but
+    passes over a part that does not exist, so a ``..`` after it drops it as text.
+    """
+    try:
+        place = os.path.realpath(name)
+    except RecursionError:
+        return True   # Python 3.12 and earlier: more links, one inside the other, than can be followed
+    try:
+        os.stat(place)
+    except OSError as error:
+        return error.errno == errno.ELOOP
+    return False
+
+
+def _named(configured: str, home: Path) -> Path:
+    """A path as the configuration writes it: ``~`` is HOME, no link is followed. It is only a name."""
+    text = str(configured)
+    return home / text[1:].lstrip("/") if text.startswith("~") else Path(text)
+
+
 def _as_configured(configured: str, home: Path, resolved: Path) -> Path:
     """A harness directory as the configuration writes it: ``~`` is HOME, no link is followed.
 
     It is only a name. Where it would not lead to ``resolved``, which is where the
     configuration says the directory is, or is not a plain absolute path, ``resolved`` is kept.
+    So it is for a name that cannot be followed: ``resolved`` is that name, and it is not followed again.
     """
     from .config import active_root
 
-    text = str(configured)
-    name = home / text[1:].lstrip("/") if text.startswith("~") else Path(text)
-    if active_root() is not None or not name.is_absolute() or ".." in name.parts:
+    name = _named(configured, home)
+    if active_root() is not None or not name.is_absolute() or ".." in name.parts or _looping(name):
         return resolved
     return name if os.path.realpath(name) == str(resolved) else resolved
 
@@ -457,7 +537,7 @@ def _invokes(command: str, subcommand: str, *, wrapper: bool = True) -> bool:
                 return True
             if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", program) and words[1:4] == ["-m", "kindex.cli", subcommand]:
                 return True
-            if wrapper and program == "bash" and words[1] == "-lc" and len(words) >= 3:
+            if wrapper and program == "bash" and words[1] in ("-c", "-lc") and len(words) >= 3:
                 if _invokes(words[2], subcommand, wrapper=False):
                     return True
         words = []
@@ -599,6 +679,10 @@ def judge(spec: PartSpec, dirs: Dirs, markers: tuple[str, ...]) -> Part:
         return part("present", spec.why_present)
     if spec.plugin and _plugin_enabled(loaded[-1]):
         return part("present", "plugin")
+    loops = dict.fromkeys(str(loop) for loop in map(dirs.loop, spec.paths) if loop)
+    if loops:
+        # Nothing below a looping directory can be read, so it is named, not the files.
+        return Part(state="unreadable", why="link-loop", paths=list(loops), missing=[])
     if any(item.status == "unreadable" for item in loaded):
         return part("unreadable", "not-parsed")
     if spec.record_file:
@@ -724,7 +808,8 @@ def _no_evidence(why: str) -> Use:
 
 def _monitoring_enabled() -> Optional[bool]:
     from .supervisor_health import health_dir, settings
-    if _regular_file(health_dir() / ("config" + _JSON)) == "unreadable":
+    directory = health_dir()
+    if _looping(directory) or _regular_file(directory / ("config" + _JSON)) == "unreadable":
         return None
     try:
         return settings()["enabled"]
@@ -742,8 +827,11 @@ def check(cfg, home: Path, registry_dir: Path, now: float, days: int, markers: t
     ``markers`` are the instruction-block markers, owned by ``cli._KINDEX_BLOCK_MARKERS``.
     """
     dirs = Dirs.from_config(cfg, home)
-    registry_path = Path(registry_dir).resolve() / REGISTRY_FILE
-    presence = _regular_file(registry_path)
+    registry_dir = Path(registry_dir)
+    # Below a looping directory the file stays where it is given, and is unreadable there.
+    loop = _looping(registry_dir)
+    registry_path = (registry_dir if loop else registry_dir.resolve()) / REGISTRY_FILE
+    presence = "unreadable" if loop else _regular_file(registry_path)
     events = None
     if presence == "ok":
         events = _read_events(registry_path, now - days * 86400, now)
@@ -841,8 +929,18 @@ def _followed(paths: list[str], resolved: dict[str, str]) -> list[str]:
 def plan(cfg, home: Path, now: float, markers: tuple[str, ...],
          config_path: str | None = None) -> PlanReport:
     """The plan, from the parts the report judges. It runs nothing."""
+    from .config import _resolve_path
+
+    # Use the same HOME and root binding as read_config for every installer.
+    explicit_config = _resolve_path(config_path) if config_path else None
     dirs = Dirs.from_config(cfg, home)
     named_dirs = dirs.named(cfg)
+    # Without --config an installer loads the user configuration itself, and on Python 3.12 and
+    # earlier stops at a candidate that was passed over here. That candidate is named as a
+    # looping directory is: HOME, resolved, then the name.
+    passed = None if config_path else _user_config().passed
+    if passed is not None and passed.is_relative_to(home):
+        passed = dirs.home / passed.relative_to(home)
     steps: list[Step] = []
     not_planned: list[NotPlanned] = []
     for spec in HARNESSES:
@@ -850,6 +948,10 @@ def plan(cfg, home: Path, now: float, markers: tuple[str, ...],
             part_spec = spec.part(name)
             needs_step = part.state == "partial" or (part.state == "absent" and part.why in ("no-file", "no-entry"))
             if needs_step and part_spec.command:
+                if passed is not None and part_spec.reads_user_config:
+                    not_planned.append(NotPlanned(harness=spec.name, part=name, why="config-link-loop",
+                                                  path=str(passed)))
+                    continue
                 command = list(part_spec.command)
                 writes, also_writes = _writes(part_spec, part), _also_writes(part_spec, part)
                 # How `claude mcp add` writes is not known, so its step is never refused or marked here.
@@ -866,14 +968,15 @@ def plan(cfg, home: Path, now: float, markers: tuple[str, ...],
                 resolved = {given: landings[path].target for given, path in zip(names, named)
                             if landings[path].target != given and not (path in backup and os.path.exists(path))}
                 links = [ThroughLink(path=path, resolves_to=target) for path, target in resolved.items()]
-                if command[0] == "kin" and config_path:
-                    command.extend(["--config", str(Path(config_path).expanduser().resolve())])
+                if command[0] == "kin" and explicit_config is not None:
+                    command.extend(["--config", str(explicit_config)])
                 writes, also_writes = names[:len(writes)], names[len(writes):]
                 steps.append(Step(harness=spec.name, part=name, command=command,
                                   writes=_followed(writes, resolved), also_writes=_followed(also_writes, resolved),
                                   through_links=links or None))
             elif part.state in ("unreadable", "unsupported") or part.why in ("legacy-key", "installer-skips"):
-                not_planned.append(NotPlanned(harness=spec.name, part=name, why=part.why))
+                not_planned.append(NotPlanned(harness=spec.name, part=name, why=part.why,
+                                              path=part.paths[0] if part.why == "link-loop" else None))
     return PlanReport(at=_iso(now), steps=steps, not_planned=not_planned, limits=list(LIMITS))
 
 

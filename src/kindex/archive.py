@@ -248,11 +248,49 @@ def _refuse_archive_collisions(
                 conn.close()
 
 
+_ARCHIVE_WEIGHT_THRESHOLD = 0.05
+_ARCHIVE_ELIGIBILITY = """
+n.updated_at < ?
+AND (
+      (
+          n.status IN ('archived', 'superseded')
+          AND n.weight <= ?
+          AND n.type NOT IN ('task', 'session', 'checkpoint',
+                             'coordination')
+      )
+      OR
+      (
+          n.type = 'session'
+          AND json_valid(n.extra)
+          AND json_extract(n.extra, '$.session_status') = 'completed'
+          AND json_type(n.extra, '$.linked_nodes') = 'array'
+          AND COALESCE(
+              json_array_length(
+                  json_extract(n.extra, '$.linked_nodes')
+              ),
+              0
+          ) = 0
+          AND NOT EXISTS (
+              SELECT 1 FROM edges e
+               WHERE e.from_id = n.id OR e.to_id = n.id
+          )
+      )
+)
+"""
+
+
+def _archive_cutoff(min_age_days: int) -> str:
+    cutoff = datetime.datetime.now() - datetime.timedelta(days=min_age_days)
+    return cutoff.isoformat(timespec="seconds")
+
+
 def archive_nodes(
     config: "Config",
     store: "Store",
     node_ids: list[str],
     verbose: bool = False,
+    *,
+    automatic: bool = False,
 ) -> int:
     """Move nodes (and their edges) from the fast graph to the slow archive.
 
@@ -262,6 +300,14 @@ def archive_nodes(
         # A cycle with nothing to move still replaces the last cycle's report.
         _record_archive_failures(store, [])
         return 0
+
+    # Explicit moves can archive active concepts. A sweep must still match
+    # the selection criteria when it reads each row under BEGIN IMMEDIATE.
+    query = "SELECT n.* FROM nodes n WHERE n.id = ?"
+    params = ()
+    if automatic:
+        query += f" AND {_ARCHIVE_ELIGIBILITY}"
+        params = (_archive_cutoff(DEFAULT_ARCHIVE_MIN_AGE_DAYS), _ARCHIVE_WEIGHT_THRESHOLD)
 
     # Check rotation first
     current_path = _current_archive_path(config)
@@ -280,9 +326,7 @@ def archive_nodes(
             source = store.conn
             source.execute("BEGIN IMMEDIATE")
             try:
-                row = source.execute(
-                    "SELECT * FROM nodes WHERE id = ?", (nid,)
-                ).fetchone()
+                row = source.execute(query, (nid, *params)).fetchone()
                 if row is None:
                     source.rollback()
                     continue
@@ -446,7 +490,7 @@ def archive_nodes(
 
 def find_archivable_nodes(
     store: "Store",
-    weight_threshold: float = 0.05,
+    weight_threshold: float = _ARCHIVE_WEIGHT_THRESHOLD,
     min_age_days: int = DEFAULT_ARCHIVE_MIN_AGE_DAYS,
     limit: int = 50,
 ) -> list[str]:
@@ -457,41 +501,12 @@ def find_archivable_nodes(
     - Completed session tags are old, unlinked, and have no graph edges.
     - Active/paused sessions and other lifecycle nodes stay in the fast store.
     """
-    now = datetime.datetime.now()
-    cutoff = now - datetime.timedelta(days=min_age_days)
-    cutoff_iso = cutoff.isoformat(timespec="seconds")
-
     rows = store.conn.execute(
-        """SELECT n.id FROM nodes n
-            WHERE n.updated_at < ?
-              AND (
-                    (
-                        n.status IN ('archived', 'superseded')
-                        AND n.weight <= ?
-                        AND n.type NOT IN ('task', 'session', 'checkpoint',
-                                           'coordination')
-                    )
-                    OR
-                    (
-                        n.type = 'session'
-                        AND json_valid(n.extra)
-                        AND json_extract(n.extra, '$.session_status') = 'completed'
-                        AND json_type(n.extra, '$.linked_nodes') = 'array'
-                        AND COALESCE(
-                            json_array_length(
-                                json_extract(n.extra, '$.linked_nodes')
-                            ),
-                            0
-                        ) = 0
-                        AND NOT EXISTS (
-                            SELECT 1 FROM edges e
-                             WHERE e.from_id = n.id OR e.to_id = n.id
-                        )
-                    )
-              )
+        f"""SELECT n.id FROM nodes n
+            WHERE {_ARCHIVE_ELIGIBILITY}
             ORDER BY n.weight ASC, n.updated_at ASC, n.id ASC
             LIMIT ?""",
-        (cutoff_iso, weight_threshold, limit),
+        (_archive_cutoff(min_age_days), weight_threshold, limit),
     ).fetchall()
 
     return [r["id"] for r in rows]
@@ -590,7 +605,7 @@ def archive_cycle(
     node_ids = find_archivable_nodes(store)
     # archive_nodes also replaces the last cycle's failure report when there
     # is nothing to move.
-    archived = archive_nodes(config, store, node_ids, verbose=verbose)
+    archived = archive_nodes(config, store, node_ids, verbose=verbose, automatic=True)
     _record_archive_duplicate_state(config, store, verbose=verbose)
     return archived
 

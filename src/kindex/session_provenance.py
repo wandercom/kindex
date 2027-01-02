@@ -112,7 +112,8 @@ def _encoded_candidates(config, encoded: str, *, historical_path: str | None = N
 def session_deferrals(store) -> list[dict]:
     """Local attribution records, exposed by kin status --json for recovery."""
     records = []
-    for row in store.conn.execute("SELECT value FROM meta WHERE key LIKE ?", (_PREFIX + "%",)):
+    # GLOB matches case and treats the underscore in _PREFIX literally.
+    for row in store.conn.execute("SELECT value FROM meta WHERE key GLOB ?", (_PREFIX + "*",)):
         record = _SessionProvenanceRecord.model_validate_json(row[0]).model_dump(exclude_none=True)
         if record.get("disposition") != "eligible":
             records.append(record)

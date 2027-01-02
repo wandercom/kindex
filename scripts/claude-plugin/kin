@@ -5,5 +5,41 @@
 if command -v kin >/dev/null 2>&1; then
     exec kin "$@"
 fi
-cat >/dev/null
+# An app started from the desktop may not have these on PATH. They are where
+# pipx, uv and Homebrew put kin; the user's shell profile is never loaded.
+for kin in "$HOME/.local/bin/kin" /opt/homebrew/bin/kin /usr/local/bin/kin; do
+    if [ -x "$kin" ]; then
+        exec "$kin" "$@"
+    fi
+done
+
+# Probe with a regular builtin before the compound redirection below.
+# Some cat implementations silently accept a closed input descriptor.
+if ! true 2>/dev/null 3<&0; then
+    printf '%s\n' 'kin: cannot run cat with closed stdin' >&2
+    exit 0
+fi
+
+# These traps interrupt wait. Background jobs can ignore INT and QUIT, so
+# terminate the reader with TERM before re-raising the original signal.
+cancel() {
+    trap '' TERM INT HUP QUIT
+    if [ -n "$!" ]; then
+        kill -TERM "$!" 2>/dev/null
+        # dash reports "Terminated" when reaping the cancelled reader.
+        wait "$!" 2>/dev/null
+    fi
+    trap - "$1"
+    kill -"$1" "$$"
+}
+
+trap 'cancel TERM' TERM
+trap 'cancel INT' INT
+trap 'cancel HUP' HUP
+trap 'cancel QUIT' QUIT
+# Save stdin before dash redirects background jobs' stdin to /dev/null.
+{
+    cat <&3 3<&- >/dev/null &
+    wait "$!"
+} 3<&0
 exit 0

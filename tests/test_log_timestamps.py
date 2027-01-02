@@ -1,8 +1,10 @@
 """Scheduler log lines carry the time they were written."""
 
 import io
+import random
 import re
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -58,6 +60,169 @@ def test_write_returns_the_callers_length_and_delegates_other_attributes():
     assert stream.getvalue() == raw.getvalue()
     stream.writelines([])
     stream.flush()
+
+
+class RejectingLog(io.StringIO):
+    """A log that refuses writes while ``refusing`` is set, storing nothing."""
+
+    refusing = False
+
+    def write(self, text):
+        if self.refusing:
+            raise OSError("log is full")
+        return super().write(text)
+
+
+def test_a_rejected_write_leaves_the_retry_stamped():
+    raw = RejectingLog()
+    stream = logstamp.TimestampedStream(raw, clock=lambda: T0)
+    raw.refusing = True
+    with pytest.raises(OSError, match="log is full"):
+        stream.write("p")
+    raw.refusing = False
+    stream.write("p")
+    stream.write("q\n")
+    assert raw.getvalue() == "2026-09-29T14:36:02-07:00 pq\n"
+
+
+def test_a_rejected_write_in_the_middle_of_a_line_adds_no_stamp():
+    raw = RejectingLog()
+    stream = logstamp.TimestampedStream(raw, clock=lambda: T0)
+    stream.write("Checked ")
+    raw.refusing = True
+    with pytest.raises(OSError):
+        stream.write("[hoo3]\n")
+    raw.refusing = False
+    stream.write("[hoo3]\n")
+    assert raw.getvalue() == "2026-09-29T14:36:02-07:00 Checked [hoo3]\n"
+
+
+def test_text_the_log_cannot_encode_leaves_the_next_line_stamped():
+    buffer = io.BytesIO()
+    raw = io.TextIOWrapper(buffer, encoding="ascii", newline="\n")
+    stream = logstamp.TimestampedStream(raw, clock=lambda: T0)
+    with pytest.raises(UnicodeEncodeError):
+        stream.write("caf\u00e9")
+    stream.write("cafe\n")
+    stream.flush()
+    assert buffer.getvalue() == b"2026-09-29T14:36:02-07:00 cafe\n"
+
+
+def test_a_rejected_diagnostic_inside_a_rejected_write_leaves_the_retry_stamped():
+    class Diagnosing(RejectingLog):
+        def write(self, text):
+            if self.refusing and "diagnostic" not in text:
+                with pytest.raises(OSError):
+                    stream.write("diagnostic\n")
+            return super().write(text)
+
+    raw = Diagnosing()
+    stream = logstamp.TimestampedStream(raw, clock=lambda: T0)
+    raw.refusing = True
+    with pytest.raises(OSError):
+        stream.write("p")
+    raw.refusing = False
+    stream.write("p\n")
+    assert raw.getvalue() == "2026-09-29T14:36:02-07:00 p\n"
+
+
+def test_a_write_accepted_during_a_rejected_one_keeps_its_line_position():
+    class Reporting(io.StringIO):
+        def write(self, text):
+            if "lost" in text:
+                stream.write("reported: ")
+                raise OSError("log is full")
+            return super().write(text)
+
+    raw = Reporting()
+    stream = logstamp.TimestampedStream(raw, clock=lambda: T0)
+    with pytest.raises(OSError):
+        stream.write("lost\n")
+    stream.write("log is full\n")
+    assert raw.getvalue() == "2026-09-29T14:36:02-07:00 reported: log is full\n"
+
+
+@pytest.mark.parametrize("first_to_fail", ["p", "q"])
+def test_two_rejected_writes_that_overlap_leave_the_retry_stamped(first_to_fail):
+    last_to_fail = {"p": "q", "q": "p"}[first_to_fail]
+    entered = {"p": threading.Event(), "q": threading.Event()}
+    failed = threading.Event()
+
+    class Overlapping(RejectingLog):
+        def write(self, text):
+            if self.refusing:
+                entered[text[-1]].set()
+                gate = entered[last_to_fail] if text.endswith(first_to_fail) else failed
+                assert gate.wait(10)
+            return super().write(text)
+
+    raw = Overlapping()
+    stream = logstamp.TimestampedStream(raw, clock=lambda: T0)
+    raw.refusing = True
+    rejected = []
+
+    def attempt(text):
+        try:
+            stream.write(text)
+        except OSError:
+            rejected.append(text)
+        if text == first_to_fail:
+            failed.set()
+
+    writers = [threading.Thread(target=attempt, args=(text,)) for text in "pq"]
+    writers[0].start()
+    assert entered["p"].wait(10)
+    writers[1].start()
+    for writer in writers:
+        writer.join(10)
+    assert rejected == [first_to_fail, last_to_fail]
+    raw.refusing = False
+    stream.write("p\n")
+    assert raw.getvalue() == "2026-09-29T14:36:02-07:00 p\n"
+
+
+def test_a_line_opened_while_a_rejected_write_is_being_stamped_stays_open():
+    raw = RejectingLog()
+    opened = []
+
+    def clock():
+        if not opened:
+            opened.append(True)
+            stream.write("reported: ")
+            raw.refusing = True
+        return T0
+
+    stream = logstamp.TimestampedStream(raw, clock=clock)
+    with pytest.raises(OSError):
+        stream.write("lost\n")
+    raw.refusing = False
+    stream.write("log is full\n")
+    assert raw.getvalue() == "2026-09-29T14:36:02-07:00 reported: log is full\n"
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_any_order_of_accepted_and_rejected_writes_stamps_each_line_once(seed):
+    rng = random.Random(seed)
+    raw = RejectingLog()
+    stream = logstamp.TimestampedStream(raw, clock=lambda: T0)
+    accepted = ""
+    for _ in range(50):
+        text = rng.choice(["p", "\u00e9t\u00e9", "\n", "a\nb", "a\n\nb\n", ""])
+        raw.refusing = bool(text) and rng.random() < 0.4
+        if raw.refusing:
+            with pytest.raises(OSError):
+                stream.write(text)
+        else:
+            assert stream.write(text) == len(text)
+            accepted += text
+        if rng.random() < 0.2:
+            stream.flush()
+        assert raw.getvalue() == re.sub(
+            r"(?m)^(?!\Z)", "2026-09-29T14:36:02-07:00 ", accepted
+        )
+    batch = io.StringIO()
+    logstamp.TimestampedStream(batch, clock=lambda: T0).write(accepted)
+    assert batch.getvalue() == raw.getvalue()
 
 
 def test_install_is_a_noop_without_the_env_var(monkeypatch):
