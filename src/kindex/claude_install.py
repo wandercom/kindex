@@ -47,7 +47,13 @@ def _version_tuple(version: str) -> tuple[int, ...]:
         return ()
 
 
-def check_claude_host(claude: str, version: str, assets: Path) -> bool:
+def _claude_version(claude: str) -> str:
+    return subprocess.run([claude, "--version"], capture_output=True, text=True,
+                          timeout=10, check=True).stdout.split()[0]
+
+
+def check_claude_host(claude: str, version: str, assets: Path,
+                      otherwise: str = "use --mode legacy") -> bool:
     """Refuse a Claude Code host that would not load the plugin.
 
     Returns whether the host needs the early-access activation setting.
@@ -56,15 +62,16 @@ def check_claude_host(claude: str, version: str, assets: Path) -> bool:
         return True
     if _version_tuple(version) < MODS_RELEASE:
         raise ValueError(f"Claude Code {version} predates mods ({'.'.join(map(str, MODS_RELEASE))}); "
-                         "update Claude Code or use --mode legacy")
+                         f"update Claude Code or {otherwise}")
     checked = subprocess.run([claude, "plugin", "validate", str(assets)], capture_output=True,
                              text=True, timeout=60)
     if checked.returncode != 0:
         detail = (checked.stdout + checked.stderr).strip().splitlines()[-5:]
-        raise ValueError(f"Claude Code {version} refuses the Kindex plugin; use --mode legacy: "
+        raise ValueError(f"Claude Code {version} refuses the Kindex plugin; {otherwise}: "
                          + " | ".join(detail))
     return False
 PLUGIN_NAME = "kindex-modern"
+CRIB_PLUGIN_NAME = "kindex-crib"
 # The packaged Claude plugin (repo root) reaches kin through this shim, which
 # runs an installed kin and otherwise lets the hook pass (scripts/claude-plugin/kin).
 PACKAGED_PLUGIN_KIN = "${CLAUDE_PLUGIN_ROOT}/scripts/claude-plugin/kin"
@@ -160,6 +167,95 @@ def remove_owned(data: dict, commands: set[str]) -> int:
     return removed
 
 
+def _refuse_foreign_plugin(plugin: Path, name: str) -> None:
+    manifest_path = plugin / ".claude-plugin" / "plugin.json"
+    if plugin.exists() and (not manifest_path.exists() or
+                           json.loads(manifest_path.read_text(encoding="utf-8")).get("name") != name):
+        raise ValueError(f"Refusing to overwrite an unowned plugin directory: {plugin}")
+    if plugin.is_symlink() or (plugin.exists() and any(path.is_symlink() for path in plugin.rglob("*"))):
+        raise ValueError("Refusing linked files in installed Kindex plugin")
+
+
+def _stage_plugin(base: Path, assets: Path, runtime: dict) -> Path:
+    """Build outside skills discovery and never update an enabled plugin in
+    place. A failed copy leaves its current files intact."""
+    base.mkdir(parents=True, exist_ok=True)
+    staged = Path(tempfile.mkdtemp(dir=base, prefix=".kindex-plugin-stage-"))
+    shutil.copytree(assets, staged, dirs_exist_ok=True)
+    # argv is installed data, not executable shell interpolation.
+    (staged / "hooks" / "runtime.ts").write_text(
+        "export default " + json.dumps(runtime) + ";\n", encoding="utf-8")
+    return staged
+
+
+def _swap_plugin(base: Path, staged: Path, plugin: Path) -> Path | None:
+    """Put a staged plugin in place. Returns where the previous one is kept."""
+    plugin.parent.mkdir(parents=True, exist_ok=True)
+    previous = None
+    if plugin.exists():
+        backup_root = base / "kindex-adapter-backups"
+        backup_root.mkdir(exist_ok=True)
+        previous = backup_root / staged.name.removeprefix(".")
+        os.replace(plugin, previous)
+    try:
+        os.replace(staged, plugin)
+    except BaseException:
+        if previous is not None:
+            os.replace(previous, plugin)
+        raise
+    return previous
+
+
+def _write_settings(settings: Path, before: bytes | None, data: dict) -> None:
+    if (settings.read_bytes() if settings.exists() else None) != before:
+        raise ValueError("Claude settings changed during installation; retry after reviewing them")
+    if before is not None:
+        digest = hashlib.sha256(before).hexdigest()[:12]
+        backup = settings.with_name(f"settings.kindex-backup-{digest}.json")
+        if not backup.exists():
+            shutil.copy2(settings, backup)
+    _atomic_json(settings, data)
+
+
+def install_crib(config, *, dry_run=False, uninstall=False) -> list[str]:
+    """Install the /crib_clear mod. It works beside either adapter, so it has
+    its own plugin and leaves the adapter's hooks and record alone."""
+    from .setup import _find_kin_path, _kin_command_parts
+    base = config.claude_path
+    settings = base / "settings.json"
+    plugin = base / "skills" / CRIB_PLUGIN_NAME
+    key = f"{CRIB_PLUGIN_NAME}@skills-dir"
+    if settings.is_symlink():
+        raise ValueError("Refusing linked Claude integration settings")
+    before = settings.read_bytes() if settings.exists() else None
+    data = json.loads(before) if before else {}
+    if uninstall:
+        if not (data.get("enabledPlugins") or {}).get(key):
+            return ["/crib_clear is not installed"]
+        data["enabledPlugins"][key] = False
+        if not dry_run:
+            _write_settings(settings, before, data)
+        return ["Turned /crib_clear off; its files are kept. Restart Claude Code or run /reload-plugins"]
+    claude = shutil.which("claude")
+    if not claude:
+        raise ValueError(f"/crib_clear requires Claude Code {'.'.join(map(str, MODS_RELEASE))} or newer on PATH")
+    version = _claude_version(claude)
+    assets = Path(__file__).parent / "claude_crib"
+    if check_claude_host(claude, version, assets, "keep using /clear"):
+        raise ValueError(f"Claude Code {version} predates mods; update Claude Code or keep using /clear")
+    _refuse_foreign_plugin(plugin, CRIB_PLUGIN_NAME)
+    actions = [f"Install /crib_clear at {plugin}", "Restart Claude Code or run /reload-plugins to load it"]
+    if not dry_run:
+        staged = _stage_plugin(base, assets, {"argv": _kin_command_parts(_find_kin_path())})
+        previous = _swap_plugin(base, staged, plugin)
+        if previous:
+            actions.append(f"Previous plugin retained at {previous}")
+        if (data.get("enabledPlugins") or {}).get(key) is not True:
+            data["enabledPlugins"] = {**(data.get("enabledPlugins") or {}), key: True}
+            _write_settings(settings, before, data)
+    return actions
+
+
 def install(config, *, mode="legacy", dry_run=False, uninstall=False,
             retire_commands: list[str] | None = None) -> list[str]:
     from .setup import _find_kin_path
@@ -202,33 +298,21 @@ def install(config, *, mode="legacy", dry_run=False, uninstall=False,
         claude = shutil.which("claude")
         if not claude:
             raise ValueError(f"Modern adapter requires Claude Code {'.'.join(map(str, MODS_RELEASE))} or newer on PATH")
-        version = subprocess.run([claude, "--version"], capture_output=True, text=True,
-                                 timeout=10, check=True).stdout.split()[0]
+        version = _claude_version(claude)
         assets = Path(__file__).parent / "claude_modern"
         if check_claude_host(claude, version, assets):
             # Verified on 2.1.263 and 2.1.274: persistent settings env activates modules even
             # when the launching shell does not export the early-access flag.
             data.setdefault("env", {})["CLAUDE_CODE_ENABLE_FUNCTION_HOOKS"] = "1"
-        manifest_path = plugin / ".claude-plugin" / "plugin.json"
-        if plugin.exists() and (not manifest_path.exists() or
-                               json.loads(manifest_path.read_text(encoding="utf-8")).get("name") != PLUGIN_NAME):
-            raise ValueError(f"Refusing to overwrite an unowned plugin directory: {plugin}")
-        if plugin.is_symlink() or (plugin.exists() and any(path.is_symlink() for path in plugin.rglob("*"))):
-            raise ValueError("Refusing linked files in installed Kindex plugin")
+        _refuse_foreign_plugin(plugin, PLUGIN_NAME)
         actions.append(f"Install {PLUGIN_NAME} at {plugin}; legacy hooks are not loaded")
         actions.append("Enabled the Kindex mod; restart Claude or run /reload-plugins")
         if not dry_run:
-            base.mkdir(parents=True, exist_ok=True)
-            staged_plugin = Path(tempfile.mkdtemp(dir=base, prefix=".kindex-plugin-stage-"))
-            # Build outside skills discovery and never update an enabled plugin
-            # in place. A failed copy leaves its current files intact.
-            shutil.copytree(assets, staged_plugin, dirs_exist_ok=True)
-            # argv is installed data, not executable shell interpolation.
             from .setup import _kin_command_parts
-            (staged_plugin / "hooks" / "runtime.ts").write_text("export default " + json.dumps({
+            staged_plugin = _stage_plugin(base, assets, {
                 "argv": _kin_command_parts(kin_path),
                 "signetExecutable": shutil.which("signet-eval") or "",
-            }) + ";\n", encoding="utf-8")
+            })
     elif not uninstall:
         manifest = legacy_manifest(config, kin_path)
         for event, entries in manifest.items():
@@ -249,28 +333,11 @@ def install(config, *, mode="legacy", dry_run=False, uninstall=False,
         if (settings.read_bytes() if settings.exists() else None) != settings_before:
             raise ValueError("Claude settings changed during installation; retry after reviewing them")
         if staged_plugin is not None:
-            plugin.parent.mkdir(parents=True, exist_ok=True)
-            previous_plugin = None
-            if plugin.exists():
-                backup_root = base / "kindex-adapter-backups"
-                backup_root.mkdir(exist_ok=True)
-                previous_plugin = backup_root / staged_plugin.name.removeprefix(".")
-                os.replace(plugin, previous_plugin)
-            try:
-                os.replace(staged_plugin, plugin)
-            except BaseException:
-                if previous_plugin is not None:
-                    os.replace(previous_plugin, plugin)
-                raise
+            previous_plugin = _swap_plugin(base, staged_plugin, plugin)
             if previous_plugin is not None:
                 actions.append(f"Previous plugin retained at {previous_plugin}")
-        if settings.exists() and data != original_data:
-            digest = hashlib.sha256(settings.read_bytes()).hexdigest()[:12]
-            backup = settings.with_name(f"settings.kindex-backup-{digest}.json")
-            if not backup.exists():
-                shutil.copy2(settings, backup)
         if data != original_data or not settings.exists():
-            _atomic_json(settings, data)
+            _write_settings(settings, settings_before, data)
         if not record_path.exists() or json.loads(record_path.read_text(encoding="utf-8")) != record:
             _atomic_json(record_path, record)
     return actions
