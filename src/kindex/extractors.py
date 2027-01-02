@@ -31,8 +31,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
+
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 if TYPE_CHECKING:
     from .budget import BudgetLedger
@@ -191,25 +195,127 @@ def get_extractor(engine: str, config: "Config" | None = None,
 # ── The quarantine boundary ───────────────────────────────────────────
 
 
-def _digest(engine: str, title: str, content: str) -> str:
-    return hashlib.sha256(
-        json.dumps([engine, title, content], sort_keys=True).encode("utf-8")
-    ).hexdigest()
+class ExtractorOrigin(BaseModel):
+    """The engine and optional version that proposed a capture."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    engine: str
+    engine_version: str
+
+    @classmethod
+    def from_candidate(cls, candidate: Mapping[str, object]) -> ExtractorOrigin | None:
+        """Read a Store, CLI or MCP proposal without trusting a review code."""
+        engine, version = candidate.get("engine"), candidate.get("engine_version")
+        if isinstance(engine, str) and isinstance(version, str):
+            return cls(engine=engine, engine_version=version)
+        # Only staging can write a pending disposition. A reviewer's reason
+        # (even a verbatim copy of an origin) is never proposer evidence.
+        if candidate.get("status") == "pending" and candidate.get("disposition_code") is not None:
+            return cls.decode(candidate["disposition_code"])
+        return cls.decode(candidate.get("recorded_origin"))
+
+    @classmethod
+    def decode(cls, value: object) -> ExtractorOrigin | None:
+        """Imported provenance can contain arbitrary text."""
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            return cls.model_validate_json(value)
+        except ValidationError:
+            return None
+
+    def actor(self) -> str:
+        """An additional proposing agent, separate from the verifier."""
+        return _ORIGIN_LABEL + self.model_dump_json()
+
+    def source_digest(self, title: str, content: str) -> str:
+        # Unversioned engines already have stable source references in graphs.
+        source = [self.engine]
+        if self.engine_version:
+            source.append(self.engine_version)
+        source.extend((title, content))
+        return hashlib.sha256(json.dumps(source).encode("utf-8")).hexdigest()
+
+
+CANDIDATE_ORIGIN_PREFIX = "candidate_extractor_origin:"
+_LEGACY_ORIGIN_PREFIX = "extractor_origin:"
+_ORIGIN_LABEL = "Extractor: "
+
+
+def get_extractor_origin(
+    store: "Store", source_digest: str, *, candidate_id: str | None = None,
+) -> ExtractorOrigin | None:
+    """Resolve a candidate's source_digest or an accepted node's prov_source.
+
+    Several proposals can cite the same source. Supply candidate_id to look
+    up a specific proposal. After erasure the accepted node retains its ID
+    and origin in extra. Private graph transfers keep the proposing agent
+    in prov_who even when the reviewer replaces the reason.
+    """
+    match = "c.source_digest = ?"
+    params = [CANDIDATE_ORIGIN_PREFIX, source_digest]
+    if candidate_id is not None:
+        match += " AND c.id = ?"
+        params.append(candidate_id)
+    for row in store.conn.execute(
+        f"""SELECT c.*, m.value AS recorded_origin FROM capture_candidates AS c
+             LEFT JOIN meta AS m ON m.key = ? || c.id WHERE {match}""", params,
+    ):
+        origin = ExtractorOrigin.from_candidate(dict(row))
+        if origin is not None:
+            return origin
+    if candidate_id is None:
+        # Early snapshots keyed an origin only by source. Keep it available
+        # for source lookups without assigning it to any particular receipt.
+        legacy = ExtractorOrigin.decode(store.get_meta(_LEGACY_ORIGIN_PREFIX + source_digest))
+        if legacy is not None:
+            return legacy
+    for stored, proposer, accepted_id in store.conn.execute(
+        """SELECT CASE WHEN json_valid(extra)
+                       THEN json_extract(extra, '$.extractor_origin') END,
+                  CASE WHEN json_valid(prov_who)
+                       THEN json_extract(prov_who, '$[1]') END,
+                  CASE WHEN json_valid(extra)
+                       THEN json_extract(extra, '$.capture_candidate_id') END
+             FROM nodes WHERE prov_source = ? AND prov_activity = 'capture-review'""",
+        (source_digest,),
+    ):
+        if candidate_id is not None and accepted_id != candidate_id:
+            continue
+        # Private transfers omit capture-specific extra fields. Only then
+        # consult the second actor. The first is the reviewer and prov_why
+        # can quote an entirely different proposal.
+        origin = ExtractorOrigin.decode(stored)
+        if (origin is None and accepted_id is None and isinstance(proposer, str)
+                and proposer.startswith(_ORIGIN_LABEL)):
+            origin = ExtractorOrigin.decode(proposer.removeprefix(_ORIGIN_LABEL))
+        if origin is not None:
+            return origin
+    return None
 
 
 def stage_candidates(store: "Store", result: ExtractionResult, *,
                      source: str = "", ttl_days: int | None = 30) -> list[str]:
     """Write an ExtractionResult into `capture_candidates`. Returns their ids.
 
-    This is the ONLY sanctioned path from an extractor into storage, and it
+    This library helper is separate from automatic Compact Hook capture. It
     deliberately cannot reach `nodes` or `edges`. Every candidate carries the
     engine and version that proposed it, so promotion can stamp provenance and
     an accepted candidate never passes for a human assertion.
 
-    A duplicate payload is skipped rather than raising: re-running an extractor
-    over the same text should be idempotent, not an error.
+    Live duplicates return the existing id and retain the first proposal's
+    source digest. A duplicate with no recorded proposer logs a warning.
+    Store, CLI JSON and MCP show expose engine and engine_version on the
+    proposal. Use get_extractor_origin with the digest and candidate_id
+    to resolve the same proposer after review.
     """
+    from .store import SchemaMigrationError, Store, UnsupportedSchemaVersionError
+
     staged: list[str] = []
+    origin = ExtractorOrigin(engine=result.engine, engine_version=result.engine_version)
+    # Write-only sinks support the original add_capture_candidate signature.
+    origin_args = {"extractor_origin": origin} if isinstance(store, Store) else {}
     typed = (
         [(c, c.get("type") or "concept") for c in result.concepts]
         + [(d, "decision") for d in result.decisions]
@@ -223,18 +329,28 @@ def stage_candidates(store: "Store", result: ExtractionResult, *,
         if not title:
             continue
         try:
+            changes = store.conn.total_changes if origin_args else None
             cid = store.add_capture_candidate(
                 title=title,
                 content=content,
                 node_type=node_type,
                 domains=list(item.get("domains") or []),
-                source_digest=_digest(result.engine, title, content),
+                source_digest=origin.source_digest(title, content),
                 ttl_days=ttl_days,
+                **origin_args,
             )
             staged.append(cid)
-        except Exception as exc:
-            # A rejected candidate (duplicate digest, bad type, oversize) must
-            # not abort the batch — the queue is advisory by construction.
+            # Only a no-op needs a read back. A duplicate can predate
+            # attribution or come from manual capture.
+            if changes is not None and store.conn.total_changes == changes:
+                candidate = store.get_capture_candidate(cid)
+                if (candidate and candidate["status"] in ("pending", "conflicted")
+                        and candidate.get("engine") is None):
+                    log.warning("Reused live capture %s without a recorded extractor origin", cid)
+        except (SchemaMigrationError, UnsupportedSchemaVersionError) as exc:
+            log.warning("Cannot initialize capture attribution: %s", exc)
+        except (ValueError, TypeError, OverflowError, OSError, sqlite3.Error) as exc:
+            # One invalid item must not abort the rest of the batch.
             log.debug("candidate not staged (%s): %s", type(exc).__name__, exc)
     if staged:
         log.info("staged %d candidate(s) from the %s engine for review "

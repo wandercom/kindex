@@ -11,7 +11,7 @@ import os
 import re
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -39,6 +39,7 @@ def _guard_action_credentials(extra):
         raise ValueError("Reminder commands must reference credentials through environment variables")
 
 from .config import Config
+from .extractors import CANDIDATE_ORIGIN_PREFIX, ExtractorOrigin
 from .schema import (
     SEARCH_FENCE,
     ALL_NODE_TYPES,
@@ -170,6 +171,7 @@ _LIVE_CANDIDATE_STATUSES = ("pending", "conflicted")
 _ALL_CANDIDATE_STATUSES = _LIVE_CANDIDATE_STATUSES + (
     "accepted", "rejected", "expired",
 )
+_LEGACY_ORIGIN_SCHEMA = "extractor_origin_schema_version"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _TERMINAL_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _ANY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -3076,6 +3078,47 @@ class Store:
 
     # ── Automatic-capture candidate state ──────────────────────────────
 
+    def _snapshot_first_extraction(self, conn: sqlite3.Connection) -> None:
+        """Pin the pre-attribution state once, without changing the schema.
+
+        The staging transaction already owns the write lock. A separate
+        reader sees the last committed state and can back it up without
+        waiting on its own write transaction. Hooks never run a backup.
+        """
+        key = "capture_origin_snapshot"
+        if (not self._migrate or self.get_meta(key) is not None
+                or self.get_meta(_LEGACY_ORIGIN_SCHEMA) is not None):
+            return
+        from .snapshots import RESTORE_HINT, snapshot_schema_migration
+
+        try:
+            uri = self.db_path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=self._sqlite_timeout)) as reader:
+                path, _ = snapshot_schema_migration(
+                    self.db_path, reader, SCHEMA_VERSION, SCHEMA_VERSION,
+                )
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            raise SchemaMigrationError(f"Capture recovery snapshot failed ({exc})") from exc
+        conn.execute("INSERT INTO meta(key, value) VALUES (?, ?)", (key, str(path)))
+        self._log_in_transaction(
+            conn, "db_snapshot",
+            details={
+                "path": str(path),
+                "reason": "before first extractor capture",
+                "restore": RESTORE_HINT,
+            },
+        )
+
+    @staticmethod
+    def _retain_capture_origin(conn: sqlite3.Connection, candidate_id: str) -> None:
+        """Keep the proposer by ID when review replaces the pending disposition."""
+        conn.execute(
+            """INSERT OR IGNORE INTO meta(key, value)
+               SELECT ? || id, disposition_code FROM capture_candidates
+                WHERE id = ? AND status = 'pending' AND disposition_code IS NOT NULL""",
+            (CANDIDATE_ORIGIN_PREFIX, candidate_id),
+        )
+
     @staticmethod
     def _candidate_to_dict(row: sqlite3.Row | dict, *, strict: bool = False) -> dict:
         candidate = dict(row)
@@ -3160,6 +3203,7 @@ class Store:
         node_type: str = "concept",
         domains: list[str] | None = None,
         connections: list[dict] | None = None,
+        extractor_origin: ExtractorOrigin | None = None,
         source_digest: str,
         now: str | None = None,
         ttl_days: int | None = None,
@@ -3248,12 +3292,18 @@ class Store:
             if existing is not None:
                 conn.commit()
                 return existing["id"]
+            # A pending proposal has no disposition yet. This slot is
+            # included in replay's byte limit and excluded from the
+            # payload digest, so the first live proposal wins across engines.
+            origin_json = None
+            if extractor_origin is not None:
+                origin_json = redact_serialized(extractor_origin.model_dump_json())
             conn.execute(
                 """INSERT INTO capture_candidates
                    (id, title, content, node_type, domains, connections,
                     source_digest, payload_digest, status, created_at,
-                    updated_at, expires_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
+                    updated_at, expires_at, disposition_code)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)""",
                 (
                     candidate_id,
                     clean_title,
@@ -3266,8 +3316,11 @@ class Store:
                     created,
                     created,
                     expires,
+                    origin_json,
                 ),
             )
+            if origin_json is not None:
+                self._snapshot_first_extraction(conn)
             self._log_in_transaction(
                 conn,
                 "stage_capture_candidate",
@@ -3299,7 +3352,8 @@ class Store:
             raise ValueError("limit must be a positive integer")
         fields = (
             "id, source_digest, payload_digest, status, created_at, updated_at, "
-            "expires_at, reviewed_at, reviewed_by, review_method, disposition_code, "
+            "expires_at, reviewed_at, reviewed_by, review_method, "
+            "CASE WHEN status != 'pending' THEN disposition_code END AS disposition_code, "
             "conflict_ids, conflict_codes, created_node_id"
         )
         if status:
@@ -3317,10 +3371,36 @@ class Store:
         return [self._candidate_to_dict(row) for row in rows]
 
     def get_capture_candidate(self, candidate_id: str, *, strict: bool = False) -> dict | None:
+        """Expose the same proposal on every connection, including read-only ones.
+
+        Earlier extractor registries issued replay receipts over the native
+        row, including its original disposition and any generated columns.
+        Preserve those inputs for strict replay without changing display
+        fields or rewriting pending evidence.
+        """
+        if strict and self.get_meta(_LEGACY_ORIGIN_SCHEMA) is not None:
+            row = self.conn.execute(
+                "SELECT * FROM capture_candidates WHERE id = ?", (candidate_id,)
+            ).fetchone()
+            return self._candidate_to_dict(row, strict=True) if row is not None else None
+
         row = self.conn.execute(
-            "SELECT * FROM capture_candidates WHERE id = ?", (candidate_id,)
+            """SELECT c.*, m.value AS recorded_origin FROM capture_candidates AS c
+               LEFT JOIN meta AS m ON m.key = ? || c.id AND c.status IN ('pending', 'conflicted')
+               WHERE c.id = ?""",
+            (CANDIDATE_ORIGIN_PREFIX, candidate_id),
         ).fetchone()
-        return self._candidate_to_dict(row, strict=strict) if row is not None else None
+        if row is None:
+            return None
+        candidate = self._candidate_to_dict(row, strict=strict)
+        if candidate["status"] in _LIVE_CANDIDATE_STATUSES:
+            origin = ExtractorOrigin.from_candidate(candidate)
+            if origin is not None:
+                candidate.update(origin.model_dump())
+                if candidate["status"] == "pending":
+                    candidate["disposition_code"] = None
+        del candidate["recorded_origin"]
+        return candidate
 
     @staticmethod
     def _candidate_review_state(candidate: dict) -> dict:
@@ -3475,14 +3555,12 @@ class Store:
         conn = self.conn
         conn.execute("BEGIN IMMEDIATE")
         try:
-            row = conn.execute(
-                "SELECT * FROM capture_candidates WHERE id = ?", (candidate_id,)
-            ).fetchone()
-            if row is None:
+            candidate = self.get_capture_candidate(candidate_id)
+            if candidate is None:
                 raise CandidateNotFoundError(f"Candidate not found: {candidate_id}")
-            candidate = self._candidate_to_dict(row)
             payload = {key: candidate.get(key) for key in
-                       ("title", "content", "node_type", "domains", "connections")}
+                       ("title", "content", "node_type", "domains", "connections",
+                        "engine", "engine_version")}
             if redact(payload) != payload:
                 # Historical candidates retain their exact review-bound bytes.
                 # Do not silently rewrite one under an already-issued token.
@@ -3496,7 +3574,7 @@ class Store:
                 raise CandidateStateError("Candidate is expired")
             validate_storage_node_type(candidate.get("node_type"))
 
-            current_token = self._candidate_review_token_locked(conn, row)
+            current_token = self._candidate_review_token_locked(conn, candidate)
             if not hmac.compare_digest(review_token.strip(), current_token):
                 raise StaleReviewError("Candidate or relevant graph state changed")
 
@@ -3527,6 +3605,10 @@ class Store:
                         counterpart_node, at=evaluation_time
                     ).eligible:
                         conflict_ids.add(counterpart_node["id"])
+
+            origin = ExtractorOrigin.from_candidate(candidate)
+            if origin is not None:
+                self._retain_capture_origin(conn, candidate_id)
 
             if conflict_ids:
                 ids = sorted(conflict_ids)
@@ -3560,13 +3642,46 @@ class Store:
                     reviewer,
                     {"conflict_ids": ids, "conflict_codes": codes},
                 )
-                result_row = conn.execute(
-                    "SELECT * FROM capture_candidates WHERE id = ?", (candidate_id,)
-                ).fetchone()
+                result = self.get_capture_candidate(candidate_id)
                 conn.commit()
-                return self._candidate_to_dict(result_row)
+                return result
 
             node_id = _uuid()
+            # Consume the live proposal before inserting the node. Earlier
+            # queues may have a status trigger that would append the actor
+            # a second time. A failed node or edge insert rolls back both.
+            terminal = conn.execute(
+                """UPDATE capture_candidates
+                      SET title = NULL, content = NULL, node_type = NULL,
+                          domains = NULL, connections = NULL,
+                          status = 'accepted', updated_at = ?, reviewed_at = ?,
+                          reviewed_by = ?, review_method = ?,
+                          disposition_code = 'accepted', conflict_ids = '[]',
+                          conflict_codes = '[]', created_node_id = ?
+                    WHERE id = ? AND status IN ('pending', 'conflicted')
+                      AND expires_at > ?""",
+                (
+                    reviewed,
+                    reviewed,
+                    reviewer,
+                    method,
+                    node_id,
+                    candidate_id,
+                    reviewed,
+                ),
+            )
+            if terminal.rowcount != 1:
+                raise CandidateStateError("Candidate changed before promotion committed")
+
+            actors = [reviewer]
+            extra = {
+                "capture_candidate_id": candidate_id,
+                "payload_digest": candidate["payload_digest"],
+                "redaction_policy": POLICY_VERSION,
+            }
+            if origin is not None:
+                actors.append(origin.actor())
+                extra["extractor_origin"] = origin.model_dump()
             conn.execute(
                 """INSERT INTO nodes
                    (id, type, title, content, aka, intent,
@@ -3581,7 +3696,7 @@ class Store:
                     candidate["node_type"],
                     candidate["title"],
                     candidate["content"],
-                    _canonical_dumps([reviewer]),
+                    _canonical_dumps(actors),
                     candidate["created_at"],
                     f"Accepted automatic capture candidate {candidate_id}",
                     candidate["source_digest"],
@@ -3594,13 +3709,7 @@ class Store:
                     reviewed,
                     reviewed,
                     reviewed,
-                    _canonical_dumps(
-                        {
-                            "capture_candidate_id": candidate_id,
-                            "payload_digest": candidate["payload_digest"],
-                            "redaction_policy": POLICY_VERSION,
-                        }
-                    ),
+                    _canonical_dumps(extra),
                 ),
             )
 
@@ -3634,29 +3743,6 @@ class Store:
                 )
                 if cursor.rowcount == 1:
                     inserted_edges.append((from_id, to_id, proposal["type"]))
-
-            terminal = conn.execute(
-                """UPDATE capture_candidates
-                      SET title = NULL, content = NULL, node_type = NULL,
-                          domains = NULL, connections = NULL,
-                          status = 'accepted', updated_at = ?, reviewed_at = ?,
-                          reviewed_by = ?, review_method = ?,
-                          disposition_code = 'accepted', conflict_ids = '[]',
-                          conflict_codes = '[]', created_node_id = ?
-                    WHERE id = ? AND status IN ('pending', 'conflicted')
-                      AND expires_at > ?""",
-                (
-                    reviewed,
-                    reviewed,
-                    reviewer,
-                    method,
-                    node_id,
-                    candidate_id,
-                    reviewed,
-                ),
-            )
-            if terminal.rowcount != 1:
-                raise CandidateStateError("Candidate changed before promotion committed")
 
             self._log_in_transaction(
                 conn,
@@ -3734,6 +3820,7 @@ class Store:
                 )
             if parse_rfc3339(row["expires_at"], field="expires_at") <= evaluation_time:
                 raise CandidateStateError("Candidate is expired")
+            self._retain_capture_origin(conn, candidate_id)
             changed = conn.execute(
                 """UPDATE capture_candidates
                       SET title = NULL, content = NULL, node_type = NULL,
@@ -3784,6 +3871,7 @@ class Store:
                 <= evaluation_time
             ]
             for row in due:
+                self._retain_capture_origin(conn, row["id"])
                 changed = conn.execute(
                     """UPDATE capture_candidates
                           SET title = NULL, content = NULL, node_type = NULL,
@@ -3822,6 +3910,7 @@ class Store:
                 conn.rollback()
                 return False
             conn.execute("DELETE FROM capture_candidates WHERE id = ?", (candidate_id,))
+            conn.execute("DELETE FROM meta WHERE key = ?", (CANDIDATE_ORIGIN_PREFIX + candidate_id,))
             self._log_in_transaction(
                 conn,
                 "erase_capture_candidate",
