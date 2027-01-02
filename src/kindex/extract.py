@@ -121,10 +121,12 @@ def _usable_notes(raw: Any, title_key: str, problems: list[str]) -> list[dict] |
             problems.append("note without a title left out")
             continue
         note = {key: value for key, value in item.items() if value is not None}
+        note[title_key] = title.strip()
         for key in ("content", "rationale", "statement", "context"):
             if not isinstance(note.get(key, ""), str):
-                del note[key]
-                problems.append(f"{key} that is not text left out")
+                # Still what the model had to say: a list of points, a number.
+                note[key] = json.dumps(note[key], ensure_ascii=False) if note[key] else ""
+                problems.append(f"{key} that is not text kept as JSON")
         if "type" in note:
             proposed = note.pop("type")
             name = proposed.strip().lower() if isinstance(proposed, str) else ""
@@ -170,12 +172,26 @@ def _usable_connections(raw: Any, problems: list[str]) -> list[dict]:
         if edge_type is None:
             problems.append(f"link of unknown type {_shown_type(proposed)} left out")
             continue
-        link = dict(item, type=edge_type)
+        link = dict(item, type=edge_type, from_title=item["from_title"].strip(),
+                    to_title=item["to_title"].strip())
         if not isinstance(link.get("why", ""), str):
             if link.pop("why") is not None:
                 problems.append("link reason that is not text left out")
         links.append(link)
     return links
+
+
+def _usable_bridges(raw: Any, problems: list[str]) -> list[dict]:
+    """The model's suggestions that name two concepts."""
+    if raw is None:
+        return []
+    bridges = [
+        bridge for bridge in (raw if isinstance(raw, list) else []) if isinstance(bridge, dict)
+        and all(isinstance(bridge.get(end), str) and bridge[end].strip() for end in ("concept_a", "concept_b"))
+        and isinstance(bridge.get("potential_link", ""), str)]
+    if not isinstance(raw, list) or len(bridges) < len(raw):
+        problems.append("unusable bridge left out")
+    return bridges
 
 
 _NOTE_KINDS = (("concepts", "title"), ("decisions", "title"), ("questions", "question"))
@@ -200,11 +216,7 @@ def _usable_extraction(reply: Any, problems: list[str]) -> tuple[dict, list[str]
             problems.append(f"{kind} that cannot be read")
         extraction[kind] = notes or []
     extraction["connections"] = _usable_connections(reply.get("connections"), problems)
-    bridges = reply.get("bridge_opportunities")
-    extraction["bridge_opportunities"] = [
-        bridge for bridge in (bridges if isinstance(bridges, list) else []) if isinstance(bridge, dict)]
-    if bridges and len(extraction["bridge_opportunities"]) < len(bridges):
-        problems.append("unusable bridge left out")
+    extraction["bridge_opportunities"] = _usable_bridges(reply.get("bridge_opportunities"), problems)
     if len(problems) > found and not any(extraction[kind] for kind in kinds):
         return None
     return extraction, unread
@@ -281,10 +293,15 @@ def llm_extract(
         elif "```" in text_out:
             text_out = text_out.split("```")[1].split("```")[0]
 
-        reply = redact(json.loads(text_out))
+        # JSON can escape half a character, which no store can write: one of
+        # those becomes "?" rather than costing the note it is in.
+        reply = json.dumps(json.loads(text_out), ensure_ascii=False).encode("utf-8", "replace")
+        reply = redact(json.loads(reply))
     except Exception as error:
         if failures is not None:
             failures.append(type(error).__name__)
+        if isinstance(error, json.JSONDecodeError):
+            record_extraction_problems(["reply that is not JSON"], config)
         if "timeout" in type(error).__name__.lower():
             # The request was sent and may have been billed; the budget
             # counts its input rather than nothing.

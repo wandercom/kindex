@@ -948,11 +948,13 @@ def cmd_learn(args):
             if meta.get("processed"):
                 continue
 
+            failures: list[str] = []
+            kept = 0
             content = meta.get("content", body or "")
             if isinstance(content, str) and content.strip():
                 from .extract import extract
                 existing = [n["title"] for n in store.all_nodes(limit=200)]
-                extraction = extract(content, existing, cfg, ledger)
+                extraction = extract(content, existing, cfg, ledger, failures=failures)
 
                 for concept in extraction.get("concepts", []):
                     if not store.get_node_by_title(concept["title"]):
@@ -964,7 +966,14 @@ def cmd_learn(args):
                             prov_source=str(f.name),
                         )
                         print(f"  Extracted: {concept['title']}")
-                        count += 1
+                        kept += 1
+
+            count += kept
+            if failures and not kept:
+                # Nothing was saved because the model's answer could not be had
+                # or read, so what the item says is still only here.
+                print(f"  Left for the next run, could not be read by the model: {f.name}")
+                continue
 
             # Mark as processed
             meta["processed"] = True

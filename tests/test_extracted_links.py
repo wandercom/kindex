@@ -228,7 +228,7 @@ def test_kin_add_survives_a_note_type_it_cannot_create(tmp_path, one_note, monke
     ({"type": "pattern"}, "note type 'pattern' not used"),
     ({"type": "Dana leaves in March"}, "note type (not shown) not used"),
     ({"domains": ["ok", 3]}, "unusable domains left out"),
-    ({"content": ["a"]}, "content that is not text left out"),
+    ({"content": ["a"]}, "content that is not text kept as JSON"),
     ({"type": None, "domains": None}, None),
 ])
 def test_a_changed_note_is_recorded(graph, one_note, fields, said):
@@ -462,3 +462,69 @@ def test_an_unreadable_reply_is_not_reported_as_nothing_found(tmp_path, raw_repl
     raw_reply(reply)
     _hook(tmp_path, monkeypatch, TEXT)
     assert "staged 0" not in capsys.readouterr().out
+
+
+# ── Found by an independent review ────────────────────────────────────
+
+@pytest.mark.parametrize("bridges", [1, "none", {"concept_a": "A"}, ["a"], [{"concept_a": "A"}]])
+def test_a_malformed_bridge_does_not_cost_the_notes(graph, raw_reply, bridges):
+    _, cfg = graph
+    raw_reply({"concepts": [{"title": "Kept", "content": "Body."}], "bridge_opportunities": bridges})
+    extraction = _extract(cfg)
+    assert [c["title"] for c in extraction["concepts"]] == ["Kept"]
+    assert extraction["bridge_opportunities"] == []
+    assert [e["msg"] for e in read_degraded_events(cfg)] == ["unusable bridge left out"]
+
+
+@pytest.mark.parametrize("reply, processed", [({"concepts": "broken"}, False), (NOTHING, True)])
+def test_an_inbox_item_waits_when_nothing_could_be_read(tmp_path, raw_reply, monkeypatch, reply, processed):
+    """Text that keyword extraction finds nothing in either."""
+    from kindex import cli
+    from kindex.vault import parse_frontmatter
+    raw_reply(reply)
+    config = Config(data_dir=str(tmp_path / "data"))
+    config.inbox_dir.mkdir(parents=True)
+    item = config.inbox_dir / "item.md"
+    item.write_text("the lamp is on and the door is open")
+    monkeypatch.setattr("sys.argv", ["kin", "learn", "--from-inbox", "--data-dir", config.data_dir])
+    cli.main()
+    assert bool(parse_frontmatter(item)[0].get("processed")) is processed
+
+
+def test_content_that_is_not_text_is_kept(graph, one_note):
+    one_note(content=["reads the cache", "then the queue"])
+    [note] = _capture(*graph)
+    assert "reads the cache" in note["content"] and "then the queue" in note["content"]
+
+
+def test_half_a_character_does_not_cost_a_note(graph, model):
+    store, cfg = graph
+    model([dict(LINK, why="\ud800 reason")])
+    assert {note["title"] for note in _capture(store, cfg)} == set(TITLES)
+
+
+def test_learn_finds_the_ends_of_a_link_with_stray_spaces(graph, model, monkeypatch):
+    model([dict(LINK, from_title=" Alpha service ", to_title="Beta cache\n")])
+    assert "1 link(s)" in _learn(graph, monkeypatch)
+
+
+def test_a_reply_that_is_not_json_is_recorded(graph, monkeypatch):
+    _, cfg = graph
+    client = SimpleNamespace(messages=SimpleNamespace(create=lambda **k: SimpleNamespace(
+        content=[SimpleNamespace(type="text", text="{bad, and Dana leaves in March")],
+        usage=SimpleNamespace(input_tokens=1, output_tokens=1))))
+    monkeypatch.setattr("kindex.extract._get_client", lambda *a, **k: client)
+    _extract(cfg)
+    assert [e["msg"] for e in read_degraded_events(cfg)] == ["reply that is not JSON"]
+
+
+def test_session_end_capture_keeps_a_link_that_is_there(graph, model):
+    from kindex.budget import BudgetLedger
+    from kindex.hooks import capture_session_end
+    store, cfg = graph
+    a, b = (store.add_node(title, "Described by hand.") for title in TITLES[:2])
+    store.add_edge(a, b, edge_type="depends_on", weight=0.9, provenance="checked by a person")
+    model([dict(LINK, type="depends_on")])
+    capture_session_end(store, cfg, BudgetLedger(cfg.ledger_path, cfg.budget), session_text=TEXT)
+    [edge] = [e for e in store.edges_from(a) if e["to_id"] == b and e["type"] == "depends_on"]
+    assert (edge["weight"], edge["provenance"]) == (0.9, "checked by a person")

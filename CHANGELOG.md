@@ -51,6 +51,8 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 - A model reply that is not in the expected form is not taken for a text with
   nothing in it: keyword extraction is used for the part that cannot be read, or
   for the whole text when nothing in the reply can be used.
+- `kin learn --from-inbox` leaves an item for the next run when the model's answer
+  could not be had or read and nothing was saved from the item.
 - `kin compact-hook` prints `staged 0 capture candidate(s)` when it was given text
   and found nothing in it, so a caller can tell that from a failure (#124). Run as
   an agent's own hook it still prints nothing then.

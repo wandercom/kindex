@@ -787,6 +787,7 @@ def capture_session_end(
                 from_node["id"], to_node["id"],
                 edge_type=conn.get("type", "relates_to"),
                 provenance="session-end-hook",
+                keep_existing=True,
             )
             count += 1
 
