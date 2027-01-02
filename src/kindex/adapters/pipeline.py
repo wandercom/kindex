@@ -9,10 +9,11 @@ from __future__ import annotations
 from ..privacy import redacting_print as print
 
 import sys
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from .base import IngestResult
+from .base import IngestResult, _IngestReceipts, _active_receipts
 
 if TYPE_CHECKING:
     from .base import Adapter
@@ -32,6 +33,51 @@ class IngestConfig:
     dry_run: bool = False
     verbose: bool = False
     domain_overrides: list[str] | None = None
+
+
+def _error_result(error: Exception, receipts: _IngestReceipts) -> IngestResult:
+    """Prefer the adapter's explicit receipt to any recovered batch counts."""
+    result = IngestResult()
+    seen: set[int] = set()
+    while id(error) not in seen:
+        seen.add(id(error))
+        partial = getattr(error, "result", None)
+        if isinstance(partial, IngestResult) and not receipts.is_preview(partial):
+            return replace(partial, errors=partial.errors.copy(), warnings=partial.warnings.copy())
+
+        # The first frame is run_adapter or the wrapper we just visited.
+        trace = error.__traceback__
+        if trace is None:
+            break
+        while trace.tb_next is not None:
+            trace = trace.tb_next
+            if trace.tb_frame.f_code is run_adapter.__code__:
+                # A reused exception still carries its previous traceback.
+                return receipts.interrupted(result)
+            if not receipts.target(trace.tb_frame):
+                continue
+            batch = receipts.take(trace.tb_frame)
+            if batch is None:
+                receipts.interrupted_reader(trace.tb_frame)
+                continue
+            result.created += batch.created
+            result.updated += batch.updated
+            result.skipped += batch.skipped
+            result.errors.extend(batch.errors)
+            result.warnings.extend(batch.warnings)
+
+        # "raise ... from None" hides the parser error from display, but its
+        # context still holds the completed rows. Only follow errors caught
+        # in this frame, never an exception saved from another import.
+        cause = error.__cause__
+        if cause is None:
+            cause = error.__context__
+        if not isinstance(cause, Exception) or cause.__traceback__ is None:
+            break
+        if cause.__traceback__.tb_frame is not trace.tb_frame:
+            break
+        error = cause
+    return receipts.interrupted(result)
 
 
 def run_adapter(
@@ -81,7 +127,10 @@ def run_adapter(
     if config.verbose:
         print(f"Ingesting from {name}...")
 
-    # Run the adapter
+    from ..store import Store
+
+    receipts = _IngestReceipts(store)
+    token = _active_receipts.set(receipts)
     try:
         ingest_kwargs: dict[str, Any] = dict(
             since=config.since,
@@ -91,16 +140,34 @@ def run_adapter(
         if config.limit is not None:
             # 0 (or negative) means unlimited; adapters always receive an int.
             ingest_kwargs["limit"] = config.limit if config.limit > 0 else sys.maxsize
-        result = adapter.ingest(store, **ingest_kwargs)
+        # Any adapter can delegate to the CSV reader. Keep the original
+        # Store and track completed work across the entire call.
+        observe = (
+            store.observe_node_adds(
+                "csv-ingest", receipts.record_write, on_match=receipts.record_match,
+                on_other_add=receipts.record_other_add, on_update=receipts.record_update,
+            )
+            if isinstance(store, Store) else nullcontext()
+        )
+        with observe:
+            result = adapter.ingest(store, **ingest_kwargs)
     except Exception as e:
         msg = f"{name}: {type(e).__name__}: {e}"
         if config.verbose:
             print(f"  Error: {msg}", file=sys.stderr)
-        return IngestResult(errors=[msg])
+        result = _error_result(e, receipts)
+        result.errors.append(msg)
+    else:
+        result = receipts.reconcile(result)
+        if config.verbose:
+            print(f"  {name}: {result}")
+    finally:
+        _active_receipts.reset(token)
 
-    if config.verbose:
-        print(f"  {name}: {result}")
-
+    # A wrapper can return or re-raise a nested result, including a preview.
+    parent = _active_receipts.get()
+    if parent is not None:
+        parent.record(result, target=parent.store is store)
     return result
 
 

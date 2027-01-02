@@ -11,10 +11,10 @@ import os
 import re
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 from .privacy import POLICY_VERSION, protect_logger, redact, redact_serialized, redact_text
 from .privacy import redacting_print as print
@@ -369,6 +369,25 @@ def unconfirmed_digest_directive(node: dict) -> bool:
             and not (isinstance(state, dict) and state.get("confirmed") is True))
 
 
+class _NodeObserver(NamedTuple):
+    activity: str
+    on_commit: Callable[[bool], None]
+    on_match: Callable[[str], None] | None
+    on_other_add: Callable[[], None] | None
+    on_update: Callable[[], None] | None
+
+
+def _commit_node_write(conn: sqlite3.Connection, sql: str, params: tuple | list) -> int:
+    """Return the affected rows only after SQLite finalizes and commits the write."""
+    cursor = conn.execute(sql, params)
+    # PRAGMA count_changes returns a row. SQLite finalizes rowcount only
+    # after that result is consumed, including for upserts.
+    if cursor.description is not None:
+        cursor.fetchall()
+    conn.commit()
+    return cursor.rowcount
+
+
 class Store:
     """SQLite-backed knowledge graph with FTS5 full-text search.
 
@@ -392,6 +411,7 @@ class Store:
         old_db = config.data_path / "conv.db"
         self.db_path = old_db if old_db.exists() and not new_db.exists() else new_db
         self._conn: sqlite3.Connection | None = None
+        self._add_observer: _NodeObserver | None = None
         self._sqlite_timeout = max(0.0, float(sqlite_timeout))
         self._migration_step_hook = migration_step_hook
         self._migrate = migrate
@@ -2072,6 +2092,31 @@ class Store:
 
     # ── Node operations ────────────────────────────────────────────────
 
+    @contextmanager
+    def observe_node_adds(
+        self,
+        activity: str,
+        on_commit: Callable[[bool], None],
+        *,
+        on_match: Callable[[str], None] | None = None,
+        on_other_add: Callable[[], None] | None = None,
+        on_update: Callable[[], None] | None = None,
+    ):
+        """Report whether each committed add for this activity replaced an ID.
+
+        For a successful get_node lookup, on_match receives the lookup key.
+        A hit can precede a skip, an update or a reference check.
+        The other callbacks confirm direct adds outside this activity and
+        explicit updates without an extra existence check. Nested imports
+        observe their own operations.
+        """
+        previous = self._add_observer
+        self._add_observer = _NodeObserver(activity, on_commit, on_match, on_other_add, on_update)
+        try:
+            yield
+        finally:
+            self._add_observer = previous
+
     def add_node(
         self,
         title: str,
@@ -2125,8 +2170,7 @@ class Store:
             raise ValueError("Node IDs must not contain recognizable credentials")
         now = _now()
         when = prov_when or now
-        self.conn.execute(
-            """INSERT INTO nodes
+        sql = """INSERT INTO nodes
                (id, type, title, content, aka, intent,
                 prov_who, prov_when, prov_activity, prov_why, prov_source,
                 weight, domains, status, audience,
@@ -2156,15 +2200,33 @@ class Store:
                    extra = excluded.extra,
                    referent = excluded.referent,
                    asserted_at = excluded.asserted_at,
-                   true_of = excluded.true_of""",
-            (nid, node_type, title, content,
-             _jdumps(aka or []), intent,
-             _jdumps(prov_who or []), when, prov_activity, prov_why, prov_source,
-             weight, _jdumps(domains or []), status, audience,
-             now, now, now, _jdumps(extra or {}),
-             referent_json, asserted_norm, true_of_norm, standing),
+                   true_of = excluded.true_of"""
+        params = (
+            nid, node_type, title, content,
+            _jdumps(aka or []), intent,
+            _jdumps(prov_who or []), when, prov_activity, prov_why, prov_source,
+            weight, _jdumps(domains or []), status, audience,
+            now, now, now, _jdumps(extra or {}),
+            referent_json, asserted_norm, true_of_norm, standing,
         )
-        self.conn.commit()
+        conn = self.conn
+        observer = self._add_observer
+        if observer is not None and prov_activity == observer.activity:
+            # An adapter's earlier lookup may be stale. Hold SQLite's writer
+            # lock from the existence check through the original upsert.
+            with nullcontext() if conn.in_transaction else conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                existed = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (nid,)).fetchone()
+                written = _commit_node_write(conn, sql, params)
+            if written > 0:
+                observer.on_commit(existed is not None)
+        else:
+            written = _commit_node_write(conn, sql, params)
+            # A person generated from prov_who below is not an input row.
+            if (observer is not None and observer.on_other_add is not None
+                    and written > 0 and prov_activity != "auto-created"):
+                observer.on_other_add()
         actor = (prov_who or [""])[0] if prov_who else ""
         self._log("add_node", nid, title, actor,
                   {"type": node_type, "activity": prov_activity})
@@ -2221,7 +2283,11 @@ class Store:
                 "AND (last_accessed IS NULL OR last_accessed < ?)",
                 (_now(), node_id, cutoff))
             self.conn.commit()
-        return self._row_to_dict(row)
+        node = self._row_to_dict(row)
+        observer = self._add_observer
+        if observer is not None and observer.on_match is not None:
+            observer.on_match(node_id)
+        return node
 
     def peek_node(self, node_id: str) -> dict | None:
         """Fetch a node by ID without touching last_accessed.
@@ -2344,8 +2410,10 @@ class Store:
         updates["updated_at"] = _now()
         sets = ", ".join(f"{k} = ?" for k in updates)
         vals = list(updates.values()) + [node_id]
-        self.conn.execute(f"UPDATE nodes SET {sets} WHERE id = ?", vals)
-        self.conn.commit()
+        written = _commit_node_write(self.conn, f"UPDATE nodes SET {sets} WHERE id = ?", vals)
+        observer = self._add_observer
+        if observer is not None and observer.on_update is not None and written > 0:
+            observer.on_update()
         if _log_activity:
             self._log("update_node", node_id, "",
                       details={"fields": list(fields.keys())})
