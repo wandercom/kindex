@@ -314,7 +314,9 @@ def build_sample(store: "Store", *, limit: int = 200,
     # predicate so LIMIT can still bound the sort of full descriptions.
     conn = store.conn
     # Re-registering a function can fail while another cursor is active.
-    if not any(row[0] == "kindex_eval_length" for row in conn.execute("PRAGMA function_list")):
+    functions = conn.execute("PRAGMA function_list")
+    functions.row_factory = None  # Read metadata as tuples even if the caller uses dicts.
+    if not any(row[0] == "kindex_eval_length" for row in functions):
         conn.create_function("kindex_eval_length", 1, len, deterministic=True)
     rows = conn.execute(
         """SELECT id, title, content FROM nodes

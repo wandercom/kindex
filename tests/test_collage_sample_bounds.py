@@ -9,7 +9,7 @@ from random import Random
 import pytest
 
 from kindex.config import Config
-from kindex.extract_eval import build_sample
+from kindex.extract_eval import build_sample, run_eval
 from kindex.graph_transfer import import_records
 from kindex.store import Store
 
@@ -251,3 +251,22 @@ def test_repeated_sampling_with_an_open_reader(tmp_path):
         for _ in range(2):
             assert [row["id"] for row in build_sample(store, limit=1)] == ["b"]
         assert [row["id"] for row in reader] == ["b", "c"]
+
+
+@pytest.mark.parametrize("marker", ["!", "\0"], ids=["plain", "nul"])
+def test_eval_with_dictionary_rows(tmp_path, marker):
+    def as_dict(cursor, row):
+        return {column[0]: value for column, value in zip(cursor.description, row)}
+
+    config = Config(data_dir=str(tmp_path))
+    with closing(Store(config)) as store:
+        store.conn.row_factory = as_dict
+        import_records(store, [{
+            "id": "note-a", "type": "document", "status": "active",
+            "title": "blue seam", "content": _description(200, marker),
+        }])
+        report = run_eval(store, config, engines=("keyword",), limit=1)
+        assert store.conn.row_factory is as_dict
+        assert report["status"] == "ok"
+        assert report["sample_size"] == report["scores"]["keyword"]["documents"] == 1
+        assert report["scores"]["keyword"]["errors"] == 0
