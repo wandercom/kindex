@@ -35,6 +35,33 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 - The `kin-mcp` instructions fit in 4,096 characters, where Claude Code cuts
   them off by default. Agents there now see all of them.
 
+### Fixed
+- A note captured at compaction is no longer lost when the model describes one of
+  its links badly (an unknown link type, a missing title, an unusable `why`) or
+  one of its own fields (an unknown note type, unusable `domains`, control
+  characters). The link is left out, or the field is, and the note is saved.
+  Content over the limit is still refused and reported, not cut.
+- What the model got wrong is recorded in `degraded.jsonl`. A type it proposed is
+  named only when it is a single word, so no other text from the session is.
+- `learn` and `kin add` leave out links whose type is not one of Kindex's link
+  types. Links already in the graph are not changed, and a link that the model
+  proposes again keeps the weight and reason it already has.
+- An unknown note type no longer stops `kin add` partway, and the model can no
+  longer make it create a task, session or project.
+- A model reply that is not in the expected form is not taken for a text with
+  nothing in it: keyword extraction is used for notes that cannot be read, or for
+  the whole text when nothing in the reply can be used. Links that cannot be read
+  are left out.
+- `kin learn --from-inbox` leaves an item for the next run when the model's answer
+  could not be had or read and nothing was found in the item without it. An item is
+  kept whole as a note when its concepts don't hold what it says: it gave none with
+  any text, one is already known with other text, or keywords had to stand in for
+  the model. It used to be marked processed without that text.
+- `kin compact-hook` prints `staged 0 capture candidate(s)` when it was given text
+  and found nothing in it, so a caller can tell that from a failure (#124). Run as
+  an agent's own hook it still prints nothing then.
+- The extraction prompt now lists the allowed link types.
+
 ## [0.58.0] - 2027-01-01
 
 ### Added

@@ -2621,7 +2621,7 @@ def learn(text: str, graph: str = "", source_refs: str = "") -> str:
     except ValueError as exc:
         return f"Error: {exc}"
     from .budget import BudgetLedger
-    from .extract import extract
+    from .extract import extract, linked_node
     from .schema import ADDABLE_NODE_TYPES
 
     ledger = BudgetLedger(config.ledger_path, config.budget)
@@ -2629,7 +2629,7 @@ def learn(text: str, graph: str = "", source_refs: str = "") -> str:
 
     extraction = extract(text, existing, config, ledger)
 
-    linked = 0
+    linked = already = 0
 
     # Reject low-information / empty extraction results before creating nodes.
     concepts = [c for c in extraction.get("concepts", [])[:10]
@@ -2661,13 +2661,12 @@ def learn(text: str, graph: str = "", source_refs: str = "") -> str:
     created = len(created_ids)
 
     for conn in extraction.get("connections", []):
-        a = store.get_node_by_title(conn.get("from_title", ""))
-        b = store.get_node_by_title(conn.get("to_title", ""))
+        a = linked_node(store, conn.get("from_title", ""))
+        b = linked_node(store, conn.get("to_title", ""))
         if a and b and a["id"] != b["id"]:
-            store.add_edge(a["id"], b["id"],
-                           edge_type=conn.get("type", "relates_to"),
-                           weight=0.4,
-                           provenance=conn.get("why", "extracted via MCP"))
+            already += not store.add_edge(
+                a["id"], b["id"], edge_type=conn.get("type", "relates_to"), weight=0.4,
+                provenance=conn.get("why", "extracted via MCP"), keep_existing=True)
             linked += 1
             if evidence_refs:
                 grounded_ids.extend((a["id"], b["id"]))
@@ -2704,7 +2703,8 @@ def learn(text: str, graph: str = "", source_refs: str = "") -> str:
             source="mcp-learn",
         )
 
-    parts = [f"Extracted: {created} concept(s), {linked} link(s)"]
+    parts = [f"Extracted: {created} concept(s), {linked} link(s)"
+             + (f" ({already} already there, not changed)" if already else "")]
     if rejected:
         parts.append(f"{rejected} low-info concept(s) rejected")
     if decisions:

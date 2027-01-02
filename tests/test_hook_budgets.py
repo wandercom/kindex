@@ -49,7 +49,7 @@ def run_compact_hook(monkeypatch, tmp_path, transcript: Path, calls: list[str]):
     import kindex.extract as extract_module
     from kindex.cli import build_parser, cmd_compact_hook
 
-    def fake_extract(text, existing, config, ledger, timeout=None):
+    def fake_extract(text, existing, config, ledger, timeout=None, failures=None):
         calls.append((text, timeout))
         return {"concepts": [], "connections": []}
 
@@ -412,7 +412,7 @@ def test_requested_context_finds_the_topic_past_a_long_stretch_of_tool_output(
     calls: list = []
     import kindex.extract as extract_module
     monkeypatch.setattr(extract_module, "extract",
-                        lambda text, existing, config, ledger, timeout=None:
+                        lambda text, existing, config, ledger, timeout=None, failures=None:
                         calls.append(text) or {"concepts": [], "connections": []})
 
     def run(event, *flags):

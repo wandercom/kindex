@@ -839,7 +839,7 @@ def cmd_add(args):
         return
 
     # Knowledge types — run extraction pipeline
-    from .extract import extract
+    from .extract import extract, linked_node
 
     existing = [n["title"] for n in store.all_nodes(limit=200)]
     extraction = extract(content, existing, cfg, ledger)
@@ -910,19 +910,19 @@ def cmd_add(args):
 
     # Add connections
     for conn in extraction.get("connections", []):
-        from_node = store.get_node_by_title(conn.get("from_title", ""))
-        to_node = store.get_node_by_title(conn.get("to_title", ""))
+        from_node = linked_node(store, conn.get("from_title", ""))
+        to_node = linked_node(store, conn.get("to_title", ""))
         if from_node and to_node:
-            store.add_edge(from_node["id"], to_node["id"],
-                           edge_type=conn.get("type", "relates_to"),
-                           provenance=conn.get("why", "extracted"))
-            print(f"  Linked: {conn['from_title']} → {conn['to_title']}")
+            added = store.add_edge(from_node["id"], to_node["id"],
+                                   edge_type=conn.get("type", "relates_to"),
+                                   provenance=conn.get("why", "extracted"), keep_existing=True)
+            print(f"  {'Linked' if added else 'Already linked'}: {conn['from_title']} → {conn['to_title']}")
 
     # Ensure no orphans — link created nodes to each other if multiple
     if len(created_ids) > 1:
         for i in range(len(created_ids) - 1):
             store.add_edge(created_ids[i], created_ids[i + 1],
-                           provenance="co-created")
+                           provenance="co-created", keep_existing=True)
 
     print(f"\n{len(created_ids)} node(s) added.")
     store.close()
@@ -941,6 +941,7 @@ def cmd_learn(args):
             print("No inbox directory.", file=sys.stderr)
             return
 
+        from .privacy import redact_text
         from .vault import parse_frontmatter
         count = 0
         for f in sorted(inbox_dir.glob("*.md")):
@@ -948,14 +949,24 @@ def cmd_learn(args):
             if meta.get("processed"):
                 continue
 
+            failures: list[str] = []
             content = meta.get("content", body or "")
-            if isinstance(content, str) and content.strip():
+            clean = redact_text(content) if isinstance(content, str) else ""
+            def word_for_word():
+                return store.conn.execute(
+                    "SELECT 1 FROM nodes WHERE content = ?", (clean,)).fetchone() is not None
+
+            # Whether the graph holds what the item says.
+            saved = bool(clean.strip()) and word_for_word()
+            if clean.strip() and not saved:
                 from .extract import extract
                 existing = [n["title"] for n in store.all_nodes(limit=200)]
-                extraction = extract(content, existing, cfg, ledger)
+                extraction = extract(content, existing, cfg, ledger, failures=failures)
 
+                left_out = False
                 for concept in extraction.get("concepts", []):
-                    if not store.get_node_by_title(concept["title"]):
+                    there = store.get_node_by_title(concept["title"])
+                    if not there:
                         store.add_node(
                             title=concept["title"],
                             content=concept.get("content", content),
@@ -965,6 +976,39 @@ def cmd_learn(args):
                         )
                         print(f"  Extracted: {concept['title']}")
                         count += 1
+                    text = redact_text(concept.get("content", content))
+                    if text.strip():
+                        if there and there.get("content") != text:
+                            left_out = True  # known under this title, with other text
+                        else:
+                            saved = True
+
+                # The inbox keeps concepts. When one could not be added, the model's answer
+                # was not had in full, or none holds any text (it found only a decision, or
+                # keywords found only a phrase), the item itself is the note, as it is for
+                # `kin add`.
+                if (left_out or failures or not saved) and not word_for_word() and any(
+                        extraction.get(kind) for kind in (
+                            "concepts", "decisions", "questions", "connections", "bridge_opportunities")):
+                    start = clean.strip()[:60].strip() + ("..." if len(clean.strip()) > 60 else "")
+                    # Redacted again, because the cut can fall inside a marker.
+                    title = start = redact_text(start)
+                    number = 1
+                    # Items can begin alike, and a title should name one note. The number
+                    # goes first: redaction can take the rest of a line.
+                    while store.get_node_by_title(title):
+                        number += 1
+                        title = f"({number}) {start}"
+                    store.add_node(title=title, content=content, prov_source=str(f.name))
+                    print(f"  Kept whole: {title}")
+                    count += 1
+                    saved = True
+
+            if failures and not saved:
+                # Nothing was saved because the model's answer could not be had
+                # or read, so what the item says is still only here.
+                print(f"  Left for the next run, could not be read by the model: {f.name}")
+                continue
 
             # Mark as processed
             meta["processed"] = True
@@ -2579,18 +2623,21 @@ def cmd_compact_hook(args):
         topic = _topic_line(text or "")
 
     if not text or len(text.strip()) < min_len:
+        if not is_envelope and text and text.strip():
+            _say_staged(0)  # text was given, and it is too short to hold a note
         _emit_compact_context(store, args, topic)
         store.close()
         return
 
-    from .extract import extract
+    from .extract import extract, record_extraction_problems
 
     existing = [n["title"] for n in store.all_nodes(limit=200)]
     try:
         # The request must end (and record its spend) before the caller kills
         # this hook; kindex's own installer derives that kill timeout from
         # llm.timeout plus margin, floor ten seconds. Keep llm.timeout modest.
-        extraction = extract(text, existing, cfg, ledger, timeout=cfg.llm.timeout)
+        failures: list[str] = []
+        extraction = extract(text, existing, cfg, ledger, timeout=cfg.llm.timeout, failures=failures)
     except Exception as exc:
         try:
             from .config import record_degraded
@@ -2605,8 +2652,18 @@ def cmd_compact_hook(args):
     import uuid
 
     source_digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    problems: list[str] = []
     captured = [dict(note, id=uuid.uuid4().hex, source_digest=source_digest)
-                for note in _captured_notes(extraction)]
+                for note in _captured_notes(extraction, problems)]
+    record_extraction_problems(problems, cfg)
+    if lost := problems.count(_NOTHING_LEFT):
+        print(f"# Kindex: {lost} captured note(s) were not saved; `kin doctor` says why.")
+    elif not captured and not failures and not is_envelope:
+        # A caller that pipes text and reads this line can tell "ran and found
+        # nothing" from a run that failed or could not store what it found:
+        # those print no such line. An agent's own hook stays quiet, since what
+        # it prints can reach the agent.
+        _say_staged(0)
     if read_state_key:
         # The cursor moves past this text now, so what was found in it moves
         # with it until each note is stored. Extracting again instead would be
@@ -2624,35 +2681,82 @@ def cmd_compact_hook(args):
 
 def _capture_title(text) -> str:
     """Text as a capture title: one line, as long as the store allows."""
-    from .store import _CAPTURE_TITLE_LIMIT
-    return " ".join(text.split())[:_CAPTURE_TITLE_LIMIT].strip() if isinstance(text, str) else ""
+    from .store import _ANY_CONTROL_RE, _CAPTURE_TITLE_LIMIT
+    if not isinstance(text, str):
+        return ""
+    return " ".join(_ANY_CONTROL_RE.sub(" ", text).split())[:_CAPTURE_TITLE_LIMIT].strip()
 
 
-def _captured_notes(extraction: dict) -> list[dict]:
+def _capture_content(text) -> str:
+    """Text as capture content, without the terminal controls the store refuses.
+
+    Content over the store's limit is returned as it is, for the store to refuse
+    and the hook to report: cutting it would lose the end of a note silently.
+    """
+    from .store import _CAPTURE_CONTENT_LIMIT, _TERMINAL_CONTROL_RE
+    text = text.strip() if isinstance(text, str) else ""
+    return text if len(text) > _CAPTURE_CONTENT_LIMIT else _TERMINAL_CONTROL_RE.sub(" ", text).strip()
+
+
+def _capture_link(link: dict, problems: list[str]) -> dict | None:
+    """A link within the store's limits, or None when it cannot be."""
+    from .store import _ANY_CONTROL_RE, _CAPTURE_WHY_LIMIT
+    ends = {end: _capture_title(link.get(end)) for end in ("from_title", "to_title")}
+    if not all(ends.values()):
+        problems.append("link without two titles left out")
+        return None
+    why = link.get("why")
+    why = _ANY_CONTROL_RE.sub(" ", why).strip() if isinstance(why, str) else ""
+    if len(why) > _CAPTURE_WHY_LIMIT:
+        why = why[:_CAPTURE_WHY_LIMIT].strip()
+        problems.append(f"link reason cut to {_CAPTURE_WHY_LIMIT} characters")
+    return dict(link, **ends, why=why)
+
+
+def _capture_domains(domains, problems: list[str]) -> list[str]:
+    """The domains that the store takes."""
+    from .store import _ANY_CONTROL_RE, _AUDIT_TEXT_LIMIT
+    domains = domains if isinstance(domains, list) else []
+    kept = [domain for domain in domains if isinstance(domain, str) and domain.strip()
+            and len(domain.strip()) <= _AUDIT_TEXT_LIMIT and not _ANY_CONTROL_RE.search(domain.strip())]
+    if len(kept) < len(domains):
+        problems.append("unusable domains left out")
+    return kept
+
+
+_NOTHING_LEFT = "note of only control characters left out"
+
+
+def _captured_notes(extraction: dict, problems: list[str] | None = None) -> list[dict]:
     """Everything the extraction found, as arguments for a capture candidate.
 
     A decision or question often is its own whole text, so that stands in for
-    a missing rationale or context.
+    a missing rationale or context. What had to be left out or cut to fit the
+    review queue is added to ``problems``.
     """
+    problems = [] if problems is None else problems
+
     def found(kind: str) -> list[dict]:
         items = extraction.get(kind, [])
         return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
-    links = [dict(link, from_title=_capture_title(link.get("from_title")),
-                  to_title=_capture_title(link.get("to_title")))
-             for link in found("connections")]
+    links = [usable for link in found("connections")
+             if (usable := _capture_link(link, problems)) is not None]
     notes = []
 
     def keep(title, content, node_type, item: dict) -> None:
         # Keyword fallback emits title-only concepts (useful for linking,
         # not worth staging) — never create content-empty candidates.
-        title = _capture_title(title)
-        if not title or not isinstance(content, str) or not content.strip():
+        given = [text for text in (title, content) if isinstance(text, str) and text.strip()]
+        title, content = _capture_title(title), _capture_content(content)
+        if not title or not content:
+            if len(given) == 2:
+                problems.append(_NOTHING_LEFT)
             return
         key = title.casefold()
         notes.append({
             "title": title, "content": content, "node_type": node_type,
-            "domains": item.get("domains", []),
+            "domains": _capture_domains(item.get("domains", []), problems),
             "connections": [link for link in links
                             if key in (link["from_title"].casefold(), link["to_title"].casefold())]})
 
@@ -2698,12 +2802,16 @@ def _stage_captured(store, cfg, state_key: str, notes: list[dict]) -> int:
         waiting, refused = 0, refused + waiting
 
     if staged:
-        print(f"# Kindex: staged {staged} capture candidate(s) for review.")
+        _say_staged(staged)
     if waiting:
         _say_captures_wait(waiting)
     if refused:
         print(f"# Kindex: {refused} captured note(s) were not saved; `kin doctor` says why.")
     return staged
+
+
+def _say_staged(count: int) -> None:
+    print(f"# Kindex: staged {count} capture candidate(s) for review.")
 
 
 def _say_captures_wait(count: int) -> None:

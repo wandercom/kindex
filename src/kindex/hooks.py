@@ -726,7 +726,7 @@ def capture_session_end(
     if not session_text or len(session_text.strip()) < 20:
         return 0
 
-    from .extract import extract
+    from .extract import extract, linked_node
 
     existing = [n["title"] for n in store.all_nodes(limit=200)]
     extraction = extract(session_text, existing, config, ledger)
@@ -780,13 +780,14 @@ def capture_session_end(
 
     # Add connections
     for conn in extraction.get("connections", []):
-        from_node = store.get_node_by_title(conn.get("from_title", ""))
-        to_node = store.get_node_by_title(conn.get("to_title", ""))
+        from_node = linked_node(store, conn.get("from_title", ""))
+        to_node = linked_node(store, conn.get("to_title", ""))
         if from_node and to_node:
             store.add_edge(
                 from_node["id"], to_node["id"],
                 edge_type=conn.get("type", "relates_to"),
                 provenance="session-end-hook",
+                keep_existing=True,
             )
             count += 1
 
