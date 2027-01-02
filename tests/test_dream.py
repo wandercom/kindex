@@ -489,10 +489,16 @@ class TestDreamCycle:
         from kindex.dream import detach_dream
 
         # A folder with a space: the fallback names the interpreter by its path.
-        python = tmp_path / "my env" / "python"
-        python.parent.mkdir()
-        python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
-        python.chmod(0o755)
+        if os.name == "nt":  # no scripts as programs there, so a real interpreter
+            import venv
+            venv.create(tmp_path / "my env")
+            python = tmp_path / "my env" / "Scripts" / "python.exe"
+            monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, sys.path)))
+        else:
+            python = tmp_path / "my env" / "python"
+            python.parent.mkdir()
+            python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+            python.chmod(0o755)
         user_config = Path.home() / ".config" / "kindex" / "kin.yaml"
         user_config.parent.mkdir(parents=True)
         user_config.write_text(
