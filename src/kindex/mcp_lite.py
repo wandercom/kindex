@@ -223,6 +223,7 @@ def create_server(repo: str | Path, *, allow_kinbase_submit: bool = False,
     server = FastMCP(
         "kindex-lite",
         instructions=(
+            mcp_server.LOOKUP_GUIDE + "\n"
             f"Repository scope: {scope.repo}. Graph: {scope.data_path}. "
             "Only this local graph is available; scope cannot be changed by a tool call. "
             "Use tag_start/tag_resume, search before adding, and tag_update to end sessions. "
