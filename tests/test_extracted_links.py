@@ -739,3 +739,42 @@ def test_a_keyword_fragment_does_not_stand_in_for_an_unreadable_reply(inbox, raw
     text = "We learned that replay is cheap. We decided to keep the old queue until March."
     notes, done = inbox(a=text)
     assert text in [n["content"].strip() for n in notes] and done == {"a": True}
+
+
+def _inbox_replies():
+    """Every pair of things a reply can say about one fact, FACT-1 and FACT-2."""
+    def says(n):
+        fact = f"FACT-{n} holds."
+        return {
+            "new": {"title": f"New {n}", "content": fact},
+            "known": {"title": f"Known {n}", "content": fact},
+            "untitled": {"content": fact},
+            "empty title": {"title": " ", "content": fact},
+            "title not text": {"title": [n], "content": fact},
+            "content as list": {"title": f"Listed {n}", "content": [fact]},
+            "bad type": {"title": f"Typed {n}", "content": fact, "type": "pattern"},
+        }
+    for first in says(1):
+        for second in says(2):
+            yield pytest.param([says(1)[first], says(2)[second]], id=f"{first} + {second}")
+
+
+@pytest.mark.parametrize("concepts", _inbox_replies())
+def test_no_fact_is_lost_from_an_inbox_item_that_is_done(inbox, raw_reply, concepts):
+    raw_reply(dict(NOTHING, concepts=[{"title": f"Known {n}", "content": "Older."} for n in (1, 2)]))
+    inbox(seed="something older about both")
+    raw_reply(dict(NOTHING, concepts=concepts))
+    notes, done = inbox(item="the item says that FACT-1 holds. it also says that FACT-2 holds.")
+    graph_text = " ".join(n["content"] for n in notes)
+    # A reply in which nothing has a title is unusable, and keywords find nothing
+    # here either: that item waits for the next run. Any other is saved and done.
+    unusable = not any(isinstance(c.get("title"), str) and c["title"].strip() for c in concepts)
+    assert done["item"] is not unusable
+    assert unusable or ("FACT-1" in graph_text and "FACT-2" in graph_text)
+
+
+def test_an_item_saved_word_for_word_by_a_concept_is_not_added_twice(inbox, raw_reply):
+    text = "the lamp is on and the door is open"
+    raw_reply({"concepts": [{"title": "Lamp", "content": text}], "questions": "broken"})
+    notes, done = inbox(a=text)
+    assert [n["content"].strip() for n in notes] == [text] and done == {"a": True}

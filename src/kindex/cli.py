@@ -952,9 +952,12 @@ def cmd_learn(args):
             failures: list[str] = []
             content = meta.get("content", body or "")
             clean = redact_text(content) if isinstance(content, str) else ""
-            # Whether the graph holds what the item says: here, word for word.
-            saved = bool(clean.strip()) and store.conn.execute(
-                "SELECT 1 FROM nodes WHERE content = ?", (clean,)).fetchone() is not None
+            def word_for_word():
+                return store.conn.execute(
+                    "SELECT 1 FROM nodes WHERE content = ?", (clean,)).fetchone() is not None
+
+            # Whether the graph holds what the item says.
+            saved = bool(clean.strip()) and word_for_word()
             if clean.strip() and not saved:
                 from .extract import extract
                 existing = [n["title"] for n in store.all_nodes(limit=200)]
@@ -984,8 +987,9 @@ def cmd_learn(args):
                 # was not had in full, or none holds any text (it found only a decision, or
                 # keywords found only a phrase), the item itself is the note, as it is for
                 # `kin add`.
-                if (left_out or failures or not saved) and any(extraction.get(kind) for kind in (
-                        "concepts", "decisions", "questions", "connections", "bridge_opportunities")):
+                if (left_out or failures or not saved) and not word_for_word() and any(
+                        extraction.get(kind) for kind in (
+                            "concepts", "decisions", "questions", "connections", "bridge_opportunities")):
                     start = clean.strip()[:60].strip() + ("..." if len(clean.strip()) > 60 else "")
                     # Redacted again, because the cut can fall inside a marker.
                     title = start = redact_text(start)

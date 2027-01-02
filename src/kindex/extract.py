@@ -100,6 +100,9 @@ def _shown_type(value: Any) -> str:
     return "(not shown)"
 
 
+_UNTITLED = "note without a title left out"
+
+
 def _usable_notes(raw: Any, title_key: str, problems: list[str]) -> list[dict] | None:
     """The model's notes of one kind, without the fields nothing can be made of.
 
@@ -118,7 +121,7 @@ def _usable_notes(raw: Any, title_key: str, problems: list[str]) -> list[dict] |
     for item in raw:
         title = item.get(title_key) if isinstance(item, dict) else None
         if not isinstance(title, str) or not title.strip():
-            problems.append("note without a title left out")
+            problems.append(_UNTITLED)
             continue
         note = {key: value for key, value in item.items() if value is not None}
         for key in ("content", "rationale", "statement", "context"):
@@ -338,8 +341,8 @@ def llm_extract(
         # The same for one kind of note, without giving up the rest.
         instead = keyword_extract(text, existing_titles=existing_titles)
         extraction.update({kind: instead[kind] for kind in unread})
-        if failures is not None:
-            failures.append("unreadable notes")
+    if failures is not None and (unread or _UNTITLED in problems):
+        failures.append("unreadable notes")
     return extraction
 
 
