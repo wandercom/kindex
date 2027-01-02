@@ -131,7 +131,22 @@ def read(path: Path) -> dict[str, Any]:
 @contextmanager
 def locked(path: Path) -> Iterator[None]:
     lock = path.parent / LOCK_NAME
-    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    flags = os.O_RDWR | os.O_NOFOLLOW
+    try:
+        fd = os.open(lock, flags)
+    except FileNotFoundError:
+        # Publish only a ready lock. A competing writer may win the name,
+        # so cleanup must only ever unlink our temporary name.
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".channel-plan-lock-") as temp:
+            candidate = os.fstat(temp.fileno())
+            if stat.S_IMODE(candidate.st_mode) != 0o600:
+                os.fchmod(temp.fileno(), 0o600)
+            require(private_file(os.fstat(temp.fileno())))
+            try:
+                os.link(temp.name, lock)
+            except FileExistsError:
+                pass
+        fd = os.open(lock, flags)
     try:
         require(private_file(os.fstat(fd)))
         fcntl.flock(fd, fcntl.LOCK_EX)

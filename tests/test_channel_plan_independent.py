@@ -3,11 +3,13 @@ import hashlib
 import json
 import os
 import pathlib
+import runpy
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "src/kindex/channel_plan.py"
 # Run the standalone CLI with only manifest lookups affected.
@@ -37,6 +39,17 @@ def lookup(path, *args, **kwargs):
 
 os.lstat = lookup
 runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+FCHMOD_FAILURE = """
+import errno
+import runpy
+import sys
+from unittest.mock import patch
+
+sys.argv = sys.argv[1:]
+with patch("os.fchmod", side_effect=OSError(errno.EIO, "I/O error")):
+    runpy.run_path(sys.argv[0], run_name="__main__")
 """
 
 KEYS = {
@@ -73,6 +86,7 @@ def digest(obj):
 
 class Oracle(unittest.TestCase):
     def setUp(self):
+        self.umask = -1
         self.tmp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.tmp.name).resolve()
         os.chmod(self.root, 0o700)
@@ -83,10 +97,12 @@ class Oracle(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def call(self, *a, path=None, fail_at=None):
+    def call(self, *a, path=None, fail_at=None, fail_fchmod=False):
         command = [sys.executable, str(SCRIPT), "--file", str(path or self.file), *a]
         if fail_at is not None:
             command[1:1] = ["-c", LOOKUP_FAILURE, str(fail_at)]
+        if fail_fchmod:
+            command[1:1] = ["-c", FCHMOD_FAILURE]
         # Independent macOS receipt enforces OS network denial; other runners prove behavior only.
         if sys.platform == "darwin" and pathlib.Path("/usr/bin/sandbox-exec").is_file():
             command = [
@@ -101,6 +117,7 @@ class Oracle(unittest.TestCase):
             capture_output=True,
             env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
             cwd=self.root,
+            umask=self.umask,
             timeout=10,
             check=False,
         )
@@ -285,6 +302,65 @@ class Oracle(unittest.TestCase):
             [("repo-a", "topic-a", "restricted"), ("repo-b", "topic-a", "public")],
         )
         self.assertEqual(rows[0]["sourceRef"], "source-a")
+
+    def test_restrictive_umask_allows_next_writer(self):
+        self.umask = 0o277
+        self.init()
+        lock = self.root / "channel-plan.lock"
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+        self.umask = 0o077
+        self.ok(self.create(1), "create", 2)
+
+    def test_correct_lock_mode_needs_no_fchmod(self):
+        locked = runpy.run_path(str(SCRIPT))["locked"]
+        previous = os.umask(0o077)
+        try:
+            with patch("os.fchmod", side_effect=PermissionError) as chmod:
+                with locked(self.file):
+                    chmod.assert_not_called()
+        finally:
+            os.umask(previous)
+
+    def test_competing_lock_preserved_at_publication(self):
+        locked = runpy.run_path(str(SCRIPT))["locked"]
+        lock = self.root / "channel-plan.lock"
+        link = os.link
+
+        def publish(source, destination):
+            self.assertEqual(stat.S_IMODE(os.stat(source).st_mode), 0o600)
+            with lock.open("xb") as winner:
+                winner.write(b"other writer")
+                os.fchmod(winner.fileno(), 0o600)
+            link(source, destination)
+
+        with patch("os.link", side_effect=publish) as attempt:
+            with locked(self.file):
+                attempt.assert_called_once()
+                self.assertEqual(lock.read_bytes(), b"other writer")
+                self.assertEqual(lock.stat().st_nlink, 1)
+
+    def test_retry_after_lock_fchmod_failure(self):
+        self.umask = 0o277
+        result = self.call("init", "--workspace", "fixture-workspace", fail_fchmod=True)
+        self.deny(result)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(self.file.exists())
+        self.assertFalse((self.root / "channel-plan.lock").exists())
+        self.umask = 0o077
+        self.init()
+        lock = self.root / "channel-plan.lock"
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+
+    def test_unsafe_existing_lock_refused_unchanged(self):
+        lock = self.root / "channel-plan.lock"
+        lock.write_bytes(b"fixture lock")
+        lock.chmod(0o644)
+        result = self.call("init", "--workspace", "fixture-workspace")
+        self.deny(result)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(self.file.exists())
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o644)
+        self.assertEqual(lock.read_bytes(), b"fixture lock")
 
     def test_concurrent_generation_conflict(self):
         self.init()
