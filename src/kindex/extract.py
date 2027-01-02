@@ -121,11 +121,12 @@ def _usable_notes(raw: Any, title_key: str, problems: list[str]) -> list[dict] |
             problems.append("note without a title left out")
             continue
         note = {key: value for key, value in item.items() if value is not None}
-        note[title_key] = title.strip()
         for key in ("content", "rationale", "statement", "context"):
-            if not isinstance(note.get(key, ""), str):
+            if note.get(key) in ([], {}):
+                note[key] = ""
+            elif not isinstance(note.get(key, ""), str):
                 # Still what the model had to say: a list of points, a number.
-                note[key] = json.dumps(note[key], ensure_ascii=False) if note[key] else ""
+                note[key] = json.dumps(note[key], ensure_ascii=False)
                 problems.append(f"{key} that is not text kept as JSON")
         if "type" in note:
             proposed = note.pop("type")
@@ -172,13 +173,18 @@ def _usable_connections(raw: Any, problems: list[str]) -> list[dict]:
         if edge_type is None:
             problems.append(f"link of unknown type {_shown_type(proposed)} left out")
             continue
-        link = dict(item, type=edge_type, from_title=item["from_title"].strip(),
-                    to_title=item["to_title"].strip())
+        link = dict(item, type=edge_type)
         if not isinstance(link.get("why", ""), str):
             if link.pop("why") is not None:
                 problems.append("link reason that is not text left out")
         links.append(link)
     return links
+
+
+def linked_node(store, title: str) -> dict | None:
+    """The node that one end of an extracted link names: the one with exactly
+    this title, or else the one it names without the spaces around it."""
+    return store.get_node_by_title(title) or store.get_node_by_title(title.strip())
 
 
 def _usable_bridges(raw: Any, problems: list[str]) -> list[dict]:

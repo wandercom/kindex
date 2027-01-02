@@ -2621,7 +2621,7 @@ def learn(text: str, graph: str = "", source_refs: str = "") -> str:
     except ValueError as exc:
         return f"Error: {exc}"
     from .budget import BudgetLedger
-    from .extract import extract
+    from .extract import extract, linked_node
     from .schema import ADDABLE_NODE_TYPES
 
     ledger = BudgetLedger(config.ledger_path, config.budget)
@@ -2661,8 +2661,8 @@ def learn(text: str, graph: str = "", source_refs: str = "") -> str:
     created = len(created_ids)
 
     for conn in extraction.get("connections", []):
-        a = store.get_node_by_title(conn.get("from_title", ""))
-        b = store.get_node_by_title(conn.get("to_title", ""))
+        a = linked_node(store, conn.get("from_title", ""))
+        b = linked_node(store, conn.get("to_title", ""))
         if a and b and a["id"] != b["id"]:
             already += not store.add_edge(
                 a["id"], b["id"], edge_type=conn.get("type", "relates_to"), weight=0.4,

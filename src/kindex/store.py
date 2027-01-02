@@ -3845,8 +3845,8 @@ class Store:
 
         An edge of this type between these nodes is replaced, or left as it is
         with ``keep_existing``: a model proposing a link again knows less about
-        it than whoever set its weight and reason. Returns whether this edge was
-        written.
+        it than whoever set its weight and reason. Returns whether anything was
+        written, in either direction.
         """
         provenance = redact_text(provenance)
         now = _utc_now()
@@ -3856,18 +3856,22 @@ class Store:
                VALUES (?, ?, ?, ?, ?, ?)""",
             (from_id, to_id, edge_type, weight, provenance, now),
         ).rowcount > 0
+        reverse = False
         if bidirectional:
-            self.conn.execute(
+            reverse = self.conn.execute(
                 """INSERT OR IGNORE INTO edges
                    (from_id, to_id, type, weight, provenance, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (to_id, from_id, edge_type, weight * 0.8, provenance, now),
-            )
+            ).rowcount > 0
         self.conn.commit()
         if written:
             self._log("add_edge", f"{from_id}->{to_id}", "",
                       details={"type": edge_type, "weight": weight})
-        return written
+        elif reverse:
+            self._log("add_edge", f"{to_id}->{from_id}", "",
+                      details={"type": edge_type, "weight": weight * 0.8})
+        return written or reverse
 
     def expand_multihop(
         self,

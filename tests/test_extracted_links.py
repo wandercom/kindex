@@ -528,3 +528,55 @@ def test_session_end_capture_keeps_a_link_that_is_there(graph, model):
     capture_session_end(store, cfg, BudgetLedger(cfg.ledger_path, cfg.budget), session_text=TEXT)
     [edge] = [e for e in store.edges_from(a) if e["to_id"] == b and e["type"] == "depends_on"]
     assert (edge["weight"], edge["provenance"]) == (0.9, "checked by a person")
+
+
+@pytest.mark.parametrize("value, kept", [(0, "0"), (False, "false"), ([], None), ({}, None)])
+def test_content_that_is_zero_or_false_is_kept(graph, one_note, value, kept):
+    one_note(content=value)
+    assert [note["content"] for note in _capture(*graph)] == ([kept] if kept else [])
+
+
+def test_a_link_goes_to_the_node_with_exactly_its_title(graph, model, monkeypatch):
+    store, _ = graph
+    exact = store.add_node(" Alpha service ", "With spaces.")
+    store.add_node("Alpha service", "Without.")
+    beta = store.add_node("Beta cache", "Described by hand.")
+    model([dict(LINK, from_title=" Alpha service ", type="blocks")])
+    _learn(graph, monkeypatch)
+    assert [e["from_id"] for e in store.edges_to(beta) if e["type"] == "blocks"] == [exact]
+
+
+def test_a_missing_reverse_link_is_written_and_counted(graph, model, monkeypatch):
+    store, _ = graph
+    a, b = (store.add_node(title, "Described by hand.") for title in TITLES[:2])
+    store.add_edge(a, b, edge_type="blocks", weight=0.9, provenance="by hand", bidirectional=False)
+    assert store.add_edge(a, b, edge_type="blocks", keep_existing=True) is True
+    assert store.add_edge(a, b, edge_type="blocks", keep_existing=True) is False
+    logged = store.conn.execute(
+        "SELECT COUNT(*) FROM activity_log WHERE action = 'add_edge' AND target_id = ?", (f"{b}->{a}",))
+    assert logged.fetchone()[0] == 1
+    [edge] = [e for e in store.edges_from(a) if e["to_id"] == b and e["type"] == "blocks"]
+    assert (edge["weight"], edge["provenance"]) == (0.9, "by hand")
+
+
+@pytest.mark.parametrize("found", [
+    {"decisions": [{"title": "Keep the old queue", "rationale": "Replay is cheap"}]},
+    {"questions": [{"question": "Who owns the retry limit?"}]},
+    {"bridge_opportunities": [{"concept_a": "A", "concept_b": "B"}]},
+])
+def test_an_inbox_item_without_concepts_is_kept_whole(tmp_path, raw_reply, monkeypatch, found):
+    from kindex import cli
+    from kindex.vault import parse_frontmatter
+    raw_reply(dict(NOTHING, **found))
+    config = Config(data_dir=str(tmp_path / "data"))
+    config.inbox_dir.mkdir(parents=True)
+    item = config.inbox_dir / "item.md"
+    item.write_text(TEXT)
+    monkeypatch.setattr("sys.argv", ["kin", "learn", "--from-inbox", "--data-dir", config.data_dir])
+    cli.main()
+    store = Store(config)
+    try:
+        assert [n["content"].strip() for n in store.all_nodes(limit=5)] == [TEXT]
+    finally:
+        store.close()
+    assert parse_frontmatter(item)[0]["processed"]

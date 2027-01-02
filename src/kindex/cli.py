@@ -839,7 +839,7 @@ def cmd_add(args):
         return
 
     # Knowledge types — run extraction pipeline
-    from .extract import extract
+    from .extract import extract, linked_node
 
     existing = [n["title"] for n in store.all_nodes(limit=200)]
     extraction = extract(content, existing, cfg, ledger)
@@ -910,8 +910,8 @@ def cmd_add(args):
 
     # Add connections
     for conn in extraction.get("connections", []):
-        from_node = store.get_node_by_title(conn.get("from_title", ""))
-        to_node = store.get_node_by_title(conn.get("to_title", ""))
+        from_node = linked_node(store, conn.get("from_title", ""))
+        to_node = linked_node(store, conn.get("to_title", ""))
         if from_node and to_node:
             added = store.add_edge(from_node["id"], to_node["id"],
                                    edge_type=conn.get("type", "relates_to"),
@@ -967,6 +967,18 @@ def cmd_learn(args):
                         )
                         print(f"  Extracted: {concept['title']}")
                         kept += 1
+
+                # The inbox keeps concepts. When the model found only something else
+                # (a decision, a question), the item itself is the note, as it is
+                # for `kin add`.
+                title = content.strip()[:60].strip() + ("..." if len(content.strip()) > 60 else "")
+                if (not extraction.get("concepts")
+                        and any(extraction.get(kind) for kind in
+                                ("decisions", "questions", "connections", "bridge_opportunities"))
+                        and (store.get_node_by_title(title) or {}).get("content") != content):
+                    store.add_node(title=title, content=content, prov_source=str(f.name))
+                    print(f"  Kept whole: {title}")
+                    kept += 1
 
             count += kept
             if failures and not kept:
