@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import logging
+from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -48,6 +49,8 @@ from .config import Config
 log = protect_logger(logging.getLogger(__name__))
 
 if TYPE_CHECKING:
+    import sqlite3
+
     from .store import Store
 
 REINFORCE_PURPOSE = "reinforce"
@@ -338,6 +341,38 @@ class ReinforceOutcome:
     injected: bool  # True = observed (arm A), False = counterfactual (arm B)
 
 
+class _ReinforcementTransaction:
+    """Let Store write through the conversation's open SQLite transaction."""
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.execute = connection.execute
+
+    def commit(self) -> None:
+        """Only changing_state commits, once the completion marker is written."""
+
+
+def _ranking_store(store: "Store", outcomes: list[ReinforceOutcome]) -> "Store":
+    """Let each missed query see the credits earned before it in this grade.
+
+    Search can call an embedding provider, so keep it outside the write lock.
+    Only deliveries increment the deposit count that selects a conditioned
+    trail. Grading adds the same amount to both trails, whichever one wins.
+    """
+    view = copy(store)
+
+    def scores(node_ids: set[str], **kwargs) -> list[tuple[str, float]]:
+        strengths = dict(store.pheromone_scores(node_ids, **kwargs))
+        for outcome in outcomes:
+            nid = store._live_node_id(outcome.node_id)
+            if nid in node_ids:
+                # Match Store.deposit_pheromone's precision after each addition.
+                strengths[nid] = round(strengths.get(nid, 0.0) + outcome.amount, 4)
+        return [(nid, value) for nid, value in strengths.items() if value > 0]
+
+    view.pheromone_scores = scores
+    return view
+
+
 def _load_state(store: "Store", conversation_id: str) -> dict[str, Any]:
     from .attention import _load_state as _ls
     return _ls(store, conversation_id)
@@ -490,18 +525,24 @@ def _reinforce_claimed(store, config, conversation_id, trace, injected,
     ctx = pheromone_context(config)
     half = config.attention.pheromone_half_life_days
     floor = config.attention.reinforce_min_confidence
-    outcomes: list[ReinforceOutcome] = []
-    gaps: list[str] = []
-
     injected_by_id = {n["id"]: n for n in injected}
 
     # ── ARM A: observed reinforcement ───────────────────────────────────
+    # A reply can name both a catalog ID and its injection alias. Defer
+    # deposits so a qualifying exact match wins even when it comes last.
+    observed_by_id: dict[str, ReinforceOutcome] = {}
     for item in parsed.get("observed", []) or []:
         if not isinstance(item, dict):
             continue
-        bare = injection_node_id(str(item.get("id") or ""))
-        node = injected_by_id.get(bare) if bare else None
-        if not node:
+        # The grader sees graph IDs, which can themselves start with "node:".
+        observed_id = str(item.get("id") or "")
+        node = injected_by_id.get(observed_id)
+        if node is None:
+            bare = injection_node_id(observed_id)
+            if not bare or bare in observed_by_id:
+                continue
+            node = injected_by_id.get(bare)
+        if node is None:
             continue
         category = str(item.get("category") or "used")
         if category not in _CATEGORY_RULES:
@@ -509,13 +550,15 @@ def _reinforce_claimed(store, config, conversation_id, trace, injected,
         conf = _confidence(item)
         if conf < floor:
             continue
-        _deposit(store, config, node["id"], ctx, category, half)
-        outcomes.append(ReinforceOutcome(
+        observed_by_id[node["id"]] = ReinforceOutcome(
             node["id"], node.get("title", ""), category,
             _amount(config, category), conf,
-            str(item.get("evidence", ""))[:200], injected=True))
+            str(item.get("evidence", ""))[:200], injected=True)
 
     # ── ARM B: counterfactual / missed injection ────────────────────────
+    outcomes = list(observed_by_id.values())
+    ranking_store = _ranking_store(store, outcomes)
+    gaps: list[tuple[str, str]] = []
     for item in parsed.get("missed", []) or []:
         if not isinstance(item, dict):
             continue
@@ -528,41 +571,46 @@ def _reinforce_claimed(store, config, conversation_id, trace, injected,
         conf = _confidence(item)
         if conf < floor:
             continue
-        matches = _match_missing(store, query, config.attention.reinforce_counterfactual_top_k)
+        matches = _match_missing(ranking_store, query, config.attention.reinforce_counterfactual_top_k)
         if matches:
             for node in matches:
                 if node["id"] in injected_by_id:
                     continue  # it WAS injected — not a miss
-                _deposit(store, config, node["id"], ctx, category, half)
                 outcomes.append(ReinforceOutcome(
                     node["id"], node.get("title", ""), category,
                     _amount(config, category), conf,
                     str(item.get("evidence", ""))[:200], injected=False))
         elif config.attention.reinforce_gap_as_question:
             # A real need that matches no node — that's a knowledge gap.
-            gaps.append(query)
-            store.add_suggestion(
-                concept_a=query, concept_b="(missing)",
-                reason=f"Would have helped this session but no node covers it: {str(item.get('evidence',''))[:160]}",
-                source=f"reinforce:{conversation_id}")
-
-    # ── Learned PAIR co-activation ──────────────────────────────────────
-    # Only nodes the grader CONFIRMED were used, and only from ARM A (things
-    # actually injected). Co-retrieval is not usefulness — depositing on it
-    # would teach the graph the retriever's own biases and call that evidence.
-    # Counterfactual "missed" outcomes are excluded: they were never injected
-    # together, so there is no co-activation to observe.
-    coactivated = _deposit_coactivation(store, config, outcomes, ctx)
+            gaps.append((query, str(item.get("evidence", ""))[:160]))
 
     from .attention import changing_state
     # Read afresh: the grader took seconds, and the session may have gone on.
     with changing_state(store, conversation_id) as state:
+        if state.get("reinforced_at"):
+            return {"status": "already_reinforced", "outcomes": []}
+
+        # Store methods normally commit each write. Defer those commits on a
+        # private view so an interruption cannot leave credit without its stamp.
+        writer = copy(store)
+        writer._conn = _ReinforcementTransaction(store.conn)
+        for outcome in outcomes:
+            _deposit(writer, config, outcome.node_id, ctx, outcome.category, half)
+        for query, evidence in gaps:
+            writer.add_suggestion(
+                concept_a=query, concept_b="(missing)",
+                reason=f"Would have helped this session but no node covers it: {evidence}",
+                source=f"reinforce:{conversation_id}")
         state["reinforced_at"] = _now()
         state["reinforce_counts"] = {
             "observed": sum(1 for o in outcomes if o.injected),
             "counterfactual": sum(1 for o in outcomes if not o.injected),
             "gaps": len(gaps),
         }
+
+    # A failed pair insert can roll back its whole SQLite transaction. Record
+    # these optional pairs only after node credit and completion are durable.
+    coactivated = _deposit_coactivation(store, config, outcomes, ctx)
 
     # New signal just landed — re-evaluate maturity and ramp the ranking weight.
     ramp = auto_ramp_pheromone_weight(store, config)
@@ -571,7 +619,7 @@ def _reinforce_claimed(store, config, conversation_id, trace, injected,
     return {
         "status": "ok",
         "outcomes": [vars(o) for o in outcomes],
-        "gaps": gaps,
+        "gaps": [query for query, _ in gaps],
         "injected_count": len(injected),
         "pheromone_weight": ramp.get("weight"),
         "pheromone_ramped": ramp.get("ramped"),
