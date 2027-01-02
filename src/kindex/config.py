@@ -1012,7 +1012,7 @@ def _valid_remote_url(value: str) -> bool:
         address = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return address.is_loopback and "%" not in host
+    return address.is_loopback if address.version == 4 else address == ipaddress.IPv6Address("::1")
 
 
 class RemoteGraphConfig(BaseModel):
