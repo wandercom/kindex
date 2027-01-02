@@ -7,7 +7,9 @@ the actual event scope and stable operation IDs, never a process-cwd fallback.
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
+from itertools import combinations, product
 import json
 import sqlite3
 import time
@@ -390,27 +392,49 @@ def _apply(store, operation: str, args: dict, scope: dict, *, source_tool: str =
     task_id = node["id"]
     if "expected_version" in args and args["expected_version"] != int((node.get("extra") or {}).get("task_version", 0)):
         raise TaskServiceError("version_conflict", "Task changed; read it again before updating")
+    actor = claim_holder(scope)
+    force = args.get("force") is True
+    claim = (node.get("extra") or {}).get("claim") or {}
+    holder = claim.get("agent")
+    if (not force and holder in (actor, scope["agent"])
+            and (operation == "release" or not tasks._claim_expired(claim))
+            and _bare_claim(store, node, claim, scope)):
+        if holder != scope["agent"]:
+            raise tasks.TaskClaimedError(f"Task claimed by {holder}")
+        if operation != "claim":
+            actor = holder
     if operation == "update":
+        # The storage layer checks only status changes that end a claim.
+        tasks._refuse_foreign_claim(node.get("extra") or {}, actor, force)
         fields = {key: args[key] for key in ("title", "content", "priority", "due", "owner", "active_form", "effort", "dependencies") if key in args}
         if "status" in args:
             fields["task_status"] = args["status"]
-        result = tasks.update_task(store, task_id, actor=claim_holder(scope),
-                                   force=args.get("force") is True or _repaired_owner_matches(node, scope), **fields)
+        result = tasks.update_task(store, task_id, actor=actor, force=force, **fields)
     elif operation in ("complete", "cancel"):
-        result = tasks.update_task(store, task_id, actor=claim_holder(scope),
-                                   force=args.get("force") is True or _repaired_owner_matches(node, scope),
+        result = tasks.update_task(store, task_id, actor=actor, force=force,
                                    task_status="done" if operation == "complete" else "cancelled")
     elif operation in ("claim", "release"):
-        agent = claim_holder(scope)
         if operation == "claim":
             ttl = args.get("ttl_minutes", 120)
             if type(ttl) is not int or ttl <= 0:
                 raise TaskServiceError("invalid_argument", "ttl_minutes must be positive")
-            result = tasks.claim_task(store, task_id, agent, ttl_minutes=ttl,
-                                      note=args.get("note", ""), force=args.get("force") is True)
+            # Like repair_task_owners, persist the complete claim with one
+            # version increment and audit row in the service transaction.
+            extra = node["extra"]
+            tasks._refuse_copy(extra)
+            if extra.get("task_status") in ("done", "cancelled"):
+                raise ValueError("Cannot claim a completed or cancelled task; reopen it first")
+            if claim and not force and holder != actor.strip() and not tasks._claim_expired(claim):
+                raise ValueError(f"Task already claimed by {holder}")
+            extra["task_status"] = "in_progress"
+            extra["claim"] = {
+                "agent": actor.strip(), "session_id": scope["session_id"],
+                "claimed_at": tasks._now(), "expires_at": tasks._claim_expires_at(ttl),
+                "note": args.get("note", ""),
+            }
+            result = tasks._write_task(store, node)
         else:
-            result = tasks.release_task_claim(store, task_id, agent=agent,
-                                              force=args.get("force") is True or _repaired_owner_matches(node, scope))
+            result = tasks.release_task_claim(store, task_id, agent=actor, force=force)
     else:
         raise TaskServiceError("invalid_operation", "Unknown task operation")
     return {"task": task_record(result)}
@@ -450,8 +474,8 @@ def _reconcile(store, args: dict, scope: dict, *, source_tool: str = "") -> dict
     if args.get("cancel_missing") is True:
         for external_id, node in owned.items():
             if external_id not in external_ids and node["extra"].get("task_status") in ("open", "in_progress"):
-                cancelled.append(task_record(
-                    tasks.cancel_task(store, node["id"], actor=claim_holder(scope))))
+                cancelled.append(_apply(store, "cancel", {"id": node["id"]}, scope,
+                                        source_tool=source_tool)["task"])
     return {"tasks": results, "cancelled": cancelled, "namespace": namespace}
 
 
@@ -531,7 +555,8 @@ def execute(store, operation: str, args: dict, scope: dict, *, source_tool: str 
                     admission_sample = dict(deadline.seed.admission_anchor)
             result = redact({"ok": True, "operation_id": operation_id, "replayed": False,
                              **_apply(store, operation, clean, scoped, source_tool=source_tool)})
-            operation_record = {"request_digest": digest, "result": result, "authorization_binding": auth_binding}
+            operation_record = {"operation": operation, "request_digest": digest,
+                                "result": result, "authorization_binding": auth_binding}
             binding_ref = {}
             if deadline is not None and deadline.seed is not None:
                 binding = cp.create_binding(deadline.seed, digest, cp.digest(scoped), admission_sample,
@@ -645,16 +670,120 @@ def task_owner_findings(store, agent: str) -> list[dict]:
         tasks.list_tasks(store, status="all", limit=None), agent)
 
 
-def _repaired_owner_matches(node: dict, scope: dict) -> bool:
-    """Accept a bare stable identity only after doctor has replaced claude.
+def _legacy_claim_request(receipt: dict, scope: dict) -> bool:
+    """Verify a pre-operation-field claim against its persisted request digest.
 
-    Historical claims predate session-qualified holders. Keeping this narrow
-    lets their repaired owner finish or release work, without reviving the
-    unsafe special treatment for a bare ``claude`` claim.
+    The result supplies the claim arguments, but default values may have
+    been implicit. A matching writer alone also identifies ordinary edits.
     """
-    claim = (node.get("extra") or {}).get("claim") or {}
-    agent = scope.get("agent") or ""
-    return agent != "claude" and claim.get("agent") == agent
+    result = receipt["result"]
+    task = result["task"]
+    claim = task["claim"]
+    try:
+        duration = datetime.fromisoformat(claim["expires_at"]) - datetime.fromisoformat(claim["claimed_at"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    ttl = round(duration.total_seconds() / 60)
+    args = {"id": task["id"], "operation_id": result["operation_id"]}
+    absent = object()
+    if "note" not in claim:
+        return False
+    options = {
+        "ttl_minutes": (ttl, absent) if ttl == 120 else (ttl,),
+        "note": ("", absent) if claim["note"] == "" else (claim["note"],),
+        "force": (absent, None, False, True),
+        "expected_version": (absent, task["version"] - 1),
+    }
+    for values in product(*options.values()):
+        fields = {k: v for k, v in zip(options, values) if v is not absent}
+        if _request_digest("claim", {**args, **fields}, scope) == receipt.get("request_digest"):
+            return True
+    return False
+
+
+def _legacy_update_request(receipt: dict, scope: dict) -> bool:
+    """Old receipts saved the resulting task but omitted the edited field names."""
+    result = receipt["result"]
+    task = result["task"]
+    args = {"id": task["id"], "operation_id": result["operation_id"]}
+    # Try smaller edits first. Only the fixed update fields in the snapshot
+    # can be reconstructed, so arbitrary receipt keys cannot expand the search.
+    fields = sorted(_FIELDS.intersection(task))
+    for size in range(1, len(fields) + 1):
+        for names in combinations(fields, size):
+            values = {name: task[name] for name in names}
+            if _request_digest("update", {**args, **values}, scope) == receipt.get("request_digest"):
+                return True
+    return False
+
+
+def _bare_claim(store, node: dict, claim: dict, scope: dict) -> bool:
+    """Resolve unmarked claims from before session and repair provenance."""
+    holder = claim["agent"]
+    if holder == "claude" or "session_id" in claim:
+        return False
+    if claim.get("repaired_from") == "claude" or ":" not in holder:
+        return True
+
+    # The action index narrows this to historical repairs. The task write
+    # immediately preceding a repair records its version, regardless of TZ.
+    repair = store.conn.execute(
+        """SELECT id FROM activity_log
+           WHERE action='repair_task_owner' AND target_id=? AND actor=?
+             AND EXISTS (SELECT 1 FROM json_each(details, '$.changes') WHERE value=?)
+           ORDER BY id DESC LIMIT 1""",
+        (node["id"], holder, "claim.agent: claude -> " + holder)
+    ).fetchone()
+    version = 0
+    if repair:
+        row = store.conn.execute(
+            """SELECT json_extract(details, '$.task_version') FROM activity_log
+               WHERE id<? AND target_id=? AND action='update_node'
+               ORDER BY id DESC LIMIT 1""", (repair["id"], node["id"])
+        ).fetchone()
+        if row:
+            version = row[0] or 0
+
+    agent, _, session = holder.partition(":")
+    writer = dict(scope, agent=agent.replace("%3A", ":").replace("%25", "%"),
+                  session_id=session)
+    receipts = store.conn.execute(
+        """SELECT key, value FROM meta WHERE key GLOB 'task.operation.*'
+           AND json_extract(value, '$.result.task.id')=?
+           AND json_extract(value, '$.result.task.version')>?""",
+        (node["id"], version))
+    ambiguous = False
+    for row in receipts:
+        receipt = json.loads(row["value"])
+        result = receipt["result"]
+        task = result["task"]
+        if task.get("claim") != claim:
+            continue
+        if "operation" in receipt:
+            if receipt["operation"] == "claim":
+                return False
+            if receipt["operation"] != "update":
+                ambiguous = True
+            continue
+        # A direct CLI/MCP claim has no service receipt of its own, but
+        # a subsequent edit can still contain a copy of that claim.
+        verified_edit = False
+        for project in {scope["project_path"], task.get("project_path")} - {None}:
+            for include_global in (False, True):
+                writer.update(project_path=project, include_global=include_global)
+                if row["key"] != "task.operation." + _operation_key(writer, result["operation_id"]):
+                    continue
+                if _legacy_claim_request(receipt, writer):
+                    return False
+                # A writer match alone cannot distinguish a refresh from
+                # an edit. Only accept edits we can positively reconstruct.
+                if _legacy_update_request(receipt, writer):
+                    verified_edit = True
+        if not verified_edit:
+            ambiguous = True
+    if ambiguous:
+        raise tasks.TaskClaimedError(f"Cannot verify historical claim by {holder}")
+    return True
 
 
 def repair_task_owners(store, agent: str) -> list[dict]:
@@ -686,6 +815,7 @@ def repair_task_owners(store, agent: str) -> list[dict]:
                     changes.append("claim: released expired claude claim")
                 else:
                     claim["agent"] = target
+                    claim["repaired_from"] = "claude"
                     extra["claim"] = claim
                     changes.append("claim.agent: claude -> " + target)
             if not changes:
