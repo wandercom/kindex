@@ -41,6 +41,7 @@ def release_files(version, count):
         "docs/.well-known/mcp/server-card.json": manifest,
         ".claude-plugin/plugin.json": manifest,
         "src/kindex/claude_modern/.claude-plugin/plugin.json": manifest,
+        "src/kindex/claude_crib/.claude-plugin/plugin.json": manifest,
         LAUNCHER: f"#!/bin/sh\nexec uvx --from 'kindex[mcp]=={version}' kin-mcp \"$@\"\n",
     }
 
