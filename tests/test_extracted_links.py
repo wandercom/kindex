@@ -644,3 +644,65 @@ def test_an_inbox_item_seen_before_is_not_added_again_after_a_rename(tmp_path, r
         assert len(store.all_nodes(limit=10)) == 2
     finally:
         store.close()
+
+
+@pytest.fixture
+def inbox(tmp_path, monkeypatch):
+    """Runs the inbox over the given texts; returns the notes and what is done."""
+    from kindex import cli
+    from kindex.vault import parse_frontmatter
+    config = Config(data_dir=str(tmp_path / "data"))
+    config.inbox_dir.mkdir(parents=True)
+    monkeypatch.setattr("sys.argv", ["kin", "learn", "--from-inbox", "--data-dir", config.data_dir])
+
+    def run(**items):
+        for name, text in items.items():
+            (config.inbox_dir / f"{name}.md").write_text(text)
+        cli.main()
+        store = Store(config)
+        try:
+            notes = store.all_nodes(limit=20)
+        finally:
+            store.close()
+        return notes, {f.stem: bool(parse_frontmatter(f)[0].get("processed"))
+                       for f in config.inbox_dir.glob("*.md")}
+    return run
+
+
+def test_a_bare_phrase_does_not_stand_in_for_an_inbox_item(inbox, raw_reply):
+    """Keywords find "Billing Service" and no text for it."""
+    raw_reply({"concepts": "broken"})
+    text = "For the Billing Service we decided to keep the old queue because replay is cheap."
+    notes, done = inbox(a=text)
+    assert text in [n["content"].strip() for n in notes]
+    assert done == {"a": True}
+
+
+def test_an_inbox_item_about_a_known_concept_is_not_lost(inbox, raw_reply):
+    raw_reply(dict(NOTHING, concepts=[{"title": "Queue", "content": "First."}]))
+    inbox(a="The first text about it")
+    raw_reply(dict(NOTHING, concepts=[{"title": "Queue", "content": "Second."}]))
+    notes, done = inbox(b="The second text about it")
+    assert [n["content"].strip() for n in notes if n["title"] != "Queue"] == ["The second text about it"]
+    assert done == {"a": True, "b": True}
+
+
+@pytest.mark.parametrize("line", [
+    "api_key={} is what the old queue was using until",
+    "We moved the old queue off the shared account, api_key={} then",
+    "Cookie: session={}",
+])
+def test_inbox_titles_differ_when_only_a_secret_did(inbox, raw_reply, line):
+    raw_reply(dict(NOTHING, decisions=[{"title": "Keep the old queue"}]))
+    notes, _ = inbox(**{name: f"{line.format(name * 24)}\nitem {name}" for name in "abc"})
+    assert len(notes) == len({n["title"] for n in notes}) == 3
+    assert not any(name * 24 in n["title"] + n["content"] for n in notes for name in "abc")
+
+
+def test_an_inbox_item_already_saved_is_done_when_the_reply_is_partly_unreadable(inbox, raw_reply):
+    text = "the lamp is on and the door is open"
+    raw_reply(dict(NOTHING, decisions=[{"title": "Keep the lamp"}]))
+    inbox(a=text)
+    raw_reply({"concepts": "broken", "decisions": [{"title": "Keep the lamp"}]})
+    notes, done = inbox(b=text)
+    assert len(notes) == 1 and done == {"a": True, "b": True}

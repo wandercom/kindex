@@ -950,7 +950,7 @@ def cmd_learn(args):
                 continue
 
             failures: list[str] = []
-            kept = 0
+            saved = False  # whether the graph holds what the item says
             content = meta.get("content", body or "")
             if isinstance(content, str) and content.strip():
                 from .extract import extract
@@ -958,7 +958,8 @@ def cmd_learn(args):
                 extraction = extract(content, existing, cfg, ledger, failures=failures)
 
                 for concept in extraction.get("concepts", []):
-                    if not store.get_node_by_title(concept["title"]):
+                    there = store.get_node_by_title(concept["title"])
+                    if not there:
                         store.add_node(
                             title=concept["title"],
                             content=concept.get("content", content),
@@ -967,27 +968,34 @@ def cmd_learn(args):
                             prov_source=str(f.name),
                         )
                         print(f"  Extracted: {concept['title']}")
-                        kept += 1
+                        count += 1
+                    text = concept.get("content", content)
+                    saved = saved or bool(text.strip()) and (
+                        not there or there.get("content") == redact_text(text))
 
-                # The inbox keeps concepts. When the model found only something else
-                # (a decision, a question), the item itself is the note, as it is
-                # for `kin add`.
-                if not extraction.get("concepts") and any(extraction.get(kind) for kind in (
-                        "decisions", "questions", "connections", "bridge_opportunities")):
-                    start = content.strip()[:60].strip() + ("..." if len(content.strip()) > 60 else "")
-                    title, number = start, 1
-                    # Items can begin alike, and a title should name one note.
-                    while store.get_node_by_title(title):
-                        number += 1
-                        title = f"{start} ({number})"
-                    if not store.conn.execute("SELECT 1 FROM nodes WHERE content = ?",
-                                              (redact_text(content),)).fetchone():
+                # The inbox keeps concepts. When none of them holds any text (the model
+                # found only a decision, or keywords found only a phrase), the item
+                # itself is the note, as it is for `kin add`.
+                if not saved and any(extraction.get(kind) for kind in (
+                        "concepts", "decisions", "questions", "connections", "bridge_opportunities")):
+                    clean = redact_text(content)
+                    if not store.conn.execute(
+                            "SELECT 1 FROM nodes WHERE content = ?", (clean,)).fetchone():
+                        start = clean.strip()[:60].strip() + ("..." if len(clean.strip()) > 60 else "")
+                        # Redacted again, because the cut can fall inside a marker.
+                        title = start = redact_text(start)
+                        number = 1
+                        # Items can begin alike, and a title should name one note. The number
+                        # goes first: redaction can take the rest of a line.
+                        while store.get_node_by_title(title):
+                            number += 1
+                            title = f"({number}) {start}"
                         store.add_node(title=title, content=content, prov_source=str(f.name))
                         print(f"  Kept whole: {title}")
-                        kept += 1
+                        count += 1
+                    saved = True
 
-            count += kept
-            if failures and not kept:
+            if failures and not saved:
                 # Nothing was saved because the model's answer could not be had
                 # or read, so what the item says is still only here.
                 print(f"  Left for the next run, could not be read by the model: {f.name}")
