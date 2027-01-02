@@ -8,10 +8,14 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 import time
+from pathlib import Path
+
+import pytest
 
 from kindex import platform_io
-from kindex.actions import _run_process
+from kindex.actions import _NotLaunched, _run_process
 
 
 def _alive(pid: int) -> bool:
@@ -114,3 +118,68 @@ def test_undecodable_output_is_not_a_failure():
     returncode, stdout, _ = _run_process([sys.executable, "-c", script], timeout=30)
     assert returncode == 0
     assert stdout.startswith("done�")
+
+
+@pytest.mark.parametrize("shell", [False, True])
+def test_the_command_runs_in_the_requested_directory(tmp_path, shell):
+    command = [sys.executable, "-c", "import os; print(os.getcwd())"]
+    returncode, stdout, stderr = _run_process(
+        shlex.join(command) if shell else command, shell=shell, timeout=30, cwd=str(tmp_path))
+    assert returncode == 0, stderr
+    assert Path(stdout.strip()).samefile(tmp_path)
+
+
+@pytest.mark.parametrize("missing", ["program", "directory"])
+def test_a_command_that_cannot_start_was_not_launched(tmp_path, missing):
+    """Callers resend only what certainly never ran."""
+    absent = str(tmp_path / "absent")
+    with pytest.raises(_NotLaunched):
+        if missing == "program":
+            _run_process([absent], timeout=30)
+        else:
+            _run_process([sys.executable, "-c", "pass"], timeout=30, cwd=absent)
+
+
+def test_the_grace_for_late_output_ends_at_the_deadline(tmp_path):
+    pidfile = tmp_path / "child.pid"
+    script = _spawner(pidfile, then="pass").replace("time.sleep(60)'])", "time.sleep(60)'], stdout=sys.stdout)")
+    started = time.monotonic()
+    returncode, _, _ = _run_process([sys.executable, "-c", script], timeout=5, grace=50)
+    try:
+        assert returncode == 0
+        assert time.monotonic() - started < 20
+    finally:
+        platform_io.kill_tree(int(pidfile.read_text())) if os.name == "nt" else os.kill(int(pidfile.read_text()), 9)
+
+
+def test_nothing_reads_a_background_child_after_the_run_returns(tmp_path):
+    """Its output used to pile up in this process for as long as it ran."""
+    closed = tmp_path / "closed"
+    child = (
+        "import os, time\n"
+        "end = time.monotonic() + 60\n"
+        "try:\n"
+        "    while time.monotonic() < end:\n"
+        "        os.write(1, b'x' * 4096)\n"
+        "except OSError:\n"
+        f"    open({str(closed)!r}, 'w').close()\n"
+    )
+    script = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child!r}], stdout=sys.stdout)"
+    threads = threading.active_count()
+    returncode, stdout, _ = _run_process([sys.executable, "-c", script], timeout=30, grace=2, max_bytes=100)
+    assert returncode == 0
+    assert stdout == "x" * 100
+    assert threading.active_count() == threads
+    deadline = time.monotonic() + 20
+    while not closed.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert closed.exists(), "the pipe is still open at this end"
+
+
+def test_a_prompt_nobody_reads_does_not_outlive_the_run():
+    child = "import time; time.sleep(8)"
+    script = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child!r}], stdin=sys.stdin)"
+    threads = threading.active_count()
+    returncode, _, _ = _run_process([sys.executable, "-c", script], input_text="y" * 3000000, timeout=30, grace=1)
+    assert returncode == 0
+    assert threading.active_count() == threads

@@ -757,6 +757,25 @@ class TestSetupCron:
         assert result.returncode == 127 and result.stdout == ""
         assert "No such file" in result.stderr
 
+    @pytest.mark.parametrize("written, said", [
+        (0, "Removed crontab entries"), (127, "Failed to remove crontab entries: no crontab here")])
+    def test_uninstall_says_whether_the_crontab_was_written(self, tmp_path, monkeypatch, capsys, written, said):
+        import subprocess as sp
+        from types import SimpleNamespace
+
+        import kindex.setup as setup
+        from kindex import cli
+
+        def crontab(*args, input=None):
+            if args == ("-l",):
+                return sp.CompletedProcess(args, 0, "0 1 * * * backup\n*/5 * * * * kin remind check --all-profiles\n", "")
+            assert input == "0 1 * * * backup\n"
+            return sp.CompletedProcess(args, written, "", "no crontab here")
+        monkeypatch.setattr(setup, "run_crontab", crontab)
+        monkeypatch.setattr(cli, "_config", lambda args: Config(data_dir=str(tmp_path)))
+        cli.cmd_setup_cron(SimpleNamespace(method="crontab", uninstall=True, dry_run=False))
+        assert capsys.readouterr().out.strip() == said
+
     def test_install_launchd_dry_run(self, tmp_path):
         """install_launchd with dry_run should not write plist."""
         from kindex.setup import install_launchd

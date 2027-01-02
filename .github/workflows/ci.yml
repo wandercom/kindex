@@ -161,3 +161,15 @@ jobs:
               assert(!matches(fixture, source.replace('sample', 'other'), shadow))
             }
       - run: pytest -n auto --dist loadfile --timeout 300
+
+  # The Windows port, on Windows.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,mcp,vectors]"
+      - run: pytest -n auto --dist loadfile --timeout 300

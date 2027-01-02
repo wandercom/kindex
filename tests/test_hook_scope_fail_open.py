@@ -266,6 +266,49 @@ def test_windows_cap_reads_a_ledger_a_crash_left_aside_first(tmp_path, monkeypat
     assert sorted(path.name for path in tmp_path.iterdir()) == ["degraded.jsonl"]
 
 
+def test_windows_recovers_what_a_crashed_cap_left_aside_at_the_next_event(tmp_path, monkeypatch):
+    """A ledger under its size was never capped again, so the pieces stayed hidden."""
+    import kindex.config as config
+    from kindex.config import read_degraded_events, record_degraded
+    monkeypatch.setattr(config.platform_io, "WINDOWS", True)
+    monkeypatch.setattr(config, "_DEGRADED_KEEP_LINES", 1)
+    ledger = tmp_path / "degraded.jsonl"
+    record_degraded("prompt-check", ValueError("before the crash"), override_dir=str(tmp_path))
+    record_degraded("prompt-check", ValueError("also before"), override_dir=str(tmp_path))
+    os.replace(ledger, tmp_path / "degraded.jsonl.capping")
+    assert [e["msg"] for e in read_degraded_events(override_dir=str(tmp_path))] == ["before the crash", "also before"]
+    record_degraded("prompt-check", ValueError("after it"), override_dir=str(tmp_path))
+    assert [json.loads(line)["msg"] for line in ledger.read_text().splitlines()] == [
+        "before the crash", "also before", "after it"]
+    assert not list(tmp_path.glob("*.capping*"))
+
+
+@pytest.mark.parametrize("crash_at", ["fchmod", "_write_all"])
+def test_windows_cap_never_overwrites_what_a_crash_left_aside(tmp_path, monkeypatch, crash_at):
+    import kindex.config as config
+    monkeypatch.setattr(config, "_DEGRADED_KEEP_LINES", 9)
+    ledger = tmp_path / "degraded.jsonl"
+    ledger.write_bytes(_numbered(4, 5))
+    (tmp_path / "degraded.jsonl.capping").write_bytes(_numbered(1, 2, 3))
+
+    class Crash(BaseException):
+        pass
+
+    def die(*args, **kwargs):
+        raise Crash
+    with monkeypatch.context() as patch:
+        # A killed process also runs no cleanup.
+        patch.setattr(config.os if crash_at == "fchmod" else config, crash_at, die, raising=False)
+        patch.setattr(config.Path, "unlink", die)
+        with pytest.raises(Crash):
+            config._cap_degraded_ledger_windows(ledger)
+        on_disk = b"".join(path.read_bytes() for path in sorted(tmp_path.glob("degraded.jsonl*")))
+    assert {b"1", b"2", b"3", b"4", b"5"} <= set(on_disk.split())
+    ledger.write_bytes(_numbered(6))
+    config._cap_degraded_ledger_windows(ledger)
+    assert ledger.read_bytes() == _numbered(1, 2, 3, 4, 5, 6)
+
+
 def test_windows_cap_declines_while_an_appender_holds_the_ledger(tmp_path, monkeypatch):
     import kindex.config as config
     monkeypatch.setattr(config, "_DEGRADED_KEEP_LINES", 3)

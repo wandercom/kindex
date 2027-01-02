@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -343,7 +344,7 @@ def _git(repo, *args):
 
 
 @pytest.mark.skipif(
-    subprocess.run(["which", "git"], capture_output=True).returncode != 0,
+    shutil.which("git") is None,
     reason="git not available",
 )
 def test_git_merge_resolves_via_driver(tmp_path):
@@ -378,7 +379,7 @@ def test_git_merge_resolves_via_driver(tmp_path):
 
 
 @pytest.mark.skipif(
-    subprocess.run(["which", "git"], capture_output=True).returncode != 0,
+    shutil.which("git") is None,
     reason="git not available",
 )
 def test_setup_merge_driver_quotes_the_kin_program_for_sh(tmp_path, monkeypatch):
@@ -395,7 +396,7 @@ def test_setup_merge_driver_quotes_the_kin_program_for_sh(tmp_path, monkeypatch)
 
 
 @pytest.mark.skipif(
-    subprocess.run(["which", "git"], capture_output=True).returncode != 0,
+    shutil.which("git") is None,
     reason="git not available",
 )
 def test_setup_merge_driver_quotes_the_python_fallback_for_sh(tmp_path, monkeypatch):
@@ -413,7 +414,7 @@ def test_setup_merge_driver_quotes_the_python_fallback_for_sh(tmp_path, monkeypa
 
 
 @pytest.mark.skipif(
-    subprocess.run(["which", "git"], capture_output=True).returncode != 0,
+    shutil.which("git") is None,
     reason="git not available",
 )
 def test_setup_merge_driver_install_is_idempotent_and_reversible(tmp_path):
@@ -458,7 +459,7 @@ def _init_repo(repo):
 
 
 @pytest.mark.skipif(
-    subprocess.run(["which", "git"], capture_output=True).returncode != 0,
+    shutil.which("git") is None,
     reason="git not available",
 )
 def test_kin_index_auto_registers_merge_driver(tmp_path):
@@ -484,7 +485,7 @@ def test_kin_index_auto_registers_merge_driver(tmp_path):
 
 
 @pytest.mark.skipif(
-    subprocess.run(["which", "git"], capture_output=True).returncode != 0,
+    shutil.which("git") is None,
     reason="git not available",
 )
 def test_kin_index_anchors_at_git_root_from_subdirectory(tmp_path):
@@ -505,7 +506,7 @@ def test_kin_index_anchors_at_git_root_from_subdirectory(tmp_path):
 
 
 @pytest.mark.skipif(
-    subprocess.run(["which", "git"], capture_output=True).returncode != 0,
+    shutil.which("git") is None,
     reason="git not available",
 )
 def test_kin_index_respects_no_merge_driver_flag(tmp_path):

@@ -622,3 +622,44 @@ def test_output_destination_is_validated_when_configured():
     assert ReminderConfig(output_destination='/tmp/notices.log').output_destination == '/tmp/notices.log'
     with pytest.raises(ValueError, match='absolute path'):
         ReminderConfig(output_destination='notices.log')
+
+
+def _agent_folder(path, receipt=None):
+    """A folder in which ``python exec ...`` is an agent that answers --help and
+    otherwise records where it ran and what it was told."""
+    path.mkdir()
+    (path / 'exec').write_text(
+        'import json, os, sys\n'
+        "if '--help' in sys.argv:\n"
+        "    print('--session-id')\n"
+        'else:\n'
+        f"    json.dump([os.getcwd(), sys.argv[1:]], open({str(receipt)!r}, 'w'))\n")
+    return path
+
+
+def test_a_wake_runs_in_the_workspace_it_was_made_for(config, store, monkeypatch, tmp_path):
+    import sys
+    from pathlib import Path
+
+    wrong, right = tmp_path / 'wrong.json', tmp_path / 'right.json'
+    workspace = _agent_folder(tmp_path / 'workspace', right)
+    monkeypatch.chdir(_agent_folder(tmp_path / 'scheduler', wrong))
+    monkeypatch.setattr(actions, '_resolve_cli', lambda name: sys.executable)
+    rid = store.add_reminder('Continue', '2099-03-01T10:00:00', extra={
+        'wake_client': 'muse', 'wake_session_id': 'thread-1', 'action_mode': 'muse',
+        'wake_cwd': str(workspace), 'action_instructions': 'Continue.', 'action_status': 'pending'})
+    result = actions.execute_action(store, store.get_reminder(rid), config)
+    assert result['status'] == 'completed', result
+    assert not wrong.exists()
+    ran_in, argv = json.loads(right.read_text())
+    assert Path(ran_in).samefile(workspace)
+    assert '## Instructions\nContinue.' in argv[0] and argv[1:] == ['--session-id', 'thread-1']
+
+
+@pytest.mark.parametrize('client', ['claude', 'codex', 'opencode'])
+def test_a_wake_whose_agent_cannot_start_is_retried(config, store, monkeypatch, tmp_path, client):
+    monkeypatch.setattr(actions, '_resolve_cli', lambda name: str(tmp_path / 'absent-agent'))
+    rid = store.add_reminder('Continue', '2099-03-01T10:00:00', extra={
+        'wake_client': client, 'wake_session_id': 'thread-1', 'action_mode': client,
+        'action_instructions': 'Continue.', 'action_status': 'pending'})
+    assert actions.execute_action(store, store.get_reminder(rid), config)['status'] == 'failed'

@@ -103,6 +103,54 @@ def test_only_redirecting_reparse_points_count_as_links(tag, is_link):
     assert platform_io._is_link(info) is is_link
 
 
+def _redirect(link, target):
+    """A junction, which needs no privilege, on Windows; a symlink elsewhere."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_is_link_sees_a_redirected_directory(tmp_path):
+    (tmp_path / "target").mkdir()
+    _redirect(tmp_path / "link", tmp_path / "target")
+    assert platform_io.is_link(tmp_path / "link")
+    assert not platform_io.is_link(tmp_path / "target")
+    assert not platform_io.is_link(tmp_path / "missing")
+    assert not platform_io.is_link(tmp_path / "missing" / "deeper")
+    (tmp_path / "target").rmdir()
+    assert platform_io.is_link(tmp_path / "link"), "a link to nothing is still one"
+
+
+@pytest.mark.parametrize("redirect", [".kin", ".kin/local", ".kin/local/kindex", ".kin/local/other"])
+def test_repository_storage_behind_a_redirected_directory_is_refused(tmp_path, redirect):
+    from kindex.mcp_lite import ScopeRefused, _RepoScope
+
+    outside, link = tmp_path / "outside", tmp_path / "repo" / redirect
+    outside.mkdir()
+    link.parent.mkdir(parents=True)
+    _redirect(link, outside)
+    with pytest.raises(ScopeRefused):
+        _RepoScope(tmp_path / "repo")
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("redirect", [".kin", ".kin/local", ".kin/local/kindex"])
+def test_every_repository_store_refuses_a_redirected_directory(tmp_path, redirect):
+    from kindex.kinbase import _submission_paths
+    from kindex.project_store import project_data_path
+
+    outside, link = tmp_path / "outside", tmp_path / "repo" / redirect
+    outside.mkdir()
+    link.parent.mkdir(parents=True)
+    _redirect(link, outside)
+    with pytest.raises(ValueError, match="symlinked"):
+        project_data_path(tmp_path / "repo")
+    with pytest.raises(ValueError, match="linked"):
+        _submission_paths(tmp_path / "repo")
+
+
 def test_lock_is_exclusive_between_descriptors_and_released_by_unlock(tmp_path):
     path = tmp_path / "x.lock"
     first = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -170,6 +218,33 @@ def test_paths_without_a_leading_tilde_are_unchanged(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     assert platform_io.expanduser("relative/~/x") == "relative/~/x"
     assert platform_io.expanduser(Path("a") / "b") == Path("a") / "b"
+
+
+def test_a_path_whose_home_is_unknown_is_an_error_not_a_relative_path():
+    """Left as it was, ~name/graph is a folder in the current directory."""
+    with pytest.raises(RuntimeError):
+        Path("~no-such-user-here/graph").expanduser()
+    with pytest.raises(RuntimeError):
+        platform_io.expanduser(Path("~no-such-user-here/graph"))
+    assert platform_io.expanduser("~no-such-user-here/graph") == os.path.expanduser("~no-such-user-here/graph")
+
+
+def test_windows_kills_with_the_system_taskkill_and_not_for_ever(monkeypatch):
+    import subprocess
+
+    calls = []
+
+    def stuck(argv, **options):
+        calls.append((argv, options))
+        raise subprocess.TimeoutExpired(argv, options["timeout"])
+    monkeypatch.setattr(platform_io, "WINDOWS", True)
+    monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
+    monkeypatch.setattr(subprocess, "run", stuck)
+    with pytest.raises(PermissionError):
+        platform_io.kill_tree(4321)
+    (argv, options), = calls
+    assert argv[0].startswith(r"C:\Windows") and argv[0].endswith("taskkill.exe")
+    assert 0 < options["timeout"] <= 30
 
 
 def test_windows_reads_an_msys_HOME(monkeypatch):
