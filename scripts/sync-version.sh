@@ -80,7 +80,8 @@ sync_version_in() {
 sync_version_in "src/kindex/__init__.py" \
     "s/^__version__ = \"[0-9]+\.[0-9]+\.[0-9]+\"/__version__ = \"${VERSION}\"/"
 for json_file in server.json docs/.well-known/mcp/server-card.json \
-        .claude-plugin/plugin.json src/kindex/claude_modern/.claude-plugin/plugin.json; do
+        .claude-plugin/plugin.json src/kindex/claude_modern/.claude-plugin/plugin.json \
+        src/kindex/claude_crib/.claude-plugin/plugin.json; do
     sync_version_in "$json_file" \
         "s/\"version\": \"[0-9]+\.[0-9]+\.[0-9]+\"/\"version\": \"${VERSION}\"/g"
 done

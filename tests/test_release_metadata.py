@@ -44,6 +44,7 @@ def test_version_is_consistent_across_release_surfaces():
     for manifest in (
         ".claude-plugin/plugin.json",
         "src/kindex/claude_modern/.claude-plugin/plugin.json",
+        "src/kindex/claude_crib/.claude-plugin/plugin.json",
     ):
         assert json.loads((ROOT / manifest).read_text())["version"] == version
     launcher = (ROOT / "scripts/claude-plugin/kin-mcp").read_text()

@@ -6895,6 +6895,51 @@ def cmd_hook_rpc(args):
     print(json.dumps(result))
 
 
+def cmd_crib(args):
+    """Save a session's crib notes, or print the prompt that hands them on."""
+    from .config import launch_config
+    from .crib import hand_back, save_notes
+    from .privacy import safe_error
+    from .store import Store
+    project_path = os.getcwd()
+    if args.crib_action == "show":
+        store = _store(args)
+        try:
+            print(hand_back(store, args.tag_name, project_path=project_path))
+        except ValueError as error:
+            print(f"Error: {error}", file=sys.stderr)
+            raise SystemExit(1)
+        finally:
+            store.close()
+        return
+    # The caller clears the conversation only on "ok", so every failure, the
+    # choice of a graph included, has to reach it as an answer.
+    try:
+        request = json.load(sys.stdin)
+        store = Store(launch_config(args.config, args.project_path, args.profile, args.data_dir))
+        try:
+            tag = save_notes(store, request["notes"], project_path=project_path,
+                             running=request.get("running") or "")
+            result = {"ok": True, "tag": tag, "prompt": hand_back(store, tag, project_path=project_path)}
+        finally:
+            store.close()
+    except Exception as error:
+        result = {"ok": False, "error": safe_error(error, limit=500)}
+    print(json.dumps(result))
+
+
+def cmd_setup_crib_clear(args):
+    """Install the /crib_clear command into Claude Code."""
+    from .claude_install import install_crib
+    try:
+        actions = install_crib(_config(args), dry_run=args.dry_run, uninstall=args.uninstall)
+    except ValueError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        raise SystemExit(1)
+    for action in actions:
+        print(action)
+
+
 def cmd_integration_doctor(args):
     """Report actual storage, ownership, and host qualification, without enabling."""
     from .integrations import describe, project_scope
@@ -8529,6 +8574,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--uninstall", action="store_true", help="Remove installed hooks")
     _common(s)
     s.set_defaults(func=cmd_setup_hooks)
+
+    s = sub.add_parser("setup-crib-clear", help="Install the /crib_clear command into Claude Code")
+    s.add_argument("--dry-run", action="store_true", help="Show what would be done")
+    s.add_argument("--uninstall", action="store_true", help="Turn the command off")
+    _common(s)
+    s.set_defaults(func=cmd_setup_crib_clear)
+
+    s = sub.add_parser("crib", help="Crib notes that /crib_clear hands to a fresh session")
+    s.add_argument("crib_action", choices=["save", "show"],
+                   help="save: read {notes, running} as JSON from stdin; show: print the hand-over")
+    s.add_argument("tag_name", nargs="?", help="Session tag (for show; default: this project's newest)")
+    _common(s)
+    s.set_defaults(func=cmd_crib)
 
     s = sub.add_parser("hook-rpc", help="Internal versioned JSON adapter boundary")
     s.set_defaults(func=cmd_hook_rpc)

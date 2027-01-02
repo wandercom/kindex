@@ -49,6 +49,33 @@ An old signet-eval binary without `integration` must be upgraded first, not trea
 as absent. A reviewed custom Kindex wrapper can be retired with the exact
 `--retire-command COMMAND` option; unrelated handlers are preserved.
 
+## /crib_clear
+
+Every call in a long session rereads the whole conversation. `/crib_clear` starts
+it afresh without losing the thread:
+
+1. Claude writes crib notes in one reply over the conversation: where things
+   stand, what clearing may stop and how to start it again, and longer references.
+2. Kindex saves them as a paused session tag with linked nodes, recognized secrets
+   redacted, together with Claude Code's own list of scheduled prompts and
+   background work.
+3. The conversation is cleared. If any step before this fails, nothing is cleared.
+4. The fresh session gets the notes as its first prompt: the state in full, and the
+   references by id, to open only when needed.
+
+```sh
+kin setup-crib-clear --dry-run
+kin setup-crib-clear               # again after an upgrade of Kindex
+# in Claude Code:
+/crib_clear
+/crib_clear keep the order of the samples   # what the notes must cover
+```
+
+It is a plugin of its own, at `~/.claude/skills/kindex-crib/`, and works beside
+either adapter. It needs Claude Code 2.1.287 or newer. `/resume` brings the old
+conversation back, `kin crib show` prints the notes again, and
+`kin setup-crib-clear --uninstall` turns the command off.
+
 ## Taking signet-eval off a machine that it guards
 
 This removes the machine's guard. Kindex doesn't take its place, so do it only once

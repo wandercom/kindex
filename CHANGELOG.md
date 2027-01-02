@@ -4,6 +4,13 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+- `/crib_clear` for Claude Code 2.1.287 or newer: `kin setup-crib-clear` installs
+  it, beside either adapter. It saves a session's crib notes in Kindex, clears the
+  conversation and gives the notes to the fresh session, so a long session stops
+  rereading its whole history on every call. If the notes can't be saved, nothing
+  is cleared. `kin crib show` prints saved notes again.
+
 ## [0.58.0] - 2027-01-01
 
 ### Added
