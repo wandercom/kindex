@@ -1,5 +1,6 @@
 """/crib_clear: the notes reach the store and come back before anything is cleared."""
 
+import contextlib
 import io
 import json
 import os
@@ -148,7 +149,8 @@ def test_show_opens_the_graph_and_project_that_save_wrote(monkeypatch, capsys, t
     project = tmp_path / "project"
     (project / "deep").mkdir(parents=True)
     graph = tmp_path / "work"
-    Store(Config(data_dir=str(graph))).close()
+    with contextlib.closing(Store(Config(data_dir=str(graph)))) as profile:
+        profile.conn.execute("SELECT 1")  # a store makes its database on first use
     config = tmp_path / "kin.yaml"
     config.write_text(json.dumps({"data_dir": str(tmp_path / "default"),
                                   "profiles": {"work": {"data_dir": str(graph)}}}))
@@ -164,6 +166,8 @@ def test_show_opens_the_graph_and_project_that_save_wrote(monkeypatch, capsys, t
     saved = json.loads(run("save"))
     monkeypatch.chdir(project / "deep")
     assert run("show").strip() == saved["prompt"].strip()
+    with contextlib.closing(Store(Config(data_dir=str(graph)))) as profile:
+        assert saved["tag"] in hand_back(profile, project_path=str(project))
 
 
 def test_newest_notes_are_found_behind_many_other_tags(store, tmp_path):
